@@ -12,9 +12,7 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 
 ## Not reported
 
-| Problem | Found with | What we do instead |
-|---|---|---|
-| Blood refuses the C compiler flag `-fwrapv`, which the code of `libpg_query` relies on. It may be on purpose. Nobody has looked for an existing issue yet | 0.0.22 | Build the library with its own Makefile and link the archive ([parser-ffi](../parser-ffi/README.md)) |
+Nothing at the moment.
 
 ## Reported
 
@@ -24,4 +22,5 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 | A waiting task holds an operating system thread, also when it waits on a socket. At 512 threads a server stops answering | [Our comment on #1881](https://github.com/anomalyco/blood/issues/1881#issuecomment-8037316889) | A few tasks watch the idle connections ([ADR-0001](decisions/0001-fdb-callbacks.md)) |
 | The interpreter refuses a test after 64 MiB of allocations in total, also if the memory was freed | [#4050](https://github.com/anomalyco/blood/issues/4050) | Many short simulation seeds ([ADR-0003](decisions/0003-simulation-speed.md)) |
 | `--emit staticlib` is refused for a package that links C libraries | [#4051](https://github.com/anomalyco/blood/issues/4051) | Load Tenax into the simulator as a shared library ([ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)) |
+| Blood refuses the C compiler flag `-fwrapv`, which the code of `libpg_query` relies on. Without it, C code can give other results in a release build than in a dev build | [#4633](https://github.com/anomalyco/blood/issues/4633) | Build the library with its own Makefile and link the archive ([parser-ffi](../parser-ffi/README.md)) |
 | `blood show --callers` takes about six minutes in a large workspace | [#4057](https://github.com/anomalyco/blood/issues/4057) | Search with `grep` |
