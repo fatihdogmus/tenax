@@ -56,24 +56,21 @@ COMMIT;
 flowchart TB
     apps["Your app, psql, any PostgreSQL driver"]
     lb["Load balancer"]
-    subgraph sql["Tenax: identical SQL nodes, no stored state"]
-        direction LR
-        n1["tenax"]
-        n2["tenax"]
-        n3["tenax"]
-    end
-    subgraph fdb["FoundationDB: replicated, sharded and rebalanced automatically"]
-        direction LR
-        s1[("storage")]
-        s2[("storage")]
-        s3[("storage")]
-        s4[("storage")]
-        s5[("storage")]
-    end
+    n1["Tenax node"]
+    n2["Tenax node"]
+    n3["Tenax node"]
+    s1[("FoundationDB")]
+    s2[("FoundationDB")]
+    s3[("FoundationDB")]
+    s4[("FoundationDB")]
     apps -->|PostgreSQL wire protocol| lb
     lb --> n1 & n2 & n3
-    n1 & n2 & n3 -->|one transaction each| fdb
+    n1 --> s1 & s2
+    n2 --> s2 & s3
+    n3 --> s3 & s4
 ```
+
+Tenax nodes are identical and keep no data of their own; any of them can reach any FoundationDB node. FoundationDB replicates, splits and rebalances the data.
 
 1. A statement arrives over PostgreSQL's own protocol and is parsed by PostgreSQL's own parser, through [`libpg_query`](https://github.com/pganalyze/libpg_query).
 2. Tenax resolves names and types, plans the query and runs it, reading rows from FoundationDB as sorted keys and values.
