@@ -1,0 +1,29 @@
+# Workflow
+
+How work is split, checked, committed and approved, and what CI runs.
+
+## Working agreement
+
+* **Coordination:** The `subagent` skill defines how work is split, isolated in worktrees, reviewed and integrated. There are no lock files; the orchestrator gives concurrent workers disjoint files. Every brief that touches Blood code tells the worker to load the `blood` skill first.
+* **Small, atomic changes:** One behavior or bug fix per change, always paired with shrinking PBT or `bt1_` DST regression tests.
+* **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
+* **Owner decisions:** Work stops at the end of every milestone until the owner approves. Changes to the locked decisions (D1 to D18), ledger entries, tier changes and dependency changes always need the owner. The weekly Blood upgrade is the one exception.
+* **Weekly Blood upgrade:** A separate change that updates the `toolchain` pin in `workspace.blood`, `docs/VERSIONS.md`, and the vendored skill with its version in `AGENTS.md`, then runs every gate. If anything fails and cannot be adapted, keep the old pin and report the problem upstream.
+* **Concurrency lanes:** `tenax-builtins`, `tenax-types`, and Milestone 6 / Milestone 13 regression climbs parallelize cleanly across agents. `tenax-storage`, `tenax-txn`, `tenax-catalog`, and `tenax-binder` are shared foundations and must be modified serially.
+* **Status hygiene:** Update `docs/STATUS.md` after every merge with current scoreboard numbers, ledger size, open ADRs, and active `bt1_` replay-seed regressions.
+
+## CI
+
+* **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
+* **Mandatory pre-merge CI gate:**
+  1. Blood incremental typecheck, `linear` check, and `@budget` checks.
+  2. All Layer 1–4 PBT and `pkg/verify` suites (including fixed-seed stateful `SimKvStore` conformance and metamorphic planner PBT once unlocked).
+  3. Current milestone's PostgreSQL regression tier.
+  4. Fixed-seed `std.Tape` differential SQL fuzz budget.
+  5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
+
+The layers are listed in [testing.md](testing.md#the-nine-layers).
+
+## Sources
+
+* Parallel Coding Agents & Oracle-Driven Engineering: https://www.anthropic.com/engineering/building-c-compiler

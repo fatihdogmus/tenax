@@ -1,0 +1,70 @@
+# Testing
+
+How Tenax is tested: generated input, deterministic simulation, PostgreSQL's own regression suite, and real clusters with real failures.
+
+* **PBT** is property-based testing: state a rule, check it against generated input, shrink any failure to its smallest form.
+* **DST** is deterministic simulation testing: run several nodes with a simulated clock, network and store, so that a seed replays exactly.
+
+Related: [workflow.md](workflow.md) for what CI runs on every push, [decisions/0003](decisions/0003-simulation-speed.md) for the speed and limits of simulation.
+
+## The default method
+
+**DST and PBT are the default engineering methodology, not an afterthought.** This applies from Milestone 0 on. The Phase 0 prototype is exempt, and none of its code is carried over.
+
+* **PBT-first everywhere:** Never rely solely on hand-picked example tests when a general invariant can be stated. Every codec, type, operator, wire message, FDB RPC frame, binder rule, planner rewrite, executor operator, and state machine must have property-based tests driven by `std.Tape` with automatic shrinking to `bt1_` replay tokens.
+* **DST-first everywhere:** Every concurrent, stateful, multi-step, or distributed behavior—whether single-node session pipelining, background GC, multi-node SQL + FDB clusters, native FDB wire-client failover, online DDL, or `PL/pgSQL` exception handling—must be engineered to run deterministically under `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore`, with *both* client workloads and fault schedules drawn from `std.Tape`.
+
+## D12. Ubiquitous Blood-native DST, `pkg/verify` Model Checking & `std.Tape` PBT
+
+DST and PBT are architectural primitives across the entire workspace, not optional test suites:
+* **Capability-based determinism:** All storage (`KvStore`), networking (`Net`), wall clock (`Clock`), RNG (`Rng`), and concurrency (`Tasks`) are Blood `needs` capabilities swapped statically with `provide`.
+* **Unified `std.Tape` shrinking:** Both randomized client workloads and simulated fault schedules (partitions, packet drops, blackholes, clock jumps, kills) draw from `std.Tape`. Every DST or PBT failure shrinks automatically to a minimal reproducer with a deterministic `bt1_` replay token committed to CI.
+* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs (`docs/decisions/0003-simulation-speed.md`). Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
+* **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
+* **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
+* **Built-in finite-state model checking (`pkg/verify`):** Exhaustively verify protocol state machines (wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, D15 F1 online DDL) directly against the real Blood implementation.
+* **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT:** Continuously prove `SimKvStore` matches real FDB 8.0.1+ by firing identical `std.Tape`-generated random sequences of reads, range scans, writes, clears, conflict ranges, and concurrent commits against both backends.
+* **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this (`docs/decisions/0004-fdbserver-simulator-bridge.md`).
+
+## D14. Dual regression comparison modes
+
+`tenax-testkit` evaluates every PostgreSQL regression file in two modes and reports both on the scoreboard:
+* **strict:** Byte-for-byte identical to frozen PostgreSQL expected output.
+* **order-aware:** Identical except queries lacking a top-level `ORDER BY` compare result rows as an unordered multiset.
+
+Milestone gates use **order-aware** mode; every non-order discrepancy must either be fixed or logged in the owner-approved [ledger](#the-ledger-testkitledgertoml).
+
+## Regression tiers
+
+Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` during Milestone 0 and locked in `testkit/tiers.toml`. Only the project owner may reclassify a file between tiers.
+
+| Tier | Contents | Gate |
+|---|---|---|
+| **Tier A** | Core scalar types, expressions, basic DDL/DML, `SELECT`, joins, aggregates, subqueries, CTEs, set ops, transactions, savepoints, constraints, B-tree indexes, sequences, `COPY`, prepared statements (plus any M0-audited `test_setup.sql` prerequisites). | Phase 1 (MVP) — 100% pass (order-aware) |
+| **Tier B** | `PL/pgSQL`, SQL functions, triggers, complex/updatable views, materialized views, window functions, `GROUPING SETS`, arrays, `JSON`/`JSONB`, ranges, enums, domains, GIN indexes, full-text search, ICU collations, declarative partitioning, `MERGE`, roles/privileges, RLS, generated columns. | Phase 3 (v1.0) — 100% pass (order-aware) |
+| **Tier C** | Physical storage & maintenance tests: `ctid`, physical `VACUUM`/page counts, tablespaces, `GiST`/`SP-GiST`/`BRIN`/hash index internals, replica identity, 2PC, lock-wait/isolation concurrency tests, `EXPLAIN` plan-shape tests. | Permanently out of scope; tracked on scoreboard |
+
+## The ledger (`testkit/ledger.toml`)
+
+Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
+
+## The nine layers
+
+Because PostgreSQL's own regression suite only validates single-node SQL behavior, Tenax enforces a nine-layer verification pyramid where **DST and PBT run on every push**:
+
+| Layer | What It Proves | Tooling & Phase |
+|---|---|---|
+| 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
+| 2. **Stateful Conformance & Model PBT** | `SimKvStore` ↔ real FDB 8.0 equivalence; `tenax-fdb-wire` ↔ `tenax-fdb-ffi` equivalence; `tenax-txn` + write buffer ↔ naive reference DB. | `std.Tape` stateful command generators (Ph. 1+; Ph. 2 M10) |
+| 3. **Finite-State Model Checking** | Exhaustive state-space verification of wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, and D15 F1 online DDL state machine. | Blood `pkg/verify` (Ph. 1+) |
+| 4. **Metamorphic Planner PBT** | Physical plan choice never alters results (`SeqScan ≡ IndexScan ≡ IndexOnlyScan ≡ HashSaltedScan ≡ CostPlan`), plus SQLancer TLP & NoREC properties. | `std.Tape` schema/query generator (Ph. 1 M5+) |
+| 5. **PostgreSQL Regression Suite** | Exact SQL/type/error compatibility against frozen PG 18 expected output. | `tenax-testkit` + live PG 18 oracle (Ph. 1 Tier A; Ph. 3 Tier B) |
+| 6. **Shrunk Differential Fuzzing** | Unseen randomly generated SQL queries compared live against PG 18 oracle and shrunk to minimal reproducers. | `std.Tape` SQL generator + PG 18 oracle (Ph. 1+) |
+| 7. **Blood Multi-Node DST** | Strict serializability across 3–5 stateless SQL nodes, `commit_unknown_result` vs. GC watermark races, DDL/sequence fencing, F1 online DDL, `tenax-fdb-wire` TCP resets, GIN backfill, and `PL/pgSQL` savepoint recovery under asymmetric partitions, blackholes, clock skew, and crashes. | `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore` + `std.Tape` fault shrinking + Elle/linearizability checker (Ph. 1+ mandatory gate) |
+| 8. **Real-Cluster Jepsen Chaos** | Real TCP/FDB 8.0 cluster behavior under minority/majority coordinator splits, asymmetric SQL↔FDB partitions, packet blackholes, mid-commit disconnects, process kills/pauses, and live storage rebalancing. | Docker Compose / K8s + `iptables`/`tc` fault harness (Ph. 1 M4+; Ph. 2 M10; Ph. 3 soak) |
+| 9. **Full-Stack `fdbserver` 8.0 Buggify & App Suites** | End-to-end Tenax workloads inside `fdbserver` 8.0's C++20 simulator, plus TPC-C, `pgbench`, Django, SQLAlchemy, and unmodified open-source apps. | `fdbserver` 8.0 simulator bridge (Ph. 2 M10+) + app suites (Ph. 1 M7+) |
+
+## Sources
+
+* PostgreSQL 18 Regression Tests: https://www.postgresql.org/docs/18/regress-run.html
+* Review of AI-Built Postgres Ports & Regression Suite Traps: https://blog.vonng.com/en/ai/rewrite-pg-in-rust/index.md

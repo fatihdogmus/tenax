@@ -1,7 +1,64 @@
 # Tenax agent instructions
 
-`docs/PLAN.md` is the architecture and execution plan. Read the sections your task touches before you
-start. Its Section 4 decisions are locked: if one looks wrong, stop and raise it.
+Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written in Blood.
+
+> **Read lazily.** Do not read every document up front. Open one when your task touches its topic. **If you change
+> something a document covers, you must read that document first.**
+
+> **Keep documents current.** Update a document only when a change affects a lasting rule, design, interface or workflow,
+> and prefer an existing document to a new one. This file holds only what every task needs.
+
+> **Keep one-off content out.** Task reports, test output and temporary findings belong in the conversation. What an
+> investigation taught us goes to `docs/decisions/`, and current test numbers go to `docs/STATUS.md`.
+
+## Documents
+
+| Topic | Document | Read when | Contents |
+|---|---|---|---|
+| **Plan** | [docs/PLAN.md](docs/PLAN.md) | Starting, finishing or reviewing milestone work. Read the goals and your own milestone only. | Goals, phases, non-goals, milestones with exit criteria, known risks |
+| **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | System model, life of a statement, packages and their jobs, FFI isolation, security and deployment (D17) |
+| **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | D1, D2, D3, D11, D13 |
+| **FoundationDB** | [docs/foundationdb.md](docs/foundationdb.md) | Calling FoundationDB, or writing anything that waits, reads in parallel or can meet a limit | Limits and guarantees, client strategy and the thread rule (D18) |
+| **Storage** | [docs/storage.md](docs/storage.md) | Changing keys, row encoding or indexes | Key layout (D4), codecs (D5), index families (D16) |
+| **Transactions** | [docs/transactions.md](docs/transactions.md) | Changing transactions, savepoints, locking clauses, `COPY`, retries, commit handling or sequences | D6, D7, D9 |
+| **Catalog and DDL** | [docs/catalog.md](docs/catalog.md) | Changing the catalog, its cache, DDL or schema changes | Schema fencing (D8), online DDL (D15) |
+| **Execution** | [docs/execution.md](docs/execution.md) | Changing the planner or an operator | D10 |
+| **Testing** | [docs/testing.md](docs/testing.md) | Writing or changing any test, simulation, fuzzer or the regression runner | Property tests and simulation (D12), comparison modes (D14), tiers, ledger, the nine layers |
+| **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | Commits, owner decisions, CI gate, weekly upgrade |
+| **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
+| **Findings** | [docs/decisions/](docs/decisions/) | Touching FDB callbacks (0001), parser linking (0002), simulation speed (0003) or the `fdbserver` simulator (0004) | What was tried, what was measured, and what follows from it |
+| **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
+
+**Decisions D1 to D18 are locked.** The table shows where each one is. If one looks wrong or blocks you, write down why in
+`docs/decisions/`, stop, and raise it with the owner.
+
+## Rules for every change
+
+- **Test first with properties and simulation.** If a general rule can be stated, test it with generated input, not only
+  with examples. Anything concurrent or stateful must run in deterministic simulation. See
+  [docs/testing.md](docs/testing.md).
+- **Real PostgreSQL is the oracle.** When behaviour is unclear, run the statement against the pinned PostgreSQL container
+  and match its output, error message, detail, hint and SQLSTATE exactly.
+- **Never modify expected test output.** Files from PostgreSQL's regression suite are frozen, and CI fails if one changes.
+- **Never special-case a test.** No branching on test file names, query text, suite table names or expected values. Fix the
+  general behaviour.
+- **Every bug fix adds a regression test that fails before the fix:** a shrinking property test or a `bt1_` replay token.
+- **Keep FFI and `std.Unsafe` isolated.** Only the packages listed in [docs/architecture.md](docs/architecture.md#packages)
+  may declare `ffi`.
+- **Check versions before pinning them,** and record exact pins in `docs/VERSIONS.md`.
+- **No AGPL, GPL or source-available code.** Read such projects for ideas only. Code ported from PostgreSQL keeps its
+  copyright header and gets an entry in `NOTICE`.
+- **Record choices that are not obvious** as a short document in `docs/decisions/NNNN-title.md`: context, decision,
+  consequences.
+- **No time estimates** in any document.
+
+## Keep it simple
+
+- Make it work, make it right, make it fast, in that order.
+- Choose the simplest design that meets the current milestone. No speculative options, wrappers or abstractions.
+- Create a package, file or document only when it has real content.
+- Keep one current code path. When you replace something, delete the old one in the same change.
+- Handle failures that can really happen. Do not add guards for states that cannot occur.
 
 ## Blood code
 
@@ -12,6 +69,9 @@ start. Its Section 4 decisions are locked: if one looks wrong, stop and raise it
 - Blood is pre-alpha and changes often. Trust the skill, `blood guide <topic>` and
   `blood map --sig '<pattern>'` over what you remember about the language.
 - After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
+- **When Blood blocks you,** work around it (a small C shim inside an existing FFI package is fine), write a minimal
+  reproducer for an upstream report, and record it in `docs/decisions/`. Blood takes no outside pull requests, and we do
+  not maintain a fork. If there is no workaround, stop and raise it with the owner.
 
 ## Updating the skill
 
@@ -19,3 +79,10 @@ start. Its Section 4 decisions are locked: if one looks wrong, stop and raise it
 `v0.0.22` (MIT, see its `LICENSE`), without the three compiler-repo maintenance scripts. Don't edit
 it by hand. When the Blood toolchain version changes, copy the skill again from the matching tag and
 update the version here.
+
+## Working in this repository
+
+- Only the main session commits and pushes, after checking the change. Orchestrators and workers never commit.
+- Never add a line that credits an AI or a tool to a commit, issue, comment or file.
+- Move and rename tracked files with `git mv`.
+- Work stops at the end of each milestone until the owner approves the next one.

@@ -98,7 +98,7 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 | **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
 | **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |
 
-Each phase has concrete pass or fail gates in the [execution plan](docs/PLAN.md).
+Each phase has concrete pass or fail gates in the [plan](docs/PLAN.md).
 
 ## Known limits
 
@@ -113,9 +113,14 @@ Better to hear these now than in production. For v1.0:
 
 | Document | What's inside |
 |---|---|
-| [Architecture and execution plan](docs/PLAN.md) | Every design decision, milestone and gate |
+| [Plan](docs/PLAN.md) | Goals, phases, milestones and what each one must prove |
+| [Architecture](docs/architecture.md) | How a statement travels through Tenax, and which package does what |
+| [Transactions](docs/transactions.md), [storage](docs/storage.md), [catalog](docs/catalog.md), [execution](docs/execution.md) | How the engine is designed |
+| [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
+| [Testing](docs/testing.md) | Generated tests, simulated clusters and PostgreSQL's own test suite |
 | [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
-| [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax |
+| [Findings](docs/decisions) | What was tried and measured along the way |
+| [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax, and a map of every document |
 
 ## License
 
