@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0093
 ---
 
 # ADR-0023: Store rows by column number, so that adding a column rewrites nothing

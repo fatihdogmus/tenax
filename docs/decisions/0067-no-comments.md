@@ -19,7 +19,10 @@ No other options were written down.
 
 ## Decision
 
-We chose **no comments in code**, tests included. The reason was not written down at the time.
+We chose **no comments in code**, tests included. The reason was not written down at the time. The owner added it on 2026-12-24:
+
+Comments always end up lying. The code changes and they stay behind, with old facts and old decisions, and they clutter the code. The
+code itself is the truth.
 
 The code has to say what it does with names, types, small functions and test names. A reason that code cannot show goes to
 `docs/`. When the rule came, the existing comments were removed and their reasons were moved to the `README.md` files of the

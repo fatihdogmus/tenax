@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0091
 ---
 
 # ADR-0035: A schema change aborts only the transactions that used the changed object

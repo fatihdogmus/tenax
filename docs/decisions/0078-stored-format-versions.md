@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0093
 ---
 
 # ADR-0078: Give every stored format a version

@@ -8,27 +8,34 @@ Related: [postgres-compatibility.md](postgres-compatibility.md#types-functions-a
 
 ## The catalog and its cache
 
-Record: [ADR-0034](decisions/0034-catalog-in-foundationdb.md)
+Records: [ADR-0034](decisions/0034-catalog-in-foundationdb.md), [ADR-0089](decisions/0089-transaction-keeps-its-catalog.md), [ADR-0090](decisions/0090-reload-only-changed-objects.md)
 
 All catalog tables are stored in FDB.
 
 * Every SQL transaction **snapshot-reads `\xff/metadataVersion`** at startup (no conflict range), that is, when it [takes its read version](transactions.md#isolation-and-the-view-of-the-data). FDB returns it with the read version, so this adds no storage read, and it proves whether the cached catalog is current at that read version.
+* **A transaction uses the catalog of its read version until it ends,** also when a newer one has been loaded for others. Otherwise it could read through an index that is still empty in its own view of the data, and lose rows. Cached objects are unchangeable versions, shared by all catalogs that contain them.
 * Maintain a **transaction-local catalog overlay** layered over the node's cached snapshot so uncommitted DDL (`BEGIN; CREATE TABLE t...; INSERT INTO t...; ROLLBACK;`) is visible only inside its own transaction and disappears cleanly on rollback or savepoint abort.
 * Temporary objects live in the session's own overlay and never bump `\xff/metadataVersion`.
-* Cached prepared statements and query plans record the `metadataVersion` under which they were bound and re-bind automatically whenever `metadataVersion` advances.
+* Cached prepared statements and query plans record the version of every object and name they were bound to, and the `search_path`. They are used only if all of these are the same in the catalog of the transaction. Otherwise they are bound again.
   * They also re-bind when the transaction's own catalog overlay changes, through DDL or `ROLLBACK TO SAVEPOINT`. Uncommitted DDL does not move `metadataVersion`.
   * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL.
-* Phase 1 reloads the full catalog snapshot on version change; Phase 2 upgrades to per-object incremental cache invalidation.
+* **Reloading.** When `metadataVersion` has moved, the server reads the range of [schema keys](storage.md#key-layout), `(db, "v", "o")`, at the transaction's read version, and loads only the objects whose versionstamp differs from the cached one. If the rows of such an object are gone, it was dropped and leaves the cache.
+  * The range is read as a snapshot, without a conflict range. Otherwise every schema change would abort every transaction that had to reload.
+  * One reload runs at a time per server, and other transactions wait for it.
+  * Only the start of a server loads the whole catalog. That may take several FDB transactions, so it repeats what changed in the meantime in the same way.
+  * If reading the range becomes too slow for very large catalogs, a log of changes ordered by versionstamp replaces it (Milestone 9).
 
 ## Which transactions a schema change aborts
 
-Record: [ADR-0035](decisions/0035-schema-changes-abort-only-users.md)
+Records: [ADR-0035](decisions/0035-schema-changes-abort-only-users.md), [ADR-0091](decisions/0091-drop-reads-its-dependents.md)
 
 A conflict range on the single global key would abort every running write transaction on every DDL anywhere in the cluster, which PostgreSQL's parallel regression schedule would trigger constantly. So every object and every name has a [key of its own](storage.md#key-layout).
 
 * The binder records every object a statement used and every name it looked up, **including names that were not found**. `tenax-txn` adds read-conflict ranges on the matching schema and name keys. It does not need to read those keys.
 * Every DDL transaction writes the schema and name keys of everything it creates, changes or drops, and bumps `\xff/metadataVersion`, all with atomic versionstamp mutations in the same FDB transaction as its catalog mutations. If it commits first, exactly the write transactions that depended on those objects or names abort with `40001`, and none can write stale-schema rows.
+* "Changes" means every object whose cached form is different afterwards, also one that is only affected indirectly. Otherwise [reloading](#the-catalog-and-its-cache) would miss it.
 * Dependencies count as uses: a statement on a table also depends on that table's indexes, constraints, and any views, types or functions it was bound through.
+* **A schema change that is refused because of dependents reads them from FDB,** not from the cache, with a read-conflict range on the `pg_depend` entries of its object. Otherwise a `CREATE VIEW` that commits just before a `DROP TABLE` would leave a view without its table. The same holds for "is this table empty" and "does this schema contain anything".
 
 ## Online schema changes
 

@@ -60,7 +60,7 @@ the story: "Row locks conflict instead of waiting", not "Row locking".
 
 ## Decisions that hold
 
-ADR-0001 to ADR-0005 were written when the decisions were made. ADR-0006 to ADR-0085 were written later, in the order of the commits in which
+ADR-0001 to ADR-0005, and all from ADR-0086 on, were written when the decisions were made. ADR-0006 to ADR-0085 were written later, in the order of the commits in which
 the decisions first appear. This is why a record with a low number can replace one with a higher number.
 
 All of these are `accepted`.
@@ -111,6 +111,8 @@ All of these are `accepted`.
 | [0023](0023-row-encoding.md) | Store rows by column number, so that adding a column rewrites nothing |
 | [0024](0024-index-families.md) | Build B-tree indexes first and GIN indexes in Phase 3 |
 | [0078](0078-stored-format-versions.md) | Give every stored format a version |
+| [0093](0093-room-in-the-stored-format.md) | Index entries carry a format byte like rows, and keys and values stay below FoundationDB's limits |
+| [0094](0094-key-layout-from-the-catalog.md) | The catalog describes how a table's keys are built |
 
 ### Transactions and sequences
 
@@ -135,6 +137,9 @@ All of these are `accepted`.
 | [0034](0034-catalog-in-foundationdb.md) | Keep the catalog in FoundationDB, cached on every node |
 | [0035](0035-schema-changes-abort-only-users.md) | A schema change aborts only the transactions that used the changed object |
 | [0036](0036-online-schema-changes.md) | Change large tables online, in four states |
+| [0089](0089-transaction-keeps-its-catalog.md) | A transaction uses the catalog of its own view of the data until it ends |
+| [0090](0090-reload-only-changed-objects.md) | After a schema change, a server reloads only the objects that changed |
+| [0091](0091-drop-reads-its-dependents.md) | `DROP` checks its dependents in the database, not in its cache |
 
 ### Execution
 
@@ -142,6 +147,8 @@ All of these are `accepted`.
 |---|---|
 | [0037](0037-pull-based-executor.md) | Execute queries with a closed set of pull-based operators |
 | [0038](0038-rules-before-costs.md) | Plan by fixed rules first and by cost in Phase 3 |
+| [0088](0088-bounded-statement-queue.md) | Statements wait in one short queue before they touch the database |
+| [0092](0092-one-read-queue-per-statement.md) | All reads of a statement go through one queue with a memory limit |
 
 ### FoundationDB client
 

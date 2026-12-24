@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0094
 ---
 
 # ADR-0020: Store rows in primary key order, or under a random number if there is no key

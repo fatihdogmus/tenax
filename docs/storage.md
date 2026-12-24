@@ -6,20 +6,22 @@ Related: [foundationdb.md](foundationdb.md#limits) for key and value size limits
 
 ## Key layout
 
-Records: [ADR-0020](decisions/0020-rows-by-primary-key.md), [ADR-0021](decisions/0021-hash-buckets.md)
+Records: [ADR-0020](decisions/0020-rows-by-primary-key.md), [ADR-0021](decisions/0021-hash-buckets.md), [ADR-0094](decisions/0094-key-layout-from-the-catalog.md)
 
 Cluster table rows by primary key so point lookups take one FDB read and prefix-related rows stay adjacent.
 
 * **Keyless tables (no primary key):** Assign a **random 128-bit hidden row ID** (UUIDv4-style, sourced from Blood's injectable `Rng` capability so DST runs stay 100% deterministic). Do not use a monotonic counter: random IDs eliminate keyless insert hotspots with zero cross-node coordination.
 * **Explicit primary keys:** Stored in true order-preserving sorted order in Phase 1 (enabling range scans and `ORDER BY pk` pushdowns).
 * **Phase 2 hash-salting (write-hotspot mitigation):** Support optional/automatic bucketed key layout `(db, "t", table_oid, idx_id, salt_byte, cols...)` where `salt_byte = hash(key) % N` for hot sequential primary keys or timestamp indexes. Point lookups hash directly to one bucket; range scans merge `N` parallel FDB range streams in `tenax-executor`.
+* **The catalog says how keys are built.** Each table and index has a layout: the parts of its key, in order. Phase 1 knows one kind, which is the columns without a prefix. Only `tenax-storage` turns a layout into keys and ranges. The planner asks it which order a scan delivers. No other code may assume that a table is one unbroken range.
+* **`serial` keeps its meaning.** Numbers grow as in PostgreSQL. A table whose key grows can take a hash prefix in Phase 2.
 
 Canonical keyspace layout (every tuple component goes through the [key codec](#key-and-row-encoding)):
 
 ```
 row:               (db, "t", table_oid, 1, pk_cols... [, chunk_no])                -> versioned row payload
-secondary index:   (db, "t", table_oid, index_id, idx_cols..., pk_cols...)         -> empty or INCLUDE cols
-unique index:      (db, "t", table_oid, index_id, idx_cols...)                     -> pk_cols
+secondary index:   (db, "t", table_oid, index_id, idx_cols..., pk_cols...)         -> empty, or format byte and INCLUDE cols
+unique index:      (db, "t", table_oid, index_id, idx_cols...)                     -> format byte, pk_cols [, INCLUDE cols]
                    (if any indexed column is NULL, append pk_cols so NULLs never collide)
 gin index (Ph. 3): (db, "t", table_oid, index_id, extracted_key, pk_cols...)       -> empty / posting metadata
 catalog:           (db, "c", catalog_table_oid, key_cols...)                       -> versioned row payload
@@ -38,12 +40,19 @@ What the special keys are for: [schema and name keys](catalog.md#which-transacti
 
 ## Key and row encoding
 
-Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md)
+Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md), [ADR-0093](decisions/0093-room-in-the-stored-format.md)
 
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
-* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Rows exceeding FDB's 100 kB value limit are split over several chunks transparently.
+* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently.
 * **No hidden allocations:** Enforce `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on hot encode/decode routines so coding agents cannot introduce hidden allocations.
-* Every row payload starts with a version header byte, so that the design in [future/long-transactions.md](future/long-transactions.md) can be added without rewriting old rows.
+* **Format byte:** Every row payload starts with one. So does the value of an index entry, unless it is empty, which means the oldest format. This leaves room for a mark of the commit that wrote the value, which [long transactions](future/long-transactions.md) need for old versions.
+* **Room in keys and values:** The key of one row is never the beginning of another row's key, so a suffix can always be added. Tenax's own limits stay below those of FDB. They are internal sizes that tests can lower, not options for users:
+
+| | FDB allows | Tenax allows |
+|---|---|---|
+| Key | 10,000 bytes | 8,000 bytes, else `54000` |
+| Value, or one piece of a large row | 100,000 bytes | 90,000 bytes |
+| One transaction, with keys and conflict ranges | 10,000,000 bytes | 9,000,000 bytes, else `54000` |
 
 ## Changing a stored format
 

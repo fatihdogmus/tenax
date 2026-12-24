@@ -86,7 +86,7 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 | `tenax-catalog` | Pure Blood | Catalog model, build-time `*.dat` bootstrap, `pg_catalog`/`information_schema` tables, `metadataVersion` cache, transaction-local DDL overlay, Phase 2 F1 schema state machine. |
 | `tenax-binder` | Pure Blood | Name resolution, overload resolution, implicit coercion, view expansion, Phase 3 `PL/pgSQL` & trigger binding. |
 | `tenax-planner` | Pure Blood | Logical rewrites, physical planning, Phase 2 salt-bucket merge planning, Phase 3 statistics & cost model. |
-| `tenax-executor` | Pure Blood | Closed-enum pull-based Volcano operators over query-scoped `std.mem.Arena` batches, concurrent `scope`-fanned index lookups, Phase 3 `PL/pgSQL` VM & window/partition operators. |
+| `tenax-executor` | Pure Blood | Closed-enum pull-based Volcano operators over query-scoped `std.mem.Arena` batches, many index lookups at once through the [read queue](execution.md#the-read-queue), Phase 3 `PL/pgSQL` VM & window/partition operators. |
 | `tenax-storage` | Pure Blood | Swappable `KvStore` capability, `@budget`-gated order-preserving key codec, versioned row codec + chunking, write buffer, deterministic fault-injecting `SimKvStore`. |
 | `tenax-txn` | Pure Blood | `linear` transaction handles, savepoints, `linear` `commit_unknown_result` marker + GC watermark resolution, automatic retry policy, FDB error mapping, epoch-fenced sequences. |
 | `tenax-server` | Pure Blood | Server binary, root supervisor `scope`, CLI, config, metrics, locality/hot-range reporter, Phase 2 backfill worker & marker GC sweeper, Phase 3 backup/restore CLI. |

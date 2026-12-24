@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0092
 ---
 
 # ADR-0037: Execute queries with a closed set of pull-based operators

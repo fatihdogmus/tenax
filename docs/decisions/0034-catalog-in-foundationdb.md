@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0089, ADR-0090
 ---
 
 # ADR-0034: Keep the catalog in FoundationDB, cached on every node

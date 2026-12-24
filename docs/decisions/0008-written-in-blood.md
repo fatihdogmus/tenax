@@ -19,7 +19,15 @@ No other options were written down.
 
 ## Decision
 
-We chose **Blood**. The reason was not written down at the time.
+We chose **Blood**. The reason was not written down at the time. The owner added it on 2026-12-24:
+
+Blood is fast, but more important is how well its programs can be tested. That rests on three pillars:
+
+1. **Declared dependencies.** A service says beforehand what it needs, so a test can replace each part. This matters most for the
+   network and the clock: a test controls how they behave, and can try out many different behaviours.
+2. **Property-based testing is built in.** A test states a rule, and the computer looks for input that breaks it. This suits the parts of
+   the code with many rules of their own.
+3. **Deterministic simulation.** Different scenarios can be simulated without anything from outside.
 
 The design uses these parts of Blood:
 
