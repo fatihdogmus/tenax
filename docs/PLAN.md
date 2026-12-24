@@ -4,7 +4,7 @@ This specification is written to be handed directly to coding agents. It locks t
 
 Tenax is a serious open-source project built to production standards. It stays labelled **"not for production until Blood is"**: Blood is pre-alpha, its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 
-**Make it work, make it right, make it fast**, in that order. Phase 0 proves the stack works end to end. Phases 1–3 make it right. Speed is measured from Phase 1 on, but tuning targets are set only after Phase 1, from measured data.
+**Make it work, make it right, make it fast**, in that order. Phase 0 proves the stack works end to end. Phases 1–3 make it right. Speed is measured from Phase 1 on, but tuning targets are set only after Phase 1, from measured data. `docs/BENCHMARKS.md` defines the benchmarks, which follow the ones CockroachDB and YugabyteDB publish.
 
 The plan covers the complete path to **v1.0** in a prototype phase and three delivery phases:
 
@@ -371,6 +371,7 @@ Executed early so distributed failure semantics are hardened before complex rela
   * Asymmetric SQL-node ↔ FDB partitions and packet blackholes mid-commit (verify `commit_unknown_result` marker + `08007` fail-closed behavior).
   * Process kills (`SIGKILL`) and freezes (`SIGSTOP`/`SIGCONT`) on FDB storage servers, TLogs, coordinators, and SQL nodes.
 * **Locality & rebalancing proof:** Build the `tenax-server` locality report command showing per-table/per-index FDB shard distribution and hot ranges; run live scale-out (add storage processes) and scale-in (exclude storage processes) under continuous load.
+* **Benchmark runner (`docs/BENCHMARKS.md`):** Pin the tools and build the `tenax-testkit` runner (start cluster, load, run, check, write one result file). First workloads: KV and YCSB. Record results; do not tune for them.
 
 **Exit criteria:**
 * [ ] Multi-node Blood DST partition gate passes across the fixed CI seed suite (plus an extended nightly randomized seed budget) with zero strict-serializability violations.
@@ -378,6 +379,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] Killing a SQL node drops only its own sockets; other SQL nodes continue uninterrupted.
 * [ ] Unmodified schemas (zero manual shard keys) spread across ≥3 FDB storage servers in the locality report.
 * [ ] Live storage-node addition and exclusion complete under load with only retryable client errors.
+* [ ] KV and YCSB run to completion against the 3 SQL nodes, with result files committed.
 
 ### Milestone 5: Relational Breadth & Metamorphic Planner PBT
 
@@ -392,6 +394,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] **Metamorphic planner PBT** passes: `SeqScan(Q) ≡ IndexScan(Q) ≡ IndexOnlyScan(Q)` plus SQLancer-style **TLP** (Ternary Logic Partitioning) and **NoREC** properties across `std.Tape`-generated schemas and queries.
 * [ ] Multi-node Blood DST + `pkg/verify` pass for concurrent `nextval`/`setval`/`ALTER SEQUENCE`, unique-index contention, and prepared-statement invalidation under concurrent DDL.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.
+* [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] `std.Tape`-shrunk differential fuzzing extended to joins, aggregates, and subqueries runs clean against the oracle.
 
 ### Milestone 6: Tier A Regression Climb (Phase 1 Compatibility Gate)
@@ -408,15 +411,18 @@ Parallelizable agent loop (one failing Tier A file per agent, leveraging Blood's
 
 ### Milestone 7: Real-World Applications & Phase 1 Benchmarks
 
-* Run a PostgreSQL-compatible TPC-C benchmark and `pgbench` against a 3-node cluster with injected faults, verifying TPC-C consistency invariants post-run.
+* Run every benchmark in `docs/BENCHMARKS.md` that works by now (KV, YCSB, sysbench, TPC-C derived, `pgbench`) on a 3-node cluster.
+* Run the first version of the performance-under-faults benchmark (`docs/BENCHMARKS.md` Section 5): baseline, disk stalls, network failures and node restarts, on at least five FDB machines (containers are fine on the development machine), with the TPC-C consistency checks afterwards.
+* Run the comparison round on rented machines matching the published setups, next to PostgreSQL 18 and YugabyteDB, if the owner approves the cost.
 * Run the PostgreSQL backend test suites of Django and SQLAlchemy; triage every failure into `missing-tier-b-feature`, `optimistic-retry-app-assumption`, or `bug`.
 * Deploy **Gitea** (Go) and **Keycloak** (Java), unmodified, and run end-to-end smoke suites.
 * Restore a plain-format `pg_dump` of a Tier A schema from vanilla PostgreSQL 18 into Tenax (with chunked `COPY` enabled) and compare the contents.
 * **Measure transaction lifetimes** in both applications: how many transactions pass 1, 3 and 5 seconds, and how many fail with `40001`. PostgreSQL connections commonly sit idle inside open transactions, so the 5-second limit may hurt more applications than expected. The owner uses this data to decide whether Section 12 should move earlier.
-* Publish `pgbench` and TPC-C baselines and propose performance targets to the owner. From here on, CI fails on a large regression against the baseline.
+* Publish the baselines next to the CockroachDB and YugabyteDB reference numbers, explain the gaps, and propose performance targets to the owner. From here on, CI fails on a large regression against the previous commit.
 
 **Exit criteria:**
-* [ ] TPC-C consistency checks pass after fault-injected runs.
+* [ ] The first performance-under-faults run passes: TPC-C consistency checks hold, no acknowledged commit is lost, and throughput recovers after every fault without intervention.
+* [ ] Baselines for every Phase 1 benchmark are published, with commands and raw output.
 * [ ] ORM suite pass rates and triage reports are committed to the scoreboard.
 * [ ] Both unmodified applications pass smoke flows.
 * [ ] The `pg_dump` restore matches the source.
@@ -438,6 +444,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
 * [ ] `pkg/verify` proves zero state-machine safety violations across all interleavings of `ABSENT`/`DELETE_ONLY`/`WRITE_ONLY`/`PUBLIC`.
 * [ ] Multi-node Blood DST (`std.Tape`-shrunk fault schedules) proves zero index-to-row divergence when `CREATE INDEX` and `ADD CONSTRAINT` run concurrently with random `INSERT`/`UPDATE`/`DELETE`, SQL-node crashes, and network partitions.
 * [ ] Real-cluster test builds a unique secondary index online on a >1 GB live table under continuous writes with zero downtime and exact post-build consistency verification.
+* [ ] An online index build during the TPC-C derived workload is added to the performance-under-faults benchmark, with its effect on throughput and latency published.
 
 ### Milestone 9: Horizontal Write Scaling, Incremental Catalog & Batched Maintenance DML
 
@@ -449,6 +456,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
 **Exit criteria:**
 * [ ] Metamorphic planner PBT passes for `HashSaltedScan(Q) ≡ SeqScan(Q)` across range predicates and `ORDER BY`.
 * [ ] Sequential `SERIAL` insert benchmark demonstrates linear horizontal throughput scaling when hash-salted across storage servers compared to raw monotonic baseline.
+* [ ] KV and TPC-C derived throughput is measured while adding machines one at a time, as CockroachDB and YugabyteDB do, and the scaling curve is published.
 * [ ] Incremental catalog cache invalidation passes multi-node Blood DST with <1 ms reload overhead on a 10,000-table schema.
 
 ### Milestone 10: Pure-Blood FDB 8.0 Wire Client (`tenax-fdb-wire`) & Full-Stack `fdbserver` 8.0 Simulation
@@ -506,7 +514,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 **Exit criteria:**
 * [ ] **100% of Tier A + Tier B** passes in order-aware mode (serially and in parallel) with frozen expected files and an empty or owner-approved ledger.
 * [ ] Metamorphic planner PBT passes verifying `CostPlan(Q) ≡ SeqScan(Q)` across complex multi-join, subquery, and partitioned workloads.
-* [ ] Cost-based planner demonstrably outperforms Phase 1 rule-based plans on TPC-C and multi-join benchmark suites.
+* [ ] Cost-based planner demonstrably outperforms Phase 1 rule-based plans on the TPC-H derived workload, and is no slower on the TPC-C derived one.
 
 ### Milestone 14: Production Security, Operations & v1.0 Certification
 
@@ -514,10 +522,12 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * **Kubernetes & Operations:** Production Kubernetes manifests/Helm chart (stateless `tenax` Deployment + PDB + HPA paired with FoundationDB Kubernetes Operator), Prometheus metrics, OpenTelemetry tracing, structured audit logging, and graceful SQL-node drain.
 * **Backup & Restore (FDB 8.0):** Point-in-time recovery (PITR) and cluster/database backup/restore CLI built cleanly over FDB 8.0's `fdbbackup`/`fdbrestore` (including range-targeted Bulk Dump/Load) with automated post-restore consistency verification via FDB 8.0's partition-independent `range_digest`.
 * **v1.0 Certification Soak:** Long-running multi-node certification combining Blood DST, `fdbserver` 8.0 Buggify simulation, real-cluster Jepsen partition chaos (on `tenax-fdb-wire`), TPC-C, and full Django/SQLAlchemy/application suites.
+* **v1.0 benchmark report:** Repeat every benchmark in `docs/BENCHMARKS.md`, including the performance-under-faults run with phases 1–6 in one continuous run, and publish it next to the CockroachDB and YugabyteDB reference numbers.
 
 **Exit criteria:**
 * [ ] Tier B privilege and RLS test suites pass; TLS + RBAC security tests pass.
 * [ ] Backup/restore + PITR + `range_digest` verification passes against active write workloads with zero data loss up to the restore timestamp.
+* [ ] The performance-under-faults run passes phases 1–6, the owner's performance targets are met, and the v1.0 benchmark report is published.
 * [ ] v1.0 certification soak completes with zero data-integrity, serializability, or partition-recovery violations, on both Linux x86-64 and arm64, against an FDB 8.0.x release that is not marked as a pre-release.
 
 ---
@@ -676,5 +686,6 @@ Tenax never loads C extension modules. `CREATE EXTENSION <name>` enables a built
 * `pgfdb` (AGPL — conceptual reference only, do not copy): https://github.com/fabianlindfors/pgfdb
 * Review of AI-Built Postgres Ports & Regression Suite Traps: https://blog.vonng.com/en/ai/rewrite-pg-in-rust/index.md
 * Parallel Coding Agents & Oracle-Driven Engineering: https://www.anthropic.com/engineering/building-c-compiler
+* Benchmark sources (CockroachDB, YugabyteDB, TPC-C): see `docs/BENCHMARKS.md` Section 6
 * Neon, The 10 Most Popular Postgres Extensions: https://neon.com/blog/ten-most-popular-postgres-extensions
 * Datadog, State of Postgres 2026: https://www.datadoghq.com/state-of-postgres/
