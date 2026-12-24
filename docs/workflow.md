@@ -16,6 +16,7 @@ How work is split, checked, committed and approved, and what CI runs.
 ## CI
 
 * **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
+* **CI cache:** CI caches what it downloads or builds from pinned sources, under keys made of those pins: Blood, its packages, `libpg_query` and the PostgreSQL image. It never caches test results or Blood's store, so every run really runs every test.
 * **Mandatory pre-merge CI gate:**
   1. Blood incremental typecheck, `linear` check, and `@budget` checks.
   2. All Layer 1–4 PBT and `pkg/verify` suites (including fixed-seed stateful `SimKvStore` conformance and metamorphic planner PBT once unlocked).

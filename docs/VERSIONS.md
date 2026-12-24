@@ -24,6 +24,7 @@ PostgreSQL and libpg_query move together, because the parser must have the gramm
 |---|---|---|
 | Runner | `ubuntu-24.04` | name; GitHub updates its contents |
 | `actions/checkout` | v7.0.1 | commit `3d3c42e5aac5ba805825da76410c181273ba90b1` |
+| `actions/cache` | v6.1.0 | commit `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
 | `actions/upload-artifact` | v7.0.2 | commit `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
 
 ## Not pinned
