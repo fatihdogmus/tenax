@@ -14,6 +14,8 @@ Related: [workflow.md](workflow.md) for what CI runs on every push, [decisions/0
 * **PBT-first everywhere:** Never rely solely on hand-picked example tests when a general invariant can be stated. Every codec, type, operator, wire message, FDB RPC frame, binder rule, planner rewrite, executor operator, and state machine must have property-based tests driven by `std.Tape` with automatic shrinking to `bt1_` replay tokens.
 * **DST-first everywhere:** Every concurrent, stateful, multi-step, or distributed behavior—whether single-node session pipelining, background GC, multi-node SQL + FDB clusters, native FDB wire-client failover, online DDL, or `PL/pgSQL` exception handling—must be engineered to run deterministically under `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore`, with *both* client workloads and fault schedules drawn from `std.Tape`.
 
+**Test first:** Write the failing test before the code, and see it fail for the expected reason. The `tdd` skill gives the steps, and shows where to start for each kind of change.
+
 ## D12. Ubiquitous Blood-native DST, `pkg/verify` Model Checking & `std.Tape` PBT
 
 DST and PBT are architectural primitives across the entire workspace, not optional test suites:
