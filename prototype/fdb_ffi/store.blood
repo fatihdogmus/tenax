@@ -1,0 +1,133 @@
+/// `kv.KvStore` on a FoundationDB cluster.
+namespace fdb_ffi
+
+/// Local errors that FDB has no code for. FDB's own codes are never negative.
+pub const TOO_MANY_TRANSACTIONS: i64 = -1
+pub const NO_SUCH_TRANSACTION: i64 = -2
+
+/// The cluster that `prototype/compose.yaml` runs, as the text of its cluster file.
+pub const LOCAL_CLUSTER: str = "docker:docker@127.0.0.1:4550"
+
+/// Opens a cluster from the text of its cluster file. Needs the network running:
+/// `check(Fdb.network_start())`, once per process.
+pub fn connect(cluster: str) -> Database needs { Fdb } fails { kv.KvError, std.Malformed } {
+    let database = Database { raw: 0 }
+    provide { std.mem.Arena } {
+        check(Fdb.create_database(std.ffi.CStr.from_str(cluster)?, mut database))?
+    }
+    database
+}
+
+pub fn new_transaction(database: Database) -> Transaction needs { Fdb } fails { kv.KvError } {
+    let tx = Transaction { raw: 0 }
+    check(Fdb.create_transaction(database, mut tx))?
+    tx
+}
+
+pub fn start_get(tx: Transaction, key: [u8]) -> Future needs { Fdb } {
+    Fdb.get(tx, key, key.len().to_i32(), 0)
+}
+
+pub fn put(tx: Transaction, key: [u8], value: [u8]) needs { Fdb } {
+    Fdb.set(tx, key, key.len().to_i32(), value, value.len().to_i32())
+}
+
+/// Copies the value out of a finished `get`. The copy outlives the future.
+pub fn value_of(future: Future) -> Option<Vec<u8>> needs { Fdb } fails { kv.KvError } {
+    let length: i64 = 0
+    let none: [u8; 0] = []
+    check(Fdb.future_value(future, mut none[0..0], mut length))?
+    if length < 0 { return .None }
+    let value = std.Vec.zeroed_u8(length.to_u64())
+    check(Fdb.future_value(future, mut value, mut length))?
+    .Some(value)
+}
+
+/// Makes every later wait on `tx` end with FDB error 1031 once `milliseconds` have passed. Without
+/// it a transaction waits forever for a cluster it cannot reach.
+fn set_timeout(tx: Transaction, milliseconds: u64) needs { Fdb } fails { kv.KvError } {
+    let timeout_option: i32 = 500
+    let value = std.bytes.Bytes.new()
+    value.push_u64_le(milliseconds)
+    check(Fdb.set_option(tx, timeout_option, value, 8))?
+}
+
+/// At most `slots` transactions at a time, each ended by FDB after `timeout_ms`. A handle is the
+/// index of the transaction's slot, so a transaction waits for one future at a time. Nothing is
+/// retried.
+pub layer FdbStore(database: Database, slots: u64, timeout_ms: u64): kv.KvStore needs { Fdb, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let waits: Waits = open_waits(slots)?
+    defer Waits.close(move waits)
+    /// The open transaction of each slot, `FREE` when there is none.
+    let open: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(slots)
+
+    /// Waits for the read version here, because FDB would otherwise take the snapshot only at the
+    /// first read.
+    fn begin() -> u64 fails { kv.KvError } {
+        let tx = new_transaction(database)?
+        let .Some(slot) = claim(open, tx) else {
+            Fdb.transaction_destroy(tx)
+            fail kv.KvError { code: TOO_MANY_TRANSACTIONS, message: "all $slots transaction slots are in use" }
+        }
+        errdefer release(open, slot, tx)
+        set_timeout(tx, timeout_ms)?
+        let version = Fdb.read_version(tx)
+        defer Fdb.future_destroy(version)
+        waits.wait(slot, version)?
+        slot
+    }
+
+    fn get(tx: u64, key: [u8]) -> Option<Vec<u8>> fails { kv.KvError } {
+        let future = start_get(find(open, tx)?, key)
+        defer Fdb.future_destroy(future)
+        waits.wait(tx, future)?
+        value_of(future)?
+    }
+
+    fn set(tx: u64, key: [u8], value: [u8]) -> () fails { kv.KvError } {
+        put(find(open, tx)?, key, value)
+    }
+
+    fn commit(tx: u64) -> () fails { kv.KvError } {
+        let transaction = find(open, tx)?
+        defer release(open, tx, transaction)
+        let future = Fdb.commit(transaction)
+        defer Fdb.future_destroy(future)
+        waits.wait(tx, future)?
+    }
+
+    fn rollback(tx: u64) -> () {
+        match (try find(open, tx)) {
+            .Ok(transaction) => release(open, tx, transaction)
+            .Err(_) => ()
+        }
+    }
+}
+
+priv const FREE: u64 = 0
+
+/// Apart from the layer because a layer's `let` takes no enum value as an argument.
+priv fn open_waits(slots: u64) -> Waits needs { Fdb, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    Waits.open(.Eventfd, slots)?
+}
+
+priv fn claim(open: [std.sync.Atomic<u64>], transaction: Transaction) -> Option<u64> {
+    for slot in 0..open.len() {
+        let (_, taken) = open[slot].compare_exchange(FREE, transaction.raw, .AcqRel, .Relaxed)
+        if taken { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn find(open: [std.sync.Atomic<u64>], handle: u64) -> Transaction fails { kv.KvError } {
+    let raw = if handle < open.len() { open[handle].load(.Acquire) } else { FREE }
+    if raw == FREE {
+        fail kv.KvError { code: NO_SUCH_TRANSACTION, message: "no open transaction $handle" }
+    }
+    Transaction { raw }
+}
+
+priv fn release(open: [std.sync.Atomic<u64>], slot: u64, transaction: Transaction) needs { Fdb } {
+    Fdb.transaction_destroy(transaction)
+    open[slot].store(FREE, .Release)
+}

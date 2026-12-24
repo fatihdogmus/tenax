@@ -1,0 +1,430 @@
+/// Turns SQL text into the prototype's statements. PostgreSQL's parser decides what the text
+/// means; this package accepts the few tree shapes the engine runs and refuses all others.
+///
+/// The tree is libpg_query's JSON, which leaves out every field that has its default value. So
+/// each node lists the fields it may have: any other one is a clause we would silently drop.
+namespace sql
+
+/// Why SQL text did not become statements.
+@derive(Eq, Show)
+pub enum Error {
+    /// PostgreSQL's parser rejected the text. `cursor` is a 1-based character position, or 0.
+    Parse { message: str, cursor: u64 }
+    /// PostgreSQL accepts this, but the prototype does not run it.
+    Unsupported { construct: str }
+    /// The bytes given to `convert` are not a libpg_query parse tree.
+    BadTree
+}
+
+/// Parses every statement in `text`. All of them must be supported.
+pub fn parse(text: str) -> Vec<engine.ast.Statement> needs { parser_ffi.Libpg } fails { Error } {
+    let tree = try { parser_ffi.parse(text)? } catch {
+        parser_ffi.Error { message, cursor } => fail Error.Parse { message, cursor }
+    }
+    convert(tree.view_of())?
+}
+
+/// Converts a parse tree from `parser_ffi.parse`.
+pub fn convert(tree: [u8]) -> Vec<engine.ast.Statement> fails { Error } {
+    // `Doc` parses without recursion, and the functions below only descend into the fields
+    // they name, so a deep tree costs memory but no call stack.
+    let options = std.json.ParseOptions { max_depth: std.u64.MAX }
+    let doc = try { std.json.Doc.parse_bytes_with(tree, options)? } catch {
+        std.json.Bad { .. } => fail Error.BadTree
+    }
+    let statements = member(doc.root(), "stmts")?
+    let out: Vec<engine.ast.Statement> = []
+    let elements = statements.elems()
+    while elements.next(statements) is .Some(raw) {
+        out.push(statement(member(raw, "stmt")?)?)
+    }
+    out
+}
+
+fn statement(node: std.json.DocNode) -> engine.ast.Statement fails { Error } {
+    let (kind, body) = tagged(node)?
+    match kind {
+        "CreateStmt" => .CreateTable(create_table(body)?),
+        "InsertStmt" => .Insert(insert(body)?),
+        "SelectStmt" => .Select(select(body)?),
+        _ => fail Error.Unsupported { construct: kind.clone() },
+    }
+}
+
+fn create_table(body: std.json.DocNode) -> engine.ast.CreateTable fails { Error } {
+    only(body, "CreateStmt", ["relation", "tableElts", "oncommit"])?
+    if text(body, "oncommit")? != "ONCOMMIT_NOOP" { fail unsupported("ON COMMIT") }
+    let table = table_name(member(body, "relation")?)?
+    let columns: Vec<engine.ast.ColumnDef> = []
+    let keys: Vec<str> = []
+    if body.get("tableElts") is .Some(elements) {
+        let items = elements.elems()
+        while items.next(elements) is .Some(element) {
+            let (kind, item) = tagged(element)?
+            match kind {
+                "ColumnDef" => {
+                    let column = column_def(item)?
+                    if column.primary_key { keys.push(column.name.clone()) }
+                    for other in columns {
+                        if other.name == column.name { fail unsupported("duplicate column name") }
+                    }
+                    columns.push(move column)
+                },
+                "Constraint" => keys.push(table_primary_key(item)?),
+                "TableLikeClause" => fail unsupported("LIKE"),
+                _ => fail Error.Unsupported { construct: kind.clone() },
+            }
+        }
+    }
+    if keys.len() == 0 { fail unsupported("table without a primary key") }
+    if keys.len() > 1 { fail unsupported("more than one primary key") }
+    let found = false
+    for column in mut columns {
+        if column.name == keys[0] {
+            found = true
+            column.primary_key = true
+        }
+    }
+    if !found { fail unsupported("primary key that names no column") }
+    for column in columns {
+        if column.primary_key && column.ty == .Text { fail unsupported("primary key that is not an integer") }
+        if !column.primary_key && column.ty != .Text { fail unsupported("integer column that is not the primary key") }
+    }
+    engine.ast.CreateTable { table, columns }
+}
+
+/// One column. `primary_key` is set only for a `PRIMARY KEY` written on the column.
+fn column_def(body: std.json.DocNode) -> engine.ast.ColumnDef fails { Error } {
+    only(body, "ColumnDef", ["colname", "typeName", "constraints", "is_local", "location"])?
+    let name = text(body, "colname")?
+    let ty = column_type(member(body, "typeName")?)?
+    let primary_key = false
+    if body.get("constraints") is .Some(constraints) {
+        let items = constraints.elems()
+        while items.next(constraints) is .Some(element) {
+            let constraint = expect(element, "Constraint")?
+            primary_key_kind(constraint)?
+            only(constraint, "Constraint", ["contype", "location"])?
+            if primary_key { fail unsupported("more than one primary key") }
+            primary_key = true
+        }
+    }
+    engine.ast.ColumnDef { name, ty, primary_key }
+}
+
+/// The column named by a `PRIMARY KEY (column)` table constraint.
+fn table_primary_key(body: std.json.DocNode) -> str fails { Error } {
+    primary_key_kind(body)?
+    only(body, "Constraint", ["contype", "keys", "location"])?
+    let keys = strings(member(body, "keys")?)?
+    if keys.len() != 1 { fail unsupported("multi-column primary key") }
+    keys[0].clone()
+}
+
+fn primary_key_kind(constraint: std.json.DocNode) fails { Error } {
+    let kind = text(constraint, "contype")?
+    let construct = match kind {
+        "CONSTR_PRIMARY" => return,
+        "CONSTR_NOTNULL" => "NOT NULL",
+        "CONSTR_NULL" => "NULL constraint",
+        "CONSTR_DEFAULT" => "DEFAULT",
+        "CONSTR_CHECK" => "CHECK",
+        "CONSTR_UNIQUE" => "UNIQUE",
+        "CONSTR_FOREIGN" => "foreign key",
+        "CONSTR_IDENTITY" => "identity column",
+        "CONSTR_GENERATED" => "generated column",
+        "CONSTR_EXCLUSION" => "EXCLUDE",
+        _ => fail Error.Unsupported { construct: kind.clone() },
+    }
+    fail unsupported(construct)
+}
+
+fn column_type(body: std.json.DocNode) -> engine.ast.ColumnType fails { Error } {
+    only(body, "TypeName", ["names", "typemod", "location"])?
+    if integer_member(body, "typemod")? != -1 { fail unsupported("type modifier") }
+    let name = std.text.join(strings(member(body, "names")?)?, ".")
+    // The parser spells `int`, `integer` and `bigint` as `pg_catalog.int4` and `.int8`.
+    match name {
+        "pg_catalog.int4" | "int4" => .Int4,
+        "pg_catalog.int8" | "int8" => .Int8,
+        "pg_catalog.text" | "text" => .Text,
+        _ => fail Error.Unsupported { construct: "column type $name" },
+    }
+}
+
+fn insert(body: std.json.DocNode) -> engine.ast.Insert fails { Error } {
+    only(body, "InsertStmt", ["relation", "cols", "selectStmt", "override"])?
+    if text(body, "override")? != "OVERRIDING_NOT_SET" { fail unsupported("OVERRIDING") }
+    let table = table_name(member(body, "relation")?)?
+    let columns: Vec<str> = []
+    if body.get("cols") is .Some(targets) {
+        let items = targets.elems()
+        while items.next(targets) is .Some(element) {
+            let target = expect(element, "ResTarget")?
+            // Without this, `name` would be read as an alias by `only`.
+            only(target, "ResTarget", ["name", "location"])?
+            columns.push(text(target, "name")?)
+        }
+    }
+    let .Some(source) = body.get("selectStmt") else { fail unsupported("DEFAULT VALUES") }
+    let rows = expect(source, "SelectStmt")?
+    set_operation(rows)?
+    let .Some(lists) = rows.get("valuesLists") else { fail unsupported("INSERT from a query") }
+    only(rows, "SelectStmt", ["valuesLists", "limitOption", "op"])?
+    if lists.len() != 1 { fail unsupported("multi-row VALUES") }
+    let .Some(row) = lists.at(0) else { fail Error.BadTree }
+    let items = member(expect(row, "List")?, "items")?
+    let values: Vec<engine.ast.Literal> = []
+    let elements = items.elems()
+    while elements.next(items) is .Some(element) {
+        values.push(literal(element)?)
+    }
+    engine.ast.Insert { table, columns, values }
+}
+
+fn select(body: std.json.DocNode) -> engine.ast.Select fails { Error } {
+    set_operation(body)?
+    only(body, "SelectStmt", ["targetList", "fromClause", "whereClause", "limitOption", "op"])?
+    let .Some(from) = body.get("fromClause") else { fail unsupported("SELECT without FROM") }
+    if from.len() != 1 { fail unsupported("more than one table in FROM") }
+    let .Some(source) = from.at(0) else { fail Error.BadTree }
+    let (kind, range) = tagged(source)?
+    match kind {
+        "RangeVar" => (),
+        "JoinExpr" => fail unsupported("JOIN"),
+        "RangeSubselect" => fail unsupported("subquery in FROM"),
+        "RangeFunction" => fail unsupported("function in FROM"),
+        _ => fail Error.Unsupported { construct: kind.clone() },
+    }
+    let table = table_name(range)?
+
+    // `SELECT FROM t` is valid PostgreSQL. An empty `columns` would turn it into `SELECT *`.
+    let .Some(targets) = body.get("targetList") else { fail unsupported("SELECT without columns") }
+    let columns: Vec<str> = []
+    let items = targets.elems()
+    while items.next(targets) is .Some(element) {
+        let target = expect(element, "ResTarget")?
+        only(target, "ResTarget", ["val", "location"])?
+        let (value_kind, value) = tagged(member(target, "val")?)?
+        if value_kind != "ColumnRef" { fail Error.Unsupported { construct: "SELECT expression ($value_kind)" } }
+        match column_ref(value)? {
+            .Some(name) => columns.push(move name),
+            .None => if targets.len() != 1 { fail unsupported("* together with other columns") },
+        }
+    }
+
+    let .Some(condition) = body.get("whereClause") else { fail unsupported("SELECT without WHERE") }
+    let (key_column, key) = key_equals_literal(condition)?
+    engine.ast.Select { table, columns, key_column, key }
+}
+
+/// Accepts only `column = literal`.
+fn key_equals_literal(condition: std.json.DocNode) -> (str, engine.ast.Literal) fails { Error } {
+    let (kind, body) = tagged(condition)?
+    match kind {
+        "A_Expr" => (),
+        "BoolExpr" => fail unsupported("AND, OR or NOT in WHERE"),
+        "NullTest" => fail unsupported("IS NULL"),
+        "SubLink" => fail unsupported("subquery"),
+        _ => fail Error.Unsupported { construct: "$kind in WHERE" },
+    }
+    let operation = text(body, "kind")?
+    if operation != "AEXPR_OP" { fail Error.Unsupported { construct: "$operation in WHERE" } }
+    let operator = std.text.join(strings(member(body, "name")?)?, ".")
+    if operator != "=" { fail Error.Unsupported { construct: "operator $operator" } }
+    only(body, "A_Expr", ["kind", "name", "lexpr", "rexpr", "location"])?
+    let (left_kind, left) = tagged(member(body, "lexpr")?)?
+    if left_kind != "ColumnRef" { fail unsupported("WHERE that is not column = literal") }
+    let .Some(column) = column_ref(left)? else { fail unsupported("* in WHERE") }
+    (column, literal(member(body, "rexpr")?)?)
+}
+
+/// The column's name, or `None` for `*`.
+fn column_ref(body: std.json.DocNode) -> Option<str> fails { Error } {
+    let fields = member(body, "fields")?
+    if fields.len() != 1 { fail unsupported("qualified column name") }
+    let .Some(field) = fields.at(0) else { fail Error.BadTree }
+    let (kind, part) = tagged(field)?
+    match kind {
+        "A_Star" => .None,
+        "String" => .Some(text(part, "sval")?),
+        _ => fail Error.BadTree,
+    }
+}
+
+fn literal(node: std.json.DocNode) -> engine.ast.Literal fails { Error } {
+    let (kind, body) = tagged(node)?
+    match kind {
+        "A_Const" => (),
+        "TypeCast" => fail unsupported("type cast"),
+        "FuncCall" => fail unsupported("function call"),
+        "ParamRef" => fail unsupported("parameter"),
+        "SetToDefault" => fail unsupported("DEFAULT"),
+        "A_Expr" => fail unsupported("operator expression"),
+        "ColumnRef" => fail unsupported("column name as a value"),
+        _ => fail Error.Unsupported { construct: kind.clone() },
+    }
+    if body.get("isnull") is .Some(_) { return .Null }
+    // A zero or an empty string is left out of its wrapper: `{"ival":{}}`.
+    if body.get("ival") is .Some(wrapper) {
+        return .Int(if wrapper.get("ival") is .Some(_) { integer_member(wrapper, "ival")? } else { 0 })
+    }
+    if body.get("sval") is .Some(wrapper) {
+        return .Text(if wrapper.get("sval") is .Some(_) { text(wrapper, "sval")? } else { "" })
+    }
+    // Every number that does not fit in int32 is a `Float` node holding its source text.
+    if body.get("fval") is .Some(wrapper) { return .Int(integer(text(wrapper, "fval")?)?) }
+    if body.get("boolval") is .Some(_) { fail unsupported("boolean literal") }
+    if body.get("bsval") is .Some(_) { fail unsupported("bit-string literal") }
+    fail Error.BadTree
+}
+
+/// Reads a PostgreSQL numeric literal as a `bigint`. It may start with `-`, use `_` between
+/// digits, or be written in base 16, 8 or 2.
+fn integer(source: str) -> i64 fails { Error } {
+    let negative = source.starts_with("-")
+    let digits: str = if negative { source[1..source.len()].clone() } else { source.clone() }
+    let base: u64 = if digits.starts_with("0x") || digits.starts_with("0X") {
+        16
+    } else if digits.starts_with("0o") || digits.starts_with("0O") {
+        8
+    } else if digits.starts_with("0b") || digits.starts_with("0B") {
+        2
+    } else {
+        10
+    }
+    let start: u64 = if base == 10 { 0 } else { 2 }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let magnitude: u64 = 0
+    for i in start..digits.len() {
+        let byte = digits.byte(i)
+        if byte == '_' { continue }
+        let digit: u64 = if byte >= '0' && byte <= '9' {
+            (byte - '0').to_u64()
+        } else if base == 16 && byte >= 'a' && byte <= 'f' {
+            (byte - 'a').to_u64() + 10
+        } else if base == 16 && byte >= 'A' && byte <= 'F' {
+            (byte - 'A').to_u64() + 10
+        } else {
+            fail unsupported("number that is not an integer")
+        }
+        if digit >= base { fail Error.BadTree }
+        if magnitude > (limit - digit) / base { fail unsupported("integer outside the bigint range") }
+        magnitude = magnitude * base + digit
+    }
+    if !negative { return magnitude.to_i64() }
+    if magnitude == limit { std.i64.MIN } else { -magnitude.to_i64() }
+}
+
+/// The name of a plain, permanent table.
+fn table_name(range: std.json.DocNode) -> str fails { Error } {
+    only(range, "RangeVar", ["relname", "inh", "relpersistence", "location"])?
+    // `ONLY t` sets `inh` to false, so the field is missing.
+    if range.get("inh") is .None { fail unsupported("ONLY") }
+    if text(range, "relpersistence")? != "p" { fail unsupported("TEMPORARY or UNLOGGED table") }
+    text(range, "relname")?
+}
+
+fn set_operation(body: std.json.DocNode) fails { Error } {
+    let operation = text(body, "op")?
+    match operation {
+        "SETOP_NONE" => (),
+        "SETOP_UNION" => fail unsupported("UNION"),
+        "SETOP_INTERSECT" => fail unsupported("INTERSECT"),
+        "SETOP_EXCEPT" => fail unsupported("EXCEPT"),
+        _ => fail Error.BadTree,
+    }
+}
+
+/// Refuses any member of `node` that is not in `allowed`.
+fn only(node: std.json.DocNode, kind: str, allowed: Vec<str>) fails { Error } {
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        if !allowed.contains(name) { fail Error.Unsupported { construct: clause(kind, name) } }
+    }
+}
+
+/// The SQL a field comes from, for error messages.
+fn clause(kind: str, field: str) -> str {
+    match field {
+        "distinctClause" => "DISTINCT",
+        "intoClause" => "SELECT INTO",
+        "groupClause" => "GROUP BY",
+        "havingClause" => "HAVING",
+        "windowClause" => "WINDOW",
+        "valuesLists" => "VALUES as a query",
+        "sortClause" => "ORDER BY",
+        "limitCount" => "LIMIT",
+        "limitOffset" => "OFFSET",
+        "lockingClause" => "FOR UPDATE or FOR SHARE",
+        "withClause" => "WITH",
+        "onConflictClause" => "ON CONFLICT",
+        "returningClause" => "RETURNING",
+        "if_not_exists" => "IF NOT EXISTS",
+        "inhRelations" => "INHERITS",
+        "partbound" => "PARTITION OF",
+        "partspec" => "PARTITION BY",
+        "ofTypename" => "CREATE TABLE OF",
+        "options" => "WITH options",
+        "tablespacename" => "TABLESPACE",
+        "accessMethod" => "USING access method",
+        "collClause" => "COLLATE",
+        "compression" => "COMPRESSION",
+        "storage_name" => "STORAGE",
+        "typmods" => "type modifier",
+        "arrayBounds" => "array type",
+        "setof" => "SETOF",
+        "pct_type" => "%TYPE",
+        "schemaname" | "catalogname" => "schema-qualified table name",
+        "alias" => "table alias",
+        "name" => "column alias",
+        "indirection" => "field or array element access",
+        "conname" => "named constraint",
+        "deferrable" | "initdeferred" => "DEFERRABLE",
+        "including" => "INCLUDE",
+        _ => "$kind.$field",
+    }
+}
+
+fn unsupported(construct: str) -> Error {
+    .Unsupported { construct: construct.clone() }
+}
+
+/// A node is an object with one member, named after the node's type.
+fn tagged(node: std.json.DocNode) -> (str, std.json.DocNode) from { node } fails { Error } {
+    let fields = node.fields()
+    let .Some(field) = fields.next(node) else { fail Error.BadTree }
+    (field.key_str(), field.value)
+}
+
+/// The body of a node that must be a `kind`.
+fn expect(node: std.json.DocNode, kind: str) -> std.json.DocNode from { node } fails { Error } {
+    let .Some(body) = node.get(kind) else { fail Error.BadTree }
+    body
+}
+
+fn member(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Error } {
+    let .Some(value) = node.get(key) else { fail Error.BadTree }
+    value
+}
+
+fn text(node: std.json.DocNode, key: str) -> str fails { Error } {
+    let .Some(value) = member(node, key)?.as_str() else { fail Error.BadTree }
+    value
+}
+
+fn integer_member(node: std.json.DocNode, key: str) -> i64 fails { Error } {
+    let .Some(value) = member(node, key)?.as_i64() else { fail Error.BadTree }
+    value
+}
+
+/// A list of `String` nodes.
+fn strings(list: std.json.DocNode) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let elements = list.elems()
+    while elements.next(list) is .Some(element) {
+        out.push(text(expect(element, "String")?, "sval")?)
+    }
+    out
+}

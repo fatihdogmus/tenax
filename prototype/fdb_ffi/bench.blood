@@ -1,0 +1,321 @@
+/// Measures the ways to wait for FDB futures against a real cluster.
+///
+///     bench load                        writes the keys that `gets` reads
+///     bench gets                        every way at every number of waits, as a Markdown table
+///     bench gets-one WAY WAITS BATCH    one point, as JSON; `gets` runs this in a child process
+///     bench starve WAY WATCHES          do CPU tasks get on while other tasks wait for watches?
+///     bench trap                        a Blood callback traps on the network thread
+///     bench stop                        the network stops while a task still waits
+namespace fdb_ffi.bench
+
+priv const KEYS: u64 = 65_536
+priv const WAITS: [u64; 5] = [1, 16, 64, 256, 1024]
+priv const REPEATS: u64 = 5
+/// Time for every task to start before anything is counted. With `COUNTED_NS` it must stay well
+/// below the 5 seconds that FDB keeps a read version readable.
+priv const RAMP_NS: u64 = 750_000_000
+priv const COUNTED_NS: u64 = 2_000_000_000
+
+/// `batch` is how many gets a task starts together before it waits for them one after another.
+@derive(Copy)
+priv struct Variant { way: fdb_ffi.Way, batch: u64 }
+
+priv const VARIANTS: [Variant; 5] = [
+    Variant { way: .Direct, batch: 1 }
+    Variant { way: .Eventfd, batch: 1 }
+    Variant { way: .Queue, batch: 1 }
+    Variant { way: .Block, batch: 1 }
+    Variant { way: .Eventfd, batch: 16 }
+]
+
+@derive(Copy, std.Json)
+pub struct Point {
+    pub gets_per_second: u64
+    /// Time of one batch: transaction created, gets started, all values copied, transaction gone.
+    pub p50_us: u64
+    pub p99_us: u64
+    /// User and system time of the whole process, network thread included, per `get`.
+    pub cpu_ns_per_get: u64
+    pub threads: u64
+    /// Gets started and not yet collected, halfway through.
+    pub in_flight: u64
+    pub errors: u64
+}
+
+/// The body of `fdb_bench.main`.
+pub fn run(args: Vec<str>) -> u8 needs { fdb_ffi.Fdb, CpuClock, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        if args == ["load"] {
+            load()?
+        } else if args == ["gets"] {
+            gets()?
+        } else if args.len() == 4 && args[0] == "gets-one" {
+            let variant = Variant { way: way_named(args[1])?, batch: std.num.parse_u64(args[3])? }
+            print(std.json.encode(measure_gets(variant, std.num.parse_u64(args[2])?)?))?
+        } else if args.len() == 3 && args[0] == "starve" {
+            starve(way_named(args[1])?, std.num.parse_u64(args[2])?)?
+        } else if args == ["trap"] {
+            trap_in_callback()?
+        } else if args == ["stop"] {
+            stop_while_waiting()?
+        } else {
+            std.sys.Stdio.eprintln("usage: see the top of bench.blood")
+            return 2
+        }
+        0
+    } catch {
+        kv.KvError { code, message } => complain("FDB error $code: $message")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        std.os.Errno { code } => complain("errno $code")
+        std.Malformed { at } => complain("malformed text at byte $at")
+        std.Overflow { .. } => complain("a number is too large")
+        std.json.Bad { .. } => complain("a child process printed no result")
+        std.sys.Nonzero { .. } => complain("a child process failed")
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn way_named(name: str) -> fdb_ffi.Way fails { std.Malformed } {
+    for variant in VARIANTS {
+        if variant.way.name() == name { return variant.way }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn key_of(n: u64) -> str { "bench/${n % KEYS}" }
+
+priv fn load() needs { fdb_ffi.Fdb } fails { kv.KvError, std.Malformed } {
+    let database = open_cluster()?
+    let _ = current_version(database)?
+    let value: [u8; 100] = [120; 100]
+    for part in 0..(KEYS / 1024) {
+        let tx = fdb_ffi.new_transaction(database)?
+        for n in 0..1024 { fdb_ffi.put(tx, key_of(part * 1024 + n), value) }
+        finish(fdb_ffi.Fdb.commit(tx))?
+        fdb_ffi.Fdb.transaction_destroy(tx)
+    }
+    close_cluster(database)?
+}
+
+fn open_cluster() -> fdb_ffi.Database needs { fdb_ffi.Fdb } fails { kv.KvError, std.Malformed } {
+    fdb_ffi.check(fdb_ffi.Fdb.network_start())?
+    fdb_ffi.connect(fdb_ffi.LOCAL_CLUSTER)?
+}
+
+fn close_cluster(database: fdb_ffi.Database) needs { fdb_ffi.Fdb } fails { kv.KvError } {
+    fdb_ffi.Fdb.database_destroy(database)
+    fdb_ffi.check(fdb_ffi.Fdb.network_stop())?
+}
+
+/// Blocks the calling thread until `future` is ready, for setup outside the measured part.
+fn finish(future: fdb_ffi.Future) needs { fdb_ffi.Fdb } fails { kv.KvError } {
+    defer fdb_ffi.Fdb.future_destroy(future)
+    fdb_ffi.check(fdb_ffi.Fdb.block_until_ready(future))?
+    fdb_ffi.check(fdb_ffi.Fdb.future_error(future))?
+}
+
+fn current_version(database: fdb_ffi.Database) -> i64 needs { fdb_ffi.Fdb } fails { kv.KvError } {
+    let tx = fdb_ffi.new_transaction(database)?
+    defer fdb_ffi.Fdb.transaction_destroy(tx)
+    // The commands call this first, so without a cluster they fail instead of waiting forever.
+    fdb_ffi.set_timeout(tx, 5000)?
+    let future = fdb_ffi.Fdb.read_version(tx)
+    defer fdb_ffi.Fdb.future_destroy(future)
+    fdb_ffi.check(fdb_ffi.Fdb.block_until_ready(future))?
+    let version: i64 = 0
+    fdb_ffi.check(fdb_ffi.Fdb.future_int64(future, mut version))?
+    version
+}
+
+/// One transaction whose read version is already known, so the gets are its only futures.
+priv fn get_batch(database: fdb_ffi.Database, waits: fdb_ffi.Waits, slot: u64, version: i64, first_key: u64, batch: u64) needs { fdb_ffi.Fdb, std.sys.Poll } fails { kv.KvError } {
+    let tx = fdb_ffi.new_transaction(database)?
+    defer fdb_ffi.Fdb.transaction_destroy(tx)
+    fdb_ffi.Fdb.set_read_version(tx, version)
+    let futures: Vec<fdb_ffi.Future> = []
+    for n in 0..batch { futures.push(fdb_ffi.start_get(tx, key_of(first_key + n))) }
+    defer destroy_all(futures)
+    for future in futures {
+        waits.wait(slot, future)?
+        let value = fdb_ffi.value_of(future)?
+        assert value is .Some
+    }
+}
+
+fn destroy_all(futures: Vec<fdb_ffi.Future>) needs { fdb_ffi.Fdb } {
+    for future in futures { fdb_ffi.Fdb.future_destroy(future) }
+}
+
+priv fn measure_gets(variant: Variant, count: u64) -> Point needs { fdb_ffi.Fdb, CpuClock, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { kv.KvError, std.Malformed, std.os.Errno, std.sys.IoError } {
+    let batch = std.num.min(variant.batch, count)
+    let task_count = count / batch
+    let database = open_cluster()?
+    let waits = fdb_ffi.Waits.open(variant.way, task_count)?
+    defer fdb_ffi.Waits.close(move waits)
+    let version = current_version(database)?
+    let all: Vec<u64> = []
+    let in_flight = std.sync.Atomic.new<u64>(0)
+    let errors = std.sync.Atomic.new<u64>(0)
+    let from = std.sys.Clock.now() + RAMP_NS
+    let until = from + COUNTED_NS
+    let cpu: u64 = 0
+    let cpu_window: u64 = 0
+    let threads: u64 = 0
+    let busy: u64 = 0
+
+    scope {
+        let pump = fork { waits.pump()? }
+        let tasks: Vec<std.tasks.Task<Vec<u64>, std.tasks.NoError>> = Vec.with_capacity(task_count)
+        for slot in 0..task_count {
+            // Tasks step through the keys far apart, so no key is read twice at once.
+            let first_key = slot * (KEYS / task_count)
+            tasks.push_linear(fork {
+                get_until(database, waits, slot, version, first_key, batch, from, until, in_flight, errors)
+            })
+        }
+        sleep_until(from)
+        let cpu_before = process_cpu_ns()
+        let clock_before = std.sys.Clock.now()
+        sleep_until(from + COUNTED_NS / 2)
+        threads = thread_count() ?? 0
+        busy = in_flight.load(.Relaxed)
+        sleep_until(until)
+        cpu = process_cpu_ns() - cpu_before
+        cpu_window = std.sys.Clock.now() - clock_before
+        for task in move tasks {
+            for ns in std.tasks.Task.join_ok(move task) { all.push(ns) }
+        }
+        waits.stop_pump()
+        assert std.tasks.Task.join(move pump).is_ok()
+    }
+    close_cluster(database)?
+
+    all.sort_u64()
+    let batches = all.len()
+    let gets = batches * batch
+    Point {
+        gets_per_second: gets * 1_000_000_000 / COUNTED_NS
+        p50_us: if batches == 0 { 0 } else { all[batches / 2] / 1000 }
+        p99_us: if batches == 0 { 0 } else { all[batches * 99 / 100] / 1000 }
+        cpu_ns_per_get: if batches == 0 { 0 } else { cpu * COUNTED_NS / cpu_window / gets }
+        threads
+        in_flight: busy
+        errors: errors.load(.Relaxed)
+    }
+}
+
+/// Runs one batch after another until `until`. Returns the time in nanoseconds of each batch that
+/// ran within `from..until`.
+priv fn get_until(
+    database: fdb_ffi.Database,
+    waits: fdb_ffi.Waits,
+    slot: u64,
+    version: i64,
+    first_key: u64,
+    batch: u64,
+    from: u64,
+    until: u64,
+    in_flight: std.sync.Atomic<u64>,
+    errors: std.sync.Atomic<u64>,
+) -> Vec<u64> needs { fdb_ffi.Fdb, std.sys.Poll, std.sys.Clock } {
+    let mine: Vec<u64> = []
+    let key = first_key
+    loop {
+        let start = std.sys.Clock.now()
+        if start >= until { break }
+        let _ = in_flight.fetch_add(batch, .Relaxed)
+        let result = try get_batch(database, waits, slot, version, key, batch)
+        let _ = in_flight.fetch_sub(batch, .Relaxed)
+        let end = std.sys.Clock.now()
+        if result.is_err() {
+            let _ = errors.fetch_add(1, .Relaxed)
+            break
+        }
+        if start >= from && end < until { mine.push(end - start) }
+        key += batch
+    }
+    mine
+}
+
+fn sleep_until(when: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    if when > now { std.tasks.sleep(std.time.nanos(when - now)) ?? () }
+}
+
+pub shareable extern service CpuClock {
+    fn clock_gettime(clock: i32, mut time: std.os.Timespec) -> i32 = "clock_gettime"
+}
+
+priv fn process_cpu_ns() -> u64 needs { CpuClock } {
+    let time = std.os.Timespec { sec: 0, nsec: 0 }
+    let process_cputime: i32 = 2
+    assert CpuClock.clock_gettime(process_cputime, mut time) == 0
+    time.sec.to_u64() * 1_000_000_000 + time.nsec.to_u64()
+}
+
+fn thread_count() -> u64 needs { std.sys.Fs } fails { std.Malformed, std.Overflow, std.sys.IoError } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("Threads:") { return std.num.parse_u64(line.replace("Threads:", "").trim())? }
+    }
+    0
+}
+
+priv fn load_average() -> str needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    std.sys.Fs.read_text("/proc/loadavg")?.trim()
+}
+
+/// Repeats the whole matrix rather than each point, so slow changes of the machine's load hit
+/// every variant alike.
+priv fn gets() needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    let program = std.sys.Process.self_path()?
+    let points: Vec<Vec<Point>> = []
+    for _ in 0..(WAITS.len() * VARIANTS.len()) { points.push([]) }
+    print("load average before: ${load_average()?}")?
+    for _ in 0..REPEATS {
+        for w in 0..WAITS.len() {
+            for v in 0..VARIANTS.len() {
+                let command = std.sys.command(program)
+                command.args = ["gets-one", VARIANTS[v].way.name(), "${WAITS[w]}", "${VARIANTS[v].batch}"]
+                let output = std.sys.Process.run(command)?
+                points[w * VARIANTS.len() + v].push(std.json.decode<Point>(output.stdout)?)
+            }
+        }
+        print("load average: ${load_average()?}")?
+    }
+    print("median (min-max) of $REPEATS runs")?
+    print("| waits | way | batch | gets/s | p50 us | p99 us | CPU ns/get | threads | in flight | errors |")?
+    print("|---|---|---|---|---|---|---|---|---|---|")?
+    for w in 0..WAITS.len() {
+        for v in 0..VARIANTS.len() {
+            let runs = points[w * VARIANTS.len() + v].view_of()
+            let cells: Vec<str> = [
+                "${WAITS[w]}"
+                VARIANTS[v].way.name()
+                "${std.num.min(VARIANTS[v].batch, WAITS[w])}"
+                spread(runs) { p => p.gets_per_second }
+                spread(runs) { p => p.p50_us }
+                spread(runs) { p => p.p99_us }
+                spread(runs) { p => p.cpu_ns_per_get }
+                spread(runs) { p => p.threads }
+                spread(runs) { p => p.in_flight }
+                spread(runs) { p => p.errors }
+            ]
+            print("| ${std.text.join(cells, " | ")} |")?
+        }
+    }
+}
+
+priv fn spread(runs: [Point], field: Point -> u64 from { field }) -> str {
+    let values: Vec<u64> = []
+    for run in runs { values.push(field(run)) }
+    values.sort_u64()
+    "${values[values.len() / 2]} (${values[0]}-${values[values.len() - 1]})"
+}

@@ -1,0 +1,335 @@
+/// A bank-transfer workload that runs inside FoundationDB's simulator, written against the same
+/// `kv.KvStore` as the SQL engine. `csrc/sim_shim.c` loads it and serves every store call.
+///
+/// Each transfer moves money between two accounts and writes a marker, so a transfer whose commit
+/// result was lost is not applied twice. The check phase proves that the total is unchanged and that
+/// every transfer left its marker.
+namespace fdb_ffi.sim
+
+/// Phases of a FoundationDB workload, as numbered by the shim.
+pub const PHASE_SETUP: u32 = 0
+pub const PHASE_START: u32 = 1
+pub const PHASE_CHECK: u32 = 2
+
+/// Deliberate faults, in the order of `FAULT_NAMES` in the shim.
+pub const FAULT_CLOCK: u32 = 1
+pub const FAULT_TRAP: u32 = 2
+pub const FAULT_OVERFLOW: u32 = 3
+
+/// Counters, in the order of `METRIC_NAMES` in the shim.
+pub const METRIC_TRANSFERS: u32 = 0
+pub const METRIC_CONFLICTS: u32 = 1
+pub const METRIC_OTHER_RETRIES: u32 = 2
+pub const METRIC_UNKNOWN_RESULTS: u32 = 3
+/// Transfers whose commit had succeeded although its result was lost, found by their marker.
+pub const METRIC_RECOVERED_COMMITS: u32 = 4
+
+pub const COMMIT_UNKNOWN_RESULT: i64 = 1021
+
+pub const INITIAL_BALANCE: u64 = 1000
+priv const MARKERS_PER_TRANSACTION: u32 = 50
+priv const SCRATCH_WORDS: u64 = 512
+
+/// One node's settings, filled in by the shim from the test file.
+@repr(C)
+@derive(Copy)
+pub struct SimConfig {
+    pub seed: u64
+    pub client: u32
+    pub clients: u32
+    pub node: u32
+    pub nodes: u32
+    pub phase: u32
+    pub accounts: u32
+    pub transfers: u32
+    pub tasks: u32
+    pub fault: u32
+    pub fault_client: u32
+    pub fault_at: u32
+    pub print_events: u32
+}
+
+/// The shim's side. Every call but `count` and `retryable` may suspend the caller and let the
+/// simulator run; an `i32` result is a FoundationDB error code, `0` for success.
+pub shareable extern service SimShim {
+    fn begin(mut tx: u64) -> i32 = "tnx_sim_begin";
+    /// `value_len` is `std.u64.MAX` when the key is absent.
+    fn get(tx: u64, key: [u8], mut value_len: u64) -> i32 = "tnx_sim_get";
+    /// Copies the value the last `get` found.
+    fn take(mut out: [u8]) = "tnx_sim_take";
+    fn set(tx: u64, key: [u8], value: [u8]) -> i32 = "tnx_sim_set";
+    fn commit(tx: u64) -> i32 = "tnx_sim_commit";
+    fn rollback(tx: u64) = "tnx_sim_rollback";
+    fn sleep(seconds: f64) = "tnx_sim_sleep";
+    /// Adds a line to the event log whose hash shows whether two runs were identical.
+    fn event(text: [u8]) = "tnx_sim_event";
+    fn count(metric: u32) = "tnx_sim_count";
+    fn retryable(code: i32) -> i32 = "tnx_sim_retryable";
+}
+
+priv fn check_code(code: i32, call: str) fails { kv.KvError } {
+    if code != 0 { fail kv.KvError { code: code.to_i64(), message: "$call failed" } }
+}
+
+/// The store the engine would run on inside the simulator.
+pub layer SimulatorKvStore: kv.KvStore needs { SimShim } {
+    fn begin() -> u64 fails { kv.KvError } {
+        let tx: u64 = 0
+        check_code(SimShim.begin(mut tx), "begin")?
+        tx
+    }
+    fn get(tx: u64, key: [u8]) -> Option<Vec<u8>> fails { kv.KvError } {
+        let value_len: u64 = 0
+        check_code(SimShim.get(tx, key, mut value_len), "get")?
+        if value_len == std.u64.MAX { return .None }
+        let value = Vec.zeroed_u8(value_len)
+        SimShim.take(mut value)
+        .Some(move value)
+    }
+    fn set(tx: u64, key: [u8], value: [u8]) -> () fails { kv.KvError } {
+        check_code(SimShim.set(tx, key, value), "set")?
+    }
+    fn commit(tx: u64) -> () fails { kv.KvError } {
+        check_code(SimShim.commit(tx), "commit")?
+    }
+    fn rollback(tx: u64) -> () { SimShim.rollback(tx) }
+}
+
+/// The stored data is not what the workload wrote.
+@derive(Show)
+pub struct BadData { pub what: str }
+
+/// One transaction's worth of work. It commits or fails as a whole.
+@derive(Copy)
+priv enum Job {
+    Fund
+    Transfer(Transfer)
+    CheckBalances
+    CheckMarkers { client: u32, node: u32, from: u32 }
+}
+
+@derive(Copy)
+pub struct Transfer {
+    pub index: u32
+    pub from: u64
+    pub to: u64
+    pub amount: u64
+}
+
+pub fn account_key(account: u64) -> str { "acct/$account" }
+
+pub fn marker_key(client: u32, node: u32, index: u32) -> str { "mark/$client/$node/$index" }
+
+/// Picks two different accounts and an amount.
+pub fn draw_transfer(mut rng: std.rand.Rng, config: SimConfig, index: u32) -> Transfer {
+    let accounts = config.accounts.to_u64()
+    let from = rng.below(accounts)
+    let to = (from + 1 + rng.below(accounts - 1)) % accounts
+    Transfer { index, from, to, amount: 1 + rng.below(20) }
+}
+
+pub fn faulty(config: SimConfig, fault: u32, index: u32) -> bool {
+    config.fault == fault && config.client == config.fault_client && config.node == 0
+        && config.phase == PHASE_START && index == config.fault_at
+}
+
+priv fn read_balance(tx: u64, account: u64) -> u64 needs { kv.KvStore } fails { kv.KvError, BadData } {
+    let key = account_key(account)
+    let .Some(value) = kv.KvStore.get(tx, key)? else { fail BadData { what: "$key is missing" } }
+    parse_balance(value) ?? fail BadData { what: "$key is not a number" }
+}
+
+pub fn parse_balance(value: [u8]) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(std.text.from_utf8_slice(value)?)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Reads both balances from two forked tasks, to show `scope` and `fork` inside the simulator.
+priv fn read_pair_in_tasks(tx: u64, transfer: Transfer) -> (u64, u64)
+    needs { kv.KvStore, std.tasks.Tasks }
+    fails { kv.KvError, BadData } {
+    all {
+        read_balance(tx, transfer.from)?
+        read_balance(tx, transfer.to)?
+    }
+}
+
+/// Reads both balances while an arena slice is live, and proves that no other node wrote into it
+/// while this one was suspended.
+priv fn read_pair(config: SimConfig, tx: u64, transfer: Transfer) -> (u64, u64)
+    needs { kv.KvStore }
+    fails { kv.KvError, BadData } {
+    let stamp = (config.client.to_u64() << 32) | (config.node.to_u64() << 16) | transfer.index.to_u64()
+    provide { std.mem.Arena } {
+        let scratch = std.slice.new<u64>(SCRATCH_WORDS, stamp)
+        let pair = if config.tasks != 0 {
+            provide { std.tasks.Tasks.Deterministic } { read_pair_in_tasks(tx, transfer)? }
+        } else {
+            (read_balance(tx, transfer.from)?, read_balance(tx, transfer.to)?)
+        }
+        for word in scratch {
+            if word != stamp { fail BadData { what: "arena of ${config.client}.${config.node} was overwritten" } }
+        }
+        pair
+    }
+}
+
+priv fn overflow_stack(depth: u64) -> u64 {
+    let pad: [u64; 64] = [depth; 64]
+    pad[depth % 64] + overflow_stack(depth + 1)
+}
+
+/// Reads past the end of an empty list, or recurses until the stack ends.
+pub fn crash_if_asked(config: SimConfig, index: u32) needs { SimShim } {
+    if faulty(config, FAULT_TRAP, index) {
+        let empty: Vec<u64> = []
+        SimShim.count(empty[index.to_u64()].to_u32())
+    }
+    if faulty(config, FAULT_OVERFLOW, index) { SimShim.count(overflow_stack(0).to_u32()) }
+}
+
+priv fn attempt_transfer(config: SimConfig, tx: u64, transfer: Transfer)
+    needs { kv.KvStore, SimShim }
+    fails { kv.KvError, BadData } {
+    let marker = marker_key(config.client, config.node, transfer.index)
+    // A marker means an earlier attempt committed although its result was lost.
+    if kv.KvStore.get(tx, marker)? is .Some(_) {
+        SimShim.count(METRIC_RECOVERED_COMMITS)
+        return
+    }
+    let (from_balance, to_balance) = read_pair(config, tx, transfer)?
+    crash_if_asked(config, transfer.index)
+    let moved = std.num.min<u64>(transfer.amount, from_balance)
+    kv.KvStore.set(tx, account_key(transfer.from), "${from_balance - moved}")?
+    kv.KvStore.set(tx, account_key(transfer.to), "${to_balance + moved}")?
+    kv.KvStore.set(tx, marker, "$moved")?
+}
+
+priv fn attempt(config: SimConfig, tx: u64, job: Job) needs { kv.KvStore, SimShim } fails { kv.KvError, BadData } {
+    match job {
+        .Fund => {
+            for account in 0..config.accounts.to_u64() {
+                kv.KvStore.set(tx, account_key(account), "$INITIAL_BALANCE")?
+            }
+        }
+        .Transfer(transfer) => attempt_transfer(config, tx, transfer)?
+        .CheckBalances => {
+            let total: u64 = 0
+            for account in 0..config.accounts.to_u64() { total += read_balance(tx, account)? }
+            note("total $total")
+            let expected = config.accounts.to_u64() * INITIAL_BALANCE
+            if total != expected { fail BadData { what: "total is $total, not $expected" } }
+        }
+        .CheckMarkers { client, node, from } => {
+            let until = std.num.min<u32>(from + MARKERS_PER_TRANSACTION, config.transfers)
+            for index in from..until {
+                let key = marker_key(client, node, index)
+                if kv.KvStore.get(tx, key)? is .None { fail BadData { what: "$key is missing" } }
+            }
+        }
+    }
+}
+
+priv fn note(text: str) needs { SimShim } { SimShim.event(text) }
+
+/// Runs `job` in a transaction and commits it.
+priv fn run_once(config: SimConfig, job: Job) needs { kv.KvStore, SimShim } fails { kv.KvError, BadData } {
+    let tx = kv.KvStore.begin()?
+    try {
+        attempt(config, tx, job)?
+    } catch {
+        kv.KvError { code, message } => {
+            kv.KvStore.rollback(tx)
+            fail kv.KvError { code, message }
+        }
+        BadData { what } => {
+            kv.KvStore.rollback(tx)
+            fail BadData { what }
+        }
+    }
+    kv.KvStore.commit(tx)?
+}
+
+/// Runs `job` until it commits, waiting a little longer after each retryable error.
+priv fn run_job(mut rng: std.rand.Rng, config: SimConfig, job: Job)
+    needs { kv.KvStore, SimShim }
+    fails { kv.KvError, BadData } {
+    loop (attempts: u64 = 1) {
+        let failed: Option<i64> = try {
+            run_once(config, job)?
+            Option<i64>.None
+        } catch {
+            kv.KvError { code, message } => {
+                if SimShim.retryable(code.to_i32()) == 0 { fail kv.KvError { code, message } }
+                .Some(code)
+            }
+            BadData { what } => fail BadData { what }
+        }
+        let .Some(code) = failed else {
+            note("done after $attempts")
+            return
+        }
+        note("retry $code")
+        count_retry(code)
+        SimShim.sleep(rng.range_f64(0.001, 0.02) * std.num.min<u64>(attempts, 50).to_f64())
+        continue(attempts + 1)
+    }
+}
+
+pub fn count_retry(code: i64) needs { SimShim } {
+    if code == kv.NOT_COMMITTED { SimShim.count(METRIC_CONFLICTS) }
+    else if code == COMMIT_UNKNOWN_RESULT { SimShim.count(METRIC_UNKNOWN_RESULTS) }
+    else { SimShim.count(METRIC_OTHER_RETRIES) }
+}
+
+priv fn run_phase(config: SimConfig) needs { kv.KvStore, SimShim, std.sys.Clock } fails { kv.KvError, BadData } {
+    let rng = std.rand.seeded(config.seed)
+    if config.phase == PHASE_SETUP { run_job(mut rng, config, .Fund)? }
+    if config.phase == PHASE_START {
+        for index in 0..config.transfers {
+            // The deliberate violation: a real clock picks the accounts.
+            if faulty(config, FAULT_CLOCK, index) { rng = std.rand.seeded(std.sys.Clock.now()) }
+            let transfer = draw_transfer(mut rng, config, index)
+            note("transfer $index ${transfer.from}>${transfer.to} ${transfer.amount}")
+            run_job(mut rng, config, .Transfer(transfer))?
+            SimShim.count(METRIC_TRANSFERS)
+        }
+    }
+    if config.phase == PHASE_CHECK {
+        run_job(mut rng, config, .CheckBalances)?
+        for client in 0..config.clients {
+            for node in 0..config.nodes {
+                let from: u32 = 0
+                while from < config.transfers {
+                    run_job(mut rng, config, .CheckMarkers { client, node, from })?
+                    from += MARKERS_PER_TRANSACTION
+                }
+            }
+        }
+    }
+}
+
+/// Runs one phase of one node to its end; the shim suspends it at every store call. Returns `0` when
+/// the phase succeeded. A trap also returns `0`, so the shim checks `blood_last_trap_code` first.
+@export("tnx_sim_node_main")
+pub fn node_main(config: SimConfig) -> i32 {
+    provide { SimShim, SimulatorKvStore, std.sys.Clock.Live } {
+        try {
+            run_phase(config)?
+            0
+        } catch {
+            kv.KvError { code, message } => {
+                note("stopped: $message with $code")
+                1
+            }
+            BadData { what } => {
+                note("bad data: $what")
+                2
+            }
+        }
+    }
+}

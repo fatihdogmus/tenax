@@ -1,0 +1,216 @@
+/// The transfer workload again, as an explicit state machine that never suspends: the shim calls
+/// `machine_step` with the result of the last operation and gets the next operation back. It shows
+/// what every engine function would have to look like without a second stack.
+namespace fdb_ffi.sim
+
+/// Operations, numbered as in the shim.
+pub const OP_DONE: u32 = 0
+pub const OP_BEGIN: u32 = 1
+pub const OP_GET: u32 = 2
+pub const OP_SET: u32 = 3
+pub const OP_COMMIT: u32 = 4
+pub const OP_ROLLBACK: u32 = 5
+pub const OP_SLEEP: u32 = 6
+
+/// What the machine is waiting for. The shim zeroes a new machine, so `Idle` comes first.
+@repr(u32)
+@derive(Copy, Eq)
+pub enum MachineStep {
+    Idle
+    Beginning
+    Funding
+    ReadingMarker
+    ReadingFrom
+    ReadingTo
+    WritingFrom
+    WritingTo
+    WritingMarker
+    ReadingAccount
+    CheckingMarker
+    Committing
+    RollingBack
+    Sleeping
+}
+
+/// All state that a suspended stack would otherwise hold.
+@repr(C)
+pub struct SimMachine {
+    pub config: SimConfig
+    pub step: MachineStep
+    pub index: u32
+    pub attempts: u32
+    pub status: i32
+    pub draws: u64
+    pub cursor: u64
+    pub total: u64
+    pub from: u64
+    pub to: u64
+    pub amount: u64
+    pub from_balance: u64
+    pub to_balance: u64
+    pub seconds: f64
+    pub key_length: u64
+    pub value_length: u64
+    pub key: [u8; 64]
+    pub value: [u8; 64]
+}
+
+priv fn draw(mut m: SimMachine, below: u64) -> u64 {
+    m.draws += 1
+    std.rand.splitmix_word(m.config.seed, m.draws) % below
+}
+
+priv fn get_then(mut m: SimMachine, key: str, step: MachineStep) -> u32 {
+    m.key_length = std.slice.copy_bytes(mut m.key, key)
+    m.step = step
+    OP_GET
+}
+
+priv fn set_then(mut m: SimMachine, key: str, value: str, step: MachineStep) -> u32 {
+    m.key_length = std.slice.copy_bytes(mut m.key, key)
+    m.value_length = std.slice.copy_bytes(mut m.value, value)
+    m.step = step
+    OP_SET
+}
+
+priv fn commit(mut m: SimMachine) -> u32 {
+    m.step = .Committing
+    OP_COMMIT
+}
+
+priv fn begin(mut m: SimMachine) -> u32 {
+    m.step = .Beginning
+    OP_BEGIN
+}
+
+priv fn stop(mut m: SimMachine, reason: str) -> u32 needs { SimShim } {
+    SimShim.event("stopped: $reason")
+    m.status = 1
+    OP_DONE
+}
+
+priv fn read_next_account(mut m: SimMachine) -> u32 { get_then(mut m, account_key(m.cursor), .ReadingAccount) }
+
+/// The marker at `cursor`, counting over every client, node and transfer.
+priv fn read_next_marker(mut m: SimMachine) -> u32 {
+    let transfers = m.config.transfers.to_u64()
+    let nodes = m.config.nodes.to_u64()
+    let node = m.cursor / transfers
+    let key = marker_key((node / nodes).to_u32(), (node % nodes).to_u32(), (m.cursor % transfers).to_u32())
+    get_then(mut m, key, .CheckingMarker)
+}
+
+/// The first operation of the current job, once its transaction is open.
+priv fn start_job(mut m: SimMachine) -> u32 {
+    m.cursor = 0
+    m.total = 0
+    if m.config.phase == PHASE_SETUP { return set_then(mut m, account_key(0), "$INITIAL_BALANCE", .Funding) }
+    if m.config.phase == PHASE_CHECK { return read_next_account(mut m) }
+    get_then(mut m, marker_key(m.config.client, m.config.node, m.index), .ReadingMarker)
+}
+
+priv fn draw_job(mut m: SimMachine) needs { SimShim } {
+    m.attempts = 1
+    if m.config.phase != PHASE_START { return }
+    let accounts = m.config.accounts.to_u64()
+    m.from = draw(mut m, accounts)
+    m.to = (m.from + 1 + draw(mut m, accounts - 1)) % accounts
+    m.amount = 1 + draw(mut m, 20)
+    SimShim.event("transfer ${m.index} ${m.from}>${m.to} ${m.amount}")
+}
+
+priv fn retry(mut m: SimMachine, code: i32) -> u32 needs { SimShim } {
+    if SimShim.retryable(code) == 0 { return stop(mut m, "error $code") }
+    SimShim.event("retry $code")
+    count_retry(code.to_i64())
+    m.step = .RollingBack
+    OP_ROLLBACK
+}
+
+/// Handles the result of a balance read, or `.None` when the stored value is unusable.
+priv fn found_balance(present: bool, value: [u8]) -> Option<u64> {
+    if present { parse_balance(value) } else { .None }
+}
+
+priv fn advance(mut m: SimMachine, present: bool, value: [u8]) -> u32 needs { SimShim } {
+    match m.step {
+        .Idle => {
+            draw_job(mut m)
+            begin(mut m)
+        }
+        .Beginning => start_job(mut m)
+        .Funding => {
+            m.cursor += 1
+            if m.cursor == m.config.accounts.to_u64() { return commit(mut m) }
+            set_then(mut m, account_key(m.cursor), "$INITIAL_BALANCE", .Funding)
+        }
+        .ReadingMarker => {
+            if present {
+                SimShim.count(METRIC_RECOVERED_COMMITS)
+                return commit(mut m)
+            }
+            get_then(mut m, account_key(m.from), .ReadingFrom)
+        }
+        .ReadingFrom => {
+            let .Some(balance) = found_balance(present, value) else { return stop(mut m, "bad balance") }
+            m.from_balance = balance
+            get_then(mut m, account_key(m.to), .ReadingTo)
+        }
+        .ReadingTo => {
+            let .Some(balance) = found_balance(present, value) else { return stop(mut m, "bad balance") }
+            m.to_balance = balance
+            crash_if_asked(m.config, m.index)
+            m.amount = std.num.min<u64>(m.amount, m.from_balance)
+            set_then(mut m, account_key(m.from), "${m.from_balance - m.amount}", .WritingFrom)
+        }
+        .WritingFrom => set_then(mut m, account_key(m.to), "${m.to_balance + m.amount}", .WritingTo)
+        .WritingTo => {
+            let key = marker_key(m.config.client, m.config.node, m.index)
+            set_then(mut m, key, "${m.amount}", .WritingMarker)
+        }
+        .WritingMarker => commit(mut m)
+        .ReadingAccount => {
+            let .Some(balance) = found_balance(present, value) else { return stop(mut m, "bad balance") }
+            m.total += balance
+            m.cursor += 1
+            if m.cursor < m.config.accounts.to_u64() { return read_next_account(mut m) }
+            SimShim.event("total ${m.total}")
+            if m.total != m.cursor * INITIAL_BALANCE { return stop(mut m, "wrong total") }
+            m.cursor = 0
+            read_next_marker(mut m)
+        }
+        .CheckingMarker => {
+            if !present { return stop(mut m, "marker is missing") }
+            m.cursor += 1
+            let markers = m.config.clients.to_u64() * m.config.nodes.to_u64() * m.config.transfers.to_u64()
+            if m.cursor < markers { read_next_marker(mut m) } else { commit(mut m) }
+        }
+        .Committing => {
+            SimShim.event("done after ${m.attempts}")
+            if m.config.phase != PHASE_START { return OP_DONE }
+            SimShim.count(METRIC_TRANSFERS)
+            m.index += 1
+            if m.index == m.config.transfers { return OP_DONE }
+            draw_job(mut m)
+            begin(mut m)
+        }
+        .RollingBack => {
+            m.seconds = (1 + draw(mut m, 20)).to_f64() * 0.001 * std.num.min<u32>(m.attempts, 50).to_f64()
+            m.step = .Sleeping
+            OP_SLEEP
+        }
+        .Sleeping => {
+            m.attempts += 1
+            begin(mut m)
+        }
+    }
+}
+
+/// Takes the result of the last operation and returns the next one, with its key, value or delay
+/// left in `m`.
+@export("tnx_sim_machine_step")
+pub fn machine_step(mut m: SimMachine, error: i32, present: bool, value: [u8]) -> u32 {
+    provide { SimShim } {
+        if error != 0 { retry(mut m, error) } else { advance(mut m, present, value) }
+    }
+}

@@ -1,0 +1,272 @@
+/// An in-memory `kv.KvStore` with FoundationDB's conflict rules, for simulation. Reads come from
+/// the version at `begin`, a transaction sees its own writes, and a commit fails when a key the
+/// transaction read has a newer version. Blind writes and read-only transactions never conflict.
+///
+/// Every operation first sleeps for a seeded latency on `std.sys.Clock`, so that under
+/// `Tasks.Deterministic` and `SimClock` tasks switch in the middle of transactions.
+namespace sim
+
+/// The FDB code the store answers for a handle that is not open (`client_invalid_operation`).
+pub const UNKNOWN_TRANSACTION: i64 = 2000
+
+@derive(Copy)
+pub struct Options {
+    pub seed: u64
+    /// Each operation sleeps 1..=`max_latency_us` microseconds.
+    pub max_latency_us: u64 = 1000
+    /// `false` breaks the store on purpose, for tests of the tests: no commit ever conflicts.
+    pub check_conflicts: bool = true
+    /// `false` leaves `Stats.history` at its initial value and saves the interpreted work of
+    /// hashing. Only a test that compares histories needs it.
+    pub hash_history: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Stats {
+    pub begins: u64 = 0
+    pub gets: u64 = 0
+    pub sets: u64 = 0
+    /// Successful commits.
+    pub commits: u64 = 0
+    pub conflicts: u64 = 0
+    pub rollbacks: u64 = 0
+    /// Value bytes returned by `get`.
+    pub bytes_read: u64 = 0
+    /// Key and value bytes passed to `set`.
+    pub bytes_written: u64 = 0
+    /// Consecutive store operations that belonged to different transactions.
+    pub switches: u64 = 0
+    /// Finished transactions during whose lifetime another transaction used the store.
+    pub interleaved: u64 = 0
+    /// A hash of the whole event log: every store operation with its virtual time, keys, values
+    /// and outcome, and every `record` call, in order.
+    pub history: u64 = 0xcbf29ce484222325
+}
+
+priv struct Version {
+    at: u64
+    value: Vec<u8>
+}
+
+priv struct Write {
+    key: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct Transaction {
+    id: u64
+    begin: u64
+    /// The number of this transaction's `begin` among all store operations.
+    first_operation: u64
+    operations: u64 = 1
+    reads: Vec<Vec<u8>> = []
+    writes: Vec<Write> = []
+}
+
+/// The store's whole state. Share it between the layer and the code that inspects it.
+pub struct World {
+    priv options: Options
+    priv random: u64
+    priv version: u64 = 0
+    priv data: Map<Vec<u8>, Vec<Version>> = Map.new()
+    priv open: Vec<Transaction> = []
+    priv next_id: u64 = 1
+    priv last_id: u64 = 0
+    priv operations: u64 = 0
+    priv stats: Stats = Stats {}
+}
+
+pub fn world(options: Options) -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(World { options, random: options.seed })
+}
+
+pub fn stats(shared: std.sync.Shared<std.sync.Mutex<World>>) -> Stats {
+    std.sync.Shared.with_mutex<World, Stats>(shared, |mut state: World| -> Stats { state.stats.clone() })
+}
+
+/// Adds a caller's event, such as a statement's outcome, to the history hash.
+pub fn record(shared: std.sync.Shared<std.sync.Mutex<World>>, first: u64, second: u64, third: u64) {
+    std.sync.Shared.with_mutex<World, ()>(shared, |mut state: World| -> () {
+        if state.options.hash_history { state.stats.history = mix(mix(mix(state.stats.history, first), second), third) }
+    })
+}
+
+/// SplitMix64: advances `state` and returns the next pseudo-random value.
+@overflow(wrap)
+pub fn random(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15
+    let value = state
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9
+    value = (value ^ (value >> 27)) * 0x94d049bb133111eb
+    value ^ (value >> 31)
+}
+
+/// One FNV-1a step.
+@overflow(wrap)
+priv fn mix(hash: u64, value: u64) -> u64 { (hash ^ value) * 0x100000001b3 }
+
+priv fn mix_bytes(hash: u64, data: [u8]) -> u64 {
+    let result = mix(hash, data.len())
+    for i in 0..data.len() { result = mix(result, data[i].to_u64()) }
+    result
+}
+
+priv fn failure(code: i64, move message: str) -> kv.KvError { kv.KvError { code, message } }
+
+/// Where `tx` is in `open`.
+priv fn find(state: World, tx: u64) -> u64 fails { kv.KvError } {
+    for i in 0..state.open.len() {
+        if state.open[i].id == tx { return i }
+    }
+    fail failure(UNKNOWN_TRANSACTION, "transaction is not open")
+}
+
+/// Counts one store operation of transaction `tx` and writes it to the history.
+priv fn observe(mut state: World, operation: u64, tx: u64, now: u64) {
+    state.operations += 1
+    if state.last_id != 0 && state.last_id != tx { state.stats.switches += 1 }
+    state.last_id = tx
+    if state.options.hash_history { state.stats.history = mix(mix(mix(state.stats.history, operation), tx), now) }
+}
+
+priv fn open_transaction(mut state: World, now: u64) -> u64 {
+    let id = state.next_id
+    state.next_id += 1
+    observe(mut state, 1, id, now)
+    state.stats.begins += 1
+    state.open.push(Transaction { id, begin: state.version, first_operation: state.operations })
+    id
+}
+
+priv fn read(mut state: World, tx: u64, key: [u8], now: u64) -> Option<Vec<u8>> fails { kv.KvError } {
+    let at = find(state, tx)?
+    observe(mut state, 2, tx, now)
+    state.open[at].operations += 1
+    state.stats.gets += 1
+    if state.options.hash_history { state.stats.history = mix_bytes(state.stats.history, key) }
+    let owned = key.to_vec()
+    let found: Option<Vec<u8>> = .None
+    for write in state.open[at].writes {
+        if write.key == owned { found = .Some(write.value.clone()) }
+    }
+    // A key this transaction wrote is served from the write and adds no read conflict.
+    if found.is_none() {
+        let begin = state.open[at].begin
+        if state.data.get_view(owned) is .Some(versions) {
+            for i in 0..versions.len() {
+                if versions[i].at <= begin { found = .Some(versions[i].value.clone()) }
+            }
+        }
+        state.open[at].reads.push(move owned)
+    }
+    if found is .Some(value) {
+        state.stats.bytes_read += value.len()
+        if state.options.hash_history { state.stats.history = mix_bytes(state.stats.history, value.view_of()) }
+    }
+    found
+}
+
+priv fn write(mut state: World, tx: u64, key: [u8], value: [u8], now: u64) -> () fails { kv.KvError } {
+    let at = find(state, tx)?
+    observe(mut state, 3, tx, now)
+    state.open[at].operations += 1
+    state.stats.sets += 1
+    state.stats.bytes_written += key.len() + value.len()
+    if state.options.hash_history { state.stats.history = mix_bytes(mix_bytes(state.stats.history, key), value) }
+    state.open[at].writes.push(Write { key: key.to_vec(), value: value.to_vec() })
+}
+
+/// Removes a finished transaction and returns it.
+priv fn close(mut state: World, at: u64) -> Transaction fails { kv.KvError } {
+    let finished = try { state.open.remove(at)? } catch {
+        std.NotFound { .. } => fail failure(UNKNOWN_TRANSACTION, "transaction is not open")
+    }
+    if state.operations - finished.first_operation + 1 > finished.operations { state.stats.interleaved += 1 }
+    finished
+}
+
+priv fn changed_since(state: World, key: Vec<u8>, version: u64) -> bool {
+    let .Some(versions) = state.data.get_view(key) else { return false }
+    versions[versions.len() - 1].at > version
+}
+
+priv fn finish_commit(mut state: World, tx: u64, now: u64) -> () fails { kv.KvError } {
+    let at = find(state, tx)?
+    observe(mut state, 4, tx, now)
+    state.open[at].operations += 1
+    let finished = close(mut state, at)?
+    // A transaction without writes never conflicts.
+    if finished.writes.is_empty() {
+        state.stats.commits += 1
+        return
+    }
+    if state.options.check_conflicts {
+        for key in finished.reads {
+            if changed_since(state, key, finished.begin) {
+                state.stats.conflicts += 1
+                if state.options.hash_history { state.stats.history = mix(state.stats.history, 1) }
+                fail failure(kv.NOT_COMMITTED, "not_committed")
+            }
+        }
+    }
+    state.version += 1
+    let version = state.version
+    state.stats.commits += 1
+    if state.options.hash_history { state.stats.history = mix(state.stats.history, version) }
+    for write in move finished.writes {
+        let Write { key, value } = move write
+        state.data.push_entry(move key, Version { at: version, value: move value })
+    }
+}
+
+priv fn discard(mut state: World, tx: u64, now: u64) {
+    let at = try { find(state, tx)? } catch { kv.KvError { .. } => return }
+    observe(mut state, 5, tx, now)
+    state.open[at].operations += 1
+    state.stats.rollbacks += 1
+    // `at` was just found, so closing it cannot fail.
+    try { let _ = close(mut state, at)? } catch { kv.KvError { .. } => return }
+}
+
+/// Sleeps for the next seeded latency. The lock is not held while sleeping.
+priv fn delay(shared: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Clock } {
+    let microseconds = std.sync.Shared.with_mutex<World, u64>(shared, |mut state: World| -> u64 {
+        let value = random(mut state.random)
+        1 + value % state.options.max_latency_us
+    })
+    std.sys.Clock.sleep(std.time.Duration { ns: microseconds.to_i64() * 1000 })
+}
+
+pub layer SimKvStore(shared: std.sync.Shared<std.sync.Mutex<World>>): kv.KvStore needs { std.sys.Clock } {
+    fn begin() -> u64 fails { kv.KvError } {
+        delay(shared)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<World, u64>(shared, |mut state: World| -> u64 { open_transaction(mut state, now) })
+    }
+    fn get(tx: u64, key: [u8]) -> Option<Vec<u8>> fails { kv.KvError } {
+        delay(shared)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<World, Option<Vec<u8>>>(shared, |mut state: World| -> Option<Vec<u8>> {
+            read(mut state, tx, key, now)?
+        })
+    }
+    fn set(tx: u64, key: [u8], value: [u8]) -> () fails { kv.KvError } {
+        delay(shared)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<World, ()>(shared, |mut state: World| -> () {
+            write(mut state, tx, key, value, now)?
+        })
+    }
+    fn commit(tx: u64) -> () fails { kv.KvError } {
+        delay(shared)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<World, ()>(shared, |mut state: World| -> () {
+            finish_commit(mut state, tx, now)?
+        })
+    }
+    fn rollback(tx: u64) -> () {
+        delay(shared)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<World, ()>(shared, |mut state: World| -> () { discard(mut state, tx, now) })
+    }
+}
