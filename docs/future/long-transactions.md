@@ -56,7 +56,7 @@ Adding a custom MVCC intent protocol re-introduces distributed failure modes tha
 * Heartbeat expiration vs. slow-node pauses (ensuring a partitioned SQL node whose `txn_record` was aborted by a peer can never later flip `PENDING → COMMITTED`).
 * Deadlock detection / wound-wait liveness under circular multi-row `FOR UPDATE` contention.
 * MVCC GC watermark safety against long-running read-only snapshots.
-* PostgreSQL's `src/test/isolation` concurrency test suite promoted out of Tier C into the active CI gate.
+* PostgreSQL's [isolation tests](../testing.md#isolation-tests) about waiting for locks, which then become a gate for Tenax.
 
 ## Sources
 

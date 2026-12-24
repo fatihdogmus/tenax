@@ -174,6 +174,8 @@ All of these are `accepted`.
 | [0080](0080-borrowed-tests.md) | Borrow tests from other databases, but never their answers |
 | [0083](0083-serial-order.md) | Judge overlapping transactions by serial order, not by PostgreSQL's text |
 | [0084](0084-replay-commits.md) | Check simulated runs by replaying the commits in FoundationDB's order |
+| [0086](0086-isolation-suites.md) | Run PostgreSQL's isolation tests and the Hermitage scenarios in the same runner |
+| [0087](0087-no-skipped-tests.md) | CI fails if a test is switched off |
 
 ### Real applications and benchmarks
 

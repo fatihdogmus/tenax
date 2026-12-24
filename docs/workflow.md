@@ -26,6 +26,7 @@ Record: [ADR-0056](decisions/0056-hosted-ci-only.md)
   4. Fixed-seed `std.Tape` differential SQL fuzz budget.
   5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
   6. From Milestone 3: no statement goes backwards, and no needless trips to FoundationDB ([climbing with agents](testing.md#climbing-with-agents)).
+  7. No skipped tests: CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([ADR-0087](decisions/0087-no-skipped-tests.md)).
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).
 

@@ -1,18 +1,18 @@
 # What the Tier A tests depend on
 
-Status: **proposed, waiting for the owner.** The split is in `testkit/tiers.toml`, and the counts for every test are in
+Status: **approved by the owner.** The split is in `testkit/tiers.toml`, and the counts for every test are in
 [regression-features.md](regression-features.md).
 
 ## Result
 
-PostgreSQL 18.6 has 233 regression tests. The proposal is 27 in Tier A, 163 in Tier B and 43 in Tier C.
+PostgreSQL 18.6 has 233 regression tests: 26 in Tier A, 163 in Tier B and 44 in Tier C.
 
-The 27 tests of Tier A, with 2362 statements:
+The 26 tests of Tier A, with 2350 statements:
 
 - **Setup:** `test_setup`
 - **Types:** `boolean`, `char`, `varchar`, `int2`, `int4`, `int8`, `oid`, `date`, `time`, `timestamp`, `timestamptz`, `numeric_big`
 - **Text:** `md5`, `unicode`, `euc_kr`, `comments`
-- **Queries:** `select_distinct_on`, `select_implicit`, `select_having`, `delete`, `bitmapops`, `functional_deps`
+- **Queries:** `select_distinct_on`, `select_implicit`, `select_having`, `delete`, `functional_deps`
 - **`COPY`:** `copyselect`, `copyencoding`
 - **Other:** `dbsize`, `misc_sanity`
 
@@ -20,23 +20,19 @@ The 27 tests of Tier A, with 2362 statements:
 transactions and `INSERT` in Tier A. No file about any of these can be: each mixes in statements that need
 arrays, functions, partitions or triggers, which the plan has in Phase 3.
 
-## Decisions for the owner
-
-Decided:
+## Decisions of the owner
 
 - **A second gate for Phase 1** counts single statements in the [37 core files](#the-core-files) below. The rules are in
   [testing.md](../testing.md#the-core-statements), and Milestones 3 and 5 use the same count.
 - **A small part of arrays, and `row_number()`,** move into Milestone 5 ([application-sql.md](application-sql.md)). Moving all of arrays
   would have made 4 more files Tier A: `text`, `regex`, `prepare` and `sanity_check`.
-
-Open:
-
-1. **The tier of every test**, as listed in `testkit/tiers.toml`. *Proposal:* confirm.
-2. **Features the plan does not mention.** They are in Tier B here, because no milestone of Phase 1 builds them: table inheritance,
-   cursors, rules, `COMMENT`, deferrable constraints, own aggregates, operators and base types, the types `timetz`, `bit`, `money`,
-   `xml`, `xid` and `pg_lsn`, network and geometric types, `TABLESAMPLE`, `SEARCH` and `CYCLE`, large objects, event triggers, extended
-   statistics, and server and database settings. *Proposal:* confirm Tier B.
-3. **The tests placed by hand**, [listed below](#placed-by-hand). *Proposal:* confirm.
+- **The tier of every test** is as listed in `testkit/tiers.toml`. `bitmapops` moved from Tier A to Tier C, because it
+  [writes too much in one transaction](#tests-too-large-for-one-transaction).
+- **Features the plan does not mention are Tier B**, because no milestone of Phase 1 builds them: table inheritance,
+  cursors, rules, `COMMENT`, deferrable constraints, own aggregates, operators and base types, the types `timetz`, `bit`, `money`,
+  `xml`, `xid` and `pg_lsn`, network and geometric types, `TABLESAMPLE`, `SEARCH` and `CYCLE`, large objects, event triggers, extended
+  statistics, and server and database settings.
+- **The tests placed by hand** stay where [the table below](#placed-by-hand) puts them.
 
 ## How the split was made
 
@@ -63,6 +59,7 @@ A test is then:
 | `vacuum`, `cluster`, `indirect_toast`, `reloptions` | B | C | They test physical storage |
 | `explain`, `select_parallel`, `incremental_sort`, `memoize`, `equivclass`, `predicate`, `stats_ext` | B | C | They test the shape of plans and the planner's estimates |
 | `collate.windows.win1252` | B | C | It runs only on Windows |
+| `bitmapops` | A | C | One `INSERT` is [too large for a transaction](#tests-too-large-for-one-transaction). It tests lossy bitmaps, a detail of how PostgreSQL uses memory. Testing layers 4 and 6 cover its plain `AND` and `OR` queries |
 
 `numeric_big` and `reindex_catalog` are in no schedule of PostgreSQL. The runner runs them last.
 
@@ -100,8 +97,8 @@ Not in the plan, or easy to miss:
 | Error text as a value: `pg_input_is_valid` and `pg_input_error_info` | all the type tests |
 | `int2vector` and `oidvector`, which the system catalogs use | `int2`, `oid` |
 | Temporary tables and views | `char`, `varchar`, `timestamptz`, `functional_deps` |
-| `VACUUM`, `VACUUM (FREEZE)` and `ANALYZE` that do nothing | `bitmapops`, `select_distinct_on`, `numeric_big` |
-| Planner settings and `autovacuum_enabled`, accepted and ignored | `bitmapops`, `select_distinct_on` |
+| `VACUUM ANALYZE` and `ANALYZE` that do nothing | `select_distinct_on`, `numeric_big` |
+| A planner setting, `enable_hashagg`, accepted and ignored | `select_distinct_on` |
 | `ORDER BY ... USING` an operator | `select_distinct_on` |
 | A primary key that a view depends on, and a prepared statement that fails once the key is gone | `functional_deps` |
 | Several statements in one message, some of them `COPY` | `copyselect` |
@@ -112,6 +109,18 @@ setting in these tests.
 
 Eight statements in Tier A print an `EXPLAIN` plan, which Tenax will never match: `timestamptz` line 680 and `select_distinct_on` lines
 21, 35, 40, 59, 65, 71 and 77. They will need entries in the ledger, in the category `plan-output`.
+
+## Tests too large for one transaction
+
+FoundationDB allows 10 MB per transaction, counting keys and conflict ranges too, and Tenax never splits a statement
+([ADR-0025](../decisions/0025-one-foundationdb-transaction.md)). So some tests cannot pass before [long transactions](../future/long-transactions.md) exist, whatever else works.
+
+| Test | Lines | What it writes at once | Size | Consequence |
+|---|---|---|---|---|
+| `bitmapops` | 17-19 | 70,000 rows of over 100 characters | 13 to 15 MB, estimated | Tier C |
+| `btree_index` (Tier B, a [core file](#the-core-files)) | 400-405 | 80,000 rows of four `bigint` columns, then a primary key over all four, then a `DELETE` of nearly all | Not known | Measure it in Milestone 2 with the real codecs |
+
+These two were found by reading. The other tests have not been checked for this.
 
 ## Close to Tier A
 

@@ -62,7 +62,7 @@ Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` duri
 |---|---|---|
 | **Tier A** | Core scalar types, expressions, basic DDL/DML, `SELECT`, joins, aggregates, subqueries, CTEs, set ops, transactions, savepoints, constraints, B-tree indexes, sequences, `COPY`, prepared statements (plus any M0-audited `test_setup.sql` prerequisites). | Phase 1 (MVP) — 100% pass (order-aware), plus a share of the [core statements](#the-core-statements) |
 | **Tier B** | `PL/pgSQL`, SQL functions, triggers, complex/updatable views, materialized views, window functions, `GROUPING SETS`, arrays, `JSON`/`JSONB`, ranges, enums, domains, GIN indexes, full-text search, ICU collations, declarative partitioning, `MERGE`, roles/privileges, RLS, generated columns. | Phase 3 (v1.0) — 100% pass (order-aware) |
-| **Tier C** | Physical storage & maintenance tests: `ctid`, physical `VACUUM`/page counts, tablespaces, `GiST`/`SP-GiST`/`BRIN`/hash index internals, replica identity, 2PC, lock-wait/isolation concurrency tests, `EXPLAIN` plan-shape tests. | Permanently out of scope; tracked on scoreboard |
+| **Tier C** | Physical storage & maintenance tests: `ctid`, physical `VACUUM`/page counts, tablespaces, `GiST`/`SP-GiST`/`BRIN`/hash index internals, replica identity, 2PC, `EXPLAIN` plan-shape tests. The [isolation tests](#isolation-tests) are a suite of their own. | Permanently out of scope; tracked on scoreboard |
 
 ### The core statements
 
@@ -75,6 +75,15 @@ Whole files say little about joins, constraints or sequences, because every such
 * A statement counts as passed in order-aware mode, as on the scoreboard.
 
 Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the tiers and the audit, both still count as Tier B.
+
+### Isolation tests
+
+Records: [ADR-0086](decisions/0086-isolation-suites.md), [ADR-0083](decisions/0083-serial-order.md)
+
+Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier and no gate.
+
+* **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
+* **Serial orders:** For Hermitage, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
 
 ### Borrowed scenarios
 

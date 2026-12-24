@@ -12,6 +12,8 @@ the same change.
 | PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/psql.blood` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
+| PostgreSQL isolation suite | 18.6 | one SHA-256 for each file | `third_party/postgres-isolation.sha256` |
+| Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
 | libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
 
@@ -31,7 +33,7 @@ PostgreSQL and libpg_query move together, because the parser must have the gramm
 
 - Clang, `make`, `curl`, `diff` and Docker come from the machine. The development machine has Clang 21.1.8, make 4.4.1, Docker 29.1.3 and
   Compose 5.8.1.
-- The PostgreSQL image adds a compiler from Debian to build the regression suite's helper library. The server and `psql` are not
+- The PostgreSQL image adds a compiler from Debian to build the regression suite's helper library and `isolationtester`. The server and `psql` are not
   built from source.
 
 ## Used once

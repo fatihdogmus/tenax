@@ -1,0 +1,328 @@
+namespace testkit
+
+const FINAL: str = "final"
+const BEGIN_AT: str = "BEGIN ISOLATION LEVEL "
+const CONFLICT_ERROR: str = "ERROR:  could not serialize access"
+const ABORTED_ERROR: str = "ERROR:  current transaction is aborted, commands ignored until end of transaction block"
+const LEVELS: [str; 3] = ["read committed", "repeatable read", "serializable"]
+
+pub struct Step {
+    pub name: str
+    pub session: str
+    pub sql: str
+}
+
+pub struct Spec {
+    pub head: str
+    pub permutations: Vec<Vec<Step>>
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Serial
+    Anomaly
+    NothingCommitted
+    Problem(str)
+}
+
+pub struct Finding {
+    pub scenario: str
+    pub level: str
+    pub outcome: Outcome
+}
+
+priv struct Run {
+    header: str
+    steps: Map<str, str>
+}
+
+priv enum Ended {
+    Judged(Outcome)
+    Committed(Vec<str>)
+}
+
+pub fn Outcome.text(outcome: Outcome) -> str {
+    match outcome {
+        .Serial => "serial",
+        .Anomaly => "anomaly",
+        .NothingCommitted => "nothing committed",
+        .Problem(reason) => "problem: $reason",
+    }
+}
+
+pub fn parse_spec(path: str, text: str) -> Spec fails { BadSuite } {
+    let spec = Spec { head: "", permutations: [] }
+    let steps: Map<str, Step> = Map.new()
+    let session = ""
+    for line in text.lines() {
+        if line.starts_with("permutation ") {
+            let permutation: Vec<Step> = []
+            for name in std.text.split_whitespace(line[12..]) {
+                permutation.push(steps.get(name) ?? fail BadSuite { reason: "$path: there is no step $name" })
+            }
+            check_permutation(path, permutation)?
+            spec.permutations.push(permutation)
+            continue
+        }
+        if spec.permutations.len() > 0 {
+            if line.trim().is_empty() || line.starts_with("#") { continue }
+            fail BadSuite { reason: "$path: only permutations may follow the first one: $line" }
+        }
+        spec.head.push("$line\n")
+        if line.starts_with("session ") { session = line[8..].trim() }
+        if line.starts_with("step ") {
+            let open = line.find("{") ?? line.len()
+            if open == line.len() || !line.ends_with("}") { fail BadSuite { reason: "$path: write each step on one line: $line" } }
+            let name: str = line[5..open].trim()
+            steps.insert(name.clone(), Step { name, session: session.clone(), sql: line[open + 1..line.len() - 1].trim() })
+        }
+    }
+    if spec.permutations.len() == 0 { fail BadSuite { reason: "$path: there is no permutation" } }
+    spec
+}
+
+priv fn check_permutation(path: str, permutation: Vec<Step>) fails { BadSuite } {
+    let begins = permutation.filter { step => step.sql.starts_with("BEGIN") }
+    if begins.len() == 0 || begins.any({ step => !step.sql.starts_with(BEGIN_AT) || step.sql != begins[0].sql }) {
+        fail BadSuite { reason: "$path: the transactions of a permutation must all begin with the same $BEGIN_AT..." }
+    }
+    let finals = permutation.filter { step => step.session == FINAL }
+    if finals.len() != 1 || permutation[permutation.len() - 1].session != FINAL {
+        fail BadSuite { reason: "$path: a permutation must end with the only step of the session final" }
+    }
+    for first in permutation {
+        let steps = permutation.filter { step => step.session == first.session }
+        let last = steps[steps.len() - 1].sql
+        let is_transaction = steps[0].sql.starts_with("BEGIN") && (last == "COMMIT;" || last == "ROLLBACK;")
+        if steps.len() > 1 && !is_transaction || steps.len() == 1 && steps[0].sql.starts_with("BEGIN") {
+            fail BadSuite { reason: "$path: a session must be one statement, or BEGIN to COMMIT; or ROLLBACK;" }
+        }
+    }
+}
+
+pub fn prepare_oracle(tool: Tool) needs { Psql } fails { NotReady } {
+    let versions = Psql.prepare(tool)?
+    if !versions.contains(SERVER_VERSION) { fail NotReady { reason: "the serial orders need $SERVER_VERSION, but the oracle has $versions" } }
+}
+
+pub fn check_serial_orders(suite: Suite, finished: Vec<Finished>, work: str) -> Vec<Finding>
+    needs { Psql, std.sys.Fs }
+    fails { BadSuite, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(work)?
+    let findings: Vec<Finding> = []
+    for scenario in finished { findings.append_move(check_scenario(suite, scenario, work)?) }
+    findings
+}
+
+priv fn check_scenario(suite: Suite, scenario: Finished, work: str) -> Vec<Finding>
+    needs { Psql, std.sys.Fs }
+    fails { BadSuite, std.sys.IoError }
+{
+    let name = scenario.score.name
+    let problem = scenario.score.problem
+    let path = suite.script_path(name)
+    let spec = parse_spec(path, std.text.from_utf8_lossy(read_file(path)?))?
+    let seen = split_runs(spec, std.text.from_utf8_lossy(scenario.output))
+    let ended: Vec<Ended> = []
+    let orders: Vec<Vec<str>> = []
+    for i in 0..spec.permutations.len() {
+        let end = if problem.is_empty() { end_of_run(spec.permutations[i], seen, i) } else { Ended.Judged(.Problem(problem.clone())) }
+        orders.push(if end is .Committed(sessions) { serial_orders(spec.permutations[i], sessions) } else { [] })
+        ended.push(end)
+    }
+    let serial = run_serial_orders(name, spec, orders, "$work/$name.spec")?
+    let findings: Vec<Finding> = []
+    for i in 0..spec.permutations.len() {
+        let outcome: Outcome = match ended[i] {
+            .Judged(judged) => judged.clone(),
+            .Committed(sessions) => if serial[i].any({ run => fits(spec.permutations[i], sessions, seen[i], run) }) { .Serial } else { .Anomaly },
+        }
+        findings.push(Finding { scenario: name.clone(), level: level_of(spec.permutations[i]), outcome })
+    }
+    findings
+}
+
+priv fn level_of(permutation: Vec<Step>) -> str {
+    for step in permutation {
+        if step.sql.starts_with(BEGIN_AT) { return std.text.lower(step.sql.replace(BEGIN_AT, "").replace(";", "")) }
+    }
+    ""
+}
+
+priv fn step_names(steps: Vec<Step>) -> str {
+    std.text.join([it.name.clone() for it in steps], " ")
+}
+
+priv fn split_runs(spec: Spec, output: str) -> Vec<Run> {
+    let steps: Set<str> = Set.new()
+    let sessions: Set<str> = Set.new()
+    for permutation in spec.permutations {
+        for known in permutation {
+            let _ = steps.insert(known.name.clone())
+            let _ = sessions.insert(known.session.clone())
+        }
+    }
+    let runs: Vec<Run> = []
+    let step = ""
+    for line in output.lines() {
+        if line.starts_with("starting permutation: ") {
+            runs.push(Run { header: line[22..].clone(), steps: Map.new() })
+            step = ""
+            continue
+        }
+        if runs.len() == 0 || line.is_empty() { continue }
+        let last = runs.len() - 1
+        let colon = line.find(":") ?? line.len()
+        let is_notice = sessions.contains(line[..colon])
+        if is_notice { continue }
+        if line.starts_with("step ") && steps.contains(line[5..colon]) {
+            step = line[5..colon].clone()
+            if !runs[last].steps.contains(step) { runs[last].steps.insert(step.clone(), "") }
+            continue
+        }
+        let before = runs[last].steps.get(step) ?? ""
+        runs[last].steps.insert(step.clone(), "$before$line\n")
+    }
+    runs
+}
+
+priv fn end_of_run(permutation: Vec<Step>, seen: Vec<Run>, i: u64) -> Ended {
+    if i >= seen.len() || seen[i].header != step_names(permutation) { return .Judged(.Problem("the permutation did not run")) }
+    let sessions: Vec<str> = []
+    let failed: Set<str> = Set.new()
+    let transactions: Set<str> = Set.new()
+    let committed: Set<str> = Set.new()
+    for step in permutation {
+        let .Some(printed) = seen[i].steps.lookup(step.name) else { return .Judged(.Problem("step ${step.name} did not run")) }
+        if !sessions.contains(step.session) { sessions.push(step.session.clone()) }
+        if step.sql.starts_with("BEGIN") { let _ = transactions.insert(step.session.clone()) }
+        if step.sql == "COMMIT;" { let _ = committed.insert(step.session.clone()) }
+        for line in printed.lines() {
+            let after_conflict = failed.contains(step.session)
+            if after_conflict && line == ABORTED_ERROR { continue }
+            if line.starts_with(CONFLICT_ERROR) && step.session != FINAL {
+                let _ = failed.insert(step.session.clone())
+            } else if after_conflict || is_failure(line) {
+                return .Judged(.Problem("${step.name} failed: $line"))
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    let kept_transactions: u64 = 0
+    for session in sessions {
+        if session == FINAL || failed.contains(session) { continue }
+        if transactions.contains(session) {
+            if !committed.contains(session) { continue }
+            kept_transactions += 1
+        }
+        kept.push(session.clone())
+    }
+    if kept_transactions == 0 { .Judged(.NothingCommitted) } else { .Committed(kept) }
+}
+
+priv fn is_failure(line: str) -> bool {
+    line.starts_with("ERROR:") || line.starts_with("FATAL:") || line.starts_with("teardown ")
+}
+
+priv fn serial_orders(permutation: Vec<Step>, sessions: Vec<str>) -> Vec<str> {
+    let orders: Vec<Vec<str>> = [[]]
+    for session in sessions {
+        let longer: Vec<Vec<str>> = []
+        for order in orders {
+            for at in 0..=order.len() {
+                let next = order[..at].to_vec()
+                next.push(session.clone())
+                next.append_cloned(order[at..].to_vec())
+                longer.push(next)
+            }
+        }
+        orders = longer
+    }
+    let lines: Vec<str> = []
+    for order in orders {
+        let names: Vec<str> = []
+        for session in order { names.push(step_names(permutation.filter { step => step.session == session })) }
+        names.push(step_names(permutation.filter { step => step.session == FINAL }))
+        lines.push(std.text.join(names, " "))
+    }
+    lines
+}
+
+priv fn run_serial_orders(name: str, spec: Spec, orders: Vec<Vec<str>>, path: str) -> Vec<Vec<Run>>
+    needs { Psql, std.sys.Fs }
+    fails { BadSuite, std.sys.IoError }
+{
+    let text = spec.head.clone()
+    let count: u64 = 0
+    for lines in orders {
+        for line in lines { text.push("permutation $line\n") }
+        count += lines.len()
+    }
+    if count == 0 { return [[] for _ in orders] }
+    std.sys.write_text(path, text)?
+    let output = Psql.run(.Isolationtester, name, path)
+    let runs = split_runs(spec, std.text.from_utf8_lossy(output.text))
+    if output.problem is .Some(problem) { fail BadSuite { reason: "the oracle could not run the serial orders of $name: $problem" } }
+    if runs.len() != count { fail BadSuite { reason: "the oracle could not run the serial orders of $name: ${runs.len()} of $count ran" } }
+    let next: u64 = 0
+    let grouped: Vec<Vec<Run>> = []
+    for lines in orders {
+        grouped.push(runs.slice(next, next + lines.len()))
+        next += lines.len()
+    }
+    grouped
+}
+
+priv fn fits(permutation: Vec<Step>, committed: Vec<str>, seen: Run, serial: Run) -> bool {
+    for step in permutation {
+        if step.session != FINAL && !committed.contains(step.session) { continue }
+        if seen.steps.lookup(step.name) != serial.steps.lookup(step.name) { return false }
+    }
+    true
+}
+
+pub fn check_findings(path: str, findings: Vec<Finding>, only: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BadSuite } {
+    let .Table(wanted) = read_toml(path)? else { return ["$path is not a table"] }
+    let surprises: Vec<str> = []
+    let ran: Set<str> = Set.new()
+    for finding in findings {
+        let name = "${finding.scenario}, ${finding.level}"
+        let want = "serial"
+        for entry in wanted {
+            if entry.key == finding.scenario { want = entry.value.get_str(finding.level) ?? want }
+        }
+        let got = finding.outcome.text()
+        if got != want { surprises.push("$name: expected $want; got $got") }
+        let _ = ran.insert(name)
+    }
+    for entry in wanted {
+        if only.len() > 0 && !only.contains(entry.key) { continue }
+        let .Table(levels) = entry.value else { continue }
+        for level in levels {
+            let name = "${entry.key}, ${level.key}"
+            if !ran.contains(name) { surprises.push("$name: $path names it, but it did not run") }
+        }
+    }
+    surprises
+}
+
+pub fn findings_to_markdown(findings: Vec<Finding>) -> str {
+    let out = "## Serial orders\n\n| Scenario |"
+    for level in LEVELS { out.push(" $level |") }
+    out.push("\n|---|---|---|---|\n")
+    let done: Set<str> = Set.new()
+    for finding in findings {
+        if !done.insert(finding.scenario.clone()) { continue }
+        out.push("| ${finding.scenario} |")
+        for level in LEVELS {
+            let cell = ""
+            for other in findings {
+                if other.scenario == finding.scenario && other.level == level { cell = other.outcome.text().replace("\n", " ").replace("|", "/") }
+            }
+            out.push(" $cell |")
+        }
+        out.push("\n")
+    }
+    out
+}

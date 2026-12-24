@@ -1,7 +1,8 @@
 # tenax-testkit
 
 Measures how close a server is to PostgreSQL 18.6, by running PostgreSQL's own regression tests
-against it.
+against it. It also runs tests of overlapping transactions: PostgreSQL's isolation tests and the
+[Hermitage](hermitage/README.md) scenarios.
 
 ## Set up
 
@@ -20,6 +21,8 @@ You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Cl
 | `testkit/out/testkit run` | Runs every test, one at a time |
 | `testkit/out/testkit run --parallel` | Runs the tests in groups, as PostgreSQL does |
 | `testkit/out/testkit run test_setup boolean` | Runs only these. Most tests need `test_setup` first |
+| `testkit/out/testkit run --suite isolation` | Runs PostgreSQL's isolation tests instead |
+| `testkit/out/testkit run --suite hermitage` | Runs the Hermitage scenarios, and the [serial-order check](#the-serial-order-check) |
 | `testkit/out/testkit self-test` | Shows that the runner fails when it must |
 | `testkit/out/testkit check-vendored` | Checks that no vendored test was changed, added or deleted |
 | `testkit/out/testkit audit` | Lists the features each test needs, in `docs/audit/regression-features.md` |
@@ -28,7 +31,11 @@ You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Cl
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
-container. It drops and creates the database `regression` on that server.
+container. It drops and creates the database `regression` on that server, or `isolation_regression` for the
+other two suites. For those, the server needs the function `pg_isolation_test_session_is_blocked`, which `isolationtester` calls to
+find out who waits, and it must allow 3 prepared transactions.
+
+Do not start two runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
 
 After a run that was interrupted, or whose server crashed, start with an empty server: run
 `docker compose down --volumes` and step 4 again. Roles and tablespaces are not part of a database, so they stay behind
@@ -41,7 +48,16 @@ The results are in `testkit/out/` (or where `--out` says):
 | `scoreboard.md` | Pass rates per tier, and the tests that failed |
 | `scoreboard.json` | The same for every test, with the lines of each failed statement |
 | `regression.diffs` | Expected and actual output side by side, as from `diff` |
-| `results/` | What psql printed |
+| `results/` | What psql or `isolationtester` printed |
+| `serial/` | Only for Hermitage: the serial orders that ran on the oracle |
+
+To compare with PostgreSQL's own runner of the isolation tests:
+
+```
+docker exec --workdir /regress-build tenax-psql-1 /regress-lib/pg_isolation_regress --host=oracle --user=postgres \
+  --bindir= --inputdir=/isolation --outputdir=/regress-build/pg_isolation --dbname=isolation_regression \
+  --schedule=/isolation/isolation_schedule prepared-transactions prepared-transactions-cic
+```
 
 When you are done: `docker compose down --volumes`
 
@@ -57,6 +73,35 @@ When you are done: `docker compose down --volumes`
 - The runner refuses to start if a vendored file is not as PostgreSQL released it.
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
   failures.
+
+An isolation test is a *spec*: a few sessions with named steps, and *permutations*, the orders in which the steps run. PostgreSQL's own
+`isolationtester` runs it and prints what each step returned and which steps had to wait. For these suites:
+
+- The scoreboard counts permutations instead of statements.
+- The comparison is always strict.
+- There are no tiers. The suites are not part of the 233 regression tests and have scoreboards of their own.
+
+### The serial-order check
+
+PostgreSQL's text shows which transactions waited, so a correct server that never waits cannot print the same. This check asks a
+question that fits such a server too: **could the transactions have run one after the other?**
+
+1. It takes the transactions that committed.
+2. It runs them on the oracle, in every order, one after the other.
+3. If in one of these orders every read and the final rows are the same as before, the answer is `serial`. If not, it is `anomaly`.
+
+A transaction may fail with a conflict, but if none commits, the answer is `nothing committed`, which is never a success. Anything else, such as
+another error or a step that did not run, is a `problem`. `serial_orders.toml` says which answers are not `serial`; `run` fails if an answer
+differs from it.
+
+The list describes PostgreSQL. Tenax must get `serial` at every level, because all its levels are strictly serializable.
+
+What the check cannot see:
+
+- A stale read. A server may return old rows, as long as some order explains them.
+- A needless conflict, as long as one transaction commits.
+- How many rows a statement changed, because `isolationtester` does not print it. Add `RETURNING` to a step where it matters.
+- The SQLSTATE, which `isolationtester` does not print. It goes by the message, `could not serialize access`.
 
 ## Why it works this way
 
@@ -90,6 +135,18 @@ When you are done: `docker compose down --volumes`
 - The limit outside the container is a little longer than the one inside, which gives the better message.
 - Scripts in no schedule run last, one at a time. `resultmap` is not read, because it only has entries for Windows.
 - The self-test runs once against port 1, where no server listens, so nothing may pass.
+- `max_prepared_transactions` is 3 on the oracle, not 2 as under `pg_regress`. The specs `prepared-transactions` and
+  `prepared-transactions-cic` need it. They are in no schedule, because PostgreSQL's own servers do not allow that many.
+- The database must be called `isolation_regression`, because one spec grants rights on it by name.
+
+**Serial orders** (`serial.blood`)
+
+- The steps of a committed transaction run together, in the order they had. A single statement outside a transaction counts as one of its own.
+- The orders always run on the oracle, also when another server is tested. The check so never relies on the server it judges.
+- After a conflict, a session may only be told that its transaction is aborted. Anything else it prints is a `problem`.
+- Notices belong to no step, because `isolationtester` prints them before the line of the step that caused them.
+- It reads specs of a simple form only: one step per line, all transactions of a permutation at the same level, sessions that are one statement or
+  one transaction, and a session `final` with one step at the end. PostgreSQL's own specs do not have it, so the check does not run on them.
 
 **Auditing** (`audit.blood`, `features.blood`, `tags.blood`)
 
@@ -107,7 +164,10 @@ When you are done: `docker compose down --volumes`
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
-- `oracle/Dockerfile`: the PostgreSQL image, with the helper library and locales the tests need.
+  `selftest/isolation/` is the same for the isolation suites.
+- `hermitage/`: the Hermitage scenarios.
+- `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`.
 
-To move to another PostgreSQL version, replace `third_party/postgres-regress/`, change the version and
-checksums in `oracle/Dockerfile` and `psql.blood`, and run `testkit/out/testkit list-vendored`.
+To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
+checksums in `oracle/Dockerfile` and `psql.blood`, and run `testkit/out/testkit list-vendored`. PostgreSQL's
+`COPYRIGHT` file belongs into both directories.
