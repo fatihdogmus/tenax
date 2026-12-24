@@ -72,6 +72,7 @@ A few SQL files come from other open projects, for cases that PostgreSQL's suite
 * Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
 * Once recorded, the files are frozen like PostgreSQL's. Each names its source, and `NOTICE` lists them.
 * They count in no tier and have a row of their own on the scoreboard.
+* Scenarios with several sessions are not judged by PostgreSQL's text, because PostgreSQL waits for locks and Tenax does not. The committed transactions must give the same reads and final tables as some one-after-another order of them on PostgreSQL 18, and at least one must commit.
 
 ## The ledger (`testkit/ledger.toml`)
 

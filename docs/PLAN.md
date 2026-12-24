@@ -197,6 +197,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 
   Array columns in users' tables, slices, changing single elements and everything else about arrays and window functions stay in Phase 3.
 * Adopt the [borrowed scenarios](testing.md#borrowed-scenarios) that need indexes and constraints: CockroachDB's eight files, and YugabyteDB's `ddl_txn_indices`, `ddl_txn_isolation` and `ddl_txn_fk`.
+* Adopt three of YugabyteDB's isolation specs, in which two sessions try to break a rule together: `fk-relationship`, `check-constraint-locking` and `fk_triggers_use_latest_snapshot`. In the last one, 16 of 37 permutations defer constraints. They wait for Phase 3, and the others run without `DEFERRABLE`.
 * The data checker that runs after every test, and the replay of statements recorded from real applications ([climbing with agents](testing.md#climbing-with-agents)).
 
 **Exit criteria:**
@@ -207,7 +208,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] Multi-node Blood DST passes for constraints: sessions add, move and delete parents and children, and update different columns of one `CHECK` rule, under faults. No child is ever left without its parent, no stored row breaks a `CHECK` or `NOT NULL` rule, and adding a child never fails because a parent's other columns changed.
 * [ ] Creating a table with a `SERIAL` or `IDENTITY` column and inserting into it works in one transaction. `nextval`, `setval`, `nextval` in one transaction gives what PostgreSQL gives, also after a rollback. Two databases never share cached sequence numbers.
 * [ ] A prepared statement is planned again after `ALTER TABLE` and after `ROLLBACK TO SAVEPOINT` in the same transaction, and fails as in PostgreSQL when its columns changed.
-* [ ] All borrowed scenarios pass in order-aware mode.
+* [ ] All borrowed scenarios pass in order-aware mode. In the three isolation specs, the committed transactions give the same reads and final tables as some one-after-another order of them on PostgreSQL 18, and at least one transaction commits.
 * [ ] The data checker finds an index entry that was removed, added or changed on purpose, and finds nothing after every regression file, simulation and cluster test.
 * [ ] The recorded Gitea and Keycloak statements replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.
