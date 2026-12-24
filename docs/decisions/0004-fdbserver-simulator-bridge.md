@@ -78,9 +78,11 @@ check phase proves that the total is unchanged and that every transfer left its 
     after the other. Tried on fibers only.
 12. **The bridge and the FoundationDB client do not fit in one package.** The prototype keeps both in
     `fdb_ffi`, because only two packages may declare `ffi` (PLAN rule 8). Two things went wrong:
-    - Blood links the `@export` functions of every package a program depends on. The SQL node did not
-      link (`undefined symbol: tnx_sim_event`), because only the simulator's library defines what the
-      exports call. Weak stand-ins that abort (`csrc/sim_absent.c`) solve it.
+    - `blood test` keeps the `@export` functions of every FFI package a test depends on, in case C code
+      calls them. Three of the seven tests of `server` did not link (`undefined symbol:
+      tnx_sim_event`), because only the simulator's library defines what the exports call. Weak
+      stand-ins that abort (`csrc/sim_absent.c`) solve it. `blood build` of the SQL node and the
+      benchmark links without them. A small example that shows the failure was not found.
     - Blood builds no static library from a package whose manifest has `libs`: `static archive cannot
       embed a package's -l/-L/-framework/ld flags`. The SQL node needs `libs: ["fdb_c"]`. Naming the
       library in the C file with `#pragma comment(lib, ...)` is refused as well (`undeclared ELF

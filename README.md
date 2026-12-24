@@ -26,7 +26,7 @@
 The name is Latin for *holding fast*.
 
 > [!WARNING]
-> **There is nothing to install yet.** Tenax is at the prototype stage, and this page describes what it is being built to do. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+> **There is nothing to install yet.** Only a throwaway prototype has run so far, and this page describes what it is being built to do. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
 
 ## The idea
 
@@ -92,8 +92,8 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 
 | Phase | What it brings | Status |
 |---|---|---|
-| **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | In progress |
-| **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications | Planned |
+| **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | [Done](docs/decisions) |
+| **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications | In progress |
 | **2. Scale** | Schema changes without downtime, spreading out write hotspots, a FoundationDB client in pure Blood | Planned |
 | **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
 | **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |

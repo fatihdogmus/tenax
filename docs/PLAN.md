@@ -29,7 +29,7 @@ There are deliberately no time estimates anywhere in this plan. Do not add any.
 5. **Never special-case a test.** No branching on test filenames, query text, suite table names, or expected literals. Fix the general engine behavior.
 6. **Every bug fix adds a shrinking PBT or `bt1_` DST replay regression** that fails before the fix.
 7. **Record non-obvious choices** as short ADRs in `docs/decisions/NNNN-title.md` (context, decision, consequences).
-8. **Isolate `std.Unsafe` and FFI.** Only `tenax-parser-ffi` and `tenax-fdb-ffi` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these two packages; it appears nowhere else.) All other packages—including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`)—must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
+8. **Isolate `std.Unsafe` and FFI.** Only `tenax-parser-ffi`, `tenax-fdb-ffi` and, from Milestone 10, `tenax-fdb-sim` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these packages, which every package needs whose `main` or tests provide the C service; it appears nowhere else.) No program or other package may depend on `tenax-fdb-sim`. All other packages—including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`)—must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
 9. **Verify dependency versions before pinning.** Record exact Blood toolchain, PostgreSQL, and FoundationDB pins in `docs/VERSIONS.md`. The Blood version is also pinned with `toolchain` in `workspace.blood` and upgraded weekly (Section 10).
 10. **Zero AGPL code.** Do not copy code from AGPL projects (such as `pgfdb` or `pgrust`); reading them for design reference only is permitted. Porting from PostgreSQL's own source is allowed under the PostgreSQL License; retain the PostgreSQL copyright header in every ported file and in a top-level `NOTICE`. The same rule covers GPL and source-available extensions (Section 13): implement their documented behaviour, never copy their code.
 11. **When Blood blocks you:** work around it (a small C shim inside an existing FFI package is acceptable), report it upstream with a minimal reproducer, and record it in `docs/decisions/`. Blood takes no outside pull requests, and we do not maintain a fork. If there is no workaround, stop and escalate to the owner.
@@ -114,12 +114,13 @@ Verify exact numeric limits against the FoundationDB 8.0 "Known Limitations" doc
 
 ### Blood Workspace (`tenax`)
 
-Only `tenax-parser-ffi` and `tenax-fdb-ffi` may declare `ffi` in their manifest. Every other package is pure safe Blood with explicit `needs` capabilities.
+Only `tenax-parser-ffi`, `tenax-fdb-ffi` and `tenax-fdb-sim` may declare `ffi` in their manifest. Every other package is pure safe Blood with explicit `needs` capabilities.
 
 | Package | FFI? | Responsibility |
 |---|---|---|
 | `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). |
 | `tenax-fdb-ffi` | Declares `ffi` | Scope 1: Thin (~1k–2k LOC) C FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800), bridging FDB future callbacks into Blood's structured task runtime. Kept permanently as a config fallback and differential oracle. |
+| `tenax-fdb-sim` | Declares `ffi` | Phase 2 (Milestone 10): C shim and `KvStore`, clock and random layers that run Tenax inside FDB's own simulator. Built only as a shared library that `fdbserver` loads; nothing depends on it. |
 | `tenax-fdb-wire` | Pure Blood | Scope 2 (Phase 2): Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) over `needs { Net, Clock, Tasks }`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x. |
 | `tenax-wire` | Pure Blood | Native PostgreSQL v3 wire protocol, SCRAM-SHA-256 & TLS auth, session state machine, portals, prepared statements. |
 | `tenax-parser` | Pure Blood | Pure Blood AST definitions and conversion from `tenax-parser-ffi`. |
@@ -132,20 +133,20 @@ Only `tenax-parser-ffi` and `tenax-fdb-ffi` may declare `ffi` in their manifest.
 | `tenax-storage` | Pure Blood | Swappable `KvStore` capability, `@budget`-gated order-preserving key codec, versioned row codec + chunking, write buffer, deterministic fault-injecting `SimKvStore`. |
 | `tenax-txn` | Pure Blood | `linear` transaction handles, savepoints, `linear` `commit_unknown_result` marker + GC watermark resolution, automatic retry policy, FDB error mapping, epoch-fenced sequences. |
 | `tenax-server` | Pure Blood | Server binary, root supervisor `scope`, CLI, config, metrics, locality/hot-range reporter, Phase 2 backfill worker & marker GC sweeper, Phase 3 backup/restore CLI. |
-| `tenax-testkit` | Pure Blood | Regression runner, oracle differ, scoreboard, `std.Tape`-shrunk differential query fuzzer, Blood multi-node DST harness, `pkg/verify` specs, Jepsen-style real-cluster chaos harness, Phase 2 `fdbserver` 8.0 simulator bridge. |
+| `tenax-testkit` | Pure Blood | Regression runner, oracle differ, scoreboard, `std.Tape`-shrunk differential query fuzzer, Blood multi-node DST harness, `pkg/verify` specs, Jepsen-style real-cluster chaos harness, Phase 2 workloads for the `fdbserver` 8.0 simulator. |
 
 ---
 
 ## 4. Locked Architectural Decisions
 
 ### D1. Embed PostgreSQL's real parser (`libpg_query`)
-Parse SQL via `tenax-parser-ffi` wrapping `libpg_query` (PostgreSQL 18). Accept the isolated C dependency to eliminate grammar drift, syntax-error mismatch, and parser maintenance.
+Parse SQL via `tenax-parser-ffi` wrapping `libpg_query` (PostgreSQL 18). Accept the isolated C dependency to eliminate grammar drift, syntax-error mismatch, and parser maintenance. Link it as an archive built by its own Makefile, and convert its JSON tree by hand: every node lists the fields it accepts, so an unsupported clause is an error and never dropped silently. Do not use Blood's generated Protobuf decoder until it stops overflowing the stack on ordinary queries (`docs/decisions/0002-parser-linking.md`).
 
 ### D2. Drive semantics from PostgreSQL's catalog data
 At build time, ingest `src/include/catalog/*.dat` from the pinned PostgreSQL 18 source (types, functions, operators, casts, aggregates, operator classes) to bootstrap `pg_catalog` and drive `tenax-binder`. Register Blood built-in implementations by PostgreSQL OID. Calling an unimplemented OID must raise a clear `FEATURE_NOT_SUPPORTED` (`0A000`) error naming the OID—never a silent wrong result.
 
 ### D3. Pin one PostgreSQL + FoundationDB version tuple everywhere
-Pin **PostgreSQL 18** across `libpg_query` (18.1.0), catalog `.dat` files, regression suite, `psql` client, oracle container, and reported `server_version`. Stay on 18 through v1.0; PostgreSQL 19 is released, but `libpg_query` has no release for it yet. Pin **FoundationDB 8.0.1+ (API version 800)** across `tenax-fdb-ffi`, `tenax-fdb-wire`, Docker Compose clusters, and Phase 2 `fdbserver` simulation. Apple marks 8.0.0 and 8.0.1 as pre-releases (the newest release not marked so is 7.4.8), so take 8.0.x patch releases as they appear, and require an 8.0.x that is no longer a pre-release for v1.0 certification.
+Pin **PostgreSQL 18.6**, the version whose grammar `libpg_query` 18.1.0 carries, across catalog `.dat` files, regression suite, `psql` client, oracle container, and reported `server_version`. Move to a newer 18.x only together with `libpg_query`. Stay on 18 through v1.0; PostgreSQL 19 is released, but `libpg_query` has no release for it yet. Pin **FoundationDB 8.0.1+ (API version 800)** across `tenax-fdb-ffi`, `tenax-fdb-wire`, Docker Compose clusters, and Phase 2 `fdbserver` simulation. Apple marks 8.0.0 and 8.0.1 as pre-releases (the newest release not marked so is 7.4.8), so take 8.0.x patch releases as they appear, and require an 8.0.x that is no longer a pre-release for v1.0 certification.
 
 ### D4. Key layout, random keyless row IDs, and Phase 2 write-sharding
 Cluster table rows by primary key so point lookups take one FDB read and prefix-related rows stay adjacent.
@@ -231,13 +232,15 @@ Phase 1 supports `C`/`POSIX` byte-order collation only. Phase 3 adds full ICU co
 DST and PBT are architectural primitives across the entire workspace, not optional test suites:
 * **Capability-based determinism:** All storage (`KvStore`), networking (`Net`), wall clock (`Clock`), RNG (`Rng`), and concurrency (`Tasks`) are Blood `needs` capabilities swapped statically with `provide`.
 * **Unified `std.Tape` shrinking:** Both randomized client workloads and simulated fault schedules (partitions, packet drops, blackholes, clock jumps, kills) draw from `std.Tape`. Every DST or PBT failure shrinks automatically to a minimal reproducer with a deterministic `bt1_` replay token committed to CI.
-* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Size seed budgets from the speed measured in Milestone P, and keep simulated workloads small. Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
+* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs (`docs/decisions/0003-simulation-speed.md`). Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
+* **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
+* **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
 * **Built-in finite-state model checking (`pkg/verify`):** Exhaustively verify protocol state machines (wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, D15 F1 online DDL) directly against the real Blood implementation.
 * **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT:** Continuously prove `SimKvStore` matches real FDB 8.0.1+ by firing identical `std.Tape`-generated random sequences of reads, range scans, writes, clears, conflict ranges, and concurrent commits against both backends.
-* **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Compile Tenax workloads into `fdbserver` 8.0's C++20 Buggify simulator for end-to-end storage + SQL fault verification.
+* **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this (`docs/decisions/0004-fdbserver-simulator-bridge.md`).
 
 ### D13. Exact PostgreSQL error fidelity
-Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact message templates, `DETAIL`, `HINT`, cursor positions, and 5-character SQLSTATE codes from the pinned PostgreSQL 18 source.
+Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact message templates, `DETAIL`, `HINT`, cursor positions, and 5-character SQLSTATE codes from the pinned PostgreSQL 18 source. `libpg_query` returns only the message and cursor position of a parse error; it drops the SQLSTATE, `DETAIL`, `HINT` and notices. `tenax-parser-ffi` must recover them with a small patch or C code that calls the parser's internals.
 
 ### D14. Dual regression comparison modes
 `tenax-testkit` evaluates every PostgreSQL regression file in two modes and reports both on the scoreboard:
@@ -267,7 +270,8 @@ Every state transition writes the table's schema key and bumps `\xff/metadataVer
 * **License:** `Apache-2.0` with top-level `NOTICE` for any PostgreSQL-derived code/data.
 
 ### D18. Two-Stage FoundationDB Client Strategy (Scope 1 → Scope 2; Scope 3 Excluded)
-* **Phase 1 — Scope 1 (`tenax-fdb-ffi`):** Thin (~1k–2k LOC) FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800) so Phase 1 ships rapidly on Apple's battle-tested client.
+* **Phase 1 — Scope 1 (`tenax-fdb-ffi`):** Thin (~1k–2k LOC) FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800) so Phase 1 ships rapidly on Apple's battle-tested client. A small C callback writes an `eventfd` per open transaction, and the task waits on it through `std.sys.Poll`.
+* **Never one waiting task per client, read or lock.** In Blood 0.0.22 every waiting task holds an operating system thread, and a process stops at 512 of them on 32 CPUs (256 on small machines); past that, all other tasks stop too (`docs/decisions/0001-fdb-callbacks.md`). So one task starts many reads and then waits for them, a few tasks watch all idle client connections, and the number of open transactions has a hard limit.
 * **Phase 2 — Scope 2 (`tenax-fdb-wire`):** Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) built over `needs { Net, Clock, Tasks }`, eliminating `libfdb_c` C++ callback threads and unlocking TCP-level `SimNet` DST. Because `fdbgo` targets the older FDB 7.3 protocol, use `fdbgo` and `libfdb_c` for high-level client architecture (coordinator discovery, cluster-file parsing, location caching, GRV/commit proxy routing, retry loops), while deriving exact binary RPC framing from FDB 8.0.x source and verifying it continuously via differential PBT against `tenax-fdb-ffi`.
 * **Permanent oracle & fallback:** Retain `tenax-fdb-ffi` permanently behind a runtime configuration flag and as the differential test oracle for `tenax-fdb-wire`. `tenax-fdb-ffi` stays the default until every Milestone 10 gate passes; switching the default is an owner decision.
 * **Explicitly excluded (Scope 3):** Rewriting `fdbserver` itself in Blood is out of scope.
@@ -288,10 +292,12 @@ Questions it must answer in `docs/decisions/`:
 3. **Simulation speed:** How many simulated transactions per second does the interpreter manage with 3 SQL nodes and a minimal `SimKvStore`? This sets every DST seed budget.
 4. **`fdbserver` simulator bridge (paper study plus a minimal build):** Can Blood code compiled as a static library run inside FDB's single-threaded simulator at all? This decides how Milestone 10 is built.
 
+Answers: all four are yes, with limits. They are in `docs/decisions/0001` to `0004`, and Sections 3 to 12 already take them into account. The code is in the Git history at commit `2c4d284`.
+
 **Exit criteria:**
-* [ ] The `psql` session above works against real FDB, including after restarting the SQL node.
-* [ ] All four questions are answered with evidence. Any blocker without a workaround has gone to the owner.
-* [ ] The owner has approved starting Milestone 0.
+* [x] The `psql` session above works against real FDB, including after restarting the SQL node.
+* [x] All four questions are answered with evidence. Any blocker without a workaround has gone to the owner.
+* [x] The owner has approved starting Milestone 0.
 
 Phase 1 delivers a rock-solid, partition-tested, horizontally scalable OLTP SQL engine passing 100% of Tier A PostgreSQL tests. **Nothing in Phase 1 depends on Tier B features**, except any minimal prerequisites explicitly surfaced by the Milestone 0 audit.
 
@@ -315,6 +321,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 ### Milestone 1: Wire Protocol, Sessions, Wire PBT & `pkg/verify`
 
 * Implement PostgreSQL v3 wire protocol natively in `tenax-wire`: startup, parameter status, trust & SCRAM-SHA-256 auth, simple query, extended query (`Parse`, `Bind`, `Describe`, `Execute`, `Sync`), cancel requests.
+* Watch idle connections from a few tasks with `std.sys.Poll`, and give a connection a task of its own only while it runs a statement (D18).
 * Implement the PostgreSQL session transaction state machine (`Idle`, `InTransaction`, `FailedTransaction`).
 * Implement the GUC settings registry (`SET`/`SHOW`/`RESET`), accepting unknown planner/storage GUCs from the regression suite as stored no-ops.
 * Support constant evaluation: `SELECT 1`, `SELECT version()`, `SHOW server_version`.
@@ -322,12 +329,14 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 
 **Exit criteria:**
 * [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
+* [ ] With 5,000 idle connections open, new clients still connect and get answers.
 * [ ] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks.
 * [ ] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
 
 ### Milestone 2: Storage Foundation, Catalog Bootstrap & Multi-Node Blood DST Core
 
-* Implement the `KvStore` capability, `tenax-fdb-ffi` (FDB 8.0.1+, API version 800), and deterministic fault-injecting `SimKvStore` enforcing exact FDB limits (5s lifetime, 10 MB write size, 10 kB key, 100 kB value) plus injectable conflicts, timeouts, ambiguous commits (including ones that land after the client saw the error, D7), asymmetric network partitions, and clock skew.
+* Implement the `KvStore` capability, `tenax-fdb-ffi` (FDB 8.0.1+, API version 800), and deterministic fault-injecting `SimKvStore` enforcing exact FDB limits (5s lifetime, 10 MB write size, 10 kB key, 100 kB value) plus injectable conflicts, timeouts, ambiguous commits (including ones that land after the client saw the error, D7), asymmetric network partitions, and clock skew. The limits are parameters, because a simulated seed cannot hold a transaction near 10 MB (D12).
+* `KvStore` lets a caller start several reads before waiting for any. `begin` fetches the read version, every transaction gets a timeout (FDB sets none by default), and a wait slot is reused only after its callback has come (`docs/decisions/0001-fdb-callbacks.md`).
 * Build the `@budget`-gated order-preserving key codec (D5), versioned row codec with >100 kB chunking (D5), and random 128-bit keyless row ID generator (D4).
 * Build `tenax-txn` with `linear` transaction handles, write buffer (statement-level visibility, merged range scans, savepoint stack), shard-prefixed commit markers, and fail-closed `m_gc_watermark` sweeper + `linear CommitUnknownToken` recovery logic (D7).
 * Bootstrap `pg_catalog` from PostgreSQL 18 `*.dat` files (D2), implement `\xff/metadataVersion` cache validation, per-object schema and name key fencing, and transaction-local catalog overlays (D8), and expose `pg_catalog` tables to plain `SELECT`.
@@ -467,7 +476,10 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
   * Implement the FDB 8.0.x wire protocol natively in pure safe Blood over `needs { Net, Clock, Tasks }`, taking high-level architectural inspiration from `libfdb_c` and `fdbgo` (cluster-file parsing, coordinator discovery, client-DB-info tracking, key-location cache, GRV/commit proxy routing, conflict-range serialization, versionstamp mutations, and retry loops) while deriving exact binary RPC framing from FDB 8.0.x source.
   * Keep `tenax-fdb-ffi` (`libfdb_c` 8.0.1+) permanently available via runtime configuration flag and as the differential test oracle.
 * **Full-Stack `fdbserver` 8.0 C++20 Simulator Bridge:**
-  * Build a C-ABI bridge in `tenax-testkit` allowing Tenax transaction, marker-recovery, sequence-epoch, and online-DDL workloads to run directly inside `fdbserver` 8.0's C++20 Buggify deterministic simulator (benefiting from FDB 8.0's removal of the legacy Flow transpiler).
+  * Build `tenax-fdb-sim`, a shared library that the released `fdbserver` loads through its `External` workload with the C API, so Tenax transaction, marker-recovery, sequence-epoch, and online-DDL workloads run directly inside its Buggify deterministic simulator.
+  * Give each simulated SQL node its own OS thread and hand control over strictly in turn, so the engine keeps its direct style and the run stays deterministic (`docs/decisions/0004-fdbserver-simulator-bridge.md`).
+  * Run every seed twice and compare both FDB's `Unseed` and a hash of all events, because invariants alone do not reveal nondeterminism. Name the fault workloads in the test file and count what reaches Tenax.
+  * This tests Tenax over `libfdb_c`. `tenax-fdb-wire` cannot run there, so `SimNet` stays its test.
 
 **Exit criteria:**
 * [ ] **FDB 8.0 RPC framing PBT** (`std.Tape`) passes round-trip and malformed-packet resilience tests for every supported FDB 8.0 wire message.
@@ -573,7 +585,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 * **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
 * **Owner decisions:** Work stops at the end of every milestone until the owner approves. Changes to Section 4, ledger entries, tier changes and dependency changes always need the owner. The weekly Blood upgrade is the one exception.
 * **Weekly Blood upgrade:** A separate change that updates the `toolchain` pin, `docs/VERSIONS.md`, and the vendored skill with its version in `AGENTS.md`, then runs every gate. If anything fails and cannot be adapted, keep the old pin and report the problem upstream.
-* **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, `fdbserver` builds) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
+* **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
 * **Mandatory pre-merge CI gate:**
   1. Blood incremental typecheck, `linear` check, and `@budget` checks.
   2. All Layer 1–4 PBT and `pkg/verify` suites (including fixed-seed stateful `SimKvStore` conformance and metamorphic planner PBT once unlocked).
@@ -592,7 +604,8 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 * **5-second / 10 MB explicit transaction ceiling in v1.0:** Long-running interactive transactions or multi-10-MB atomic migrations fail cleanly until Section 12 is implemented; bulk loads and DDL are solved in Phase 1–2 via opt-in chunked `COPY`, batched maintenance DML, and F1 online DDL. Milestone 7 measures how much this hurts real applications.
 * **Blood is pre-alpha:** Weekly releases may break code, the ownership checker accepts some unsafe programs, and compiler bugs can look like engine bugs. Mitigated by an exact pin, weekly upgrades behind every gate, and Milestone P.
 * **FDB 8.0 is marked pre-release:** Mitigated by taking patch releases promptly and the v1.0 certification requirement in D3.
-* **Interpreted DST is slow:** Budgets come from Milestone P's measurement. If they are too small to find real bugs, escalate before Milestone 2.
+* **Interpreted DST is slow and small:** Milestone P measured about 1,000 minimal transactions per second per process and about 2,400 per seed (D12). If Milestone 2's own measurement leaves too little to find real bugs, escalate to the owner.
+* **One OS thread per waiting task:** Blood stops at 256 to 512 threads per process, so a careless wait can stop a whole SQL node. Mitigated by the rule in D18 and the idle-connection gate in Milestone 1. Check on every Blood upgrade whether the limit is gone.
 * **FDB 8.0 wire protocol maintenance (`tenax-fdb-wire`):** FoundationDB's internal RPC wire protocol is not guaranteed stable across major versions. Mitigated by pinning FDB 8.0.x, retaining `tenax-fdb-ffi` (`libfdb_c`) as a permanent fallback and differential oracle, and running continuous stateful conformance PBT between both clients.
 * **Analytical full-table scans:** Because FDB has no storage-side filter pushdown, wide analytical scans move every examined row over the network. Tenax v1.0 targets OLTP and indexed operational queries.
 * **Monotonic key hotspots:** Mitigated in Phase 1 for keyless tables via random 128-bit IDs and in Phase 2 for sequential primary keys/timestamps via hash-salted indexes (D4).
@@ -642,7 +655,7 @@ mvcc version:    (db, "v", table_oid, pk_cols..., inv(commit_ts))              -
      * If `COMMITTED(ts)` with `ts <= reader_read_ts`: treat the intent's value as visible (and optionally help resolve it).
      * If `ABORTED`: ignore the intent (and clean it up).
      * If `PENDING` and `heartbeat_ts` is expired beyond TTL: abort the dead transaction by atomically flipping `txn_record` to `ABORTED` (preventing stuck locks after a SQL-node crash).
-     * If `PENDING` and alive: wait using **FDB watches** on the `txn_record` key (or fail immediately for `NOWAIT`, or skip the row for `SKIP LOCKED`), with cycle/deadlock detection via a lightweight wait-for graph or wound-wait timestamp priority.
+     * If `PENDING` and alive: wait using **FDB watches** on the `txn_record` key, with one task watching for many transactions (D18) (or fail immediately for `NOWAIT`, or skip the row for `SKIP LOCKED`), with cycle/deadlock detection via a lightweight wait-for graph or wound-wait timestamp priority.
 5. **PostgreSQL `READ COMMITTED` re-evaluation:** For `READ COMMITTED`, each statement acquires a fresh FDB read version (`statement_ts`). If an `UPDATE`/`DELETE`/`SELECT FOR UPDATE` waits on a live intent that subsequently commits, the executor re-fetches the newly committed row version and re-evaluates the `WHERE` predicate (matching PostgreSQL's `EvalPlanQual` semantics).
 6. **MVCC Garbage Collection:** A background GC worker tracks the minimum active `start_ts` across all live `PENDING` transactions (minus a configurable snapshot retention window) and range-deletes superseded `mvcc version` keys older than the watermark.
 7. **Fast-path ↔ Slow-path interoperability:** Fast-path 1:1 FDB transactions check the intent prefix `(db, "i", ...)` alongside the primary row key in the same FDB transaction—if an active slow-path intent is present, the fast-path transaction either aborts with `40001` or escalates onto the slow-path wait queue.
