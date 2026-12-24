@@ -42,9 +42,19 @@ Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` duri
 
 | Tier | Contents | Gate |
 |---|---|---|
-| **Tier A** | Core scalar types, expressions, basic DDL/DML, `SELECT`, joins, aggregates, subqueries, CTEs, set ops, transactions, savepoints, constraints, B-tree indexes, sequences, `COPY`, prepared statements (plus any M0-audited `test_setup.sql` prerequisites). | Phase 1 (MVP) — 100% pass (order-aware) |
+| **Tier A** | Core scalar types, expressions, basic DDL/DML, `SELECT`, joins, aggregates, subqueries, CTEs, set ops, transactions, savepoints, constraints, B-tree indexes, sequences, `COPY`, prepared statements (plus any M0-audited `test_setup.sql` prerequisites). | Phase 1 (MVP) — 100% pass (order-aware), plus a share of the [core statements](#the-core-statements) |
 | **Tier B** | `PL/pgSQL`, SQL functions, triggers, complex/updatable views, materialized views, window functions, `GROUPING SETS`, arrays, `JSON`/`JSONB`, ranges, enums, domains, GIN indexes, full-text search, ICU collations, declarative partitioning, `MERGE`, roles/privileges, RLS, generated columns. | Phase 3 (v1.0) — 100% pass (order-aware) |
 | **Tier C** | Physical storage & maintenance tests: `ctid`, physical `VACUUM`/page counts, tablespaces, `GiST`/`SP-GiST`/`BRIN`/hash index internals, replica identity, 2PC, lock-wait/isolation concurrency tests, `EXPLAIN` plan-shape tests. | Permanently out of scope; tracked on scoreboard |
+
+### The core statements
+
+Whole files say little about joins, constraints or sequences, because every such file also needs some Tier B feature. So Phase 1 has a second gate that counts single statements: the 8,965 statements in the [37 core files](audit/tier-a-dependencies.md#the-core-files) that need only Tier A.
+
+* The owner sets the share that must pass at the start of Milestone 6. From then on it may never fall.
+* It cannot be 100%, because some of these statements read rows that a Tier B statement wrote.
+* A statement counts as passed in order-aware mode, as on the scoreboard.
+
+Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the tiers and the audit, both still count as Tier B.
 
 ## The ledger (`testkit/ledger.toml`)
 

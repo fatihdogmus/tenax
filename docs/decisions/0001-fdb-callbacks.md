@@ -1,6 +1,6 @@
 # 0001: Waiting for FoundationDB futures from Blood tasks
 
-Status: proposed (prototype finding)
+Status: accepted (prototype finding)
 
 The code is in the Git history at commit `2c4d284`, in `prototype/`.
 

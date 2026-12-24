@@ -18,27 +18,25 @@ The 27 tests of Tier A, with 2362 statements:
 
 **This list is much shorter than the plan expects.** The plan puts joins, aggregates, subqueries, constraints, sequences,
 transactions and `INSERT` in Tier A. No file about any of these can be: each mixes in statements that need
-arrays, functions, partitions or triggers, which the plan has in Phase 3. Two milestones name such files:
-
-- Milestone 3 wants `text`, `insert` and `select` to pass. All three need Tier B.
-- Milestone 5 wants the groups for joins, aggregates, subqueries, set operations, constraints, indexes and sequences to
-  pass. None of their files is in Tier A.
+arrays, functions, partitions or triggers, which the plan has in Phase 3.
 
 ## Decisions for the owner
 
-1. **What must pass at the end of Phase 1?** With whole files only, "100% of Tier A" would say almost nothing about
-   joins or constraints. *Proposal:* keep the 27 files as they are, and add a second gate that counts single statements in the
-   [37 core files](#the-core-files) below: of the 8965 statements that need only Tier A, a share set by the owner at the
-   start of Milestone 6 must pass, and the share may never go down. It cannot be 100%, because some of these
-   statements read rows that a Tier B statement wrote. The scoreboard already scores single statements. What is missing is a
-   small step that joins it with the audit.
-2. **Move a small part of arrays into Phase 1?** *Proposal:* yes. Keycloak, JDBC, Gitea and `\d` need it anyway
-   ([application-sql.md](application-sql.md)). Moving all of arrays would make 4 more files Tier A: `text`, `regex`, `prepare` and `sanity_check`.
-3. **Features the plan does not mention.** They are in Tier B here, because no milestone of Phase 1 builds them: table inheritance,
+Decided:
+
+- **A second gate for Phase 1** counts single statements in the [37 core files](#the-core-files) below. The rules are in
+  [testing.md](../testing.md#the-core-statements), and Milestones 3 and 5 use the same count.
+- **A small part of arrays, and `row_number()`,** move into Milestone 5 ([application-sql.md](application-sql.md)). Moving all of arrays
+  would have made 4 more files Tier A: `text`, `regex`, `prepare` and `sanity_check`.
+
+Open:
+
+1. **The tier of every test**, as listed in `testkit/tiers.toml`. *Proposal:* confirm.
+2. **Features the plan does not mention.** They are in Tier B here, because no milestone of Phase 1 builds them: table inheritance,
    cursors, rules, `COMMENT`, deferrable constraints, own aggregates, operators and base types, the types `timetz`, `bit`, `money`,
    `xml`, `xid` and `pg_lsn`, network and geometric types, `TABLESAMPLE`, `SEARCH` and `CYCLE`, large objects, event triggers, extended
    statistics, and server and database settings. *Proposal:* confirm Tier B.
-4. **The tests placed by hand**, [listed below](#placed-by-hand). *Proposal:* confirm.
+3. **The tests placed by hand**, [listed below](#placed-by-hand). *Proposal:* confirm.
 
 ## How the split was made
 

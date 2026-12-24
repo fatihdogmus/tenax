@@ -34,9 +34,8 @@ Every run in CI attaches its scoreboard.
 
 ## Waiting for the owner
 
-- [Tiers and the gate of Phase 1](audit/tier-a-dependencies.md#decisions-for-the-owner)
-- [Arrays, `SKIP LOCKED` and the first start of Keycloak](audit/application-sql.md)
-- [Findings 0001 to 0004](decisions/), all still "proposed"
+- [The tier of every test](audit/tier-a-dependencies.md#decisions-for-the-owner)
+- [`SKIP LOCKED` as an opt-in](audit/application-sql.md#2-skip-locked)
 
 ## Regression seeds
 

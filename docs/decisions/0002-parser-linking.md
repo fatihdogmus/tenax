@@ -1,6 +1,6 @@
 # ADR 0002: Linking libpg_query and converting its parse tree
 
-Status: proposed (prototype finding)
+Status: accepted (prototype finding)
 
 The code is in the Git history at commit `2c4d284`, in `prototype/`.
 

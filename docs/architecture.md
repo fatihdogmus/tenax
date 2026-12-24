@@ -45,7 +45,7 @@ Related: [foundationdb.md](foundationdb.md) for the limits underneath, [PLAN.md]
 | `tenax-fdb-wire` | Pure Blood | Scope 2 (Phase 2): Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) over `needs { Net, Clock, Tasks }`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x. |
 | `tenax-wire` | Pure Blood | Native PostgreSQL v3 wire protocol, SCRAM-SHA-256 & TLS auth, session state machine, portals, prepared statements. |
 | `tenax-parser` | Pure Blood | Pure Blood AST definitions and conversion from `tenax-parser-ffi`. |
-| `tenax-types` | Pure Blood | Datum representation, text/binary I/O, casts, comparisons, hashing, `numeric`, date/time, Phase 3 arrays/`jsonb`/ICU collations. |
+| `tenax-types` | Pure Blood | Datum representation, text/binary I/O, casts, comparisons, hashing, `numeric`, date/time, a small part of arrays, and in Phase 3 all of arrays, `jsonb` and ICU collations. |
 | `tenax-builtins` | Pure Blood | Built-in functions, operators, aggregates, and window functions keyed by PostgreSQL OID. |
 | `tenax-catalog` | Pure Blood | Catalog model, build-time `*.dat` bootstrap, `pg_catalog`/`information_schema` tables, `metadataVersion` cache, transaction-local DDL overlay, Phase 2 F1 schema state machine. |
 | `tenax-binder` | Pure Blood | Name resolution, overload resolution, implicit coercion, view expansion, Phase 3 `PL/pgSQL` & trigger binding. |

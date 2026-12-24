@@ -2,14 +2,13 @@
 
 Milestone 7 runs both applications unmodified. This audit checks early whether Phase 1 has what they need.
 
-**Result: Gitea nearly fits. Keycloak does not, for three reasons.** Each needs a decision by the owner,
-and all of them are cheap to settle now:
+**Result: Gitea nearly fitted the original plan. Keycloak did not, for three reasons:**
 
-| Problem | Who has it | Proposal |
+| Problem | Who has it | Answer |
 |---|---|---|
-| [Arrays](#1-a-small-part-of-arrays) are planned for Phase 3 | Keycloak, Gitea, the JDBC driver, `psql` | Move a small part of arrays into Phase 1 |
-| [`SKIP LOCKED`](#2-skip-locked) is an error by D6 | Keycloak | Keep the error as the default and add a setting that allows it |
-| [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Install the tables with Keycloak's own SQL export |
+| [Arrays](#1-a-small-part-of-arrays) were planned for Phase 3 | Keycloak, Gitea, the JDBC driver, `psql` | Decided: a small part of arrays moves into Milestone 5 |
+| [`SKIP LOCKED`](#2-skip-locked) is an error by D6 | Keycloak | Open. Proposal: keep the error as the default and add a setting that allows it |
+| [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Decided: install the tables with Keycloak's own SQL export |
 
 ## How it was done
 
@@ -49,7 +48,7 @@ Not exercised:
 One of the driver's queries also uses a window function: `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
 Every call of `DatabaseMetaData.getColumns` sends it.
 
-**Proposal.** Bring these into Phase 1, and leave the rest of arrays and window functions in Phase 3:
+**Decided.** These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
 
 - array values of the Phase 1 types as constants, parameters and results, in text and binary form;
 - `= ANY (array)` and `<> ALL (array)`, with an index used for `= ANY`;
@@ -58,7 +57,7 @@ Every call of `DatabaseMetaData.getColumns` sends it.
 - `row_number()` with `PARTITION BY` and `ORDER BY`.
 
 Array columns in users' tables, changing single elements, slices and the other array functions stay in Phase 3.
-The alternative is to drop Keycloak from Milestone 7, but then JDBC metadata and `\d` would still fail.
+Dropping Keycloak from Milestone 7 instead would not have helped: JDBC metadata and `\d` would still fail.
 
 ## 2. SKIP LOCKED
 
@@ -99,7 +98,7 @@ These were the only long ones:
 
 The numbers are from one user on an idle machine. Milestone 7 measures them properly.
 
-**Proposal.** Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
+**Decided.** Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
 into a file, which `psql` then runs. Milestone 7 installs Keycloak that way, and the known limits say so. This is
 not tested yet, and the 3.1-second transaction leaves little room on a slower system. If it is not
 enough, the choice is between long transactions, which the plan has after v1.0, and another application.

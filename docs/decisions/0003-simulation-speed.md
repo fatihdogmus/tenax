@@ -1,6 +1,6 @@
 # 0003. Simulation speed in the Blood interpreter
 
-Status: proposed (prototype finding)
+Status: accepted (prototype finding)
 
 The code is in the Git history at commit `2c4d284`, in `prototype/`.
 
