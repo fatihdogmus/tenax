@@ -15,14 +15,14 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 > and prefer an existing document to a new one. This file holds only what every task needs.
 
 > **Keep one-off content out.** Task reports, test output and temporary findings belong in the conversation. What we
-> decided goes to `docs/decisions/`, the measurements behind it to `docs/decisions/evidence/`, and current test numbers to
-> `docs/STATUS.md`.
+> decided goes to the plan or a topic document, and only a major design decision to `docs/decisions/`, with its
+> measurements in `docs/decisions/evidence/`. Current test numbers go to `docs/STATUS.md`.
 
 ## Documents
 
 | Topic | Document | Read when | Contents |
 |---|---|---|---|
-| **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, making or questioning a major choice, or meeting an old D number | Index of all decision records by topic, replaced and rejected ones included, and the rules for writing one |
+| **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, questioning a major choice, meeting an old D number, and **always before adding a decision record** | Index of all decision records by topic, replaced and rejected ones included, what deserves a record, and the rules for writing one |
 | **Plan** | [docs/PLAN.md](docs/PLAN.md) | Starting, finishing or reviewing milestone work. Read the goals and your own milestone only. | Goals, phases, non-goals, milestones with exit criteria, known risks |
 | **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | The whole system in one page, life of a statement, packages and their jobs, FFI isolation, security and deployment |
 | **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | Parser, catalog data, versions, collations, errors |
@@ -44,7 +44,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
 **Accepted decision records are locked.** Only the owner accepts, replaces or rejects one. If one looks wrong or blocks you,
-write a new record with status `proposed` that says why, stop, and raise it with the owner.
+stop and tell the owner why. Write a new record only if the owner agrees.
 
 ## Rules for every change
 
@@ -64,8 +64,10 @@ write a new record with status `proposed` that says why, stop, and raise it with
 - **Check versions before pinning them,** and record exact pins in `docs/VERSIONS.md`.
 - **No AGPL, GPL or source-available code.** Read such projects for ideas only. Code ported from PostgreSQL keeps its
   copyright header and gets an entry in `NOTICE`.
-- **Record every major choice** ([ADR-0085](docs/decisions/0085-decision-records.md)), also a serious idea that was turned
-  down, as [docs/decisions/README.md](docs/decisions/README.md) says, and add it to the index.
+- **Do not add a decision record before you have read
+  [When to write one](docs/decisions/README.md#when-to-write-one).** Records are only for major decisions about design, architecture
+  or verification, and most changes need none. Everything else goes into the plan or a topic document. Ask the owner before you
+  write one.
 - **No time estimates** in any document.
 
 ## Keep it simple

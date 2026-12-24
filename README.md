@@ -120,7 +120,7 @@ Better to hear these now than in production. For v1.0:
 | [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
 | [Testing](docs/testing.md) and [testkit](testkit/README.md) | Generated tests, simulated clusters, and how to run PostgreSQL's own test suite |
 | [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
-| [Decisions](docs/decisions/README.md) | Every major choice: why it was made, what else was possible, and what it costs |
+| [Decisions](docs/decisions/README.md) | The major design decisions: why they were made, what else was possible, and what they cost |
 | [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax, and a map of every document |
 
 ## License

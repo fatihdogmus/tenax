@@ -49,6 +49,7 @@ How we notice that the decision is followed, and that it works: a test, a CI che
 Evidence, sources and related records. What would make us look at this decision again.
 
 <!--
+Before you write a record, read "When to write one" in README.md. Most changes need none.
 Remove empty fields of the header, "Decision drivers" and "Pros and cons of the options" if they add nothing.
 When this record is replaced, set `status: superseded by ADR-NNNN`. When a part of it is, add `amended-by: ADR-NNNN`.
 -->

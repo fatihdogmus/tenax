@@ -1,7 +1,7 @@
 # Architecture decision records
 
-Every major decision about Tenax has a record here: what we chose, what else was possible, why, and what it costs us. Records of
-decisions that no longer hold stay here too. They tell the next reader what was tried, so nobody repeats it or undoes a choice without
+The major decisions about Tenax's design, architecture and verification have a record here: what we chose, what else was possible, why, and what
+it costs us. Read [when to write one](#when-to-write-one) before you add a record. Records of decisions that no longer hold stay here too. They tell the next reader what was tried, so nobody repeats it or undoes a choice without
 knowing its reason.
 
 The format is [MADR](https://adr.github.io/madr/), a widely used form of the architecture decision record (ADR) that
@@ -25,10 +25,35 @@ accepted record, that is a mistake to fix, not a new decision.
 
 ## When to write one
 
-Write a record when a choice is hard to reverse, affects several packages, sets a rule for later work, changes what users see, adds a
-dependency or a licence, or replaces an earlier decision. Also write one, as `rejected`, for a serious idea that was turned down.
+**Most changes need no record.** Write one only if all three are true:
 
-Do not write one for a bug fix, a choice inside one package that is easy to change, or something PostgreSQL's behaviour already decides.
+1. **It is about design, architecture or verification:**
+   * *Design:* how Tenax keeps a guarantee or stores data, such as transactions, conflicts, stored formats, or protocols between servers.
+   * *Architecture:* what the system is made of, such as its layers, the borders between packages, or the database and language it builds on.
+   * *Verification:* how we know that Tenax is right, such as what judges a result, or what must be proven or simulated.
+2. **There was a real choice.** Another option was possible, and somebody could reasonably have taken it.
+3. **It is expensive to undo.** Later work builds on it, or a wrong change could damage data or break a guarantee.
+
+A serious idea that was turned down gets a record, as `rejected`, by the same test, and only if somebody is likely to suggest it again.
+
+Everything else has another place, also when the owner decided it:
+
+| What | Where |
+|---|---|
+| Which features, applications, tests or benchmarks belong to which milestone | [PLAN.md](../PLAN.md) |
+| How we work: agents, reviews, commits, CI | [workflow.md](../workflow.md), `AGENTS.md` |
+| Licences, and what may be copied | [architecture.md](../architecture.md#licence-and-code-from-others), `NOTICE` |
+| Versions of dependencies | [VERSIONS.md](../VERSIONS.md) |
+| A detail or a small extension of a design that already has a record | The topic document |
+| A choice inside one package that is easy to change | The code |
+| What PostgreSQL's behaviour already decides | A test |
+| An idea that is not decided yet | [STATUS.md](../STATUS.md#waiting-for-the-owner) |
+| A bug, a report or a finding | The conversation, or an issue |
+
+When in doubt, write no record, and change the topic document. An agent that thinks a record is needed first tells the owner in one or two sentences what
+the decision is and how it passes the test. It writes the file only if the owner agrees.
+
+Many records up to ADR-0116 were written under a wider rule. They stay, but they are no example of what deserves a record.
 
 ## Status
 
@@ -42,7 +67,7 @@ Do not write one for a bug fix, a choice inside one package that is easy to chan
 
 ## Rules
 
-- **Only the owner accepts, rejects or replaces a decision.** Anyone may propose one.
+- **Only the owner accepts, rejects or replaces a decision.** Anyone may suggest one.
 - **One decision per record.** If two parts could change separately, they are two records.
 - **Records are never deleted, and numbers are never reused.** A new record takes the next free number.
 - **An accepted record does not change.** To change a decision, write a new record with `supersedes`, and set the old one's status to
