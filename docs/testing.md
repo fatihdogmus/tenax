@@ -90,9 +90,21 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 | 4. **Metamorphic Planner PBT** | Physical plan choice never alters results (`SeqScan ≡ IndexScan ≡ IndexOnlyScan ≡ HashSaltedScan ≡ CostPlan`), plus SQLancer TLP & NoREC properties. | `std.Tape` schema/query generator (Ph. 1 M5+) |
 | 5. **PostgreSQL Regression Suite** | Exact SQL/type/error compatibility against frozen PG 18 expected output. | `tenax-testkit` + live PG 18 oracle (Ph. 1 Tier A; Ph. 3 Tier B) |
 | 6. **Shrunk Differential Fuzzing** | Unseen randomly generated SQL queries compared live against PG 18 oracle and shrunk to minimal reproducers. | `std.Tape` SQL generator + PG 18 oracle (Ph. 1+) |
-| 7. **Blood Multi-Node DST** | Strict serializability across 3–5 stateless SQL nodes, `commit_unknown_result` vs. GC watermark races, DDL/sequence fencing, F1 online DDL, `tenax-fdb-wire` TCP resets, GIN backfill, and `PL/pgSQL` savepoint recovery under asymmetric partitions, blackholes, clock skew, and crashes. | `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore` + `std.Tape` fault shrinking + Elle/linearizability checker (Ph. 1+ mandatory gate) |
+| 7. **Blood Multi-Node DST** | Strict serializability across 3–5 stateless SQL nodes, `commit_unknown_result` vs. GC watermark races, DDL/sequence fencing, F1 online DDL, `tenax-fdb-wire` TCP resets, GIN backfill, and `PL/pgSQL` savepoint recovery under asymmetric partitions, blackholes, clock skew, and crashes. | `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore` + `std.Tape` fault shrinking + [history checker](#the-history-checker) (Ph. 1+ mandatory gate) |
 | 8. **Real-Cluster Jepsen Chaos** | Real TCP/FDB 8.0 cluster behavior under minority/majority coordinator splits, asymmetric SQL↔FDB partitions, packet blackholes, mid-commit disconnects, process kills/pauses, and live storage rebalancing. | Docker Compose / K8s + `iptables`/`tc` fault harness (Ph. 1 M4+; Ph. 2 M10; Ph. 3 soak) |
 | 9. **Full-Stack `fdbserver` 8.0 Buggify & App Suites** | End-to-end Tenax workloads inside `fdbserver` 8.0's C++20 simulator, plus TPC-C, `pgbench`, Django, SQLAlchemy, and unmodified open-source apps. | `fdbserver` 8.0 simulator bridge (Ph. 2 M10+) + app suites (Ph. 1 M7+) |
+
+### The history checker
+
+Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the checker takes the stamps from `SimKvStore` and replays the committed transactions in that order on the naive in-memory reference database:
+
+* What a writing transaction read must be what the model holds at its place in the order.
+* What a read-only or failed transaction read must match the model at its read version.
+* Every commit the client was told about is there exactly once, and every `08007` once or not at all.
+* If a transaction finished before another began, the later one sees it.
+* At the end, the whole database equals the model.
+
+Numbers from sequences are left out of the comparison, because they do not follow the order of transactions (D9).
 
 ## Climbing with agents
 
