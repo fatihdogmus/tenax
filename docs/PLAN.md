@@ -136,6 +136,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Implement row-locking clauses as conflict ranges, with `0A000` for `NOWAIT` and `SKIP LOCKED` (D6).
 * Implement native Blood equivalents for the regression suite's C helper functions declared in `test_setup.sql`, resolved by symbol name.
 * Join the audit with the scoreboard in `testkit`, so that every run also reports the [core statements](testing.md#the-core-statements), per file and in total.
+* Build the first four rules of [climbing with agents](testing.md#climbing-with-agents) into `testkit` and CI: the ranked list of what to fix next, no statement goes backwards, nightly queries nobody has seen, and counting work instead of time.
 
 **Exit criteria:**
 * [ ] `test_setup.sql` runs cleanly against Tenax.
@@ -144,6 +145,8 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] **Algebraic type PBT** passes for all Phase 1 types: reflexivity, symmetry, transitivity, and strict hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`, including `1.0::numeric = 1.00::numeric`, `-0.0 = 0.0`, `char(n)` padding).
 * [ ] **Wire text-vs-binary PBT** passes for all Phase 1 types against PostgreSQL 18.
 * [ ] **`std.Tape`-shrunk differential expression fuzzing** against the PostgreSQL 18 oracle passes for the fixed CI seed budget.
+* [ ] CI fails on a change that breaks one passing statement while fixing others, and on one that adds needless trips to FoundationDB. Both are shown once with a deliberately bad change.
+* [ ] The scoreboard shows what to fix next, and the nightly rate on newly generated queries.
 * [ ] `COPY` tests pass: a default `COPY` over 10 MB writes nothing and names both opt-ins; a chunked one loads fully; a chunked one that fails partway reports exactly the rows that were committed; chunked inside an explicit transaction is rejected.
 * [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
 
@@ -181,12 +184,15 @@ Executed early so distributed failure semantics are hardened before complex rela
   * `row_number()` with `PARTITION BY` and `ORDER BY`.
 
   Array columns in users' tables, slices, changing single elements and everything else about arrays and window functions stay in Phase 3.
+* The data checker that runs after every test, and the replay of statements recorded from real applications ([climbing with agents](testing.md#climbing-with-agents)).
 
 **Exit criteria:**
 * [ ] In the core files about joins, aggregates, subqueries, set operations, constraints, B-tree indexes and sequences, every core statement passes in order-aware mode, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
 * [ ] The JDBC driver's metadata calls (`getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`) and `\d <table>` return the same as on PostgreSQL 18.
 * [ ] **Metamorphic planner PBT** passes: `SeqScan(Q) ≡ IndexScan(Q) ≡ IndexOnlyScan(Q)` plus SQLancer-style **TLP** (Ternary Logic Partitioning) and **NoREC** properties across `std.Tape`-generated schemas and queries.
 * [ ] Multi-node Blood DST + `pkg/verify` pass for concurrent `nextval`/`setval`/`ALTER SEQUENCE`, unique-index contention, and prepared-statement invalidation under concurrent DDL.
+* [ ] The data checker finds an index entry that was removed, added or changed on purpose, and finds nothing after every regression file, simulation and cluster test.
+* [ ] The recorded Gitea and Keycloak statements replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.
 * [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] `std.Tape`-shrunk differential fuzzing extended to joins, aggregates, and subqueries runs clean against the oracle.
@@ -204,6 +210,7 @@ At the start, the owner sets the share of the [core statements](testing.md#the-c
 **Exit criteria:**
 * [ ] 100% of Tier A passes in order-aware mode serially and under PostgreSQL's `parallel_schedule` concurrency, with the ledger empty or owner-approved.
 * [ ] The owner's share of the core statements passes in order-aware mode, and CI fails if it ever falls.
+* [ ] Small deliberate changes to the engine have been tried in every package. Each one that no test noticed has led to a new test, or to a written reason why it does not matter.
 * [ ] Strict-mode Tier A rate and full-suite (Tier A + B + C) pass rates publish on every commit.
 
 ### Milestone 7: Real-World Applications & Phase 1 Benchmarks

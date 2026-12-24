@@ -76,6 +76,20 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 | 8. **Real-Cluster Jepsen Chaos** | Real TCP/FDB 8.0 cluster behavior under minority/majority coordinator splits, asymmetric SQL↔FDB partitions, packet blackholes, mid-commit disconnects, process kills/pauses, and live storage rebalancing. | Docker Compose / K8s + `iptables`/`tc` fault harness (Ph. 1 M4+; Ph. 2 M10; Ph. 3 soak) |
 | 9. **Full-Stack `fdbserver` 8.0 Buggify & App Suites** | End-to-end Tenax workloads inside `fdbserver` 8.0's C++20 simulator, plus TPC-C, `pgbench`, Django, SQLAlchemy, and unmodified open-source apps. | `fdbserver` 8.0 simulator bridge (Ph. 2 M10+) + app suites (Ph. 1 M7+) |
 
+## Climbing with agents
+
+Agents write most of Tenax, and they work towards whatever is measured. So the measurements must say what to do next, must be hard to fool, and must never slide back.
+
+| Rule | How | From |
+|---|---|---|
+| **Say what to fix next** | Every run ends with a ranked list. It groups failing statements by cause (the missing feature according to the audit, else the error, else the kind of difference) and says how many statements each cause holds back. | Milestone 3 |
+| **No statement goes backwards** | CI compares single statements, not totals: if a statement that passed on `main` fails now, CI fails. A change that has to give one up names it and the reason, and the owner decides. | Milestone 3 |
+| **Queries nobody has seen** | Every night, newly generated queries run against Tenax and PostgreSQL. The scoreboard shows this rate next to the suites' rates. If the suites improve and this does not, the engine is being fitted to the tests. Every failure is shrunk to a small task. | Milestone 3 |
+| **Count work, not time** | For a fixed set of statements, CI counts trips to FoundationDB, and keys and bytes read and written. It fails if a count rises without a reason given in the change. Times on shared CI machines vary too much for this. | Milestone 3 |
+| **Check the data after every test** | One checker compares every index with its table, looks for broken unique and foreign keys, and checks that the catalog agrees with itself. It runs after each regression file, simulation and cluster test. | Milestone 5 |
+| **Replay real applications** | Statements recorded from real applications run against Tenax and PostgreSQL, long before the applications themselves can. | Milestone 5 |
+| **Break the code on purpose** | A tool makes small changes to the engine and runs the tests. A change that no test notices shows code that is not really tested. | Milestone 6 |
+
 ## Sources
 
 * PostgreSQL 18 Regression Tests: https://www.postgresql.org/docs/18/regress-run.html

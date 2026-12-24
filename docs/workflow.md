@@ -23,6 +23,7 @@ How work is split, checked, committed and approved, and what CI runs.
   3. Current milestone's PostgreSQL regression tier.
   4. Fixed-seed `std.Tape` differential SQL fuzz budget.
   5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
+  6. From Milestone 3: no statement goes backwards, and no needless trips to FoundationDB ([climbing with agents](testing.md#climbing-with-agents)).
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).
 
