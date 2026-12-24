@@ -1,14 +1,9 @@
-/*
- * libpg_query returns a struct of C pointers. These functions keep it on the C side and copy
- * its bytes into buffers that Blood owns, so Blood never reads through a raw pointer.
- */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "pg_query.h"
 
-/* NULL only when out of memory. Release with tenax_pg_free. */
 void *tenax_pg_parse(const char *sql)
 {
 	PgQueryParseResult *result = malloc(sizeof *result);
@@ -23,8 +18,7 @@ int32_t tenax_pg_failed(const void *handle)
 	return ((const PgQueryParseResult *) handle)->error != NULL;
 }
 
-/* The error message if the parse failed, else the tree. */
-static const char *payload(const void *handle)
+static const char *error_or_tree(const void *handle)
 {
 	const PgQueryParseResult *result = handle;
 
@@ -33,16 +27,15 @@ static const char *payload(const void *handle)
 
 uint64_t tenax_pg_len(const void *handle)
 {
-	return strlen(payload(handle));
+	return strlen(error_or_tree(handle));
 }
 
 void tenax_pg_copy(const void *handle, uint8_t *out, size_t len)
 {
 	if (len != 0)
-		memcpy(out, payload(handle), len);
+		memcpy(out, error_or_tree(handle), len);
 }
 
-/* 1-based position of the error in characters, or 0. */
 uint64_t tenax_pg_cursor(const void *handle)
 {
 	const PgQueryParseResult *result = handle;

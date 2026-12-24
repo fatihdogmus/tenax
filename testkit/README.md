@@ -58,6 +58,50 @@ When you are done: `docker compose down --volumes`
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
   failures.
 
+## Why it works this way
+
+**Splitting a script into statements** (`script.blood`)
+
+- It follows psql's own scanner (`psqlscan.l`, `mainloop.c`). The suite runs with `psql -a`, which repeats every line of the
+  script except blank ones, so the lines of a statement show which part of the output belongs to it.
+- Two statements on one line count as one, because their output cannot be told apart. A psql command in the middle of a
+  statement ends a unit too, because it may print something there.
+- The expected output is needed to split a script. Data after `COPY ... FROM STDIN` is not repeated, but if the `COPY` itself
+  failed, psql reads the same lines as SQL and does repeat them.
+
+**Comparing** (`compare.blood`, `run.blood`)
+
+- Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
+  matches its footer.
+- A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
+  that is not fed by an ordered query. `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+- A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
+  `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
+- The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much
+  shorter, and a test that printed nothing would otherwise be scored against the shortest.
+- Files are compared as bytes, because one test is not UTF-8.
+- Percentages are rounded down, so only a full score reads 100.0%.
+
+**Running** (`psql.blood`, `suite.blood`, `main.blood`)
+
+- The script and the output are files in the container, not pipes. A program started by a test could otherwise read the rest
+  of the script.
+- The database is dropped with `FORCE`, because a test that timed out earlier may still be running on the server.
+- The limit outside the container is a little longer than the one inside, which gives the better message.
+- Scripts in no schedule run last, one at a time. `resultmap` is not read, because it only has entries for Windows.
+- The self-test runs once against port 1, where no server listens, so nothing may pass.
+
+**Auditing** (`audit.blood`, `features.blood`, `tags.blood`)
+
+- The signatures of PostgreSQL's functions, operators and catalog columns come from the oracle. If every signature of a name
+  involves a type outside Tier A, the name belongs to that type's feature.
+- Signature lines are `function|NAME|TYPE,...` or `column|TABLE COLUMN|TYPE`. The name of an operator may itself contain `|`.
+- A statement that is expected to fail is not reported as unclassified, because a missing type may be what it tests.
+- The value of an option, such as `off`, parses as a type name, but does not count as a type.
+- A test may define its own `=`. Later uses of `=` still mean PostgreSQL's.
+- libpg_query leaves out fields with their default value. For most objects, `RenameStmt.relationType` holds a default without
+  meaning, so it is ignored.
+
 ## Files to know
 
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
