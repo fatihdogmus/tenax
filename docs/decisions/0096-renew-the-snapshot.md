@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0025 (one FoundationDB transaction, and the five-second limit), ADR-0058 (long transactions fail in v1.0), ADR-0089 (a transaction keeps its catalog until it ends)
+amended-by: ADR-0108
 ---
 
 # ADR-0096: A transaction renews its snapshot instead of ending after five seconds

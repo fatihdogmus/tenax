@@ -39,7 +39,7 @@ When the snapshot at version `R` is about 2.5 seconds old:
 2. **Wait with new results.** While the helper runs, reads may go on, but their results are not handed to the executor yet. The helper may also cover ranges that are being read. The final commit is never sent while a helper runs, and no helper after the final commit.
 3. **It committed at version `V`.** Nothing recorded has changed before `V`. The transaction continues in a new FDB transaction at read version **`V - 1`**, with the same conflict ranges. It is not `V`: FDB gives one version to a whole batch of commits, and a later one in the same batch may have changed something we read.
 4. **Forget what the helper did not cover.** Results that were held back in step 2 and rows that were read ahead belong to `R`. They are read again at `V - 1`, unless their range was in the helper.
-5. **It conflicted.** A transaction that has written or locked nothing may read on at `R` until that expires. Any other one fails with `40001`.
+5. **It conflicted.** A transaction that has written or locked nothing may read on at `R` until that expires. Any other one is [lost](#a-lost-snapshot).
 6. **The result is unknown, or takes too long.** Another helper starts from `R` again. A late helper does no harm, because it changes no data. Its late answer is ignored: an answer counts only for the helper it belongs to.
 
 Rules that are easy to break:
@@ -58,7 +58,17 @@ Rules that are easy to break:
 * One task renews the snapshots of all transactions of a server ([thread rule](foundationdb.md#the-client)). Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
 * Neighbouring recorded ranges are merged, because every renewal sends all of them again.
 * `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, as in PostgreSQL.
-* A recovery of FDB ends every open transaction that has written or locked something, with `40001`.
+* After a recovery of FDB, every open transaction that has written or locked something is [lost](#a-lost-snapshot).
+
+### A lost snapshot
+
+Record: [ADR-0108](decisions/0108-a-lost-snapshot-stays-lost.md)
+
+A transaction is *lost* when its snapshot is gone and could not be renewed. It can never commit, and `tenax-txn` marks it so until the whole transaction ends:
+
+* Every request to read, write or lock data fails with `40001`, and so does `COMMIT`. Then nothing was written.
+* A transaction that has written or locked nothing is lost only when it asks for data that its expired snapshot can no longer give. If it just commits, that succeeds: all it has read was true at one moment.
+* `ROLLBACK TO SAVEPOINT` succeeds, and an `EXCEPTION` block can catch the error, as in PostgreSQL. Neither removes the mark, because the client has already seen the old data. A statement that touches no data still works.
 
 ## Row locks
 

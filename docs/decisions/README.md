@@ -133,6 +133,7 @@ All of these are `accepted`.
 | [0077](0077-foreign-key-reference-key.md) | Foreign key checks conflict on a reference key, not on the parent row |
 | [0096](0096-renew-the-snapshot.md) | A transaction renews its snapshot instead of ending after five seconds |
 | [0097](0097-checks-see-the-latest-write.md) | Queries see the writes of earlier commands, checks see the latest write |
+| [0108](0108-a-lost-snapshot-stays-lost.md) | A transaction that lost its snapshot can never commit, whatever it rolls back |
 
 ### Protocol and sessions
 
@@ -200,6 +201,7 @@ All of these are `accepted`.
 | [0098](0098-the-tape-orders-the-simulation.md) | In simulation, the tape decides in which order things happen |
 | [0103](0103-replay-sql-histories-on-postgresql.md) | Runs with real SQL and several sessions are replayed on PostgreSQL |
 | [0107](0107-postgresql-bugs-in-the-ledger.md) | The ledger has a category for bugs of PostgreSQL |
+| [0109](0109-rocksdb-storage-engine.md) | Test faults and speed on FoundationDB's RocksDB engine |
 
 ### Real applications and benchmarks
 

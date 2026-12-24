@@ -37,7 +37,7 @@ The path to **v1.0** is a prototype phase and three delivery phases:
 | **Phase 0 (Prototype)** | Prove the stack end to end (Milestone P) | `psql` creates a table, inserts and selects a row through Blood, `libpg_query` and a real FDB 8.0.1 cluster; the four risk questions in Milestone P have written answers. |
 | **Phase 1 (MVP)** | Core OLTP SQL + Partition-Tolerant Distributed Core (Milestones 0–7) | 1. **Automatic failover & partition tolerance:** Multi-node Blood DST (`Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore` + `std.Tape` fault shrinking) passes strict-serializability history checks across asymmetric partitions, blackholes, clock skew, and `commit_unknown_result`; `pkg/verify` proves session and marker-vs-GC state machines; real-cluster Jepsen-style fault suite survives coordinator/storage/log/SQL-node kills and network splits with zero lost acknowledged commits and zero duplicate writes.<br>2. **Zero manual shard keys:** Unmodified schemas load without distribution clauses and spread across ≥3 FDB storage servers.<br>3. **Online rebalancing:** Adding/excluding FDB storage processes under active load moves data automatically with nothing worse than retryable errors.<br>4. **Tier A Postgres compatibility:** 100% of Tier A passes serially and in parallel (order-aware mode) with frozen expected files and an empty or owner-approved ledger, and the owner's share of the [core statements](testing.md#the-core-statements) passes; full-suite scoreboard tracked on every commit.<br>5. **Ubiquitous PBT:** Codec order/round-trip, algebraic hash/equality coherence, wire text-vs-binary, stateful `SimKvStore` ↔ FDB 8.0 conformance, metamorphic planner equivalence, and shrunk differential SQL fuzzing all pass in CI. |
 | **Phase 2 (Scale, Native FDB Client & Full-Stack DST)** | Online DDL, Write-Hotspot Scaling, Pure-Blood FDB 8.0 Wire Client & `fdbserver` Simulation (Milestones 8–10) | 1. F1 online schema state machine (`pkg/verify` + multi-node DST) backfills indexes/constraints on live multi-GB tables under concurrent writes and partitions with zero corruption.<br>2. Hot-range detector + hash-salted indexes sustain horizontal write scaling on sequential-PK workloads.<br>3. Pure-Blood FDB 8.0 wire client (`tenax-fdb-wire`) passes RPC framing PBT, stateful differential conformance PBT against `tenax-fdb-ffi` (`libfdb_c` 8.0.1), `SimNet` TCP-level DST, and the full Milestone 4 real-cluster Jepsen partition suite.<br>4. Full-stack `fdbserver` 8.0 C++20 simulator bridge executes Tenax workloads directly under FDB's Buggify fault injector with zero invariant violations. |
-| **Phase 3 (v1.0)** | Near-100% Logical Postgres Compatibility & Production Readiness (Milestones 11–14) | 1. **Tier A + Tier B pass gate:** 100% of logical PostgreSQL regression tests pass (order-aware mode), covering `PL/pgSQL`, triggers, window functions, arrays, `JSONB`, GIN indexes, ICU collations, declarative partitioning, views, and RBAC/RLS.<br>2. Cost-based planner + statistics active, verified by metamorphic planner PBT (`SeqScan ≡ IndexScan ≡ CostPlan`).<br>3. Phase 3 multi-node DST passes for GIN online backfill, `PL/pgSQL` `EXCEPTION` savepoint recovery under `40001`/`commit_unknown_result`, and `ATTACH`/`DETACH PARTITION`.<br>4. Production operations verified: TLS, roles/RBAC/RLS, Kubernetes deployment, FDB 8.0 backup/restore + `range_digest` verification, and v1.0 soak certification across Blood DST, `fdbserver` simulation, and real-cluster Jepsen chaos. |
+| **Phase 3 (v1.0)** | Near-100% Logical Postgres Compatibility & Production Readiness (Milestones 11–14) | 1. **Tier A + Tier B pass gate:** 100% of logical PostgreSQL regression tests pass (order-aware mode), covering `PL/pgSQL`, triggers, window functions, arrays, `JSONB`, GIN indexes, ICU collations, declarative partitioning, views, and RBAC/RLS.<br>2. Cost-based planner + statistics active, verified by metamorphic planner PBT (`SeqScan ≡ IndexScan ≡ CostPlan`).<br>3. Phase 3 multi-node DST passes for GIN online backfill, `PL/pgSQL` `EXCEPTION` blocks under conflicts and `commit_unknown_result`, and `ATTACH`/`DETACH PARTITION`.<br>4. Production operations verified: TLS, roles/RBAC/RLS, Kubernetes deployment, FDB 8.0 backup/restore + `range_digest` verification, and v1.0 soak certification across Blood DST, `fdbserver` simulation, and real-cluster Jepsen chaos. |
 
 ### Explicit Non-Goals & Deferrals
 
@@ -103,12 +103,13 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * One limited queue for statements, with the error codes and the health check of [foundationdb.md](foundationdb.md#overload) ([ADR-0088](decisions/0088-bounded-statement-queue.md)). There is no storage yet, so the tests use statements that are slow on purpose.
 * Implement the PostgreSQL session transaction state machine (`Idle`, `InTransaction`, `FailedTransaction`).
 * Implement the GUC settings registry (`SET`/`SHOW`/`RESET`), accepting unknown planner/storage GUCs from the regression suite as stored no-ops.
-* Support constant evaluation: `SELECT 1`, `SELECT version()`, `SHOW server_version`.
+* Support constant evaluation: `SELECT 1`, `SELECT version()`, `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`.
 * Build `pkg/verify` exhaustive state-space checks for the session state machine and `std.Tape`-driven PBT for wire message framing, arbitrary TCP chunk fragmentation, pipelining, and cancel races.
 * Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are the 43 of CockroachDB ([ADR-0005](decisions/0005-code-from-cockroachdb.md)), with all replies recorded anew.
 
 **Exit criteria:**
 * [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
+* [ ] Through JDBC, a new connection reports the isolation level `READ COMMITTED`, and after a change the level that was set. Keycloak [refuses to start](https://github.com/keycloak/keycloak/blob/ce60841c614732531770409d53d214b48e085335/quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/storage/database/jpa/QuarkusJpaConnectionProviderFactory.java) on any other answer than `READ COMMITTED`.
 * [ ] With 5,000 idle connections open, new clients still connect and get answers.
 * [ ] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
 * [ ] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
@@ -135,7 +136,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 
 **Exit criteria:**
 * [ ] Codec PBT passes for key-codec order preservation (all Phase 1 types, `ASC`/`DESC`, `NULLS FIRST`/`LAST`, `numeric`), row-codec round-trips, chunked large rows, and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`. Values that are equal but look different, such as `1.0` and `1.00`, come back from a primary key column as they were stored. The key of one row is never the beginning of another row's key, and Tenax's own [size limits](storage.md#key-and-row-encoding) hold with room to spare.
-* [ ] **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT** passes across randomized `std.Tape` operation sequences (reads, range scans, writes, clears, conflict ranges, concurrent commits).
+* [ ] **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT** passes across randomized `std.Tape` operation sequences (reads, range scans, writes, clears, conflict ranges, concurrent commits). It includes invalid requests, also ones that break two rules at once, and both give the same error code.
 * [ ] **Stateful transaction/savepoint model PBT** passes comparing `tenax-txn` + write buffer against a naive in-memory reference database. It includes DDL that is undone by `ROLLBACK TO SAVEPOINT`, and fails when rolling back also forgets what was read ([ADR-0031](decisions/0031-write-buffer.md)). It also fails when a unique check does not see the writes of its own statement.
 * [ ] `pkg/verify` proves [renewing the snapshot](transactions.md#renewing-the-snapshot), and fails for each mistake that the [evidence of ADR-0096](decisions/evidence/0096-renew-the-snapshot.md) lists.
 * [ ] All keys of one database are copied under a new prefix, and both databases give the same answers ([ADR-0104](decisions/0104-one-database-can-be-restored.md)).
@@ -176,6 +177,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] **Algebraic type PBT** passes for all Phase 1 types: reflexivity, symmetry, transitivity, and strict hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`, including `1.0::numeric = 1.00::numeric`, `-0.0 = 0.0`, `char(n)` padding).
 * [ ] **Wire text-vs-binary PBT** passes for all Phase 1 types against PostgreSQL 18.
 * [ ] **`std.Tape`-shrunk differential expression fuzzing** against the PostgreSQL 18 oracle passes for the fixed CI seed budget.
+* [ ] Generated expressions that mix untyped literals, numbers and text, in operators, comparisons, `IN` and set operations, give the same type, result or error as PostgreSQL 18. The first cases are examples E1 to E13 of [Ye and others, 2026](https://i.cs.hku.hk/~bruno/papers/toplas26.pdf), such as `'1.1' + 1`, which is an error, and `'1.1' + 1.1`, which is not. Set operations join in Milestone 5.
 * [ ] CI fails on a change that breaks one passing statement while fixing others, and on one that adds needless trips to FoundationDB. Both are shown once with a deliberately bad change.
 * [ ] The scoreboard shows what to fix next, and the nightly rate on newly generated queries.
 * [ ] A statement that reads many rows waits in one task only, `LIMIT 1` starts only a few reads, and answers in any order give the same result ([ADR-0092](decisions/0092-one-read-queue-per-statement.md)).
@@ -183,6 +185,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
 * [ ] Transactions that touch unrelated rows never conflict, for every kind of plan that exists by now.
 * [ ] On a real cluster, a transaction that stays open for 30 seconds commits when nobody changed what it read, and gets `40001` when somebody did. The simulation finds a wrong result when a transaction continues at the helper's own version, and when a row read during the helper is kept without a check.
+* [ ] After the renewal of a writing transaction has failed, every statement that touches data fails with `40001`, and so does `COMMIT`, also after `ROLLBACK TO SAVEPOINT`. PostgreSQL 18 answers the same in the [scenario of ADR-0108](decisions/0108-a-lost-snapshot-stays-lost.md).
 * [ ] A result that fits into the buffer reaches a client that reads for longer than five seconds. A larger one arrives completely or ends with an error, also when it is fetched in portions.
 * [ ] All 14 Hermitage scenarios pass on Tenax at every isolation level under the stricter rule, and so do the adapted specs of group 2. The specs of [group 1](audit/isolation-specs.md#group-1-true-as-it-is) print PostgreSQL's text. Both as far as their features are built. The rule fails on a stale read and on a conflict without a reason, each built in on purpose.
 * [ ] `SKIP LOCKED` is an error by default. With `tenax.skip_locked = for_update`, workers that take jobs from one queue under faults never both commit the same job, and every job is done in the end. Workers that took different jobs both commit.
@@ -194,7 +197,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 Executed early so distributed failure semantics are hardened before complex relational execution lands.
 
 * **Multi-node Blood DST partition gate:** Run bank-transfer (conservation of balance), append-only linearizability (every acknowledged write readable; zero unacknowledged duplicates), unique-constraint, and concurrent-DDL workloads across 3–5 simulated Tenax nodes under `std.Tape`-driven asymmetric partitions, blackholes, coordinator/storage latency spikes, clock skew, `commit_unknown_result` storms, and SQL-node crashes, verified by a strict-serializability checker with automatic shrinking to `bt1_` replay tokens.
-* **Real-cluster Jepsen-style chaos harness (`tenax-testkit`):** Deploy a replicated multi-process FDB 8.0.1+ cluster (double/triple redundancy, 3+ coordinators, 5+ storage servers) and 3 stateless `tenax-server` nodes behind a TCP load balancer in Docker Compose. Inject real network partitions (`iptables`/`tc`/netns):
+* **Real-cluster Jepsen-style chaos harness (`tenax-testkit`):** Deploy a replicated multi-process FDB 8.0.1+ cluster (double/triple redundancy, 3+ coordinators, 5+ storage servers, [RocksDB engine](decisions/0109-rocksdb-storage-engine.md)) and 3 stateless `tenax-server` nodes behind a TCP load balancer in Docker Compose. Inject real network partitions (`iptables`/`tc`/netns):
   * Minority vs. majority FDB coordinator splits (verify quorum keeps serving; minority fails closed; zero split-brain).
   * Asymmetric SQL-node ↔ FDB partitions and packet blackholes mid-commit (verify `commit_unknown_result` marker + `08007` fail-closed behavior).
   * Process kills (`SIGKILL`) and freezes (`SIGSTOP`/`SIGCONT`) on FDB storage servers, TLogs, coordinators, and SQL nodes.
@@ -209,7 +212,8 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] Killing a SQL node drops only its own sockets; other SQL nodes continue uninterrupted.
 * [ ] Unmodified schemas (zero manual shard keys) spread across ≥3 FDB storage servers in the locality report.
 * [ ] Live storage-node addition and exclusion complete under load with only retryable client errors.
-* [ ] KV and YCSB run to completion against the 3 SQL nodes, with result files committed.
+* [ ] KV and YCSB run to completion against the 3 SQL nodes, on the RocksDB engine and on `ssd`, with result files committed.
+* [ ] [Large runs without faults](testing.md#simulation-generated-input-and-model-checking) load several gigabytes, go just below and just above every limit, and split ranges on the way. Everything that was acknowledged is read back unchanged.
 
 ### Milestone 5: Relational Breadth & Metamorphic Planner PBT
 
@@ -246,6 +250,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] The recorded Gitea and Keycloak statements replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.
 * [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
+* [ ] The [scan and write](BENCHMARKS.md#3-workloads) workload is measured, and the owner has the share of scanning transactions that commit, next to PostgreSQL's.
 * [ ] `std.Tape`-shrunk differential fuzzing extended to joins, aggregates, and subqueries runs clean against the oracle.
 
 ### Milestone 6: Tier A Regression Climb (Phase 1 Compatibility Gate)
@@ -360,7 +365,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 
 **Exit criteria:**
 * [ ] Tier B test groups for `plpgsql`, triggers, window functions, partitioning, views, generated columns, and `MERGE` pass in order-aware mode.
-* [ ] Multi-node Blood DST passes for `PL/pgSQL` `EXCEPTION` savepoint recovery under `40001`/`commit_unknown_result` and concurrent `ATTACH`/`DETACH PARTITION` under partitions.
+* [ ] Multi-node Blood DST passes for `PL/pgSQL` `EXCEPTION` blocks under conflicts and `commit_unknown_result`, and for concurrent `ATTACH`/`DETACH PARTITION` under partitions. A block may catch `40001`, but its transaction [never commits](decisions/0108-a-lost-snapshot-stays-lost.md).
 * [ ] `std.Tape`-shrunk differential fuzzing extended to window functions, CTEs, triggers, and `JSONB`/array queries runs clean against the oracle.
 
 ### Milestone 13: Cost-Based Planner, Statistics & Tier B Regression Climb (v1.0 Compatibility Gate)

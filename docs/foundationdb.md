@@ -20,6 +20,8 @@ These hold for FDB 8.0.1+ and API version 800. Verify exact numeric limits again
 | Automatic idempotency | "In development and not ready for general use" in 8.0.1 | Not used. Tenax keeps its own [markers](transactions.md#unknown-commits). |
 | FDB 8.0 upgrades leveraged | API 800, C++20 `fdbserver`, `range_digest`, Bulk Dump/Load, gRPC `ControlService` | Leaner `fdb_c.h` surface (deprecated multitenancy/metaclusters/blob granules removed), cleaner simulator builds without the legacy Flow transpiler, and partition-independent storage fingerprinting for Phase 3 backup verification. |
 
+**Storage engine.** Fault tests and benchmarks run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`) from Milestone 4 on ([ADR-0109](decisions/0109-rocksdb-storage-engine.md)). Tenax itself never depends on the engine.
+
 ## The client
 
 Records: [ADR-0041](decisions/0041-two-foundationdb-clients.md), [ADR-0001](decisions/0001-fdb-callbacks.md)

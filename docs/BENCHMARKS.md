@@ -10,7 +10,7 @@ Records: [ADR-0060](decisions/0060-published-benchmarks.md) on which benchmarks,
 2. **Published numbers are a reference, not a target.** The owner sets targets after Milestone 7, from measured data. Nobody tunes for a benchmark before then.
 3. **No special cases.** Never detect a benchmark's tables or queries in engine code. Anything tuned for a run must be a documented setting any user can change.
 4. **Compare like with like.** Only put two results side by side if machine type, machine count, copies of the data, data size and client settings match, or the differences are listed next to the numbers. Count FoundationDB's machines as part of Tenax's cluster: the other systems store data on the same machines that run SQL.
-5. **Publish everything needed to repeat a run:** versions, machine types, configuration, exact commands, raw output, and runs that went badly.
+5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](decisions/0109-rocksdb-storage-engine.md), exact commands, raw output, and runs that went badly.
 6. **Always report the retry rate.** Tenax answers contention with `40001` where others wait on locks. Report successful transactions per second, latency at p50, p95 and p99 **including retries**, the `40001` rate and the rate of other errors.
 7. **Name TPC workloads honestly.** Ours are "derived from TPC-C" and "derived from TPC-H", unaudited, and not comparable to published TPC results.
 
@@ -46,6 +46,7 @@ FoundationDB's `triple` mode keeps three copies, like the published results, but
 | **YCSB** (A, B, C, E, F) | Standard mixes of reads, updates, inserts and short scans, with skewed keys | BenchBase | Milestone 4 |
 | **sysbench OLTP** (`point_select`, `read_only`, `read_write`, `write_only`, `insert`, `update_index`, `update_non_index`, `delete`) | Shows which kind of statement is slow. Both vendors run it. | `sysbench` | Milestone 5 |
 | **TPC-C derived** | The main result: realistic orders and payments, with contention. Both vendors lead with it. | BenchBase | Milestone 5 |
+| **Scan and write** | One transaction in five reads a fifth of a table and writes one result, while the others update that table. This is the worst case for a database that never waits | `pgbench` with custom scripts and `--max-tries` | Milestone 5 |
 | **TPC-B-like** | PostgreSQL's own default benchmark; very high contention | `pgbench` | Milestone 5 |
 | **Performance under faults** (Section 5) | Speed while things break | TPC-C derived workload plus the Milestone 4 chaos harness | Milestone 7, complete in Milestone 14 |
 | **TPC-H derived** | Join planning | BenchBase | Milestone 13 |
@@ -56,6 +57,7 @@ Notes:
 * **TPC-C size on the development machine:** A warehouse takes roughly 80 MB per copy, so start with 100 warehouses (about 24 GB with three copies). With waits, 100 warehouses cap at 1,286 tpmC, which shows efficiency and latency but probably not the machine's limit. Use the runs without waits to compare maximum throughput between databases.
 * **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after every run. BenchBase does not do this itself.
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
+* **Scan and write:** Report the share of scanning transactions that commit, for Tenax and for PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE`. The mix follows [Wang and others](https://arxiv.org/pdf/1605.04292), section 8.4. There, a database that checks reads only at commit, like FoundationDB, fell below 20% of the throughput of snapshot isolation at 60 threads. That one ran in memory and kept a single version of each row, so its number is a warning and not a prediction.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.
 * **TPC-H:** Queries longer than five seconds must [renew their snapshot](transactions.md#renewing-the-snapshot), and fail if their data changes. Use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
 * **Not adopted:** TPC-E, TPC-DS and vector benchmarks. They test things v1.0 does not aim at.
