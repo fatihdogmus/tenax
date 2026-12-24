@@ -2,7 +2,7 @@
 
 Where the project stands. Update this after every merge.
 
-**Milestone 0 is done.** There is no engine yet. Milestone 1 starts it, once the owner says so.
+**Milestone 0 is done, and Milestone 1 has begun.** The owner approved it on 25 December 2026. There is no engine yet.
 
 ## Regression tests
 
@@ -46,7 +46,6 @@ Every run in CI attaches its scoreboard.
 
 ## Waiting for the owner
 
-- The go-ahead for Milestone 1
 - [Decision records](decisions/README.md) with status `proposed`: none
 
 Ideas to put to the owner when their milestone begins. None of them is decided:
@@ -54,11 +53,15 @@ Ideas to put to the owner when their milestone begins. None of them is decided:
 | Milestone | Idea |
 |---|---|
 | 3 | Merge recorded ranges when a transaction has too many, instead of failing with `54000` |
+| 3 | How advisory locks work, and what `LOCK TABLE` and `lock_timeout` do ([ADR-0115](decisions/0115-advisory-locks-lock.md)) |
 | 5 | Measure how many conflicts changed nothing that the statement used, to see whether such transactions are worth saving |
 | 5 | Choose between joins with FoundationDB's estimate of a range's size |
 | 5 | Turn outer joins into inner joins only with a small table of proven rules |
 | 7 | Measure the fixed number of running statements under many conflicts ([ADR-0088](decisions/0088-bounded-statement-queue.md)) |
 | 8 | A foreign key that is still being added checks, but does not cascade |
+| 11 | Bring the extension `uuid-ossp` forward, for Fineract |
+| 12 | Let `CREATE EXTENSION pgcrypto` succeed, for Umami, and refuse only the functions that are missing |
+| 12 | Make `CREATE DATABASE ... TEMPLATE` fast: the tests of Synapse create 4,034 copies |
 
 ## Regression seeds
 

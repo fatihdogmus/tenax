@@ -1,6 +1,6 @@
 # The SQL that Gitea and Keycloak send
 
-Milestone 7 runs both applications unmodified ([ADR-0057](../decisions/0057-gitea-and-keycloak.md)). This audit checks early whether Phase 1 has what they need.
+Milestone 7 runs both applications unmodified ([ADR-0057](../decisions/0057-gitea-and-keycloak.md)). This audit checks early whether Phase 1 has what they need. Twelve more applications were [recorded later](../decisions/evidence/0112-applications.md).
 
 **Result: Gitea nearly fitted the original plan. Keycloak did not, for three reasons:**
 

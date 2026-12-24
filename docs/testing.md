@@ -90,7 +90,7 @@ Whole files say little about joins, constraints or sequences, because every such
 * It cannot be 100%, because some of these statements read rows that a Tier B statement wrote.
 * A statement counts as passed in order-aware mode, as on the scoreboard.
 
-Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the tiers and the audit, both still count as Tier B.
+Milestone 5 also builds [what real applications need](PLAN.md#milestone-5-relational-breadth--metamorphic-planner-pbt), such as some of arrays, stored JSON and deferrable foreign keys. In the tiers and the audit, all of that still counts as Tier B.
 
 ### Isolation tests
 

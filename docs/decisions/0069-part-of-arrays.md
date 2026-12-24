@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0013
+amended-by: ADR-0112
 ---
 
 # ADR-0069: Bring a small part of arrays and `row_number()` into Phase 1

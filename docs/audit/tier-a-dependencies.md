@@ -31,7 +31,8 @@ arrays, functions, partitions or triggers, which the plan has in Phase 3.
 - **Features the plan does not mention are Tier B**, because no milestone of Phase 1 builds them: table inheritance,
   cursors, rules, `COMMENT`, deferrable constraints, own aggregates, operators and base types, the types `timetz`, `bit`, `money`,
   `xml`, `xid` and `pg_lsn`, network and geometric types, `TABLESAMPLE`, `SEARCH` and `CYCLE`, large objects, event triggers, extended
-  statistics, and server and database settings.
+  statistics, and server and database settings. Since then, `COMMENT`, deferrable foreign keys, stored JSON and `DISCARD ALL` have
+  [moved into Milestone 5](../decisions/0112-more-applications.md) for real applications. The tiers did not change.
 - **The tests placed by hand** stay where [the table below](#placed-by-hand) puts them.
 
 ## How the split was made

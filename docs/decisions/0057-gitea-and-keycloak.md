@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0112
 ---
 
 # ADR-0057: Prove Phase 1 with Gitea and Keycloak, unmodified

@@ -26,7 +26,7 @@ A stateless, masterless SQL server tier in Blood (`tenax`) speaking the PostgreS
 The path to **v1.0** is a prototype phase and three delivery phases:
 
 * **Phase 0 (Prototype):** A throwaway end-to-end slice (`psql` → parser → FoundationDB) that tests the riskiest Blood and FFI assumptions before anything is built on them.
-* **Phase 1 (MVP):** Core OLTP SQL, Tier A PostgreSQL compatibility, thin `libfdb_c` (API 800) FFI client (`tenax-fdb-ffi`), Blood-native multi-node deterministic simulation (`Tasks.Deterministic`, `SimClock`, `SimNet`, `SimKvStore`, `std.Tape` shrinking), `pkg/verify` finite-state model checking, ubiquitous PBT across every subsystem, and real-cluster Jepsen-style partition, failover, and rebalancing verification. Of Tier B, only the small part of arrays and `row_number()` that real applications need (Milestone 5).
+* **Phase 1 (MVP):** Core OLTP SQL, Tier A PostgreSQL compatibility, thin `libfdb_c` (API 800) FFI client (`tenax-fdb-ffi`), Blood-native multi-node deterministic simulation (`Tasks.Deterministic`, `SimClock`, `SimNet`, `SimKvStore`, `std.Tape` shrinking), `pkg/verify` finite-state model checking, ubiquitous PBT across every subsystem, and real-cluster Jepsen-style partition, failover, and rebalancing verification. Of Tier B, only the small part that real applications need (Milestone 5): some of arrays, `row_number()`, stored JSON, deferrable foreign keys and `COMMENT`.
 * **Phase 2 (Scale, Online DDL, Native FDB Wire Client & Full-Stack FDB Simulation):** F1-style online schema changes, horizontal write-hotspot mitigation, a **pure-Blood FDB 8.0.x wire protocol client (`tenax-fdb-wire`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x)**, and end-to-end deterministic simulation inside `fdbserver` 8.0's C++20 simulator.
 * **Phase 3 (v1.0 — Near-100% Logical PostgreSQL Compatibility & Production Readiness):** Tier B SQL semantics (`PL/pgSQL`, triggers, window functions, arrays, `JSONB`, GIN indexes, ICU collations, declarative partitioning, complex views), cost-based planning, Phase 3 multi-node DST and metamorphic PBT gates, TLS, RBAC/RLS, Kubernetes deployment, and FDB 8.0 backup/restore (`fdbbackup`/`fdbrestore` + `range_digest` verification).
 
@@ -74,7 +74,7 @@ Answers: all four are yes, with limits. They are in [ADR-0001](decisions/0001-fd
 
 ## Phase 1: MVP (Milestones 0–7)
 
-Phase 1 delivers a rock-solid, partition-tested, horizontally scalable OLTP SQL engine passing 100% of Tier A PostgreSQL tests. **Nothing in Phase 1 depends on Tier B features**, except what the Milestone 0 audits found: the needs of [`test_setup`](audit/tier-a-dependencies.md#what-test_setup-needs), and the part of arrays and `row_number()` in Milestone 5.
+Phase 1 delivers a rock-solid, partition-tested, horizontally scalable OLTP SQL engine passing 100% of Tier A PostgreSQL tests. **Nothing in Phase 1 depends on Tier B features**, except what the audits found: the needs of [`test_setup`](audit/tier-a-dependencies.md#what-test_setup-needs), and what real applications need, in Milestone 5.
 
 ### Milestone 0: Workspace, Oracle Harness & Dependency Audit
 
@@ -224,7 +224,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 ### Milestone 5: Relational Breadth & Metamorphic Planner PBT
 
 * Secondary and unique B-tree indexes (composite, expression, partial, `INCLUDE` covering columns), transactionally maintained in the same FDB transaction as row writes; planner index selection and index-only scans.
-* `CHECK` and `FOREIGN KEY` constraints with referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`).
+* `CHECK` and `FOREIGN KEY` constraints with referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`), and foreign keys that are checked at `COMMIT` (`DEFERRABLE`, `SET CONSTRAINTS`, [ADR-0113](decisions/0113-deferrable-foreign-keys.md)).
 * Joins (nested loop, index nested loop that looks up many rows at once through the [read queue](execution.md#the-read-queue), hash join, merge join), `GROUP BY`, aggregates, `HAVING`, `DISTINCT`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), scalar and correlated subqueries, CTEs (`WITH` and `WITH RECURSIVE`), `INSERT ... ON CONFLICT`.
 * Epoch-fenced sequences ([ADR-0033](decisions/0033-sequence-blocks.md)), `SERIAL`/`IDENTITY` columns, simple views, `PREPARE`/`EXECUTE`, planned again when [an object they use has changed](catalog.md#the-catalog-and-its-cache).
 * `psql` meta-commands (`\d`, `\dt`, `\di`, `\d <table>`) and the `pg_catalog` helper functions they depend on (`pg_get_expr`, `format_type`, `pg_get_indexdef`, etc.).
@@ -235,10 +235,11 @@ Executed early so distributed failure semantics are hardened before complex rela
   * `row_number()` with `PARTITION BY` and `ORDER BY`.
 
   Array columns in users' tables, slices, changing single elements and everything else about arrays and window functions stay in Phase 3.
+* **More that real applications need** ([ADR-0112](decisions/0112-more-applications.md), [ADR-0114](decisions/0114-stored-json.md)): `json` and `jsonb` columns that are stored and read back, without operators and functions; `COMMENT`; `DISCARD ALL`; `array_agg`, `array_position` and `generate_subscripts`.
 * Adopt the [borrowed scenarios](testing.md#borrowed-scenarios) that need indexes and constraints: CockroachDB's eight files, and YugabyteDB's `ddl_txn_indices`, `ddl_txn_isolation` and `ddl_txn_fk`.
-* Adopt three of YugabyteDB's isolation specs, in which two sessions try to break a rule together: `fk-relationship`, `check-constraint-locking` and `fk_triggers_use_latest_snapshot`. In the last one, 16 of 37 permutations defer constraints. They wait for Phase 3, and the others run without `DEFERRABLE`.
+* Adopt three of YugabyteDB's isolation specs, in which two sessions try to break a rule together: `fk-relationship`, `check-constraint-locking` and `fk_triggers_use_latest_snapshot`. In the last one, 16 of 37 permutations defer constraints.
 * Adapt the remaining isolation specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders) for which Phase 1 is enough, and propose a rule to the owner for the four of [group 3](audit/isolation-specs.md#group-3-table-changes).
-* The data checker that runs after every test, and the replay of statements recorded from real applications ([climbing with agents](testing.md#climbing-with-agents)).
+* The data checker that runs after every test, and the replay of statements recorded from real applications ([climbing with agents](testing.md#climbing-with-agents)). Record them between the application and PostgreSQL, as messages in the format of the wire scripts, because a server log has no parameters and no results. Which recordings may be committed is in [ADR-0116](decisions/0116-recordings-are-code.md).
 
 **Exit criteria:**
 * [ ] In the core files about joins, aggregates, subqueries, set operations, constraints, B-tree indexes and sequences, every core statement passes in order-aware mode, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
@@ -254,7 +255,9 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] A prepared statement is planned again after `ALTER TABLE` and after `ROLLBACK TO SAVEPOINT` in the same transaction, and fails as in PostgreSQL when its columns changed.
 * [ ] All borrowed scenarios pass in order-aware mode. The three isolation specs, and PostgreSQL's own of groups 1 and 2 for which Phase 1 is enough, pass under the rules of [ADR-0095](decisions/0095-judge-tenax-by-commit-order.md).
 * [ ] The data checker finds an index entry that was removed, added or changed on purpose, and finds nothing after every regression file, simulation and cluster test.
-* [ ] The recorded Gitea and Keycloak statements replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
+* [ ] The recorded statements of Gitea, Keycloak, Temporal, Redmine and Nextcloud replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
+* [ ] Generated statements with deferred foreign keys, savepoints and `SET CONSTRAINTS` give the same rows and errors as PostgreSQL 18. The check fails when a check that was rolled back still runs, and when one that is due is forgotten.
+* [ ] Generated JSON texts, valid and invalid, give the same output or error as PostgreSQL 18 for `json` and `jsonb`, in text and binary form. Everything that computes with them is `0A000`.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.
 * [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] The [scan and write](BENCHMARKS.md#3-workloads) workload is measured, and the owner has the share of scanning transactions that commit, next to PostgreSQL's.
@@ -283,15 +286,17 @@ At the start, the owner sets the share of the [core statements](testing.md#the-c
 * Run the same benchmarks against PostgreSQL 18 and YugabyteDB on the development machine, one database at a time with the same limits. No milestone gate needs rented machines.
 * Run the PostgreSQL backend test suites of Django and SQLAlchemy; triage every failure into `missing-tier-b-feature`, `optimistic-retry-app-assumption`, or `bug`.
 * Deploy **Gitea** (Go) and **Keycloak** (Java), unmodified, and run end-to-end smoke suites. Install Keycloak's tables with its own SQL export (`migration-strategy=manual`), because its normal first start keeps a transaction open for about 11 seconds ([audit](audit/application-sql.md#3-the-first-start-of-keycloak)). Try the export early: it is untested.
+* Run **Temporal** (core database only), **Redmine** and **Nextcloud**, unmodified, with their own tests ([ADR-0112](decisions/0112-more-applications.md)). Leave out what also fails on PostgreSQL.
 * Restore a plain-format `pg_dump` of a Tier A schema from vanilla PostgreSQL 18 into Tenax (with chunked `COPY` enabled) and compare the contents.
-* **Measure transaction lifetimes** in both applications: how many transactions pass 1, 3 and 5 seconds, and how many fail with `40001`. PostgreSQL connections commonly sit idle inside open transactions, so many may have to [renew their snapshot](transactions.md#renewing-the-snapshot). Count how many renewals fail, and how many ranges the largest transactions record. The owner uses this data to decide whether [long transactions](future/long-transactions.md) should move earlier.
+* **Measure transaction lifetimes** in all these applications: how many transactions pass 1, 3 and 5 seconds, and how many fail with `40001`. PostgreSQL connections commonly sit idle inside open transactions, so many may have to [renew their snapshot](transactions.md#renewing-the-snapshot). Count how many renewals fail, and how many ranges the largest transactions record. The owner uses this data to decide whether [long transactions](future/long-transactions.md) should move earlier.
 * Publish the baselines next to the CockroachDB and YugabyteDB reference numbers, explain the gaps, and propose performance targets to the owner. From here on, CI fails on a large regression against the previous commit.
 
 **Exit criteria:**
 * [ ] The first performance-under-faults run passes: TPC-C consistency checks hold, no acknowledged commit is lost, and throughput recovers after every fault without intervention.
 * [ ] Baselines for every Phase 1 benchmark are published, with commands and raw output.
 * [ ] ORM suite pass rates and triage reports are committed to the scoreboard.
-* [ ] Both unmodified applications pass smoke flows.
+* [ ] Gitea and Keycloak, both unmodified, pass smoke flows.
+* [ ] The tests of Temporal, Redmine and Nextcloud give the same results as on PostgreSQL 18. For Temporal, its load generator finishes and no workflow fails. Each difference is explained, and the owner accepts it.
 * [ ] The `pg_dump` restore matches the source.
 * [ ] The owner has the transaction-lifetime report and has set performance targets.
 
@@ -354,7 +359,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 
 ### Milestone 11: Complex Data Types, GIN Inverted Indexes & ICU Collations
 
-* Complete the PostgreSQL array types begun in Milestone 5 (table columns, multi-dimensional, slicing, array operators/aggregates), `json` and `jsonb` (binary storage, path queries, containment `@>`, existence `?`, full `jsonb_*` OID family), and add range types, domains, enums, and composite types.
+* Complete the PostgreSQL array types begun in Milestone 5 (table columns, multi-dimensional, slicing, array operators/aggregates), `json` and `jsonb` begun in Milestone 5 (comparison, path queries, containment `@>`, existence `?`, full `jsonb_*` OID family), and add range types, domains, enums, composite types, and `inet` and `cidr`.
 * Implement **GIN inverted indexes** ([ADR-0024](decisions/0024-index-families.md)) on FDB for `jsonb`, arrays, and `tsvector`/`tsquery` full-text search, integrated with Milestone 8 online backfill.
 * Implement **ICU collations** ([ADR-0039](decisions/0039-collations.md)): `CREATE COLLATION`, per-column/per-expression `COLLATE`, and ICU sort-key encoding inside the `@budget`-gated order-preserving key codec ([ADR-0022](decisions/0022-key-encoding.md)).
 
@@ -362,6 +367,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * [ ] Tier B test groups for arrays, `json`/`jsonb`, enums, domains, ranges, full-text search, GIN indexes, and ICU collations pass in order-aware mode.
 * [ ] Algebraic hash/equality PBT, wire text-vs-binary PBT, and ICU sort-order PBT pass against PostgreSQL 18 across Unicode, `jsonb`, and multi-dimensional array edge cases.
 * [ ] Multi-node Blood DST passes for GIN online index backfill under concurrent `jsonb`/array updates and partitions.
+* [ ] The tests of Healthchecks and Fineract give the same results as on PostgreSQL 18 ([ADR-0112](decisions/0112-more-applications.md)).
 
 ### Milestone 12: Procedural SQL, Triggers, Analytics & Partitioning
 
@@ -374,6 +380,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * [ ] Tier B test groups for `plpgsql`, triggers, window functions, partitioning, views, generated columns, and `MERGE` pass in order-aware mode.
 * [ ] Multi-node Blood DST passes for `PL/pgSQL` `EXCEPTION` blocks under conflicts and `commit_unknown_result`, and for concurrent `ATTACH`/`DETACH PARTITION` under partitions. A block may catch `40001`, but its transaction [never commits](decisions/0108-a-lost-snapshot-stays-lost.md).
 * [ ] `std.Tape`-shrunk differential fuzzing extended to window functions, CTEs, triggers, and `JSONB`/array queries runs clean against the oracle.
+* [ ] The tests of Umami and Synapse, and Temporal with its search database, give the same results as on PostgreSQL 18.
 
 ### Milestone 13: Cost-Based Planner, Statistics & Tier B Regression Climb (v1.0 Compatibility Gate)
 
@@ -414,7 +421,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * **A plain `SELECT` can make a writing transaction fail:** In PostgreSQL's usual levels only written and locked rows matter. In Tenax everything that a writing transaction has read counts, also a report over a whole table.
 * **`40001` instead of `23505`:** Two sessions that insert the same key at the same time get "please try again" for the second one, and not "duplicate key". The second try then gets `23505`.
 * **`08007` must not be repeated blindly:** It means that nobody knows whether the commit happened. The .NET driver Npgsql treats it as a harmless temporary error.
-* **Locks that only the application knows:** `LOCK TABLE`, advisory locks and `lock_timeout` have no meaning where nothing waits. What Tenax does with them is decided before Milestone 3.
+* **Locks that only the application knows:** Advisory locks will really lock ([ADR-0115](decisions/0115-advisory-locks-lock.md)). How, and what `LOCK TABLE` and `lock_timeout` do, is decided before Milestone 3.
 * **10 MB per transaction, and long transactions only on quiet data:** A transaction may last longer than 5 seconds while nobody changes what it has read, otherwise it fails with `40001`. Larger atomic migrations fail cleanly until [long transactions](future/long-transactions.md) are implemented; bulk loads and DDL are solved in Phase 1–2 via opt-in chunked `COPY`, batched maintenance DML, and F1 online DDL. Milestone 7 measures how much this hurts real applications. Keycloak's normal first start is one known case: its tables are installed from its SQL export until a test shows that the normal way works.
 * **Blood is pre-alpha:** Weekly releases may break code, the ownership checker accepts some unsafe programs, and compiler bugs can look like engine bugs. Mitigated by an exact pin, weekly upgrades behind every gate, and Milestone P.
 * **FDB 8.0 is marked pre-release:** Mitigated by taking patch releases promptly and the v1.0 certification requirement in [ADR-0018](decisions/0018-foundationdb-8.md).

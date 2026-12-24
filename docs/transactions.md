@@ -94,6 +94,7 @@ Foreign key checks conflict only with changes of the key. Rows are stored under 
 * A check that finds no parent uses ordinary reads with conflict ranges.
 * Giving a child row a new foreign key value, by `INSERT` or `UPDATE`, adds a write-conflict range on the [children key](storage.md#key-layout) of that parent, which means "the set of children of this parent". Nothing is ever stored there either.
 * Deleting a parent, or changing its referenced columns, adds a read-conflict range on its children key, and searches for children **without** a conflict range. Each child that is found gets a read-conflict range on its row. So a new child, or a change to a child that was found, causes a conflict, and children of other parents do not, even without an index.
+* A **deferred** check runs just before the commit, or at `SET CONSTRAINTS ... IMMEDIATE` ([ADR-0113](decisions/0113-deferrable-foreign-keys.md)). It is the same check, on the rows as they are then. The list of checks still to do follows savepoints: what is rolled back is not checked.
 * Both keys hold the value as the parent's index encodes it, because the two columns may have different types, such as `int4` and `int8`.
 * `pkg/verify` must prove this protocol in Milestone 2, before Milestone 5 uses it. If the proof fails for one of the two keys, ordinary reads take its place, and the needless `40001` errors become a known limit.
 

@@ -2,7 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
-amended-by: ADR-0069
+amended-by: ADR-0069, ADR-0113, ADR-0114
 ---
 
 # ADR-0013: Build Tenax in phases, correct first and fast later

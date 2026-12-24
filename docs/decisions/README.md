@@ -89,6 +89,7 @@ All of these are `accepted`.
 | [0045](0045-no-copyleft-code.md) | Copy no AGPL, GPL or source-available code |
 | [0064](0064-three-ffi-packages.md) | Let only three packages call C code |
 | [0065](0065-postgresql-18-6.md) | Follow PostgreSQL 18.6, the version whose grammar our parser has |
+| [0116](0116-recordings-are-code.md) | A recording of an application's SQL counts as its code |
 
 ### PostgreSQL compatibility
 
@@ -135,6 +136,7 @@ All of these are `accepted`.
 | [0097](0097-checks-see-the-latest-write.md) | Queries see the writes of earlier commands, checks see the latest write |
 | [0108](0108-a-lost-snapshot-stays-lost.md) | A transaction that lost its snapshot can never commit, whatever it rolls back |
 | [0110](0110-children-key.md) | Deleting a parent conflicts on a children key, not on the whole child table |
+| [0115](0115-advisory-locks-lock.md) | Advisory locks really lock |
 
 ### Protocol and sessions
 
@@ -214,6 +216,9 @@ All of these are `accepted`.
 | [0063](0063-one-development-machine.md) | Run everything that v1.0 needs on one development machine |
 | [0069](0069-part-of-arrays.md) | Bring a small part of arrays and `row_number()` into Phase 1 |
 | [0071](0071-keycloak-sql-export.md) | Install Keycloak's tables from its own SQL export |
+| [0112](0112-more-applications.md) | Test against seven more real applications, three of them in Phase 1 |
+| [0113](0113-deferrable-foreign-keys.md) | Foreign keys that are checked at `COMMIT` belong to Phase 1 |
+| [0114](0114-stored-json.md) | Phase 1 stores JSON and gives it back, but does not compute with it |
 
 ### Ways of working
 
