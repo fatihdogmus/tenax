@@ -28,9 +28,9 @@ Every run in CI attaches its scoreboard.
 | Exit criterion | State |
 |---|---|
 | The runner reports 100% against PostgreSQL 18 | Done |
-| CI fails if a vendored test file is modified | The check works on the development machine for changed, added and deleted files. CI has not run yet |
+| CI fails if a vendored test file is modified | Done. CI refused a branch with one changed file and named it |
 | Tiers and dependency audit approved by the owner | Waiting for the owner |
-| The scoreboard is published on every commit | Needs the first push |
+| The scoreboard is published on every commit | Done |
 
 ## Waiting for the owner
 

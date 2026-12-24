@@ -89,9 +89,9 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 
 **Exit criteria:**
 * [x] Regression runner reports 100% pass rate against the vanilla PostgreSQL 18 oracle.
-* [ ] CI fails immediately if any file under `third_party/postgres-regress/` is modified.
+* [x] CI fails immediately if any file under `third_party/postgres-regress/` is modified.
 * [ ] `testkit/tiers.toml` and `docs/audit/tier-a-dependencies.md` are committed and owner-approved.
-* [ ] Scoreboard artifact publishes on every commit.
+* [x] Scoreboard artifact publishes on every commit.
 
 ### Milestone 1: Wire Protocol, Sessions, Wire PBT & `pkg/verify`
 
