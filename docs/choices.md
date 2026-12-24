@@ -56,9 +56,12 @@ Ported to Blood from CockroachDB v23.2.15, <path>. Modified by the Tenax authors
 The Business Source License below changed to the Apache License 2.0 on 2026-10-01.
 ```
 
+* If the original has no licence header, as the wire scripts, the second line says "The Business Source License of the original (see BSL.txt)" instead, and `BSL.txt` lies next
+  to the files.
+
 | What we take | Why | When |
 |---|---|---|
-| The 43 wire scripts in `pkg/sql/pgwire/testdata/pgtest` | They test the protocol message by message, as drivers use it. `psql` cannot | Milestone 1 |
+| 39 of the 43 wire scripts in `pkg/sql/pgwire/testdata/pgtest`. The other four test only what CockroachDB or PostGIS has | They test the protocol message by message, as drivers use it. `psql` cannot | Milestone 1 |
 | Eight files of `pkg/sql/logictest/testdata/logic_test`: `partial_index`, `upsert`, `lookup_join`, `select_index`, `union`, `order_by`, `check_constraints`, `decimal` | Odd values as index keys. CockroachDB also turns values into sorted bytes, so it breaks in the same places | Milestone 5 |
 
 CockroachDB's licence also sets conditions on running it and on publishing benchmarks of it. So we compare with the numbers it publishes, unless the owner decides otherwise.

@@ -105,7 +105,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Implement the GUC settings registry (`SET`/`SHOW`/`RESET`), accepting unknown planner/storage GUCs from the regression suite as stored no-ops.
 * Support constant evaluation: `SELECT 1`, `SELECT version()`, `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`.
 * Build `pkg/verify` exhaustive state-space checks for the session state machine and `std.Tape`-driven PBT for wire message framing, arbitrary TCP chunk fragmentation, pipelining, and cancel races.
-* Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are the 43 of CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)), with all replies recorded anew.
+* Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are 39 of the 43 of CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)), with all replies recorded anew. The other four test only what CockroachDB or PostGIS has.
 
 **Exit criteria:**
 * [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
@@ -116,7 +116,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
 * [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers.
 * [ ] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
-* [ ] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
+* [x] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
 * [ ] The wire scripts that need only constant queries pass. The runner reports 100% against PostgreSQL 18, and fails on a script with one changed field.
 
 ### Milestone 2: Storage Foundation, Catalog Bootstrap & Multi-Node Blood DST Core

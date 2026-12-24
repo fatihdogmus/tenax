@@ -2,7 +2,7 @@
 
 Measures how close a server is to PostgreSQL 18.6, by running PostgreSQL's own regression tests
 against it. It also runs tests of overlapping transactions: PostgreSQL's isolation tests and the
-[Hermitage](hermitage/README.md) scenarios.
+[Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message.
 
 ## Set up
 
@@ -103,7 +103,93 @@ What the check cannot see:
 - How many rows a statement changed, because `isolationtester` does not print it. Add `RETURNING` to a step where it matters.
 - The SQLSTATE, which `isolationtester` does not print. It goes by the message, `could not serialize access`.
 
+## Wire scripts
+
+`psql` cannot send every message of PostgreSQL's protocol, nor show every field of a reply. A wire script can: it says which messages to
+send, and holds the replies that PostgreSQL 18.6 gave.
+
+```
+login a
+> Parse name="s" query="SELECT $1::text"
+> Bind statement="s" parameters=["x\ty"]
+> Execute
+> Sync
+< ParseComplete
+< BindComplete
+< DataRow values=["x\ty"]
+< CommandComplete tag="SELECT 1"
+< ReadyForQuery status="I"
+```
+
+| Command | What it does |
+|---|---|
+| `testkit/out/testkit wire` | Runs every script against PostgreSQL |
+| `testkit/out/testkit wire simple copy` | Runs only these |
+| `testkit/out/testkit wire --host HOST --port PORT --user USER` | Runs them against another server. The address is as seen from this computer |
+| `testkit/out/testkit record-wire testkit/wire/cancel.wire` | Writes the replies into a script. Only PostgreSQL 18.6 may answer |
+
+A run drops and creates the database `wire` before each script, so do not start two at the same time. The results are in
+`testkit/out/wire/`: the two scoreboards, which count steps, and `wire.diffs` with the first wrong reply of each script.
+
+The scripts are in two places:
+
+- `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
+  CockroachDB has. They are frozen like the other vendored tests.
+- `testkit/wire/`: our own, for the start of a connection, hostile input, cancel requests, large replies and messages in the middle of `COPY`.
+
+**To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
+commit it. Never write or change a reply by hand.
+
+### The format
+
+| Line | Meaning |
+|---|---|
+| `# text` | A comment |
+| `login NAME` | Opens a connection and logs in with protocol 3.0 to the database `wire`. The replies to the login are not part of the script |
+| `connect NAME` | Opens a connection and sends nothing, for scripts that test the login itself |
+| `on NAME` | The next lines belong to this connection, which is already open |
+| `> Message field=value ...` | A message to send |
+| `< Message field=value ...` | A reply |
+| `< silence` | The server sent nothing for half a second |
+| `< closed` | The server closed the connection |
+
+A **step** is a group of `>` lines and the `<` lines after them. Its messages go out in one write. An empty line, a comment, or a line that changes
+the connection ends it. A step without `>` lines reads what a connection still has to say, for example after another one cancelled
+its statement. Write `on a` and `< silence` there, and the recorder replaces the second line.
+
+Values are numbers, `null`, bytes in quotes, lists like `[1, 2]`, and records like `{name="a" table=0}` in lists. In quotes, `\"`, `\\`, `\n`,
+`\r` and `\t` have their usual meaning, and `\x00` is one byte. A field that is left out of a sent message is `""`, `0` or `[]`.
+`> Raw bytes="..."` sends exactly these bytes, for messages that are wrong on purpose. The names of messages are those of
+[PostgreSQL's manual](https://www.postgresql.org/docs/18/protocol-message-formats.html), and `wire_message.blood` lists them with their fields.
+
+### What is not compared
+
+| Not compared | Instead |
+|---|---|
+| Process numbers and secret keys | They get a name after their connection, such as `$a.pid` and `$a.secret_4_bytes`. The length of a key is compared. A script can send the names in a `CancelRequest` |
+| Object numbers from 16384 on, in `RowDescription` and `ParameterDescription` | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
+| The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
+| The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
+| The replies to `login` | Only that it worked. `startup.wire` compares them with `connect` |
+
+Everything else is compared, byte for byte.
+
 ## Why it works this way
+
+**Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_run.blood`, `wire_net.blood`)
+
+- The runner has its own code for messages and does not use `tenax-wire`, because that is what it judges. The same mistake in both would otherwise go
+  unnoticed. Only a test uses both: `tenax-wire` must write every recorded reply with the same bytes, read every sent message, and refuse the broken
+  ones with PostgreSQL's errors.
+- A reply is shown field by field only if writing these fields again gives exactly the bytes that came. If not, it is shown as `Raw` bytes. So two different
+  replies never look the same.
+- If a reply declares an impossible length, everything up to the end of the connection is one `Raw` reply. PostgreSQL answers clients of protocol 2 that way.
+- The recorder takes half a second without a byte as the end of the replies. While a `ReadyForQuery` is still missing, it waits five seconds, so
+  a statement may run for a few seconds. Replaying waits for each reply as long as `--timeout` says.
+- After the first wrong reply the script ends, and its other steps count as failed, because nobody knows which reply belongs to which message any more.
+- At the end of a script each connection is closed from our side, and the server must then close it without another word. This finds
+  replies that come too late or too often.
+- The recorder runs a script again at once, and fails if the replies are not the same.
 
 **Splitting a script into statements** (`script.blood`)
 
@@ -164,10 +250,11 @@ What the check cannot see:
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
-  `selftest/isolation/` is the same for the isolation suites.
+  `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
 - `hermitage/`: the Hermitage scenarios.
+- `wire/`: our own wire scripts.
 - `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`.
 
 To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
-checksums in `oracle/Dockerfile` and `psql.blood`, and run `testkit/out/testkit list-vendored`. PostgreSQL's
-`COPYRIGHT` file belongs into both directories.
+checksums in `oracle/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in
+`wire_run.blood`, record all wire scripts again, read what changed in them, and run `testkit/out/testkit list-vendored`.

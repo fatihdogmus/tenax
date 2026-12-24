@@ -32,7 +32,14 @@ The [isolation tests](testing.md#isolation-tests) have scoreboards of their own,
 - Serial orders in Hermitage: at Read Committed 12 of 14 scenarios show an anomaly, at Repeatable Read 4, at Serializable none.
 - PostgreSQL 18.6 does what Hermitage says in every scenario.
 
-`testkit self-test` runs 12 small regression and 10 small isolation tests, most of them wrong on purpose, with and without a server: 0 surprises.
+The [wire scripts](../testkit/README.md#wire-scripts) have one too, also against PostgreSQL 18.6:
+
+| Scripts | Files | Steps |
+|---|---|---|
+| CockroachDB's, recorded anew, and our own | 45 of 45 (39 and 6) | 614 of 614 |
+
+`testkit self-test` runs 12 small regression tests, 10 small isolation tests and 12 small wire scripts, most of them wrong on purpose, with and
+without a server: 0 surprises.
 
 Every run in CI attaches its scoreboard.
 
@@ -44,6 +51,13 @@ Every run in CI attaches its scoreboard.
 | CI fails if a vendored test file is modified | Done. CI refused a branch with one changed file and named it |
 | Tiers and dependency audit approved by the owner | Done |
 | The scoreboard is published on every commit | Done |
+
+## Milestone 1
+
+| Part | State |
+|---|---|
+| Reading and writing the protocol's messages (`tenax-wire`) | Done, but nothing uses it yet: there is no session and no server |
+| Runner for wire scripts, and CockroachDB's scripts | Done. Four scripts are left out, because they test only what CockroachDB or PostGIS has |
 
 ## Waiting for the owner
 

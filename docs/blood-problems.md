@@ -12,7 +12,9 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 
 ## Not reported
 
-Nothing at the moment.
+| Problem | Found with | What we do instead |
+|---|---|---|
+| `std.sys.IoKind` has no variant for a connection that was reset, so a program has to compare the code of the operating system | 0.0.22 | `is_reset` in `testkit/wire_net.blood` compares `.Other { code }` with `std.os.ECONNRESET` |
 
 ## Reported
 
@@ -23,4 +25,5 @@ Nothing at the moment.
 | The interpreter refuses a test after 64 MiB of allocations in total, also if the memory was freed | [#4050](https://github.com/anomalyco/blood/issues/4050) | Many short simulation seeds ([ADR-0003](decisions/0003-simulation-speed.md)) |
 | `--emit staticlib` is refused for a package that links C libraries | [#4051](https://github.com/anomalyco/blood/issues/4051) | Load Tenax into the simulator as a shared library ([ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)) |
 | Blood refuses the C compiler flag `-fwrapv`, which the code of `libpg_query` relies on. Without it, C code can give other results in a release build than in a dev build | [#4633](https://github.com/anomalyco/blood/issues/4633) | Build the library with its own Makefile and link the archive ([parser-ffi](../parser-ffi/README.md)) |
+| `for slot in slots` is refused with `LenderKilled` if the loop passes a field of `slot` to a function together with a `mut` value that holds a view, such as `std.bytes.Reader` | Probably [#3567](https://github.com/anomalyco/blood/issues/3567), reported by others | Loop over an index |
 | `blood show --callers` takes about six minutes in a large workspace | [#4057](https://github.com/anomalyco/blood/issues/4057) | Search with `grep` |

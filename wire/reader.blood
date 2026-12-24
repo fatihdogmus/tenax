@@ -1,0 +1,413 @@
+namespace wire
+
+pub const STARTUP_LIMIT: u64 = 10_000
+pub const PASSWORD_LIMIT: u64 = 65_531
+pub const SASL_LIMIT: u64 = 1_020
+
+priv const LENGTH_SIZE: u64 = 4
+priv const HEADER_SIZE: u64 = 5
+priv const VERSION_SIZE: u64 = 4
+priv const LARGEST_SMALL_BODY: u64 = 9_996
+priv const LARGEST_LARGE_BODY: u64 = 1_073_741_818
+priv const LARGEST_CANCEL_KEY: u64 = 256
+
+priv const CANCEL_REQUEST: u32 = 80_877_102
+priv const SSL_REQUEST: u32 = 80_877_103
+priv const GSS_ENC_REQUEST: u32 = 80_877_104
+
+@derive(Copy)
+priv struct Header {
+    kind: u8
+    size: u64
+    body: u64
+}
+
+@derive(Copy)
+priv struct Skipping {
+    kind: u8
+    length: u64
+}
+
+pub struct Reader {
+    priv buffer: std.bytes.Bytes
+    priv start: u64
+    priv skipping: Option<Skipping>
+    priv left_to_skip: u64
+    priv failure: Option<BadMessage>
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buffer: std.bytes.Bytes.new(), start: 0, skipping: .None, left_to_skip: 0, failure: .None }
+}
+
+pub fn Reader.push(mut r: Reader, bytes: [u8]) {
+    if r.failure is .Some(_) { return }
+    let skipped = std.num.min(r.left_to_skip, bytes.len())
+    r.left_to_skip -= skipped
+    r.buffer.push_bytes(bytes[skipped..])
+}
+
+pub fn Reader.unread(r: Reader) -> u64 {
+    let buffered = r.buffer.len() - r.start
+    if r.skipping is .Some(skipping) { buffered + HEADER_SIZE + skipping.length - r.left_to_skip } else { buffered }
+}
+
+pub fn Reader.next(mut r: Reader, expected: Expected, limit: u64) -> Option<ClientMessage> fails { BadMessage } {
+    if r.failure is .Some(failure) { fail failure.clone() }
+    if r.skipping is .Some(_) { return r.finish_skipping() }
+    let kind = r.next_kind(expected)
+    try { r.read(expected, limit)? } catch { error => fail r.settle(move error, expected, kind) }
+}
+
+priv fn Reader.next_kind(r: Reader, expected: Expected) -> u8 {
+    if expected is .Startup || r.start == r.buffer.len() { 0 } else { r.buffer.view_of()[r.start] }
+}
+
+priv fn Reader.read(mut r: Reader, expected: Expected, limit: u64) -> Option<ClientMessage> fails { BadMessage } {
+    let .Some(header) = read_header(r.buffer.view_range(r.start, r.buffer.len()), expected, limit)? else {
+        r.keep_unread()
+        return .None
+    }
+    let start = r.start + header.size
+    if header.body > limit {
+        let skipped = std.num.min(header.body, r.buffer.len() - start)
+        r.start = start + skipped
+        r.left_to_skip = header.body - skipped
+        r.skipping = .Some(Skipping { kind: header.kind, length: header.body })
+        return r.finish_skipping()
+    }
+    let end = start + header.body
+    if end > r.buffer.len() {
+        r.keep_unread()
+        return .None
+    }
+    r.start = end
+    let message = parse(expected, header.kind, r.buffer.view_range(start, end))?
+    Option.Some(message)
+}
+
+priv fn Reader.finish_skipping(mut r: Reader) -> Option<ClientMessage> {
+    if r.skipping is .Some(skipping) && r.left_to_skip == 0 {
+        let message = ClientMessage.Skipped { kind: skipping.kind, length: skipping.length }
+        r.skipping = .None
+        return .Some(message)
+    }
+    r.keep_unread()
+    Option.None
+}
+
+priv fn Reader.keep_unread(mut r: Reader) {
+    if r.start == 0 { return }
+    let unread = std.bytes.Bytes.new()
+    unread.push_bytes(r.buffer.view_range(r.start, r.buffer.len()))
+    r.buffer = unread
+    r.start = 0
+}
+
+priv fn Reader.settle(mut r: Reader, move error: BadMessage, expected: Expected, kind: u8) -> BadMessage {
+    let settled = move error
+    settled.kind = kind
+    if settled.reaction is .Answer && !(expected is .Command) { settled.reaction = .AnswerAndClose }
+    if !(settled.reaction is .Answer) {
+        r.failure = .Some(settled.clone())
+        r.buffer = std.bytes.Bytes.new()
+        r.start = 0
+    }
+    settled
+}
+
+priv fn violation(reaction: Reaction, move message: str) -> BadMessage {
+    BadMessage { reaction, sqlstate: "08P01", message }
+}
+
+priv fn malformed(move message: str) -> BadMessage { violation(.Answer, message) }
+
+priv fn insufficient_data() -> BadMessage { malformed("insufficient data left in message") }
+
+priv fn unknown_type(kind: u8) -> BadMessage { violation(.AnswerAndClose, "invalid frontend message type ${kind}") }
+
+priv fn read_header(bytes: [u8], expected: Expected, limit: u64) -> Option<Header> fails { BadMessage } {
+    if expected is .Startup { return read_startup_header(bytes, limit)? }
+    if bytes.len() == 0 { return .None }
+    let kind = bytes[0]
+    let largest = largest_body(kind, expected, limit)?
+    if bytes.len() < HEADER_SIZE { return .None }
+    let length = std.bytes.load_u32_be(bytes, 1).to_u64()
+    if length < LENGTH_SIZE || length - LENGTH_SIZE > largest { fail violation(.Close, "invalid message length") }
+    Option.Some(Header { kind, size: HEADER_SIZE, body: length - LENGTH_SIZE })
+}
+
+priv fn read_startup_header(bytes: [u8], limit: u64) -> Option<Header> fails { BadMessage } {
+    if bytes.len() < LENGTH_SIZE { return .None }
+    let length = std.bytes.load_u32_be(bytes, 0).to_u64()
+    if length < LENGTH_SIZE + VERSION_SIZE || length - LENGTH_SIZE > limit {
+        fail violation(.Close, "invalid length of startup packet")
+    }
+    Option.Some(Header { kind: 0, size: LENGTH_SIZE, body: length - LENGTH_SIZE })
+}
+
+priv fn largest_body(kind: u8, expected: Expected, limit: u64) -> u64 fails { BadMessage } {
+    if expected is .Command {
+        return match kind {
+            'Q' | 'F' | 'P' | 'B' | 'd' => LARGEST_LARGE_BODY,
+            'C' | 'D' | 'E' | 'H' | 'S' | 'X' | 'c' | 'f' => LARGEST_SMALL_BODY,
+            _ => fail unknown_type(kind),
+        }
+    }
+    if kind != 'p' {
+        let wanted = if expected is .Password { "password" } else { "SASL" }
+        fail violation(.AnswerAndClose, "expected ${wanted} response, got message type ${kind}")
+    }
+    limit
+}
+
+priv fn parse(expected: Expected, kind: u8, body: [u8]) -> ClientMessage fails { BadMessage } {
+    match expected {
+        .Startup => parse_startup(body)?,
+        .Password => parse_password(body)?,
+        .SaslInitialResponse => parse_sasl_initial_response(body)?,
+        .SaslResponse => ClientMessage.SaslResponse(body.to_vec()),
+        .Command => parse_command(kind, body)?,
+    }
+}
+
+priv fn parse_startup(body: [u8]) -> ClientMessage fails { BadMessage } {
+    let code = std.bytes.load_u32_be(body, 0)
+    if code == CANCEL_REQUEST { return parse_cancel_request(body)? }
+    if code == SSL_REQUEST { return .SslRequest }
+    if code == GSS_ENC_REQUEST { return .GssEncRequest }
+    let major = (code >> 16).to_u16()
+    let parameters: Vec<Parameter> = []
+    if major == 3 { parameters = parse_startup_parameters(body)? }
+    ClientMessage.Startup { major, minor: code.to_u16(), parameters }
+}
+
+priv fn parse_cancel_request(body: [u8]) -> ClientMessage fails { BadMessage } {
+    if body.len() < 8 { fail violation(.Close, "invalid length of cancel request packet") }
+    let secret: Vec<u8> = body[8..].to_vec()
+    if secret.len() == 0 || secret.len() > LARGEST_CANCEL_KEY {
+        fail violation(.Close, "invalid length of cancel key in cancel request packet")
+    }
+    ClientMessage.CancelRequest { process: std.bytes.load_u32_be(body, 4).to_i32(), secret }
+}
+
+priv fn parse_startup_parameters(body: [u8]) -> Vec<Parameter> fails { BadMessage } {
+    let at = VERSION_SIZE
+    while parameter_ends(body, at) is .Some((_, value_end)) { at = value_end + 1 }
+    if at + 1 != body.len() {
+        fail violation(.AnswerAndClose, "invalid startup packet layout: expected terminator as last byte")
+    }
+    let parameters: Vec<Parameter> = []
+    at = VERSION_SIZE
+    while parameter_ends(body, at) is .Some((name_end, value_end)) {
+        parameters.push(Parameter { name: body[at..name_end].to_vec(), value: body[name_end + 1..value_end].to_vec() })
+        at = value_end + 1
+    }
+    parameters
+}
+
+priv fn parameter_ends(body: [u8], at: u64) -> Option<(u64, u64)> {
+    let end = body.len()
+    if at >= end || body[at] == 0 { return .None }
+    let name_end = std.bytes.find_byte(body, at, end, 0)
+    if name_end + 1 >= end { return .None }
+    let value_end = std.bytes.find_byte(body, name_end + 1, end, 0)
+    Option.Some((name_end, value_end))
+}
+
+priv fn parse_password(body: [u8]) -> ClientMessage fails { BadMessage } {
+    let end = std.bytes.find_byte(body, 0, body.len(), 0)
+    if end + 1 != body.len() { fail malformed("invalid password packet size") }
+    if end == 0 {
+        fail BadMessage { reaction: .Answer, sqlstate: "28P01", message: "empty password returned by client" }
+    }
+    ClientMessage.Password(body[..end].to_vec())
+}
+
+priv fn parse_sasl_initial_response(body: [u8]) -> ClientMessage fails { BadMessage } {
+    let fields = std.bytes.Reader.new(body)
+    let end = string_end(fields)?
+    let mechanism: Vec<u8> = body[..end].to_vec()
+    let _ = fields.seek(end + 1)
+    let length = read_i32(mut fields)?
+    let response = read_value(mut fields, length)?
+    check_end(fields)?
+    ClientMessage.SaslInitialResponse { mechanism, response }
+}
+
+priv fn parse_command(kind: u8, body: [u8]) -> ClientMessage fails { BadMessage } {
+    let fields = std.bytes.Reader.new(body)
+    match kind {
+        'Q' => {
+            let query = read_text(mut fields)?
+            check_end(fields)?
+            ClientMessage.Query(query)
+        },
+        'P' => parse_parse(mut fields)?,
+        'B' => parse_bind(mut fields)?,
+        'D' => {
+            let (target, name): (Target, str) = read_target(mut fields, "DESCRIBE")?
+            ClientMessage.Describe { target, name }
+        },
+        'E' => {
+            let portal = read_text(mut fields)?
+            let max_rows = read_i32(mut fields)?
+            check_end(fields)?
+            ClientMessage.Execute { portal, max_rows }
+        },
+        'C' => {
+            let (target, name): (Target, str) = read_target(mut fields, "CLOSE")?
+            ClientMessage.Close { target, name }
+        },
+        'H' => {
+            check_end(fields)?
+            ClientMessage.Flush
+        },
+        'S' => {
+            check_end(fields)?
+            ClientMessage.Sync
+        },
+        'X' => ClientMessage.Terminate,
+        'd' => ClientMessage.CopyData(body.to_vec()),
+        'c' => ClientMessage.CopyDone,
+        'f' => ClientMessage.CopyFail(read_text(mut fields)?),
+        'F' => parse_function_call(mut fields)?,
+        _ => fail unknown_type(kind),
+    }
+}
+
+priv fn parse_parse(mut fields: std.bytes.Reader) -> ClientMessage fails { BadMessage } {
+    let name = read_text(mut fields)?
+    let query = read_text(mut fields)?
+    let types: Vec<u32> = []
+    let count = read_count(mut fields)?
+    for _ in 0..count { types.push(read_i32(mut fields)?.to_u32()) }
+    check_end(fields)?
+    ClientMessage.Parse { name, query, types }
+}
+
+priv fn parse_bind(mut fields: std.bytes.Reader) -> ClientMessage fails { BadMessage } {
+    let portal = read_text(mut fields)?
+    let statement = read_text(mut fields)?
+    let parameter_formats = read_formats(mut fields)?
+    let parameters: Vec<Option<Vec<u8>>> = []
+    let count = read_count(mut fields)?
+    for i in 0..count { parameters.push(read_parameter(mut fields, portal, i + 1)?) }
+    let result_formats = read_formats(mut fields)?
+    check_end(fields)?
+    ClientMessage.Bind { portal, statement, parameter_formats, parameters, result_formats }
+}
+
+priv fn read_parameter(mut fields: std.bytes.Reader, portal: str, number: u64) -> Option<Vec<u8>> fails { BadMessage } {
+    try {
+        let length = read_i32(mut fields)?
+        read_value(mut fields, length)?
+    } catch {
+        error => {
+            let place = if portal.is_empty() { "unnamed portal" } else { "portal \"${portal}\"" }
+            fail BadMessage { context: .Some("${place} parameter $$${number}"), ..error }
+        },
+    }
+}
+
+priv fn parse_function_call(mut fields: std.bytes.Reader) -> ClientMessage fails { BadMessage } {
+    let function = read_i32(mut fields)?.to_u32()
+    let argument_formats = read_formats(mut fields)?
+    let arguments: Vec<Option<Vec<u8>>> = []
+    let count = read_count(mut fields)?
+    for _ in 0..count {
+        let length = read_i32(mut fields)?
+        if length < -1 { fail malformed("invalid argument size ${length} in function call message") }
+        arguments.push(read_value(mut fields, length)?)
+    }
+    let result_format = read_i16(mut fields)?
+    check_end(fields)?
+    ClientMessage.FunctionCall { function, argument_formats, arguments, result_format }
+}
+
+priv fn read_target(mut fields: std.bytes.Reader, command: str) -> (Target, str) fails { BadMessage } {
+    let .Some(subtype) = fields.u8() else { fail malformed("no data left in message") }
+    let name = read_text(mut fields)?
+    check_end(fields)?
+    let target: Target = match subtype {
+        'S' => .Statement,
+        'P' => .Portal,
+        _ => fail malformed("invalid ${command} message subtype ${subtype}"),
+    }
+    (target, name)
+}
+
+priv fn read_i16(mut fields: std.bytes.Reader) -> i16 fails { BadMessage } {
+    let .Some(value) = fields.i16_be() else { fail insufficient_data() }
+    value
+}
+
+priv fn read_i32(mut fields: std.bytes.Reader) -> i32 fails { BadMessage } {
+    let .Some(value) = fields.i32_be() else { fail insufficient_data() }
+    value
+}
+
+priv fn read_count(mut fields: std.bytes.Reader) -> u64 fails { BadMessage } {
+    let .Some(count) = fields.u16_be() else { fail insufficient_data() }
+    count.to_u64()
+}
+
+priv fn read_formats(mut fields: std.bytes.Reader) -> Vec<i16> fails { BadMessage } {
+    let formats: Vec<i16> = []
+    let count = read_count(mut fields)?
+    for _ in 0..count { formats.push(read_i16(mut fields)?) }
+    formats
+}
+
+priv fn read_value(mut fields: std.bytes.Reader, length: i32) -> Option<Vec<u8>> fails { BadMessage } {
+    if length == -1 { return .None }
+    if length < 0 { fail insufficient_data() }
+    let .Some(bytes) = fields.take(length.to_u64()) else { fail insufficient_data() }
+    Option.Some(bytes.to_vec())
+}
+
+priv fn read_text(mut fields: std.bytes.Reader) -> str fails { BadMessage } {
+    let start = fields.pos()
+    let end = string_end(fields)?
+    let _ = fields.seek(end + 1)
+    decode_text(fields.view_of()[start..end])?
+}
+
+priv fn string_end(fields: std.bytes.Reader) -> u64 fails { BadMessage } {
+    let bytes = fields.view_of()
+    let end = std.bytes.find_byte(bytes, fields.pos(), bytes.len(), 0)
+    if end == bytes.len() { fail malformed("invalid string in message") }
+    end
+}
+
+priv fn check_end(fields: std.bytes.Reader) fails { BadMessage } {
+    if !fields.is_empty() { fail malformed("invalid message format") }
+}
+
+priv fn decode_text(bytes: [u8]) -> str fails { BadMessage } {
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail invalid_encoding(bytes) }
+}
+
+priv fn invalid_encoding(bytes: [u8]) -> BadMessage {
+    let start: u64 = 0
+    while (try std.bytes.utf8_step(bytes, start)).ok() is .Some(width) { start += width }
+    let end = std.num.min(start + claimed_width(bytes[start]), bytes.len())
+    let message: str = "invalid byte sequence for encoding \"UTF8\":"
+    for at in start..end {
+        message.push(" 0x")
+        std.text.push_hex_u64(mut message, bytes[at].to_u64(), 2)
+    }
+    BadMessage { reaction: .Answer, sqlstate: "22021", message }
+}
+
+priv fn claimed_width(lead: u8) -> u64 {
+    if lead >= 0xc0 && lead < 0xe0 {
+        2
+    } else if lead >= 0xe0 && lead < 0xf0 {
+        3
+    } else if lead >= 0xf0 && lead < 0xf8 {
+        4
+    } else {
+        1
+    }
+}

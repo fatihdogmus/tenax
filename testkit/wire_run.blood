@@ -1,0 +1,351 @@
+namespace testkit
+
+const SILENCE_MS: u64 = 500
+const OWED_ANSWER_MS: u64 = 5000
+const LONGEST_REPLY: u64 = 67108864
+const WIRE_DATABASE: str = "wire"
+const FRESH_DATABASE: [str; 2] = ["DROP DATABASE IF EXISTS wire WITH (FORCE)", "CREATE DATABASE wire TEMPLATE template0"]
+const RECORDED_VERSION: str = "18.6"
+const READY_AND_IDLE: str = "ReadyForQuery status=\"I\""
+
+pub struct WireSettings {
+    pub user: str = "postgres"
+    pub timeout: u64 = 30
+}
+
+pub struct WireOutcome {
+    pub score: FileScore
+    pub diff: str
+}
+
+priv struct WireFailure {
+    line: u64
+    expected: str
+    actual: str
+}
+
+priv struct WireConnection {
+    name: str
+    socket: i32
+    unread: Vec<u8> = []
+    closed: bool = false
+    encryption_requests: u64 = 0
+    server_version: str = ""
+}
+
+priv struct WireRun {
+    connections: Vec<WireConnection>
+    names: WireNames
+}
+
+priv enum WireEvent {
+    Reply(WireMessage)
+    Silence
+    Closed
+}
+
+pub fn run_script(script: WireScript, settings: WireSettings) -> WireOutcome needs { WireNet, std.sys.Clock } {
+    let unready: Option<WireFailure> = try {
+        fresh_database(settings)?
+        .None
+    } catch {
+        NotReady { reason } => .Some(WireFailure { line: 1, expected: "a fresh database", actual: reason }),
+    }
+    if unready.is_some() { return outcome_of(script, 0, unready) }
+    replay(script, settings)
+}
+
+pub fn replay(script: WireScript, settings: WireSettings) -> WireOutcome needs { WireNet, std.sys.Clock } {
+    let run = WireRun { connections: [], names: no_names() }
+    let passed: u64 = 0
+    let failure: Option<WireFailure> = try {
+        for action in script.actions {
+            if action is .Exchange(step) {
+                replay_step(mut run, step, settings)?
+                passed += 1
+            } else {
+                start_connection(mut run, action, settings)?
+            }
+        }
+        end_connections(mut run, script, settings)?
+        .None
+    } catch { e => .Some(e) }
+    close_connections(run)
+    outcome_of(script, passed, failure)
+}
+
+pub fn record_file(path: str, settings: WireSettings) needs { WireNet, std.sys.Clock, std.sys.Fs } fails { BadSuite, NotReady, std.sys.IoError } {
+    let version = ask_version(settings)?
+    if !version.starts_with(RECORDED_VERSION) { fail BadSuite { reason: "only PostgreSQL $RECORDED_VERSION can be recorded, not $version" } }
+    let script = load_script(path)?
+    fresh_database(settings)?
+    std.sys.write_text(path, record_script(script, settings)?)?
+    let again = run_script(load_script(path)?, settings)
+    if !again.score.strict { fail BadSuite { reason: "$path was recorded, but does not pass: ${again.score.problem}" } }
+}
+
+pub fn record_script(script: WireScript, settings: WireSettings) -> str needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let run = WireRun { connections: [], names: no_names() }
+    defer close_connections(run)
+    let replies: Vec<Vec<str>> = []
+    try {
+        for action in script.actions {
+            if action is .Exchange(step) {
+                replies.push(record_step(mut run, step, settings)?)
+            } else {
+                start_connection(mut run, action, settings)?
+            }
+        }
+    } catch {
+        WireFailure { line, expected, actual } => fail BadSuite { reason: "${script.path}:$line: expected $expected; got $actual" },
+    }
+    with_replies(script, replies)
+}
+
+pub fn ask_version(settings: WireSettings) -> str needs { WireNet, std.sys.Clock } fails { NotReady } {
+    let run = WireRun { connections: [], names: no_names() }
+    defer close_connections(run)
+    let at = log_in(mut run, "admin", "postgres", settings)?
+    run.connections[at].server_version.clone()
+}
+
+pub fn fresh_database(settings: WireSettings) needs { WireNet, std.sys.Clock } fails { NotReady } {
+    let run = WireRun { connections: [], names: no_names() }
+    defer close_connections(run)
+    let at = log_in(mut run, "admin", "postgres", settings)?
+    for sql in FRESH_DATABASE { execute_command(mut run, at, sql, settings)? }
+}
+
+priv fn execute_command(mut run: WireRun, at: u64, sql: str, settings: WireSettings) needs { WireNet, std.sys.Clock } fails { NotReady } {
+    send_messages(mut run, at, [WireMessage { name: "Query", fields: [text_field("query", sql)] }])?
+    let complete = false
+    while true {
+        let event = next_event(mut run.connections[at], settings.timeout * 1000, settings)?
+        let text = event_text(mut run, at, event)
+        if complete && text == READY_AND_IDLE { return }
+        if text.starts_with("CommandComplete ") {
+            complete = true
+        } else if !text.starts_with("NoticeResponse") {
+            fail NotReady { reason: "$sql: $text" }
+        }
+    }
+}
+
+priv fn text_field(name: str, text: str) -> WireField { WireField { name: name.clone(), value: .Bytes(std.bytes.of_str(text)) } }
+
+priv fn open_wire(mut run: WireRun, name: str) -> u64 needs { WireNet } fails { NotReady } {
+    let socket = WireNet.open()?
+    run.connections.push(WireConnection { name: name.clone(), socket })
+    run.connections.len() - 1
+}
+
+priv fn log_in(mut run: WireRun, name: str, database: str, settings: WireSettings) -> u64 needs { WireNet, std.sys.Clock } fails { NotReady } {
+    let at = open_wire(mut run, name)?
+    let parameters: Vec<WireValue> = []
+    for (key, value) in [("user", settings.user.clone()), ("database", database.clone())] {
+        parameters.push(.Record([text_field("name", key), text_field("value", value)]))
+    }
+    let startup = WireMessage {
+        name: "StartupMessage",
+        fields: [WireField { name: "major", value: .Number(3) }, WireField { name: "parameters", value: .List(parameters) }],
+    }
+    send_messages(mut run, at, [startup])?
+    let authenticated = false
+    while true {
+        let event = next_event(mut run.connections[at], settings.timeout * 1000, settings)?
+        let text = event_text(mut run, at, event)
+        if authenticated && text == READY_AND_IDLE { break }
+        let kind = text.split(" ")[0].clone()
+        let expected = if authenticated { kind == "ParameterStatus" || kind == "BackendKeyData" || kind == "NoticeResponse" } else { kind == "AuthenticationOk" }
+        if !expected { fail NotReady { reason: text } }
+        authenticated = true
+        if text_after("ParameterStatus name=\"server_version\" value=\"", text) is .Some(version) {
+            run.connections[at].server_version = version.replace("\"", "")
+        }
+    }
+    at
+}
+
+priv fn start_connection(mut run: WireRun, action: WireAction, settings: WireSettings) needs { WireNet, std.sys.Clock } fails { WireFailure } {
+    match action {
+        .Login { line, name } => {
+            let _ = log_in(mut run, name, WIRE_DATABASE, settings) catch {
+                NotReady { reason } => fail WireFailure { line, expected: "a successful login", actual: reason },
+            }
+        },
+        .Connect { line, name } => {
+            let _ = open_wire(mut run, name) catch {
+                NotReady { reason } => fail WireFailure { line, expected: "a connection", actual: reason },
+            }
+        },
+        .Exchange(_) => {},
+    }
+}
+
+priv fn send_messages(mut run: WireRun, at: u64, messages: Vec<WireMessage>) needs { WireNet } fails { NotReady } {
+    if messages.len() == 0 { return }
+    let bytes: Vec<u8> = []
+    for message in messages {
+        let one = try { encode_message(resolve_message(run.names, message)?, true)? } catch { BadSuite { reason } => fail NotReady { reason } }
+        if std.bytes.eq(one, b"\x00\x00\x00\x08\x04\xd2\x16\x2f") || std.bytes.eq(one, b"\x00\x00\x00\x08\x04\xd2\x16\x30") {
+            run.connections[at].encryption_requests += 1
+        }
+        bytes.append_copy(one)
+    }
+    WireNet.send(run.connections[at].socket, bytes)?
+}
+
+priv fn send_step(mut run: WireRun, step: WireStep) -> u64 needs { WireNet } fails { WireFailure } {
+    let at = run.connections.find_index({ connection => connection.name == step.connection }) ?? 0
+    send_messages(mut run, at, step.messages) catch {
+        NotReady { reason } => fail WireFailure { line: step.line, expected: "messages that can be sent", actual: reason },
+    }
+    at
+}
+
+priv fn replay_step(mut run: WireRun, step: WireStep, settings: WireSettings) needs { WireNet, std.sys.Clock } fails { WireFailure } {
+    if step.replies.len() == 0 {
+        fail WireFailure { line: step.line, expected: "recorded replies", actual: "none, so this script is not recorded" }
+    }
+    let at = send_step(mut run, step)?
+    for i in 0..step.replies.len() {
+        let wait_ms = if step.replies[i] == "silence" { SILENCE_MS } else { settings.timeout * 1000 }
+        expect_event(mut run, at, step.replies[i], wait_ms, step.reply_line(i), step.replies[i], settings)?
+    }
+}
+
+priv fn end_connections(mut run: WireRun, script: WireScript, settings: WireSettings) needs { WireNet, std.sys.Clock } fails { WireFailure } {
+    let steps = script.steps()
+    let line = steps[steps.len() - 1].last_line()
+    for connection in run.connections { WireNet.finish(connection.socket) }
+    for at in 0..run.connections.len() {
+        let end = "the end of connection ${run.connections[at].name}"
+        expect_event(mut run, at, "closed", settings.timeout * 1000, line, end, settings)?
+    }
+}
+
+priv fn expect_event(mut run: WireRun, at: u64, wanted: str, wait_ms: u64, line: u64, expected: str, settings: WireSettings)
+    needs { WireNet, std.sys.Clock }
+    fails { WireFailure }
+{
+    let event = next_event(mut run.connections[at], wait_ms, settings) catch {
+        NotReady { reason } => fail WireFailure { line, expected: expected.clone(), actual: reason },
+    }
+    let actual = event_text(mut run, at, event)
+    if actual != wanted { fail WireFailure { line, expected: expected.clone(), actual } }
+}
+
+priv fn record_step(mut run: WireRun, step: WireStep, settings: WireSettings) -> Vec<str> needs { WireNet, std.sys.Clock } fails { WireFailure } {
+    let at = send_step(mut run, step)?
+    let owed = step.messages.filter({ message => message.name == "Query" || message.name == "Sync" || message.name == "FunctionCall" }).len()
+    let replies: Vec<str> = []
+    while true {
+        let event = next_event(mut run.connections[at], if owed > 0 { OWED_ANSWER_MS } else { SILENCE_MS }, settings) catch {
+            NotReady { reason } => fail WireFailure { line: step.line, expected: "whole replies", actual: reason },
+        }
+        if event is .Silence { break }
+        let is_last = event is .Closed
+        if event is .Reply(message) && message.name == "ReadyForQuery" && owed > 0 { owed -= 1 }
+        replies.push(event_text(mut run, at, event))
+        if is_last { break }
+    }
+    if replies.len() == 0 { replies.push("silence") }
+    replies
+}
+
+priv fn event_text(mut run: WireRun, at: u64, event: WireEvent) -> str {
+    match event {
+        .Silence => "silence",
+        .Closed => "closed",
+        .Reply(message) => {
+            let name = run.connections[at].name.clone()
+            write_message(name_reply(mut run.names, name, message))
+        },
+    }
+}
+
+priv fn next_event(mut connection: WireConnection, wait_ms: u64, settings: WireSettings) -> WireEvent needs { WireNet, std.sys.Clock } fails { NotReady } {
+    let start = std.sys.Clock.now()
+    while true {
+        if take_reply(mut connection) is .Some(message) { return .Reply(message) }
+        let is_partial = connection.unread.len() > 0
+        if connection.closed {
+            if declared_length(connection) is .Some(length) && !is_possible(length) {
+                let reply = read_reply(connection.unread)
+                connection.unread = []
+                return .Reply(reply)
+            }
+            if is_partial { fail NotReady { reason: "a connection closed after the start of a reply: ${std.enc.hex_str(connection.unread)}" } }
+            return .Closed
+        }
+        let limit = if is_partial { std.num.max(wait_ms, settings.timeout * 1000) } else { wait_ms }
+        let waited = (std.sys.Clock.now() - start) / NS_PER_MS
+        if waited >= limit {
+            if is_partial { fail NotReady { reason: "only the start of a reply: ${std.enc.hex_str(connection.unread)}" } }
+            return .Silence
+        }
+        match WireNet.receive(connection.socket, limit - waited) {
+            .Bytes(bytes) => connection.unread.append_copy(bytes),
+            .Nothing => {},
+            .Closed => connection.closed = true,
+            .Broken(reason) => fail NotReady { reason: "a broken connection: $reason" },
+        }
+    }
+    .Silence
+}
+
+priv fn declared_length(connection: WireConnection) -> Option<u64> {
+    if connection.unread.len() < 5 { .None } else { .Some(std.bytes.load_u32_be(connection.unread, 1).to_u64()) }
+}
+
+priv fn is_possible(length: u64) -> bool { length >= 4 && length <= LONGEST_REPLY }
+
+priv fn take_reply(mut connection: WireConnection) -> Option<WireMessage> {
+    if connection.unread.len() == 0 { return .None }
+    let first = connection.unread[0]
+    if connection.encryption_requests > 0 {
+        if first != 'E' {
+            connection.encryption_requests -= 1
+            connection.unread.consume(1)
+            return .Some(read_encryption_response(first))
+        }
+    }
+    let length = declared_length(connection)?
+    if !is_possible(length) || connection.unread.len() < length + 1 { return .None }
+    let reply = read_reply(connection.unread.view_of()[0..length + 1])
+    connection.unread.consume(length + 1)
+    if connection.encryption_requests > 0 { connection.encryption_requests -= 1 }
+    .Some(reply)
+}
+
+priv fn close_connections(run: WireRun) needs { WireNet } {
+    for connection in run.connections { WireNet.close(connection.socket) }
+}
+
+priv fn outcome_of(script: WireScript, passed: u64, failure: Option<WireFailure>) -> WireOutcome {
+    let steps = script.steps()
+    let good = if failure is .None { steps.len() } else { std.num.min(passed, steps.len() - 1) }
+    let failed: Vec<Failed> = []
+    for i in good..steps.len() { failed.push(Failed { first_line: steps[i].line, last_line: steps[i].last_line(), order_aware: false }) }
+    let problem = ""
+    let diff = ""
+    if failure is .Some(wrong) {
+        problem = "line ${wrong.line}: expected ${wrong.expected}; got ${wrong.actual}"
+        diff = "${script.path}:${wrong.line}\n- ${wrong.expected}\n+ ${wrong.actual}\n"
+    }
+    let score = FileScore {
+        name: script.name.clone(),
+        tier: "",
+        strict: failure is .None,
+        order_aware: failure is .None,
+        expected: "${script.name}.wire",
+        problem,
+        statements: steps.len(),
+        strict_statements: good,
+        order_aware_statements: good,
+        free_order_statements: 0,
+        failed,
+        not_scored: [],
+    }
+    WireOutcome { score, diff }
+}
