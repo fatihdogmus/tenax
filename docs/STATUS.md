@@ -36,7 +36,7 @@ The [wire scripts](../testkit/README.md#wire-scripts) have one too, also against
 
 | Scripts | Files | Steps |
 |---|---|---|
-| CockroachDB's, recorded anew, and our own | 45 of 45 (39 and 6) | 614 of 614 |
+| CockroachDB's, recorded anew, and our own | 52 of 52 (39 and 13) | 3055 of 3055 |
 
 `testkit self-test` runs 12 small regression tests, 10 small isolation tests and 12 small wire scripts, most of them wrong on purpose, with and
 without a server: 0 surprises.
@@ -56,8 +56,20 @@ Every run in CI attaches its scoreboard.
 
 | Part | State |
 |---|---|
-| Reading and writing the protocol's messages (`tenax-wire`) | Done, but nothing uses it yet: there is no session and no server |
+| Reading and writing the protocol's messages (`tenax-wire`) | Done |
 | Runner for wire scripts, and CockroachDB's scripts | Done. Four scripts are left out, because they test only what CockroachDB or PostGIS has |
+| The session, the buffer that holds an answer back, and cancel keys (`tenax-wire`) | Done as plain functions, but nothing uses them yet: there is no server and no login |
+| The model of the session, and PostgreSQL's verdict on it | Done |
+
+What the model covers:
+
+| Model | States | Steps | Pairs of model and real code |
+|---|---|---|---|
+| The session, in five parts | 189 | 3,262 | 514 pairs, 8,530 steps |
+| Cancel requests, with 2 servers and 3 sessions | 3,379 | 47,847 | The same states, with the real key table and sessions |
+
+- PostgreSQL 18.6 gives the predicted answer to 3,261 of the 3,262 steps. The other one is a commit that [PostgreSQL loses](postgres-compatibility.md#the-session).
+- Each part of the session model holds at most two statement names and two portal names. More names are covered only by random conversations of up to 300 steps.
 
 ## Waiting for the owner
 

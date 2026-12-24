@@ -127,6 +127,7 @@ login a
 | `testkit/out/testkit wire simple copy` | Runs only these |
 | `testkit/out/testkit wire --host HOST --port PORT --user USER` | Runs them against another server. The address is as seen from this computer |
 | `testkit/out/testkit record-wire testkit/wire/cancel.wire` | Writes the replies into a script. Only PostgreSQL 18.6 may answer |
+| `testkit/out/testkit session-scripts` | Writes the scripts of the [session model](#scripts-from-the-session-model), without replies |
 
 A run drops and creates the database `wire` before each script, so do not start two at the same time. The results are in
 `testkit/out/wire/`: the two scoreboards, which count steps, and `wire.diffs` with the first wrong reply of each script.
@@ -135,10 +136,25 @@ The scripts are in two places:
 
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
-- `testkit/wire/`: our own, for the start of a connection, hostile input, cancel requests, large replies and messages in the middle of `COPY`.
+- `testkit/wire/`: our own, for the start of a connection, hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names,
+  the order of errors, and the [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
 commit it. Never write or change a reply by hand.
+
+### Scripts from the session model
+
+The session model (`session_model*.blood`) says what a server answers to each message in each state. The files `testkit/wire/session_*.wire` take
+every step of its small models, so that PostgreSQL can judge the model. A test compares every recorded reply with the model's. Never edit these files
+by hand. After you change the model, write and record them again:
+
+1. `blood build testkit.main -o testkit/out/testkit`
+2. `testkit/out/testkit session-scripts`
+3. `testkit/out/testkit record-wire testkit/wire/session_*.wire`
+4. `blood test`. The first reply that differs from the model's is shown with its file, line and messages.
+
+Recording all five takes more than 20 minutes: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
+server skips after an error. Replaying them takes a few seconds.
 
 ### The format
 
@@ -190,6 +206,15 @@ Everything else is compared, byte for byte.
 - At the end of a script each connection is closed from our side, and the server must then close it without another word. This finds
   replies that come too late or too often.
 - The recorder runs a script again at once, and fails if the replies are not the same.
+
+**Scripts from the session model** (`session_scripts.blood`)
+
+- A step ends only where the model says that the server answers `ReadyForQuery` or closes the connection, so the recorder does not stop in the middle of an
+  answer. Where messages are still unanswered and the walk has to leave the connection, it sends `Sync` first.
+- Before `Terminate`, a `Flush` is sent if replies may still be waiting in the server, because a server that ends need not send them.
+- PostgreSQL 18.6 does not commit at a `Sync` that follows `Execute` and then `Query` or `FunctionCall`, and its connection is broken after that.
+  PostgreSQL's manual says that it commits, and the model does. The walk takes such a step last on its connection. If the model says that this commit
+  fails, PostgreSQL cannot be asked, and the step is left out. A test says how many are.
 
 **Splitting a script into statements** (`script.blood`)
 

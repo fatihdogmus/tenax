@@ -1,0 +1,559 @@
+namespace wire
+
+@derive(Copy, Eq)
+priv enum Asked {
+    Nothing
+    ReadyForQuery
+    Refusal
+    Parse
+    Bind
+    Close
+    Execute
+    Describe(Target)
+    Columns
+}
+
+@derive(Copy)
+priv struct Numbered {
+    number: u64
+    returns_rows: bool
+}
+
+priv struct Watched {
+    session: Session
+    work: Option<Work>
+    is_interrupted: bool
+    has_transaction: bool
+    statements: Vec<Numbered>
+    portals: Vec<Numbered>
+    asked: Asked
+    has_failed: bool
+    is_skipping: bool
+    is_settled: bool
+    is_ending: bool
+    is_lost: bool
+    has_said_goodbye: bool
+    is_closed: bool
+}
+
+priv fn new_watched() -> Watched {
+    Watched {
+        session: Session.new(),
+        work: .None,
+        is_interrupted: false,
+        has_transaction: false,
+        statements: [],
+        portals: [],
+        asked: .Nothing,
+        has_failed: false,
+        is_skipping: false,
+        is_settled: false,
+        is_ending: false,
+        is_lost: false,
+        has_said_goodbye: false,
+        is_closed: false,
+    }
+}
+
+priv fn place_of(objects: Vec<Numbered>, number: u64) -> Option<u64> {
+    for at in 0..objects.len() {
+        if objects[at].number == number { return .Some(at) }
+    }
+    Option.None
+}
+
+priv fn holds_number(objects: Vec<Numbered>, number: u64) -> bool { place_of(objects, number) is .Some(_) }
+
+priv fn returns_rows(objects: Vec<Numbered>, number: u64) -> bool {
+    match place_of(objects, number) {
+        .Some(at) => objects[at].returns_rows,
+        .None => false,
+    }
+}
+
+priv fn takes_lowest(mut objects: Vec<Numbered>, number: u64, returns_rows: bool) -> bool {
+    let lowest: u64 = 0
+    while holds_number(objects, lowest) { lowest += 1 }
+    objects.push(Numbered { number, returns_rows })
+    number == lowest
+}
+
+priv fn drops_number(mut objects: Vec<Numbered>, number: u64) -> bool {
+    let kept: Vec<Numbered> = []
+    for object in objects {
+        if object.number != number { kept.push(object) }
+    }
+    let is_dropped_once = kept.len() + 1 == objects.len()
+    objects = kept
+    is_dropped_once
+}
+
+priv fn asked_by_kind(kind: u8) -> Asked {
+    match kind {
+        'Q' | 'F' | 'S' => .ReadyForQuery,
+        'P' | 'B' | 'D' | 'E' | 'C' | 'H' => .Refusal,
+        _ => .Nothing,
+    }
+}
+
+priv fn asked_by(message: ClientMessage) -> Asked {
+    match message {
+        .Query(_) | .Sync | .FunctionCall { .. } => .ReadyForQuery,
+        .Parse { .. } => .Parse,
+        .Bind { .. } => .Bind,
+        .Close { .. } => .Close,
+        .Execute { .. } => .Execute,
+        .Describe { target, .. } => .Describe(target),
+        .Skipped { kind, .. } => asked_by_kind(kind),
+        _ => .Nothing,
+    }
+}
+
+priv fn Watched.is_committing(w: Watched) -> bool { w.work is .Some(.Commit { .. }) }
+
+priv fn Watched.fits(w: Watched, event: Event) -> bool {
+    if event is .Cancel | .Shutdown | .ConnectionLost { return true }
+    if w.is_closed { return false }
+    match w.work {
+        .None => match event {
+            .Message(message) => client_expected(message) is .Command,
+            .BadMessage(_) => true,
+            _ => false,
+        },
+        .Some(work) => match event {
+            .Notice(_) | .Failed(_) => true,
+            .FailedAfterPlanning { .. } => work is .RunParsed { .. } | .Bind { .. },
+            .Columns(_) | .Row(_) => work is .RunParsed { .. } | .RunPortal { .. } | .CallFunction { .. },
+            .Parsed(_) => work is .Parse { .. },
+            .Prepared { .. } => work is .Prepare { .. },
+            .Bound => work is .Bind { .. },
+            .Described { .. } => work is .DescribeStatement { .. } | .DescribePortal { .. },
+            .Finished { .. } => work is .RunParsed { .. } | .RunPortal { .. },
+            .Suspended => match work {
+                .RunPortal { portal, max_rows } => max_rows > 0 && returns_rows(w.portals, portal),
+                _ => false,
+            },
+            .Returned(_) => work is .CallFunction { .. },
+            .Committed => work is .Commit { .. },
+            _ => false,
+        },
+    }
+}
+
+priv fn Watched.take_question(mut w: Watched, asked: Asked, ends_skipping: bool) {
+    if w.is_skipping && !ends_skipping { return }
+    w.is_skipping = false
+    w.asked = asked
+}
+
+priv fn Watched.close_work(mut w: Watched, event: Event) {
+    let chains = event is .Committed && w.work is .Some(.Commit { chain: true })
+    if w.is_committing() { w.has_transaction = chains }
+    if event is .Prepared { returns_rows, .. } {
+        let last = w.statements.len() - 1
+        w.statements[last].returns_rows = returns_rows
+    }
+    w.work = .None
+}
+
+priv fn Watched.take_in(mut w: Watched, event: Event) {
+    match event {
+        .Message(message) => {
+            let ends_skipping = message is .Sync || message is .Skipped { kind: 'S', .. }
+            w.take_question(asked_by(message), ends_skipping)
+        },
+        .BadMessage(error) => {
+            if error.reaction is .Answer { w.take_question(asked_by_kind(error.kind), error.kind == 'S') }
+        },
+        .Shutdown => { w.is_ending = true },
+        .ConnectionLost => {
+            w.is_ending = true
+            w.is_lost = true
+        },
+        .Cancel | .Columns(_) | .Row(_) | .Notice(_) => (),
+        _ => w.close_work(event),
+    }
+}
+
+priv fn Watched.is_answered(mut w: Watched, asked: Asked) -> bool {
+    let is_due = w.asked == asked
+    w.asked = .Nothing
+    is_due
+}
+
+priv fn Watched.hears_error(mut w: Watched, severity: str) -> bool {
+    if severity == "FATAL" {
+        w.has_said_goodbye = true
+        return true
+    }
+    if w.asked is .Nothing || w.has_failed { return false }
+    if w.asked is .ReadyForQuery {
+        w.has_failed = true
+    } else {
+        w.asked = .Nothing
+        w.is_skipping = true
+    }
+    true
+}
+
+priv fn Watched.hears_ready(mut w: Watched, status: TransactionStatus) -> bool {
+    w.has_failed = false
+    w.is_settled = false
+    let is_idle = status is .Idle
+    let is_true = status == w.session.status() && is_idle != w.has_transaction
+    w.is_answered(.ReadyForQuery) && w.work is .None && is_true
+}
+
+priv fn Watched.hears(mut w: Watched, message: ServerMessage) -> bool {
+    match message {
+        .NoticeResponse(_) => true,
+        .ErrorResponse(report) => w.hears_error(report.severity),
+        .ReadyForQuery(status) => w.hears_ready(status),
+        .DataRow(_) => w.work is .Some(.RunParsed { .. }) || w.work is .Some(.RunPortal { .. }),
+        .RowDescription(_) => {
+            if w.asked is .ReadyForQuery { return w.work is .Some(.RunParsed { .. }) }
+            if w.asked is .Columns { w.is_answered(.Columns) } else { w.is_answered(.Describe(.Portal)) }
+        },
+        .NoData => if w.asked is .Columns { w.is_answered(.Columns) } else { w.is_answered(.Describe(.Portal)) },
+        .ParameterDescription(_) => {
+            let is_due = w.is_answered(.Describe(.Statement))
+            w.asked = .Columns
+            is_due
+        },
+        .ParseComplete => w.is_answered(.Parse),
+        .BindComplete => w.is_answered(.Bind),
+        .CloseComplete => w.is_answered(.Close),
+        .PortalSuspended => w.is_answered(.Execute),
+        .CommandComplete(_) | .EmptyQueryResponse => w.asked is .ReadyForQuery || w.is_answered(.Execute),
+        .FunctionCallResponse(_) => w.asked is .ReadyForQuery,
+        _ => false,
+    }
+}
+
+priv fn Watched.begins(mut w: Watched, work: Work) -> bool {
+    let is_alone = w.work is .None && !w.is_ending
+    let is_known = match work {
+        .Prepare { statement, .. } => takes_lowest(mut w.statements, statement, false),
+        .Bind { portal, statement, .. } => {
+            let gives_rows = returns_rows(w.statements, statement)
+            holds_number(w.statements, statement) && takes_lowest(mut w.portals, portal, gives_rows)
+        },
+        .DescribeStatement { statement } => holds_number(w.statements, statement),
+        .DescribePortal { portal } | .RunPortal { portal, .. } => holds_number(w.portals, portal),
+        .Commit { .. } => w.has_transaction && w.portals.is_empty(),
+        .Parse { .. } | .RunParsed { .. } | .CallFunction { .. } => true,
+    }
+    if !(work is .Parse { .. } | .Commit { .. }) { w.has_transaction = true }
+    w.work = .Some(work.clone())
+    w.is_interrupted = false
+    is_alone && is_known
+}
+
+priv fn Watched.sees(mut w: Watched, action: Action) -> bool {
+    if w.is_closed { return false }
+    if w.has_said_goodbye && !(action is .Flush | .Close) { return false }
+    match action {
+        .Send(message) => !w.is_lost && w.hears(message),
+        .Flush => !w.is_lost,
+        .Settle => {
+            let is_first = !w.is_settled
+            w.is_settled = true
+            is_first
+        },
+        .Start(work) => w.begins(work),
+        .Interrupt => {
+            let is_first = !w.is_interrupted
+            w.is_interrupted = true
+            is_first && w.work is .Some(_) && !w.is_committing()
+        },
+        .Rollback { chain } => {
+            let is_due = w.has_transaction && w.work is .None
+            w.has_transaction = chain
+            is_due
+        },
+        .ForgetStatement(number) => drops_number(mut w.statements, number),
+        .ForgetPortal(number) => drops_number(mut w.portals, number),
+        .Close => {
+            w.is_closed = true
+            !w.has_transaction && w.work is .None
+        },
+    }
+}
+
+priv fn Watched.rests(w: Watched) -> bool {
+    let is_working = w.work is .Some(_)
+    if w.is_closed { return !w.session.wants_message() && !is_working }
+    if w.is_ending { return is_working && !w.session.wants_message() }
+    w.session.wants_message() != is_working
+        && (is_working || w.asked is .Nothing)
+        && (w.has_transaction || w.portals.is_empty())
+}
+
+priv fn Watched.keeps_failed_number(w: Watched, work: Option<Work>, event: Event) -> bool {
+    if w.is_closed || !(event is .Failed(_) | .FailedAfterPlanning { .. }) { return false }
+    match work {
+        .Some(.Prepare { statement, .. }) => holds_number(w.statements, statement),
+        .Some(.Bind { portal, .. }) => holds_number(w.portals, portal),
+        _ => false,
+    }
+}
+
+priv fn Watched.answers_cancel(w: Watched, before: Session, actions: Vec<Action>) -> bool {
+    let interrupts = w.work is .Some(_) && !w.is_committing() && !w.is_interrupted
+    if interrupts { return actions.len() == 1 && actions[0] is .Interrupt }
+    actions.is_empty() && w.session == before
+}
+
+priv fn Watched.passes(mut w: Watched, event: Event) -> bool {
+    let is_due = w.fits(event)
+    let before = w.session.clone()
+    let answer: Option<Vec<Action>> = try { .Some(w.session.handle(event.clone())?) } catch { OutOfTurn {} => .None }
+    let .Some(actions) = move answer else { return !is_due && w.session == before }
+    if !is_due { return false }
+    if event is .Cancel && !w.answers_cancel(before, actions) { return false }
+    if w.is_closed { return actions.is_empty() && w.session == before }
+    let work = w.work.clone()
+    w.take_in(event)
+    for action in actions {
+        if !w.sees(action) { return false }
+    }
+    w.rests() && !w.keeps_failed_number(work, event)
+}
+
+priv fn draw_name(mut t: std.Tape) -> str {
+    match t.pick(9) {
+        0 | 1 | 2 => "",
+        3 | 4 => "a",
+        5 => "b",
+        6 => "${LONG_NAME}x",
+        7 => "${LONG_NAME}y",
+        _ => LONG_NAME.clone(),
+    }
+}
+
+priv fn draw_message_kind(mut t: std.Tape) -> u8 {
+    let kinds: [u8; 13] = ['Q', 'P', 'B', 'D', 'E', 'C', 'H', 'S', 'F', 'd', 'c', 'f', 'X']
+    kinds[t.pick(13)]
+}
+
+priv fn draw_bad_message(mut t: std.Tape) -> Event {
+    let reaction: Reaction = match t.pick(40) {
+        38 => .AnswerAndClose,
+        39 => .Close,
+        _ => .Answer,
+    }
+    let context: Option<str> = if t.pick(4) == 3 { .Some("portal") } else { .None }
+    let kind = draw_message_kind(mut t)
+    Event.BadMessage(BadMessage { reaction, sqlstate: "08P01", message: "broken", kind, context })
+}
+
+priv fn draw_session_bind(mut t: std.Tape) -> ClientMessage {
+    let portal = draw_name(mut t)
+    let statement = draw_name(mut t)
+    let given = if t.pick(4) == 3 { t.pick(3) } else { 0 }
+    let formats = if t.pick(4) == 3 { t.pick(4) } else { 0 }
+    ClientMessage.Bind {
+        portal,
+        statement,
+        parameter_formats: Vec.filled(formats, 0),
+        parameters: Vec.filled(given, .None),
+        result_formats: [],
+    }
+}
+
+priv fn draw_request(mut t: std.Tape) -> Event {
+    match t.pick(30) {
+        0 | 1 | 2 => .Message(.Sync),
+        3 | 4 | 5 | 6 => .Message(.Query("q")),
+        7 | 8 | 9 | 10 | 11 | 12 => .Message(.Parse { name: draw_name(mut t), query: "q", types: [] }),
+        13 | 14 | 15 | 16 | 17 | 18 => .Message(draw_session_bind(mut t)),
+        19 | 20 | 21 | 22 | 23 => {
+            let portal = draw_name(mut t)
+            let limits: [i32; 4] = [0, 1, 1, -1]
+            Event.Message(.Execute { portal, max_rows: limits[t.pick(4)] })
+        },
+        24 => {
+            let target = draw_target(mut t)
+            Event.Message(.Describe { target, name: draw_name(mut t) })
+        },
+        25 => {
+            let target = draw_target(mut t)
+            Event.Message(.Close { target, name: draw_name(mut t) })
+        },
+        26 => .Message(.FunctionCall { function: 1, argument_formats: [], arguments: [], result_format: 0 }),
+        27 => .Message(.Flush),
+        28 => draw_bad_message(mut t),
+        _ => draw_rare_request(mut t),
+    }
+}
+
+priv fn draw_rare_request(mut t: std.Tape) -> Event {
+    match t.pick(8) {
+        0 | 1 | 2 | 3 => .Message(.Skipped { kind: draw_message_kind(mut t), length: 20 }),
+        4 => .Message(.CopyData([])),
+        5 => .Message(.CopyDone),
+        6 => .Message(.CopyFail("")),
+        _ => .Message(.Terminate),
+    }
+}
+
+priv fn draw_statement_kind(mut t: std.Tape) -> StatementKind {
+    match t.pick(10) {
+        0 | 1 | 2 | 3 | 4 => .Other,
+        5 | 6 => .Begin,
+        7 => .Commit { chain: t.pick(3) == 2 },
+        8 => .Rollback { chain: t.pick(3) == 2 },
+        _ => .Commit { chain: false },
+    }
+}
+
+priv fn draw_statement_kinds(mut t: std.Tape) -> Vec<StatementKind> {
+    let count: u64 = match t.pick(6) {
+        4 => 0,
+        5 => 2 + t.pick(3),
+        _ => 1,
+    }
+    let kinds: Vec<StatementKind> = []
+    for _ in 0..count { kinds.push(draw_statement_kind(mut t)) }
+    kinds
+}
+
+priv fn draw_columns(mut t: std.Tape) -> Option<Vec<Column>> { if t.bool() { .Some([some_column()]) } else { .None } }
+
+priv fn draw_success(mut t: std.Tape, work: Work, portals: Vec<Numbered>) -> Event {
+    match work {
+        .Parse { .. } => .Parsed(draw_statement_kinds(mut t)),
+        .Prepare { .. } => {
+            let parameters: u64 = if t.pick(5) == 4 { 1 } else { 0 }
+            Event.Prepared { parameters, returns_rows: t.bool() }
+        },
+        .Bind { .. } => .Bound,
+        .DescribeStatement { .. } | .DescribePortal { .. } => {
+            .Described { parameters: [], columns: draw_columns(mut t) }
+        },
+        .RunPortal { portal, max_rows } => {
+            let can_suspend = max_rows > 0 && returns_rows(portals, portal)
+            if can_suspend && t.bool() { .Suspended } else { finished("DONE") }
+        },
+        .RunParsed { .. } => finished("DONE"),
+        .CallFunction { .. } => .Returned(.None),
+        .Commit { .. } => .Committed,
+    }
+}
+
+priv fn draw_result(mut t: std.Tape, work: Work, portals: Vec<Numbered>) -> Event {
+    let choice = t.pick(12)
+    if choice == 11 { return .Notice(engine_error()) }
+    if choice == 10 {
+        let after_planning = work is .RunParsed { .. } | .Bind { .. } && t.bool()
+        if after_planning { return .FailedAfterPlanning { report: engine_error(), returns_rows: t.bool() } }
+        return .Failed(engine_error())
+    }
+    if choice >= 8 && work is .RunParsed { .. } | .RunPortal { .. } | .CallFunction { .. } {
+        return if choice == 8 { .Row([]) } else { .Columns([]) }
+    }
+    draw_success(mut t, work, portals)
+}
+
+priv fn draw_any_event(mut t: std.Tape) -> Event {
+    match t.pick(12) {
+        0 => .Committed,
+        1 => .Bound,
+        2 => .Suspended,
+        3 => .Parsed([.Other]),
+        4 => .Prepared { parameters: 0, returns_rows: false },
+        5 => .Described { parameters: [], columns: .None },
+        6 => finished("DONE"),
+        7 => .Returned(.None),
+        8 => .Row([]),
+        9 => .Failed(engine_error()),
+        10 => .Message(draw_startup(mut t)),
+        _ => draw_request(mut t),
+    }
+}
+
+priv fn Watched.draw_event(w: Watched, mut t: std.Tape) -> Event {
+    let choice = t.pick(160)
+    if choice == 159 { return .Shutdown }
+    if choice == 158 { return .ConnectionLost }
+    if choice >= 148 { return .Cancel }
+    if choice >= 138 { return draw_any_event(mut t) }
+    match w.work {
+        .Some(work) => draw_result(mut t, work, w.portals),
+        .None => if w.is_skipping && t.pick(3) == 2 { .Message(.Sync) } else { draw_request(mut t) },
+    }
+}
+
+priv const SESSION_GOALS: [str; 13] = [
+    "a commit fails",
+    "a commit chains",
+    "a portal is suspended",
+    "a message is broken",
+    "a message is skipped",
+    "work is cancelled",
+    "a commit is cancelled",
+    "a shutdown during work",
+    "a shutdown during a commit",
+    "a connection lost during work",
+    "an event out of turn",
+    "a transaction left open",
+    "a command in a failed block",
+]
+
+priv fn note_goals(mut reached: verify.ReachTracker, w: Watched, event: Event) {
+    let is_working = w.work is .Some(_)
+    let is_committing = w.is_committing()
+    let status = w.session.status()
+    let is_question = event is .Message(_) && w.session.wants_message()
+    let _ = reached.sometimes("a commit fails", is_committing && event is .Failed(_))
+    let _ = reached.sometimes("a commit chains", event is .Committed && w.work is .Some(.Commit { chain: true }))
+    let _ = reached.sometimes("a portal is suspended", event is .Suspended && w.fits(event))
+    let _ = reached.sometimes("a message is broken", event is .BadMessage(_) && w.session.wants_message())
+    let _ = reached.sometimes("a message is skipped", w.is_skipping && is_question)
+    let _ = reached.sometimes("work is cancelled", event is .Cancel && is_working && !is_committing)
+    let _ = reached.sometimes("a commit is cancelled", event is .Cancel && is_committing)
+    let _ = reached.sometimes("a shutdown during work", event is .Shutdown && is_working && !is_committing)
+    let _ = reached.sometimes("a shutdown during a commit", event is .Shutdown && is_committing)
+    let _ = reached.sometimes("a connection lost during work", event is .ConnectionLost && is_working)
+    let _ = reached.sometimes("an event out of turn", !w.fits(event))
+    let _ = reached.sometimes("a transaction left open", status is .InTransaction && is_question)
+    let _ = reached.sometimes("a command in a failed block", status is .Failed && is_question)
+}
+
+priv fn session_keeps_its_rules(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let watched = new_watched()
+    for _ in 0..1 + t.pick(100) {
+        let event = watched.draw_event(mut t)
+        note_goals(mut reached, watched, event)
+        if !watched.passes(event) { return false }
+    }
+    true
+}
+
+test "whatever the client and the engine do, every message is answered once and every transaction and number ends once" {
+    let reached = verify.ReachTracker.new()
+    for goal in SESSION_GOALS { reached.expect(.Sometimes, goal) }
+    verify.property(name: "session rules", seed: 31, trials: 2000) { mut t =>
+        session_keeps_its_rules(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv fn comes_back_after_sync(mut t: std.Tape) -> bool {
+    let watched = new_watched()
+    for _ in 0..1 + t.pick(60) {
+        let event = watched.draw_event(mut t)
+        if !watched.passes(event) { return false }
+    }
+    while watched.work is .Some(_) {
+        if !watched.passes(.Failed(engine_error())) { return false }
+    }
+    if watched.is_closed { return true }
+    if !watched.passes(.Message(.Sync)) { return false }
+    if watched.work is .Some(_) && !watched.passes(.Committed) { return false }
+    !(watched.asked is .ReadyForQuery) && !watched.is_skipping && watched.session.wants_message()
+}
+
+test "from every state a Sync leads back to an answered client" {
+    verify.property(name: "session after sync", seed: 32, trials: 1000) { mut t => comes_back_after_sync(mut t) }
+}

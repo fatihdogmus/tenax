@@ -1,0 +1,468 @@
+namespace testkit
+
+@derive(Copy, Eq, Hash)
+pub enum SessionBlock { Idle, Started, Pipelined, Implicit, Paused, Open, Failed, Closed }
+
+@derive(Copy, Eq, Hash)
+pub enum SessionPrepared {
+    Missing
+    Empty
+    Holds(SessionStatement)
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SessionPortal {
+    Missing
+    Blank
+    Live { statement: SessionStatement, taken: u64 }
+    Finished
+    Dead { has_rows: bool }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SessionState {
+    pub block: SessionBlock
+    pub doomed: bool
+    pub skipping: bool
+    pub prepared: [SessionPrepared; 3]
+    pub portals: [SessionPortal; 3]
+}
+
+@derive(Eq, Hash)
+pub struct SessionAction { pub messages: Vec<SessionMessage> }
+
+pub struct SessionModel {
+    pub title: str
+    pub offers: Vec<SessionAction>
+}
+
+pub struct SessionReaction {
+    pub state: SessionState
+    pub replies: Vec<str>
+    pub refused: bool
+}
+
+@derive(Copy)
+priv enum SessionFetch { Refused, Suspended, Completed }
+
+const NO_STATEMENTS: [SessionPrepared; 3] = [.Missing, .Missing, .Missing]
+const NO_PORTALS: [SessionPortal; 3] = [.Missing, .Missing, .Missing]
+
+priv fn first_session() -> SessionState {
+    SessionState { block: .Idle, doomed: false, skipping: false, prepared: NO_STATEMENTS, portals: NO_PORTALS }
+}
+
+priv fn closed_session() -> SessionState { SessionState { block: .Closed, ..first_session() } }
+
+priv fn without_transaction(s: SessionState, block: SessionBlock) -> SessionState {
+    SessionState { block, doomed: false, portals: NO_PORTALS, ..s }
+}
+
+priv fn dead_portal(portal: SessionPortal) -> SessionPortal {
+    match portal {
+        .Live { statement, .. } => .Dead(returns_rows(statement)),
+        .Finished => .Dead(false),
+        _ => portal,
+    }
+}
+
+priv fn after_error(s: SessionState) -> SessionState {
+    match s.block {
+        .Idle | .Failed | .Closed => s,
+        .Open => {
+            let failed = SessionState { block: .Failed, doomed: false, ..s }
+            for slot in 0..SESSION_NAMES { failed.portals[slot] = dead_portal(s.portals[slot]) }
+            failed
+        },
+        _ => without_transaction(s, .Idle),
+    }
+}
+
+priv fn refuse(mut r: SessionReaction, error: str) {
+    r.replies.push(error.clone())
+    r.state = after_error(r.state)
+    r.refused = true
+}
+
+priv fn start_command(mut r: SessionReaction) {
+    let block = r.state.block
+    match block {
+        .Idle => r.state.block = .Started,
+        .Pipelined | .Paused => r.state.block = .Implicit,
+        _ => (),
+    }
+}
+
+priv fn commit_transaction(mut r: SessionReaction, next: SessionBlock) -> bool {
+    if r.state.doomed {
+        r.state = without_transaction(r.state, .Idle)
+        refuse(mut r, orphan_error())
+        return false
+    }
+    r.state = without_transaction(r.state, next)
+    true
+}
+
+priv fn finish_command(mut r: SessionReaction) -> bool {
+    let block = r.state.block
+    match block {
+        .Started => return commit_transaction(mut r, .Idle),
+        .Implicit => r.state.block = .Paused,
+        _ => (),
+    }
+    true
+}
+
+priv fn control_transaction(mut r: SessionReaction, statement: SessionStatement) -> bool {
+    let block = r.state.block
+    let in_block = block is .Open | .Failed
+    if statement is .Begin {
+        if in_block { r.replies.push(server_warning("25001", "there is already a transaction in progress")) }
+        r.state.block = .Open
+        r.replies.push(command_complete("BEGIN"))
+        return true
+    }
+    let chains = statement is .CommitAndChain | .RollbackAndChain
+    let commits = statement is .Commit | .CommitAndChain
+    if !in_block && chains {
+        refuse(mut r, server_error("25P01", "${statement_text(statement)} can only be used in transaction blocks"))
+        return false
+    }
+    if !in_block { r.replies.push(server_warning("25P01", "there is no transaction in progress")) }
+    let next: SessionBlock = if chains { .Open } else { .Idle }
+    if !commits || block == .Failed {
+        r.state = without_transaction(r.state, next)
+        r.replies.push(command_complete("ROLLBACK"))
+        return true
+    }
+    if !commit_transaction(mut r, next) { return false }
+    r.replies.push(command_complete("COMMIT"))
+    true
+}
+
+priv fn fetch_rows(mut r: SessionReaction, statement: SessionStatement, taken: u64, limit: u64) -> SessionFetch {
+    let rows = rows_returned(statement)
+    let to_the_end = limit == 0 || !returns_rows(statement) || taken + limit > rows.len()
+    let end = if to_the_end { rows.len() } else { taken + limit }
+    for i in taken..end { r.replies.push("DataRow values=[\"${rows[i]}\"]") }
+    if to_the_end && statement is .FailSecondRow {
+        refuse(mut r, division_error())
+        return .Refused
+    }
+    if statement is .InsertOrphan { r.state.doomed = true }
+    if to_the_end { .Completed } else { .Suspended }
+}
+
+priv fn answer_statement(mut r: SessionReaction, statements: Vec<SessionStatement>, at: u64) -> bool {
+    let statement = statements[at]
+    if r.state.block == .Failed && !ends_transaction(statement) {
+        refuse(mut r, aborted_error())
+        return false
+    }
+    start_command(mut r)
+    if statements.len() > 1 && r.state.block == .Started { r.state.block = .Implicit }
+    if statement is .MissingColumn {
+        refuse(mut r, missing_column_error(text_before(statements, at)))
+        return false
+    }
+    if statement is .FailPlanning {
+        refuse(mut r, division_error())
+        return false
+    }
+    if controls_transaction(statement) {
+        r.state.portals[0] = .Missing
+        return control_transaction(mut r, statement)
+    }
+    r.state.portals[0] = .Live { statement, taken: 0 }
+    if columns_returned(statement) is .Some(columns) { r.replies.push(columns) }
+    if fetch_rows(mut r, statement, 0, 0) is .Refused { return false }
+    r.state.portals[0] = .Missing
+    if at + 1 == statements.len() {
+        if statements.len() > 1 && r.state.block == .Implicit { r.state.block = .Started }
+        if !finish_command(mut r) { return false }
+    }
+    r.replies.push(statement_complete(statement, rows_returned(statement).len()))
+    true
+}
+
+priv fn answer_query(mut r: SessionReaction, statements: Vec<SessionStatement>) {
+    start_command(mut r)
+    r.state.prepared[0] = .Missing
+    if syntax_error_in(statements) is .Some(error) {
+        refuse(mut r, error)
+        return
+    }
+    if statements.len() == 0 {
+        let _ = finish_command(mut r)
+        r.replies.push("EmptyQueryResponse")
+        return
+    }
+    for at in 0..statements.len() {
+        if !answer_statement(mut r, statements, at) { return }
+    }
+}
+
+priv fn answer_parse(mut r: SessionReaction, slot: u64, statements: Vec<SessionStatement>) {
+    start_command(mut r)
+    if slot == 0 { r.state.prepared[0] = .Missing }
+    if syntax_error_in(statements) is .Some(error) {
+        refuse(mut r, error)
+        return
+    }
+    if statements.len() > 1 {
+        refuse(mut r, server_error("42601", "cannot insert multiple commands into a prepared statement"))
+        return
+    }
+    let prepared: SessionPrepared = if statements.len() == 0 { .Empty } else { .Holds(statements[0]) }
+    if prepared is .Holds(statement) {
+        if r.state.block == .Failed && !ends_transaction(statement) {
+            refuse(mut r, aborted_error())
+            return
+        }
+        if statement is .MissingColumn {
+            refuse(mut r, missing_column_error(0))
+            return
+        }
+    }
+    if !(r.state.prepared[slot] is .Missing) {
+        refuse(mut r, server_error("42P05", "prepared statement \\\"${STATEMENT_NAMES[slot]}\\\" already exists"))
+        return
+    }
+    r.state.prepared[slot] = prepared
+    r.replies.push("ParseComplete")
+}
+
+priv fn answer_bind(mut r: SessionReaction, portal: u64, from_slot: u64, parameters: u64) {
+    let prepared = r.state.prepared[from_slot]
+    if prepared is .Missing {
+        refuse(mut r, no_statement_error(from_slot))
+        return
+    }
+    start_command(mut r)
+    let wanted = if prepared is .Holds(statement) { parameters_of(statement) } else { 0 }
+    if parameters != wanted {
+        let name = STATEMENT_NAMES[from_slot]
+        refuse(mut r, server_error("08P01", "bind message supplies $parameters parameters, but prepared statement \\\"$name\\\" requires $wanted"))
+        return
+    }
+    let may_run = prepared is .Holds(statement) && ends_transaction(statement)
+    if r.state.block == .Failed && !may_run {
+        refuse(mut r, aborted_error())
+        return
+    }
+    if portal != 0 && !(r.state.portals[portal] is .Missing) {
+        refuse(mut r, server_error("42P03", "cursor \\\"${PORTAL_NAMES[portal]}\\\" already exists"))
+        return
+    }
+    r.state.portals[portal] = .Blank
+    if prepared is .Holds(.FailPlanning) {
+        refuse(mut r, division_error())
+        return
+    }
+    if prepared is .Holds(statement) { r.state.portals[portal] = .Live { statement, taken: 0 } }
+    r.replies.push("BindComplete")
+}
+
+priv fn answer_describe_statement(mut r: SessionReaction, slot: u64) {
+    start_command(mut r)
+    let prepared = r.state.prepared[slot]
+    if prepared is .Missing {
+        refuse(mut r, no_statement_error(slot))
+        return
+    }
+    let columns: Option<str> = if prepared is .Holds(statement) { columns_returned(statement) } else { .None }
+    if r.state.block == .Failed && columns is .Some(_) {
+        refuse(mut r, aborted_error())
+        return
+    }
+    let types = if prepared is .Holds(.EchoParameter) { "25" } else { "" }
+    r.replies.push("ParameterDescription types=[$types]")
+    r.replies.push(columns ?? "NoData")
+}
+
+priv fn answer_describe_portal(mut r: SessionReaction, slot: u64) {
+    start_command(mut r)
+    let portal = r.state.portals[slot]
+    match portal {
+        .Missing => refuse(mut r, no_portal_error(slot)),
+        .Dead(true) => refuse(mut r, aborted_error()),
+        .Live { statement, .. } => r.replies.push(columns_returned(statement) ?? "NoData"),
+        _ => r.replies.push("NoData"),
+    }
+}
+
+priv fn answer_execute(mut r: SessionReaction, slot: u64, limit: u64) {
+    let portal = r.state.portals[slot]
+    if portal is .Missing {
+        refuse(mut r, no_portal_error(slot))
+        return
+    }
+    if portal is .Blank {
+        r.replies.push("EmptyQueryResponse")
+        return
+    }
+    start_command(mut r)
+    let .Live { statement, taken } = portal else {
+        let used_up = server_error("55000", "portal \\\"${PORTAL_NAMES[slot]}\\\" cannot be run")
+        let error = if r.state.block == .Failed { aborted_error() } else { used_up }
+        refuse(mut r, error)
+        return
+    }
+    if controls_transaction(statement) {
+        if control_transaction(mut r, statement) && statement is .Begin { r.state.portals[slot] = .Finished }
+        return
+    }
+    let rows = rows_returned(statement).len()
+    match fetch_rows(mut r, statement, taken, limit) {
+        .Refused => return,
+        .Suspended => {
+            r.state.portals[slot] = .Live { statement, taken: taken + limit }
+            r.replies.push("PortalSuspended")
+        },
+        .Completed => {
+            r.state.portals[slot] = if returns_rows(statement) { .Live { statement, taken: rows } } else { .Finished }
+            r.replies.push(statement_complete(statement, rows - taken))
+        },
+    }
+    if r.state.block == .Started { r.state.block = .Pipelined }
+}
+
+priv fn answer_sync(mut r: SessionReaction) {
+    if r.state.block is .Started | .Pipelined | .Implicit | .Paused { let _ = commit_transaction(mut r, .Idle) }
+}
+
+priv fn answer_call(mut r: SessionReaction, function: SessionFunction) {
+    start_command(mut r)
+    if r.state.block == .Failed {
+        refuse(mut r, aborted_error())
+        return
+    }
+    match function {
+        .Unknown => refuse(mut r, server_error("42883", "function with OID 0 does not exist")),
+        .DividesByZero => refuse(mut r, division_error()),
+        .Adds => {
+            r.replies.push("FunctionCallResponse value=\"3\"")
+            let _ = finish_command(mut r)
+        },
+    }
+}
+
+priv fn ready_for_query(s: SessionState) -> str {
+    let status = match s.block {
+        .Paused | .Open => "T",
+        .Failed => "E",
+        _ => "I",
+    }
+    "ReadyForQuery status=\"$status\""
+}
+
+priv fn react(s: SessionState, message: SessionMessage) -> SessionReaction {
+    let r = SessionReaction { state: s, replies: [], refused: false }
+    if s.block == .Closed { return r }
+    if message is .Terminate {
+        r.state = closed_session()
+        r.replies.push("closed")
+        return r
+    }
+    if s.skipping && !(message is .Sync | .BrokenSync) { return r }
+    r.state.skipping = false
+    match message {
+        .Query(statements) => answer_query(mut r, statements),
+        .Parse { slot, statements } => answer_parse(mut r, slot, statements),
+        .Bind { portal, prepared, parameters } => answer_bind(mut r, portal, prepared, parameters),
+        .DescribeStatement(slot) => answer_describe_statement(mut r, slot),
+        .DescribePortal(slot) => answer_describe_portal(mut r, slot),
+        .CloseStatement(slot) => {
+            r.state.prepared[slot] = .Missing
+            r.replies.push("CloseComplete")
+        },
+        .ClosePortal(slot) => {
+            r.state.portals[slot] = .Missing
+            r.replies.push("CloseComplete")
+        },
+        .Execute { portal, limit } => answer_execute(mut r, portal, limit),
+        .Sync => answer_sync(mut r),
+        .CallFunction(function) => answer_call(mut r, function),
+        .BrokenQuery | .BrokenParse => refuse(mut r, broken_text_error()),
+        .BrokenSync => refuse(mut r, broken_end_error()),
+        .Flush | .CopyData | .CopyDone | .CopyFail | .Terminate => (),
+    }
+    if message is .Query(_) | .CallFunction(_) | .Sync | .BrokenQuery | .BrokenSync {
+        let ready = ready_for_query(r.state)
+        r.replies.push(ready)
+    } else {
+        r.state.skipping = r.refused
+    }
+    r
+}
+
+priv fn react_to_all(s: SessionState, a: SessionAction) -> SessionReaction {
+    let all = SessionReaction { state: s, replies: [], refused: false }
+    for message in a.messages {
+        let one = react(all.state, message)
+        all.state = one.state
+        all.refused = one.refused
+        all.replies.append_move(move one.replies)
+    }
+    all
+}
+
+pub fn SessionAction.sent(a: SessionAction) -> Vec<str> { [message_text(it) for it in a.messages] }
+
+pub fn SessionModel.name(m: SessionModel) -> str { m.title.clone() }
+
+pub fn SessionModel.answer(_m: SessionModel, s: SessionState, a: SessionAction) -> Vec<str> { react_to_all(s, a).replies }
+
+pub fn SessionModel.is_closed(_m: SessionModel, s: SessionState) -> bool { s.block == .Closed }
+
+pub fn SessionModel.postgresql_loses_the_commit(_m: SessionModel, s: SessionState, a: SessionAction) -> bool {
+    let at = s
+    for message in a.messages {
+        if message is .Sync && at.block == .Paused { return true }
+        at = react(at, message).state
+    }
+    false
+}
+
+priv fn is_impossible_portal(block: SessionBlock, portal: SessionPortal) -> bool {
+    match portal {
+        .Missing => false,
+        .Blank => block is .Idle | .Closed,
+        .Live { statement, .. } => block is .Idle | .Closed || block == .Failed && !ends_transaction(statement),
+        .Finished => block is .Idle | .Closed | .Failed,
+        .Dead(_) => block != .Failed,
+    }
+}
+
+priv fn broken_session_rules(s: SessionState) -> Vec<str> {
+    let broken: Vec<str> = []
+    if s.block is .Idle | .Closed && s.portals != NO_PORTALS { broken.push("a portal ends with its transaction") }
+    for portal in s.portals {
+        if is_impossible_portal(s.block, portal) { broken.push("a portal fits its transaction") }
+    }
+    if s.skipping && !(s.block is .Idle | .Failed) { broken.push("only an error starts to skip") }
+    if s.doomed && !(s.block is .Pipelined | .Implicit | .Paused | .Open) { broken.push("only an open transaction is doomed") }
+    if s.block == .Closed && s != closed_session() { broken.push("a closed session keeps nothing") }
+    broken
+}
+
+impl verify.Model<SessionState, SessionAction> for SessionModel {
+    fn init(_m: Self, mut out: Vec<SessionState>) { out.push(first_session()) }
+
+    fn actions(m: Self, s: SessionState, mut out: Vec<SessionAction>) {
+        if s.block == .Closed { return }
+        for action in m.offers { out.push(action.clone()) }
+    }
+
+    fn step(_m: Self, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        if s.block == .Closed { .None } else { .Some(react_to_all(s, a).state) }
+    }
+
+    fn check(_m: Self, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        for rule in broken_session_rules(s) { broken.push(verify.FailureId.invariant(rule, .Custom("broken"))) }
+    }
+}
+
+impl verify.Named<SessionAction> for SessionModel {
+    fn action_name(_m: Self, a: SessionAction) -> str { std.text.join(a.sent(), "; ") }
+}

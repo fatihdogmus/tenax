@@ -1,0 +1,845 @@
+namespace wire
+
+priv const LONGEST_NAME: u64 = 63
+
+@derive(Copy, Eq, Show)
+pub enum StatementKind {
+    Begin
+    Commit { chain: bool }
+    Rollback { chain: bool }
+    Other
+}
+
+@derive(Eq)
+pub enum Work {
+    Parse { query: str }
+    Prepare { statement: u64, types: Vec<u32> }
+    Bind {
+        name: Vec<u8>
+        portal: u64
+        statement: u64
+        parameter_formats: Vec<i16>
+        parameters: Vec<Option<Vec<u8>>>
+        result_formats: Vec<i16>
+    }
+    DescribeStatement { statement: u64 }
+    DescribePortal { portal: u64 }
+    RunParsed { index: u64 }
+    RunPortal { portal: u64, max_rows: i32 }
+    CallFunction {
+        function: u32
+        argument_formats: Vec<i16>
+        arguments: Vec<Option<Vec<u8>>>
+        result_format: i16
+    }
+    Commit { chain: bool }
+}
+
+@derive(Eq)
+pub enum Event {
+    Message(ClientMessage)
+    BadMessage(BadMessage)
+    Cancel
+    Shutdown
+    ConnectionLost
+    Columns(Vec<Column>)
+    Row(Vec<Option<Vec<u8>>>)
+    Notice(Report)
+    Parsed(Vec<StatementKind>)
+    Prepared { parameters: u64, returns_rows: bool }
+    Bound
+    Described { parameters: Vec<u32>, columns: Option<Vec<Column>> }
+    Finished { tag: str }
+    Suspended
+    Returned(Option<Vec<u8>>)
+    Committed
+    Failed(Report)
+    FailedAfterPlanning { report: Report, returns_rows: bool }
+}
+
+@derive(Eq)
+pub enum Action {
+    Send(ServerMessage)
+    Flush
+    Settle
+    Start(Work)
+    Interrupt
+    Rollback { chain: bool }
+    ForgetStatement(u64)
+    ForgetPortal(u64)
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutOfTurn {}
+
+@derive(Copy, Eq)
+priv enum TransactionState {
+    Idle
+    Single
+    Piped
+    Implicit
+    Block
+    Failed
+}
+
+@derive(Copy, Eq)
+priv enum Repeat {
+    Possible
+    AfterStatement
+    Impossible
+    Settled
+}
+
+@derive(Copy, Eq)
+priv struct StatementEntry {
+    number: u64
+    kind: Option<StatementKind>
+    parameters: u64
+    returns_rows: bool
+}
+
+@derive(Copy, Eq)
+priv struct BoundPortal {
+    number: u64
+    kind: Option<StatementKind>
+    returns_rows: bool
+    has_run: bool
+    after_failure: bool
+}
+
+@derive(Copy, Eq)
+priv enum PortalEntry {
+    WithoutQuery
+    Dead { returns_rows: bool }
+    Bound(BoundPortal)
+}
+
+@derive(Eq)
+priv enum AfterCommit {
+    Ready
+    EmptyQuery
+    Query { kinds: Vec<StatementKind>, index: u64, tag: str }
+    Execute
+}
+
+@derive(Eq)
+priv enum SessionStep {
+    ParseQuery
+    RunQuery { kinds: Vec<StatementKind>, index: u64 }
+    ParseStatement { name: str, types: Vec<u32> }
+    Prepare { name: str, number: u64, kind: Option<StatementKind> }
+    Bind { name: Vec<u8>, portal: BoundPortal }
+    DescribeStatement
+    DescribePortal
+    RunPortal { begins: bool, can_suspend: bool }
+    CallFunction
+    Commit { chain: bool, next: AfterCommit }
+}
+
+@derive(Copy, Eq)
+priv enum Disturbance {
+    Undisturbed
+    Interrupted
+    ShuttingDown
+    Lost
+}
+
+@derive(Eq)
+priv enum SessionPhase {
+    Ready
+    Skipping
+    Working { step: SessionStep, disturbance: Disturbance }
+    Closed
+}
+
+priv enum StatementStart {
+    Answered(str)
+    Commit { chain: bool }
+    Run
+}
+
+@derive(Eq)
+priv struct NumberPool {
+    next: u64
+    holes: std.BTreeSet<u64>
+}
+
+@derive(Eq)
+pub struct Session {
+    priv phase: SessionPhase
+    priv transaction: TransactionState
+    priv repeat: Repeat
+    priv statements: std.BTreeMap<Vec<u8>, StatementEntry>
+    priv statement_numbers: NumberPool
+    priv portals: std.BTreeMap<Vec<u8>, PortalEntry>
+    priv portal_numbers: NumberPool
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        phase: .Ready,
+        transaction: .Idle,
+        repeat: .Possible,
+        statements: std.BTreeMap.new(),
+        statement_numbers: NumberPool.new(),
+        portals: std.BTreeMap.new(),
+        portal_numbers: NumberPool.new(),
+    }
+}
+
+pub fn Session.wants_message(s: Session) -> bool { s.phase is .Ready | .Skipping }
+
+pub fn Session.status(s: Session) -> TransactionStatus {
+    match s.transaction {
+        .Idle | .Single | .Piped => .Idle,
+        .Implicit | .Block => .InTransaction,
+        .Failed => .Failed,
+    }
+}
+
+pub fn Session.handle(mut s: Session, move event: Event) -> Vec<Action> fails { OutOfTurn } {
+    if !s.expects(event) { fail OutOfTurn {} }
+    let out: Vec<Action> = []
+    match move event {
+        .Message(message) => s.receive(message, mut out),
+        .BadMessage(error) => s.receive_bad(error, mut out),
+        .Cancel => s.cancel(mut out),
+        .Shutdown => s.shut_down(mut out),
+        .ConnectionLost => s.lose_connection(mut out),
+        .Columns(columns) => if s.shows_columns() { out.push(.Send(.RowDescription(columns))) },
+        .Row(values) => if s.shows_rows() { out.push(.Send(.DataRow(values))) },
+        .Notice(report) => if !s.is_lost() { out.push(.Send(.NoticeResponse(report))) },
+        result => s.finish(result, mut out),
+    }
+    out
+}
+
+priv fn Session.expects(s: Session, event: Event) -> bool {
+    match s.phase {
+        .Ready | .Skipping => match event {
+            .Message(message) => !belongs_to_login(message),
+            .BadMessage(_) | .Cancel | .Shutdown | .ConnectionLost => true,
+            _ => false,
+        },
+        .Working { step, .. } => step.accepts(event),
+        .Closed => event is .Cancel | .Shutdown | .ConnectionLost,
+    }
+}
+
+priv fn belongs_to_login(message: ClientMessage) -> bool {
+    match message {
+        .Startup { .. } | .SslRequest | .GssEncRequest | .CancelRequest { .. } => true,
+        .Password(_) | .SaslInitialResponse { .. } | .SaslResponse(_) => true,
+        _ => false,
+    }
+}
+
+priv fn SessionStep.accepts(step: SessionStep, event: Event) -> bool {
+    match event {
+        .Message(_) | .BadMessage(_) => false,
+        .Cancel | .Shutdown | .ConnectionLost | .Notice(_) | .Failed(_) => true,
+        .Columns(_) | .Row(_) => step is .RunQuery { .. } | .RunPortal { .. } | .CallFunction,
+        .Parsed(_) => step is .ParseQuery | .ParseStatement { .. },
+        .Prepared { .. } => step is .Prepare { .. },
+        .Bound => step is .Bind { .. },
+        .Described { .. } => step is .DescribeStatement | .DescribePortal,
+        .Finished { .. } => step is .RunQuery { .. } | .RunPortal { .. },
+        .Suspended => step is .RunPortal { can_suspend: true, .. },
+        .Returned(_) => step is .CallFunction,
+        .Committed => step is .Commit { .. },
+        .FailedAfterPlanning { .. } => step is .RunQuery { .. } | .Bind { .. },
+    }
+}
+
+priv fn SessionStep.ends_with_ready(step: SessionStep) -> bool {
+    match step {
+        .ParseQuery | .RunQuery { .. } | .CallFunction => true,
+        .Commit { next, .. } => !(next is .Execute),
+        _ => false,
+    }
+}
+
+priv fn Session.is_lost(s: Session) -> bool { s.phase is .Working { disturbance: .Lost, .. } }
+
+priv fn Session.shows_columns(s: Session) -> bool {
+    !s.is_lost() && s.phase is .Working { step: .RunQuery { .. }, .. }
+}
+
+priv fn Session.shows_rows(s: Session) -> bool {
+    !s.is_lost() && !(s.phase is .Working { step: .CallFunction, .. })
+}
+
+priv fn Session.receive(mut s: Session, move message: ClientMessage, mut out: Vec<Action>) {
+    if s.phase is .Skipping && !ends_skipping(message) { return }
+    match move message {
+        .Query(query) => s.query(query, mut out),
+        .Parse { name, query, types } => s.parse_statement(name, query, types, mut out),
+        .Bind { portal, statement, parameter_formats, parameters, result_formats } => {
+            s.bind(portal, statement, parameter_formats, parameters, result_formats, mut out)
+        },
+        .Describe { target, name } => match target {
+            .Statement => s.describe_statement(name, mut out),
+            .Portal => s.describe_portal(name, mut out),
+        },
+        .Execute { portal, max_rows } => s.execute(portal, max_rows, mut out),
+        .Close { target, name } => {
+            match target {
+                .Statement => s.forget_statement(name, mut out),
+                .Portal => s.forget_portal(name, mut out),
+            }
+            out.push(.Send(.CloseComplete))
+        },
+        .Flush => out.push(.Flush),
+        .Sync => s.sync(mut out),
+        .Terminate => s.close(.None, mut out),
+        .FunctionCall { function, argument_formats, arguments, result_format } => {
+            s.call_function(.CallFunction { function, argument_formats, arguments, result_format }, mut out)
+        },
+        .Skipped { kind, .. } => s.fail_message(kind, out_of_memory(), mut out),
+        _ => (),
+    }
+}
+
+priv fn ends_skipping(message: ClientMessage) -> bool {
+    match message {
+        .Sync | .Terminate => true,
+        .Skipped { kind, .. } => kind == 'S' || kind == 'X',
+        _ => false,
+    }
+}
+
+priv fn Session.receive_bad(mut s: Session, move error: BadMessage, mut out: Vec<Action>) {
+    let reaction = error.reaction
+    match reaction {
+        .Close => s.close(.None, mut out),
+        .AnswerAndClose => s.close(.Some(report_of("FATAL", error)), mut out),
+        .Answer => {
+            let kind = error.kind
+            if s.phase is .Skipping && kind != 'S' { return }
+            let is_hidden = s.transaction is .Failed && (kind == 'F' || error.context is .Some(_))
+            let report = if is_hidden { transaction_is_aborted() } else { report_of("ERROR", error) }
+            s.fail_message(kind, report, mut out)
+        },
+    }
+}
+
+priv fn Session.fail_message(mut s: Session, kind: u8, move report: Report, mut out: Vec<Action>) {
+    match kind {
+        'Q' | 'F' | 'S' => s.fail_query(report, mut out),
+        'P' | 'B' | 'D' | 'E' | 'C' | 'H' => s.fail_command(report, mut out),
+        'X' => s.close(.None, mut out),
+        _ => (),
+    }
+}
+
+priv fn Session.cancel(mut s: Session, mut out: Vec<Action>) {
+    if s.phase is .Working { step: .Commit { .. }, .. } { return }
+    if s.phase is .Working { disturbance: .Undisturbed, .. } { s.disturb(.Interrupted, mut out) }
+}
+
+priv fn Session.shut_down(mut s: Session, mut out: Vec<Action>) {
+    if s.wants_message() { return s.close(.Some(shutting_down()), mut out) }
+    if !s.is_lost() { s.disturb(.ShuttingDown, mut out) }
+}
+
+priv fn Session.lose_connection(mut s: Session, mut out: Vec<Action>) {
+    if s.wants_message() { return s.close(.None, mut out) }
+    s.disturb(.Lost, mut out)
+}
+
+priv fn Session.disturb(mut s: Session, by: Disturbance, mut out: Vec<Action>) {
+    let .Working { step, disturbance } = std.mem.replace(mut s.phase, .Closed) else { return }
+    if disturbance is .Undisturbed && !(step is .Commit { .. }) { out.push(.Interrupt) }
+    s.phase = .Working { step, disturbance: by }
+}
+
+priv fn Session.finish(mut s: Session, move result: Event, mut out: Vec<Action>) {
+    let .Working { step, disturbance } = std.mem.replace(mut s.phase, .Ready) else { return }
+    if step is .Commit { chain, .. } {
+        s.transaction = if chain && result is .Committed { .Block } else { .Idle }
+    }
+    match disturbance {
+        .Undisturbed | .Interrupted => s.advance(step, result, mut out),
+        .ShuttingDown => {
+            let answer = commit_answer(step, result)
+            match move answer {
+                .Some(message) => out.push(.Send(message)),
+                .None => (),
+            }
+            s.close(.Some(shutting_down()), mut out)
+        },
+        .Lost => s.close(.None, mut out),
+    }
+}
+
+priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Event, mut out: Vec<Action>) {
+    let ends_with_ready = step.ends_with_ready()
+    match (move step, move result) {
+        (.ParseQuery, .Parsed(kinds)) => s.begin_query(kinds, mut out),
+        (.RunQuery { kinds, index }, .Finished { tag }) => s.end_statement(kinds, index, tag, mut out),
+        (.ParseStatement { name, types }, .Parsed(kinds)) => s.prepare(name, types, kinds, mut out),
+        (.Prepare { name, number, kind }, .Prepared { parameters, returns_rows }) => {
+            s.keep_statement(name, StatementEntry { number, kind, parameters, returns_rows }, mut out)
+        },
+        (.Bind { name, portal }, .Bound) => {
+            s.portals.insert(name, .Bound(portal))
+            out.push(.Send(.BindComplete))
+        },
+        (.DescribeStatement, .Described { parameters, columns }) => {
+            out.push(.Send(.ParameterDescription(parameters)))
+            out.push(.Send(description_of(columns)))
+        },
+        (.DescribePortal, .Described { columns, .. }) => out.push(.Send(description_of(columns))),
+        (.RunPortal { begins, .. }, .Finished { tag }) => {
+            if begins { s.transaction = .Block } else { s.keep_pipeline_open() }
+            out.push(.Send(.CommandComplete(tag)))
+        },
+        (.RunPortal { .. }, .Suspended) => {
+            s.keep_pipeline_open()
+            out.push(.Send(.PortalSuspended))
+        },
+        (.CallFunction, .Returned(value)) => {
+            out.push(.Send(.FunctionCallResponse(value)))
+            if s.transaction is .Single { s.commit(false, .Ready, mut out) } else { s.get_ready(mut out) }
+        },
+        (.Commit { next, .. }, .Committed) => s.go_on_after_commit(next, mut out),
+        (.Prepare { number, .. }, .Failed(report)) => {
+            s.drop_statement_number(number, mut out)
+            s.fail_command(report, mut out)
+        },
+        (.Bind { name, portal }, .Failed(report)) => {
+            s.drop_portal_number(portal.number, mut out)
+            s.fail_command(report, mut out)
+            if s.transaction is .Failed { s.portals.insert(name, .WithoutQuery) }
+        },
+        (.Bind { name, portal }, .FailedAfterPlanning { report, returns_rows }) => {
+            s.drop_portal_number(portal.number, mut out)
+            s.fail_command(report, mut out)
+            if s.transaction is .Failed { s.portals.insert(name, .Dead { returns_rows }) }
+        },
+        (.RunQuery { .. }, .FailedAfterPlanning { report, returns_rows }) => {
+            s.forget_portal("", mut out)
+            s.fail_query(report, mut out)
+            if s.transaction is .Failed { s.portals.insert(stored_name(""), .Dead { returns_rows }) }
+        },
+        (_, .Failed(report)) => {
+            if ends_with_ready { s.fail_query(report, mut out) } else { s.fail_command(report, mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn Session.query(mut s: Session, move query: str, mut out: Vec<Action>) {
+    s.join_pipeline()
+    s.forget_statement("", mut out)
+    s.start(.Parse { query }, .ParseQuery, mut out)
+}
+
+priv fn Session.begin_query(mut s: Session, move kinds: Vec<StatementKind>, mut out: Vec<Action>) {
+    if kinds.is_empty() {
+        if s.transaction is .Single { return s.commit(false, .EmptyQuery, mut out) }
+        out.push(.Send(.EmptyQueryResponse))
+        return s.get_ready(mut out)
+    }
+    if kinds.len() > 1 { s.rule_out_repeat() }
+    s.run_query(kinds, 0, mut out)
+}
+
+priv fn Session.run_query(mut s: Session, move kinds: Vec<StatementKind>, from: u64, mut out: Vec<Action>) {
+    let index = from
+    while index < kinds.len() {
+        let is_allowed = !(s.transaction is .Failed) || ends_transaction(kinds[index])
+        if !is_allowed { return s.fail_query(transaction_is_aborted(), mut out) }
+        let start: StatementStart = try { s.begin_statement(kinds[index], mut out)? } catch {
+            report => {
+                s.fail_query(report, mut out)
+                return
+            },
+        }
+        match move start {
+            .Answered(tag) => out.push(.Send(.CommandComplete(tag))),
+            .Commit { chain } => return s.commit(chain, .Query { kinds, index, tag: "COMMIT" }, mut out),
+            .Run => {
+                if kinds.len() > 1 && s.transaction is .Idle | .Single { s.transaction = .Implicit }
+                return s.start(.RunParsed { index }, .RunQuery { kinds, index }, mut out)
+            },
+        }
+        index += 1
+    }
+    s.get_ready(mut out)
+}
+
+priv fn Session.end_statement(
+    mut s: Session,
+    move kinds: Vec<StatementKind>,
+    index: u64,
+    move tag: str,
+    mut out: Vec<Action>,
+) {
+    s.forget_portal("", mut out)
+    if kinds[index] is .Begin { s.transaction = .Block }
+    let is_last = index + 1 == kinds.len()
+    let is_own_transaction = s.transaction is .Single || (kinds.len() > 1 && s.transaction is .Implicit)
+    if is_last && is_own_transaction { return s.commit(false, .Query { kinds, index, tag }, mut out) }
+    out.push(.Send(.CommandComplete(tag)))
+    s.run_query(kinds, index + 1, mut out)
+}
+
+priv fn ends_transaction(kind: StatementKind) -> bool { kind is .Commit { .. } | .Rollback { .. } }
+
+priv fn Session.begin_statement(
+    mut s: Session,
+    kind: StatementKind,
+    mut out: Vec<Action>,
+) -> StatementStart fails { Report } {
+    let is_in_block = s.transaction is .Block | .Failed
+    match kind {
+        .Commit { chain } => {
+            if s.transaction is .Failed {
+                s.roll_back(chain, mut out)
+                return .Answered("ROLLBACK")
+            }
+            if !is_in_block {
+                if chain { fail chain_outside_block("COMMIT") }
+                out.push(.Send(.NoticeResponse(no_transaction())))
+            }
+            if s.transaction is .Idle { return .Answered("COMMIT") }
+            s.count_statement()
+            StatementStart.Commit { chain }
+        },
+        .Rollback { chain } => {
+            if !is_in_block {
+                if chain { fail chain_outside_block("ROLLBACK") }
+                out.push(.Send(.NoticeResponse(no_transaction())))
+            }
+            s.roll_back(chain, mut out)
+            StatementStart.Answered("ROLLBACK")
+        },
+        .Begin | .Other => {
+            if kind is .Begin && is_in_block { out.push(.Send(.NoticeResponse(transaction_is_open()))) }
+            s.count_statement()
+            StatementStart.Run
+        },
+    }
+}
+
+priv fn Session.parse_statement(
+    mut s: Session,
+    move name: str,
+    move query: str,
+    move types: Vec<u32>,
+    mut out: Vec<Action>,
+) {
+    s.join_pipeline()
+    if name.is_empty() { s.forget_statement(name, mut out) }
+    s.start(.Parse { query }, .ParseStatement { name, types }, mut out)
+}
+
+priv fn Session.prepare(
+    mut s: Session,
+    move name: str,
+    move types: Vec<u32>,
+    kinds: Vec<StatementKind>,
+    mut out: Vec<Action>,
+) {
+    if kinds.len() > 1 { return s.fail_command(several_commands(), mut out) }
+    let kind: Option<StatementKind> = if kinds.is_empty() { .None } else { .Some(kinds[0]) }
+    let is_allowed = !(s.transaction is .Failed) || kinds.is_empty() || ends_transaction(kinds[0])
+    if !is_allowed { return s.fail_command(transaction_is_aborted(), mut out) }
+    let number = s.statement_numbers.take()
+    s.start(.Prepare { statement: number, types }, .Prepare { name, number, kind }, mut out)
+}
+
+priv fn Session.keep_statement(mut s: Session, name: str, entry: StatementEntry, mut out: Vec<Action>) {
+    let key = stored_name(name)
+    if s.statements.contains(key) {
+        s.drop_statement_number(entry.number, mut out)
+        return s.fail_command(statement_exists(name), mut out)
+    }
+    s.statements.insert(key, entry)
+    out.push(.Send(.ParseComplete))
+}
+
+priv fn Session.bind(
+    mut s: Session,
+    portal: str,
+    statement: str,
+    move parameter_formats: Vec<i16>,
+    move parameters: Vec<Option<Vec<u8>>>,
+    move result_formats: Vec<i16>,
+    mut out: Vec<Action>,
+) {
+    let .Some(entry) = s.statements.get_cloned(stored_name(statement)) else {
+        return s.fail_command(missing_statement(statement), mut out)
+    }
+    s.join_pipeline()
+    let formats = parameter_formats.len()
+    let given = parameters.len()
+    if formats > 1 && formats != given { return s.fail_command(wrong_format_count(formats, given), mut out) }
+    if given != entry.parameters {
+        return s.fail_command(wrong_parameter_count(given, statement, entry.parameters), mut out)
+    }
+    let after_failure = s.transaction is .Failed
+    if after_failure && !(given == 0 && is_transaction_end(entry.kind)) {
+        return s.fail_command(transaction_is_aborted(), mut out)
+    }
+    let name = stored_name(portal)
+    if portal.is_empty() {
+        s.forget_portal(portal, mut out)
+    } else if s.portals.contains(name) {
+        return s.fail_command(portal_exists(portal), mut out)
+    }
+    let number = s.portal_numbers.take()
+    let work: Work = .Bind {
+        name: name.clone(),
+        portal: number,
+        statement: entry.number,
+        parameter_formats,
+        parameters,
+        result_formats,
+    }
+    let bound = BoundPortal {
+        number,
+        kind: entry.kind,
+        returns_rows: entry.returns_rows,
+        has_run: false,
+        after_failure,
+    }
+    s.start(work, .Bind { name, portal: bound }, mut out)
+}
+
+priv fn is_transaction_end(kind: Option<StatementKind>) -> bool {
+    match kind {
+        .Some(known) => ends_transaction(known),
+        .None => false,
+    }
+}
+
+priv fn Session.describe_statement(mut s: Session, name: str, mut out: Vec<Action>) {
+    let .Some(entry) = s.statements.get_cloned(stored_name(name)) else {
+        return s.fail_command(missing_statement(name), mut out)
+    }
+    s.join_pipeline()
+    if s.transaction is .Failed && entry.returns_rows { return s.fail_command(transaction_is_aborted(), mut out) }
+    s.start(.DescribeStatement { statement: entry.number }, .DescribeStatement, mut out)
+}
+
+priv fn Session.describe_portal(mut s: Session, name: str, mut out: Vec<Action>) {
+    let .Some(entry) = s.portals.get_cloned(stored_name(name)) else {
+        return s.fail_command(missing_portal(name), mut out)
+    }
+    s.join_pipeline()
+    match entry {
+        .WithoutQuery | .Dead { returns_rows: false } => out.push(.Send(.NoData)),
+        .Dead { returns_rows: true } => s.fail_command(transaction_is_aborted(), mut out),
+        .Bound(portal) => {
+            let is_aborted = s.transaction is .Failed && portal.returns_rows
+            if is_aborted { return s.fail_command(transaction_is_aborted(), mut out) }
+            s.start(.DescribePortal { portal: portal.number }, .DescribePortal, mut out)
+        },
+    }
+}
+
+priv fn description_of(move columns: Option<Vec<Column>>) -> ServerMessage {
+    match move columns {
+        .Some(described) => .RowDescription(described),
+        .None => .NoData,
+    }
+}
+
+priv fn Session.execute(mut s: Session, name: str, max_rows: i32, mut out: Vec<Action>) {
+    let key = stored_name(name)
+    let .Some(entry) = s.portals.get_cloned(key) else {
+        return s.fail_command(missing_portal(name), mut out)
+    }
+    if entry is .Dead { .. } { return s.fail_command(transaction_is_aborted(), mut out) }
+    let .Bound(portal) = entry else { return out.push(.Send(.EmptyQueryResponse)) }
+    let .Some(kind) = portal.kind else { return out.push(.Send(.EmptyQueryResponse)) }
+    s.join_pipeline()
+    let is_aborted = s.transaction is .Failed && !portal.after_failure
+    if is_aborted { return s.fail_command(transaction_is_aborted(), mut out) }
+    if portal.has_run && !portal.returns_rows { return s.fail_command(portal_cannot_run(key), mut out) }
+    let start: StatementStart = try { s.begin_statement(kind, mut out)? } catch {
+        report => {
+            s.fail_command(report, mut out)
+            return
+        },
+    }
+    match move start {
+        .Answered(tag) => out.push(.Send(.CommandComplete(tag))),
+        .Commit { chain } => s.commit(chain, .Execute, mut out),
+        .Run => {
+            s.portals.insert(key, .Bound(BoundPortal { has_run: true, ..portal }))
+            let can_suspend = portal.returns_rows && max_rows > 0
+            let step: SessionStep = .RunPortal { begins: kind is .Begin, can_suspend }
+            s.start(.RunPortal { portal: portal.number, max_rows }, step, mut out)
+        },
+    }
+}
+
+priv fn Session.call_function(mut s: Session, move work: Work, mut out: Vec<Action>) {
+    s.join_pipeline()
+    if s.transaction is .Failed { return s.fail_query(transaction_is_aborted(), mut out) }
+    s.count_statement()
+    s.start(work, .CallFunction, mut out)
+}
+
+priv fn Session.sync(mut s: Session, mut out: Vec<Action>) {
+    if s.transaction is .Single | .Piped | .Implicit { return s.commit(false, .Ready, mut out) }
+    s.get_ready(mut out)
+}
+
+priv fn Session.start(mut s: Session, move work: Work, move step: SessionStep, mut out: Vec<Action>) {
+    if !(work is .Parse { .. }) {
+        if s.transaction is .Idle { s.transaction = .Single }
+        if s.transaction is .Block | .Failed { s.rule_out_repeat() }
+        if s.repeat is .Impossible {
+            out.push(.Settle)
+            s.repeat = .Settled
+        }
+    }
+    out.push(.Start(work))
+    s.phase = .Working { step, disturbance: .Undisturbed }
+}
+
+priv fn Session.count_statement(mut s: Session) {
+    match s.repeat {
+        .Possible => { s.repeat = .AfterStatement },
+        .AfterStatement => { s.repeat = .Impossible },
+        .Impossible | .Settled => (),
+    }
+}
+
+priv fn Session.rule_out_repeat(mut s: Session) {
+    if !(s.repeat is .Settled) { s.repeat = .Impossible }
+}
+
+priv fn Session.keep_pipeline_open(mut s: Session) {
+    if s.transaction is .Single { s.transaction = .Piped }
+}
+
+priv fn Session.join_pipeline(mut s: Session) {
+    if s.transaction is .Piped { s.transaction = .Implicit }
+}
+
+priv fn Session.commit(mut s: Session, chain: bool, move next: AfterCommit, mut out: Vec<Action>) {
+    s.forget_portals(mut out)
+    s.start(.Commit { chain }, .Commit { chain, next }, mut out)
+}
+
+priv fn Session.go_on_after_commit(mut s: Session, move next: AfterCommit, mut out: Vec<Action>) {
+    s.rule_out_repeat()
+    let answer = answer_after_commit(next)
+    match move answer {
+        .Some(message) => out.push(.Send(message)),
+        .None => (),
+    }
+    match move next {
+        .Ready | .EmptyQuery => s.get_ready(mut out),
+        .Query { kinds, index, .. } => s.run_query(kinds, index + 1, mut out),
+        .Execute => (),
+    }
+}
+
+priv fn answer_after_commit(next: AfterCommit) -> Option<ServerMessage> {
+    match next {
+        .Ready => .None,
+        .EmptyQuery => .Some(.EmptyQueryResponse),
+        .Query { tag, .. } => .Some(.CommandComplete(tag.clone())),
+        .Execute => .Some(.CommandComplete("COMMIT")),
+    }
+}
+
+priv fn commit_answer(step: SessionStep, result: Event) -> Option<ServerMessage> {
+    match step {
+        .Commit { next, .. } => {
+            if result is .Failed(report) { return .Some(.ErrorResponse(report.clone())) }
+            answer_after_commit(next)
+        },
+        _ => .None,
+    }
+}
+
+priv fn Session.roll_back(mut s: Session, chain: bool, mut out: Vec<Action>) {
+    if s.transaction is .Idle { return }
+    s.forget_portals(mut out)
+    out.push(.Rollback { chain })
+    s.transaction = if chain { .Block } else { .Idle }
+}
+
+priv fn Session.fail_query(mut s: Session, move report: Report, mut out: Vec<Action>) {
+    s.abort(report, mut out)
+    s.get_ready(mut out)
+}
+
+priv fn Session.fail_command(mut s: Session, move report: Report, mut out: Vec<Action>) {
+    s.abort(report, mut out)
+    s.phase = .Skipping
+}
+
+priv fn Session.abort(mut s: Session, move report: Report, mut out: Vec<Action>) {
+    out.push(.Send(.ErrorResponse(report)))
+    out.push(.Flush)
+    if s.transaction is .Block | .Failed { s.transaction = .Failed } else { s.roll_back(false, mut out) }
+}
+
+priv fn Session.get_ready(mut s: Session, mut out: Vec<Action>) {
+    s.phase = .Ready
+    s.repeat = if s.transaction is .Idle { .Possible } else { .Impossible }
+    out.push(.Send(.ReadyForQuery(s.status())))
+}
+
+priv fn Session.close(mut s: Session, move last_words: Option<Report>, mut out: Vec<Action>) {
+    if !(s.transaction is .Idle) { out.push(.Rollback { chain: false }) }
+    match move last_words {
+        .Some(report) => {
+            out.push(.Send(.ErrorResponse(report)))
+            out.push(.Flush)
+        },
+        .None => (),
+    }
+    out.push(.Close)
+    s = Session { phase: .Closed, ..Session.new() }
+}
+
+priv fn stored_name(name: [u8]) -> Vec<u8> { name[..std.num.min(name.len(), LONGEST_NAME)].to_vec() }
+
+priv fn Session.forget_statement(mut s: Session, name: str, mut out: Vec<Action>) {
+    if s.statements.remove(stored_name(name)) is .Some(entry) { s.drop_statement_number(entry.number, mut out) }
+}
+
+priv fn Session.drop_statement_number(mut s: Session, number: u64, mut out: Vec<Action>) {
+    s.statement_numbers.give_back(number)
+    out.push(.ForgetStatement(number))
+}
+
+priv fn Session.forget_portal(mut s: Session, name: str, mut out: Vec<Action>) {
+    if s.portals.remove(stored_name(name)) is .Some(.Bound(portal)) { s.drop_portal_number(portal.number, mut out) }
+}
+
+priv fn Session.drop_portal_number(mut s: Session, number: u64, mut out: Vec<Action>) {
+    s.portal_numbers.give_back(number)
+    out.push(.ForgetPortal(number))
+}
+
+priv fn Session.forget_portals(mut s: Session, mut out: Vec<Action>) {
+    s.portals.for_each { _, entry =>
+        if entry is .Bound(portal) { out.push(.ForgetPortal(portal.number)) }
+    }
+    s.portals = std.BTreeMap.new()
+    s.portal_numbers = NumberPool.new()
+}
+
+priv fn NumberPool.new() -> NumberPool { NumberPool { next: 0, holes: std.BTreeSet.new() } }
+
+priv fn NumberPool.take(mut pool: NumberPool) -> u64 {
+    if pool.holes.pop_first() is .Some(hole) { return hole }
+    pool.next += 1
+    pool.next - 1
+}
+
+priv fn NumberPool.give_back(mut pool: NumberPool, number: u64) {
+    let _ = pool.holes.insert(number)
+    while pool.next > 0 && pool.holes.remove(pool.next - 1) { pool.next -= 1 }
+}

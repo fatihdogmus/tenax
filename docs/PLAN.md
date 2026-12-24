@@ -113,7 +113,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] With 5,000 idle connections open, new clients still connect and get answers.
 * [ ] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
 * [ ] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
-* [ ] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
+* [x] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
 * [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers.
 * [ ] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
 * [x] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
