@@ -7,7 +7,7 @@ Milestone 7 runs both applications unmodified. This audit checks early whether P
 | Problem | Who has it | Answer |
 |---|---|---|
 | [Arrays](#1-a-small-part-of-arrays) were planned for Phase 3 | Keycloak, Gitea, the JDBC driver, `psql` | Decided: a small part of arrays moves into Milestone 5 |
-| [`SKIP LOCKED`](#2-skip-locked) is an error by D6 | Keycloak | Open. Proposal: keep the error as the default and add a setting that allows it |
+| [`SKIP LOCKED`](#2-skip-locked) is an error by D6 | Keycloak | Decided: it stays an error by default, and a setting allows it |
 | [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Decided: install the tables with Keycloak's own SQL export |
 
 ## How it was done
@@ -78,9 +78,9 @@ plain `FOR UPDATE` follows the rules of the statement. If two transactions take 
 `40001` when it commits. What gets lost is efficiency, and safety for work outside the database: two workers may both
 send the same e-mail before one of them fails. That is the case D6 protects.
 
-**Proposal.** Keep the error as the default, and add a setting, for example `tenax.skip_locked = for_update`. Keycloak can
-turn it on in its connection URL without being modified. D6 already does the same for chunked `COPY`: safe by default,
-with an opt-in. `NOWAIT` would stay an error; neither application sent it.
+**Decided.** The error stays the default, and the setting `tenax.skip_locked = for_update` allows the clause
+([D6](../transactions.md)). Keycloak can turn it on in its connection URL without being modified. D6 already does the same for
+chunked `COPY`: safe by default, with an opt-in. `NOWAIT` stays an error; neither application sent it.
 
 ## 3. The first start of Keycloak
 

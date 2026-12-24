@@ -66,7 +66,7 @@ Notes:
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
-**Do not copy CockroachDB's benchmark code** (`pkg/workload`, `roachtest`). Its licence is source-available, not open source. Read it for ideas only. The same licence sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
+**CockroachDB's benchmark code** may be used from `v23.2.15` only ([decision 0005](decisions/0005-code-from-cockroachdb.md)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
 
 Pins go in `docs/VERSIONS.md`. `tenax-testkit` holds the configuration files and the runner that starts a cluster, loads data, runs the workload, checks consistency and writes one result file per run.
 

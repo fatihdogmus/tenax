@@ -35,7 +35,6 @@ Every run in CI attaches its scoreboard.
 ## Waiting for the owner
 
 - [The tier of every test](audit/tier-a-dependencies.md#decisions-for-the-owner)
-- [`SKIP LOCKED` as an opt-in](audit/application-sql.md#2-skip-locked)
 
 ## Regression seeds
 

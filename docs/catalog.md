@@ -7,13 +7,15 @@ Related: [postgres-compatibility.md](postgres-compatibility.md) for where the ca
 ## D8. Transactional FDB catalog with per-object schema fencing
 
 Store all catalog tables in FDB. `\xff/metadataVersion` tells a node *whether its cache is fresh*; per-object schema keys decide *which transactions a DDL aborts*. A conflict range on the single global key would abort every running write transaction on every DDL anywhere in the cluster, which PostgreSQL's parallel regression schedule would trigger constantly.
-* Every SQL transaction **snapshot-reads `\xff/metadataVersion`** at startup (no conflict range). FDB returns it with the read version, so this adds no storage read, and it proves whether the cached catalog is current at that read version.
+* Every SQL transaction **snapshot-reads `\xff/metadataVersion`** at startup (no conflict range), that is, when it takes its read version (D6). FDB returns it with the read version, so this adds no storage read, and it proves whether the cached catalog is current at that read version.
 * The binder records every object a statement used and every name it looked up, **including names that were not found**. `tenax-txn` adds read-conflict ranges on the matching schema and name keys (D4). It does not need to read those keys.
 * Every DDL transaction writes the schema and name keys of everything it creates, changes or drops, and bumps `\xff/metadataVersion`, all with atomic versionstamp mutations in the same FDB transaction as its catalog mutations. If it commits first, exactly the write transactions that depended on those objects or names abort with `40001`, and none can write stale-schema rows.
 * Dependencies count as uses: a statement on a table also depends on that table's indexes, constraints, and any views, types or functions it was bound through.
 * Temporary objects live in the session's own overlay and never bump `\xff/metadataVersion`.
 * Maintain a **transaction-local catalog overlay** layered over the node's cached snapshot so uncommitted DDL (`BEGIN; CREATE TABLE t...; INSERT INTO t...; ROLLBACK;`) is visible only inside its own transaction and disappears cleanly on rollback or savepoint abort.
 * Cached prepared statements and query plans record the `metadataVersion` under which they were bound and re-bind automatically whenever `metadataVersion` advances.
+  * They also re-bind when the transaction's own catalog overlay changes, through DDL or `ROLLBACK TO SAVEPOINT`. Uncommitted DDL does not move `metadataVersion`.
+  * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL.
 * Phase 1 reloads the full catalog snapshot on version change; Phase 2 upgrades to per-object incremental cache invalidation.
 
 ## D15. Online DDL via F1 / Record-Layer Schema State Machine (Phase 2)

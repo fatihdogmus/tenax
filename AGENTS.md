@@ -37,7 +37,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
 | **Status** | [docs/STATUS.md](docs/STATUS.md) | Starting a milestone, and after every merge to update it | Current test numbers, ledger size, open owner decisions |
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
-| **Findings** | [docs/decisions/](docs/decisions/) | Touching FDB callbacks (0001), parser linking (0002), simulation speed (0003) or the `fdbserver` simulator (0004) | What was tried, what was measured, and what follows from it |
+| **Findings** | [docs/decisions/](docs/decisions/) | Touching FDB callbacks (0001), parser linking (0002), simulation speed (0003), the `fdbserver` simulator (0004) or anything from CockroachDB (0005) | What was tried, what was measured, and what follows from it |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
 **Decisions D1 to D18 are locked.** The table shows where each one is. If one looks wrong or blocks you, write down why in

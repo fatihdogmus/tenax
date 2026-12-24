@@ -105,7 +105,7 @@ Each phase has concrete pass or fail gates in the [plan](docs/PLAN.md).
 Better to hear these now than in production. For v1.0:
 
 - **Transactions are short and small:** about 5 seconds and 10 MB of writes, both inherited from FoundationDB. Large `COPY` loads and index builds will run in batches.
-- **Conflicts fail instead of waiting.** When two transactions change the same row, one gets error `40001` and must retry. `NOWAIT` and `SKIP LOCKED` are not supported.
+- **Conflicts fail instead of waiting.** When two transactions change the same row, one gets error `40001` and must retry. `NOWAIT` is not supported. `SKIP LOCKED` is an error unless you turn on a setting, and even then it does not really skip: workers asking for a job at the same moment get the same one, and all but one must retry.
 - **Not an analytics engine.** Scans over whole large tables travel across the network.
 - **No C extensions.** Popular ones are planned as built-in versions instead.
 

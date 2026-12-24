@@ -36,6 +36,14 @@ DST and PBT are architectural primitives across the entire workspace, not option
 
 Milestone gates use **order-aware** mode; every non-order discrepancy must either be fixed or logged in the owner-approved [ledger](#the-ledger-testkitledgertoml).
 
+## The same tests under other settings
+
+A test that passes takes one path through the code. With other internal settings it takes another path, and the answer must stay the same. So every internal size, such as rows per batch, bytes per read, the length of a sequence block or of a `COPY` chunk, is a field of one settings record.
+
+* In simulation and property tests the values are drawn from the `std.Tape`, and 0 means the production value. A failure so shrinks to the one setting that matters.
+* `testkit` runs the milestone's regression files again under each of these: the smallest sizes, and every autocommit statement forced to retry once. Each statement must give the same result as in the normal run. Only sequence numbers may differ, because a retry leaves gaps.
+* These settings are given by the tests. The released server has no switch for them.
+
 ## Regression tiers
 
 Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` during Milestone 0 and locked in `testkit/tiers.toml`. Only the project owner may reclassify a file between tiers.
@@ -56,6 +64,15 @@ Whole files say little about joins, constraints or sequences, because every such
 
 Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the tiers and the audit, both still count as Tier B.
 
+### Borrowed scenarios
+
+A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([decision 0005](decisions/0005-code-from-cockroachdb.md)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
+
+* A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. [PLAN.md](PLAN.md) names the files.
+* Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
+* Once recorded, the files are frozen like PostgreSQL's. Each names its source, and `NOTICE` lists them.
+* They count in no tier and have a row of their own on the scoreboard.
+
 ## The ledger (`testkit/ledger.toml`)
 
 Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
@@ -66,7 +83,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 | Layer | What It Proves | Tooling & Phase |
 |---|---|---|
-| 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
+| 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. Also scripted exchanges of protocol messages, answered by PostgreSQL 18. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
 | 2. **Stateful Conformance & Model PBT** | `SimKvStore` ↔ real FDB 8.0 equivalence; `tenax-fdb-wire` ↔ `tenax-fdb-ffi` equivalence; `tenax-txn` + write buffer ↔ naive reference DB. | `std.Tape` stateful command generators (Ph. 1+; Ph. 2 M10) |
 | 3. **Finite-State Model Checking** | Exhaustive state-space verification of wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, and D15 F1 online DDL state machine. | Blood `pkg/verify` (Ph. 1+) |
 | 4. **Metamorphic Planner PBT** | Physical plan choice never alters results (`SeqScan ≡ IndexScan ≡ IndexOnlyScan ≡ HashSaltedScan ≡ CostPlan`), plus SQLancer TLP & NoREC properties. | `std.Tape` schema/query generator (Ph. 1 M5+) |
@@ -89,6 +106,15 @@ Agents write most of Tenax, and they work towards whatever is measured. So the m
 | **Check the data after every test** | One checker compares every index with its table, looks for broken unique and foreign keys, and checks that the catalog agrees with itself. It runs after each regression file, simulation and cluster test. | Milestone 5 |
 | **Replay real applications** | Statements recorded from real applications run against Tenax and PostgreSQL, long before the applications themselves can. | Milestone 5 |
 | **Break the code on purpose** | A tool makes small changes to the engine and runs the tests. A change that no test notices shows code that is not really tested. | Milestone 6 |
+
+**What the data checker must be fed.** It only finds damage that some test causes. These cases damaged real indexes in YugabyteDB or are likely to, so the generators draw them often, in new sessions and in used ones, because a cache may be the cause:
+
+* changing the primary key of a row that has `NULL` in a unique index, twice;
+* changing only an `INCLUDE` column;
+* `ON CONFLICT DO UPDATE` with partial and expression indexes;
+* one statement that moves several rows into or out of a partial index;
+* keys of very different lengths in one batch;
+* rows that were stored in several pieces and become small again.
 
 ## Sources
 
