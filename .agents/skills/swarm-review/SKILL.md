@@ -1,6 +1,6 @@
 ---
 name: swarm-review
-description: Sweep the Tenax codebase with many cheap read-only reviewers, one per slice of the code, then check every claim and report only what holds. Five modes - bugs (defects, wrong PostgreSQL behaviour, tests that cannot fail), inconsistencies (code against the documents, locked decisions or its own siblings), slop (dead or needless code), refactor (duplication, tangled structure) and performance (FoundationDB round trips, transaction limits, waiting threads, memory, slow algorithms). Use it when the user asks for a swarm review, a bug hunt, a codebase-wide audit, a cleanup pass, or a search for inconsistencies, refactor candidates or slow code across the repository or a package. Not for reviewing one change; the subagent skill covers that.
+description: Sweep the Tenax codebase with many cheap read-only reviewers, one per slice of the code, then check every claim and report only what holds. Five modes - bugs (defects, wrong PostgreSQL behaviour, tests that cannot fail), inconsistencies (code against the documents, locked decisions or its own siblings), slop (dead or needless code), refactor (duplication, tangled structure) and performance (FoundationDB round trips, transaction limits, waiting threads, memory, slow algorithms). Use it when the user asks for a swarm review, a bug hunt, a codebase-wide audit, a cleanup pass, or a search for inconsistencies, refactor candidates or slow code across the repository or a package. Not for reviewing a single change.
 ---
 
 # Swarm review
@@ -13,12 +13,11 @@ A run only reads and reports. It changes no code and commits nothing.
 
 ## Who does what
 
-Load the `subagent` skill first. Its rules on usage, worktrees, briefs, commands and verification apply; this skill adds
-only what is specific to a swarm.
+- The **orchestrator** slices the code, launches the reviewers, verifies every claim itself and writes the report. It is the
+  session that runs this skill, or a subagent that session hands the run to.
+- The **reviewers** are read-only subagents, one per slice. A cheap, fast model is enough, because every claim is checked.
 
-- The **main session** agrees mode and scope with the user and briefs one orchestrator to follow this skill.
-- The **orchestrator** slices, launches the reviewers, verifies every claim itself and writes the report.
-- The **reviewers** are `worker-deepseek`, one per slice, read-only.
+If your setup has its own rules for subagents, follow them too.
 
 ## Inputs
 
@@ -60,7 +59,7 @@ only what is specific to a swarm.
 
 ## Step 2: Launch reviewers in waves
 
-1. Create and prepare one worktree per slice, plus one named `verify` for your own reading and tests. They pin the state
+1. Create one Git worktree per slice, plus one named `verify` for your own reading and tests. They pin the state
    under review, so line numbers stay valid while the main tree moves on.
 2. Launch at most ten reviewers at a time, each with the brief below. Record the sessions in `progress.md`.
 3. Verify each report when it arrives (Step 3). Start the next wave only when the current one is verified; otherwise
@@ -165,7 +164,7 @@ Totals by severity and by how they were checked, the findings that matter most, 
 - An id is the first letter of the mode, the slice and a running number. Ids never change once written.
 - Count the totals from the finished file, not from memory.
 - Remove the remaining worktrees. Keep any reproduction test as a diff in the run directory.
-- Give the main session the path of the report, the totals, the findings that matter most, the open questions, and what was
+- Tell the user the path of the report, the totals, the findings that matter most, the open questions, and what was
   not covered. "No findings" in an unread area is not a clean result.
 
 The report stays out of the repository. Fixing findings is a separate task that starts when the user picks them. Each fixed
