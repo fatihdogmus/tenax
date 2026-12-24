@@ -31,7 +31,7 @@ Every SQL transaction maps to one FDB transaction at a time through v1.0. Only t
 
 Record: [ADR-0096](decisions/0096-renew-the-snapshot.md)
 
-FDB keeps a version for five seconds. A transaction that lives longer proves that nothing it has read has changed, and continues at a newer version. `tenax-txn` *records* every key and range a transaction has read with a conflict range, including the [reference keys](#foreign-keys) and the [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts). It does so for transactions that only read, too.
+FDB keeps a version for five seconds. A transaction that lives longer proves that nothing it has read has changed, and continues at a newer version. `tenax-txn` *records* every key and range a transaction has read with a conflict range, including the [reference and children keys](#foreign-keys) and the [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts). It does so for transactions that only read, too.
 
 When the snapshot at version `R` is about 2.5 seconds old:
 
@@ -52,6 +52,7 @@ Rules that are easy to break:
 |---|---|
 | `\xff/metadataVersion` | Read again at `V - 1`. If it moved, the transaction uses [the catalog of `V - 1`](catalog.md#the-catalog-and-its-cache) |
 | The parent row of a [foreign key check](#foreign-keys) | Nothing: the reference key is recorded |
+| The search for children of a [deleted parent](#foreign-keys) | Nothing: the children key and the children that were found are recorded |
 | The epoch of a [sequence](#sequences) | Read again at the next `nextval()` |
 
 * The [write buffer](#writes-and-savepoints), savepoints and `now()` do not change. The `epoch_bucket` of the marker is chosen at the final commit.
@@ -84,14 +85,17 @@ Row-locking clauses conflict instead of waiting.
 
 ## Foreign keys
 
-Record: [ADR-0077](decisions/0077-foreign-key-reference-key.md)
+Records: [ADR-0077](decisions/0077-foreign-key-reference-key.md), [ADR-0110](decisions/0110-children-key.md)
 
 Foreign key checks conflict only with changes of the key. Rows are stored under one key each ([key layout](storage.md#key-layout)), so an ordinary read of the parent would make every new order fail when someone changes the customer's phone number. Instead:
 
 * A check that finds the parent reads it without a conflict range, and adds a read-conflict range on the parent's [reference key](storage.md#key-layout), which means "this parent key exists". Nothing is ever stored there.
 * Deleting a referenced parent, or changing its referenced columns, adds a write-conflict range on that reference key. Other updates of the parent abort nobody.
-* A check that finds no parent, and the search for children when a parent is deleted, use ordinary reads with conflict ranges.
-* `pkg/verify` must prove this protocol in Milestone 2, before Milestone 5 uses it. If the proof fails, checks use ordinary reads, and the needless `40001` errors become a known limit.
+* A check that finds no parent uses ordinary reads with conflict ranges.
+* Giving a child row a new foreign key value, by `INSERT` or `UPDATE`, adds a write-conflict range on the [children key](storage.md#key-layout) of that parent, which means "the set of children of this parent". Nothing is ever stored there either.
+* Deleting a parent, or changing its referenced columns, adds a read-conflict range on its children key, and searches for children **without** a conflict range. Each child that is found gets a read-conflict range on its row. So a new child, or a change to a child that was found, causes a conflict, and children of other parents do not, even without an index.
+* Both keys hold the value as the parent's index encodes it, because the two columns may have different types, such as `int4` and `int8`.
+* `pkg/verify` must prove this protocol in Milestone 2, before Milestone 5 uses it. If the proof fails for one of the two keys, ordinary reads take its place, and the needless `40001` errors become a known limit.
 
 ## Automatic retry
 

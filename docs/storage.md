@@ -23,11 +23,12 @@ row:               (db, "t", table_oid, 1, pk_cols... [, chunk_no])             
 secondary index:   (db, "t", table_oid, index_id, idx_cols..., pk_cols...)         -> empty, or format byte and INCLUDE cols
 unique index:      (db, "t", table_oid, index_id, idx_cols...)                     -> format byte, pk_cols [, INCLUDE cols]
                    (if any indexed column is NULL, append pk_cols so NULLs never collide)
-gin index (Ph. 3): (db, "t", table_oid, index_id, extracted_key, pk_cols...)       -> empty / posting metadata
+gin index (Ph. 3): (db, "t", table_oid, index_id, column_no, category [, extracted_key], pk_cols...) -> empty / posting metadata
 catalog:           (db, "c", catalog_table_oid, key_cols...)                       -> versioned row payload
 schema key:        (db, "v", "o", object_oid)                                      -> versionstamp of the last DDL on the object
 name key:          (db, "v", "n", namespace_oid, kind, name)                       -> versionstamp of the last DDL that bound or freed the name
 reference key:     (db, "r", table_oid, index_id, idx_cols...)                     -> never stored, only used in conflict ranges
+children key:      (db, "k", constraint_oid, referenced_cols...)                   -> never stored, only used in conflict ranges
 sequence:          (db, "s", sequence_oid)                                         -> (next_block_start, seq_epoch)
 txn marker:        ("sys", "m", shard_byte, epoch_bucket, txn_id)                  -> 0x01 committed | 0x00 fenced (never committed)
 marker watermark:  ("sys", "m_gc_watermark")                                       -> u64 epoch_bucket
@@ -39,7 +40,7 @@ cancel mailbox:    ("sys", "x", server_no [, versionstamp])                     
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
 
 **One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
@@ -48,7 +49,7 @@ What the special keys are for: [schema and name keys](catalog.md#which-transacti
 Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md), [ADR-0093](decisions/0093-room-in-the-stored-format.md), [ADR-0102](decisions/0102-rows-hold-every-column.md)
 
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
-* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data.
+* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data. Deleting or shrinking a row clears each chunk by its own key, because clearing a range costs FoundationDB's RocksDB engine more. Ranges are cleared only for many rows at once, as in `TRUNCATE` and `DROP`.
 * **A row holds every column, also those of its primary key.** Keys give order and identity. Equal values have equal key bytes even if they look different, so a key cannot always give back what was stored.
 * **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, and later `jsonb` and text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
 * **"Changed" means that the stored bytes changed,** not that the SQL values differ. Index entries, `INCLUDE` columns and `ON UPDATE CASCADE` follow this rule.
@@ -80,4 +81,4 @@ During an upgrade, old and new servers share one database. If the new one writes
 Record: [ADR-0024](decisions/0024-index-families.md)
 
 * **Phase 1:** Ordered B-tree indexes (unique, composite, partial, expression, `INCLUDE` covering columns) mapped directly onto FDB's sorted keyspace.
-* **Phase 3:** GIN inverted indexes for `JSONB`, arrays, and full-text search mapped onto FDB as `(db, "t", table_oid, idx_id, extracted_key, pk_cols)`, maintained transactionally alongside row writes and backfilled via [online schema changes](catalog.md#online-schema-changes).
+* **Phase 3:** GIN inverted indexes for `JSONB`, arrays, and full-text search mapped onto FDB with the key [above](#key-layout), maintained transactionally alongside row writes and backfilled via [online schema changes](catalog.md#online-schema-changes). `category` says whether the entry is an ordinary element, a `NULL` element, an empty value or a `NULL` value, and only the first has an `extracted_key`. Without the last two, [some searches miss rows](https://github.com/postgres/postgres/blob/8aeee82acc8ace730fbc141bd33e2eeb2b258220/src/backend/access/gin/README).

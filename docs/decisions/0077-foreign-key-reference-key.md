@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0110
 ---
 
 # ADR-0077: Foreign key checks conflict on a reference key, not on the parent row

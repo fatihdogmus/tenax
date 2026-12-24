@@ -49,6 +49,17 @@ Every run in CI attaches its scoreboard.
 - The go-ahead for Milestone 1
 - [Decision records](decisions/README.md) with status `proposed`: none
 
+Ideas to put to the owner when their milestone begins. None of them is decided:
+
+| Milestone | Idea |
+|---|---|
+| 3 | Merge recorded ranges when a transaction has too many, instead of failing with `54000` |
+| 5 | Measure how many conflicts changed nothing that the statement used, to see whether such transactions are worth saving |
+| 5 | Choose between joins with FoundationDB's estimate of a range's size |
+| 5 | Turn outer joins into inner joins only with a small table of proven rules |
+| 7 | Measure the fixed number of running statements under many conflicts ([ADR-0088](decisions/0088-bounded-statement-queue.md)) |
+| 8 | A foreign key that is still being added checks, but does not cascade |
+
 ## Regression seeds
 
 No `bt1_` tokens yet.

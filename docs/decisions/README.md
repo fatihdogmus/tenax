@@ -134,6 +134,7 @@ All of these are `accepted`.
 | [0096](0096-renew-the-snapshot.md) | A transaction renews its snapshot instead of ending after five seconds |
 | [0097](0097-checks-see-the-latest-write.md) | Queries see the writes of earlier commands, checks see the latest write |
 | [0108](0108-a-lost-snapshot-stays-lost.md) | A transaction that lost its snapshot can never commit, whatever it rolls back |
+| [0110](0110-children-key.md) | Deleting a parent conflicts on a children key, not on the whole child table |
 
 ### Protocol and sessions
 
@@ -163,6 +164,7 @@ All of these are `accepted`.
 | [0038](0038-rules-before-costs.md) | Plan by fixed rules first and by cost in Phase 3 |
 | [0088](0088-bounded-statement-queue.md) | Statements wait in one short queue before they touch the database |
 | [0092](0092-one-read-queue-per-statement.md) | All reads of a statement go through one queue with a memory limit |
+| [0111](0111-the-planner-causes-no-errors.md) | The planner never causes an error that the query as written does not have |
 
 ### FoundationDB client
 
