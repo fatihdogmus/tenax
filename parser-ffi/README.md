@@ -24,4 +24,4 @@ make --directory libpg_query --jobs="$(nproc)" build
 ```
 
 It uses the library's own Makefile, because Blood cannot pass `-fwrapv`, which the code needs
-(`docs/decisions/0002-parser-linking.md`). Git ignores the result.
+([ADR-0002](../docs/decisions/0002-parser-linking.md)). Git ignores the result.

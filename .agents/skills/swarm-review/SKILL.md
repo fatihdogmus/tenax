@@ -129,7 +129,7 @@ The orchestrator does this itself. A second cheap model agreeing with the first 
    - **Confirmed**: it holds. Set the severity yourself; reviewers inflate it.
    - **Rejected**: it is wrong. Record why, so nobody examines it again.
    - **Open question**: it depends on something neither the code nor the documents settle. Phrase the question for the
-     owner. If the claim is that a locked decision (D1 to D18) is wrong, it always goes here.
+     owner. If the claim is that an accepted record in `docs/decisions/` is wrong, it always goes here.
 4. Note how each confirmed finding was checked: **read** (the code, its callers and the rules were read) or **test** (also
    reproduced, with the command and its output). Prefer a test when it is cheap and settles the matter.
 5. Merge reports of the same problem into one finding with all its locations.

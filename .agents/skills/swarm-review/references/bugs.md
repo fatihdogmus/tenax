@@ -45,10 +45,10 @@ Fields:
 ## Check a claim
 
 1. Walk from the entry point (a client message, a command, a task) to the line. Can the trigger get there?
-2. Look for what makes it intended: a decision, a document, a finding in `docs/decisions/`, a ledger entry.
+2. Look for what makes it intended: a record in `docs/decisions/`, a document, a ledger entry.
 3. For SQL behaviour, run the statement on the pinned PostgreSQL container. Its answer decides, not memory.
 4. For Blood or `std` behaviour, check the Blood source or run a small example.
-5. For FoundationDB behaviour, check its documentation or `docs/decisions/`.
+5. For FoundationDB behaviour, check its documentation or `docs/decisions/evidence/`.
 6. If a test is cheap, write it in `verify` and see it fail for the claimed reason.
 
 ## Severity

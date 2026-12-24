@@ -92,7 +92,7 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 
 | Phase | What it brings | Status |
 |---|---|---|
-| **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | [Done](docs/decisions) |
+| **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | [Done](docs/decisions/evidence) |
 | **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications | In progress |
 | **2. Scale** | Schema changes without downtime, spreading out write hotspots, a FoundationDB client in pure Blood | Planned |
 | **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
@@ -120,7 +120,7 @@ Better to hear these now than in production. For v1.0:
 | [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
 | [Testing](docs/testing.md) and [testkit](testkit/README.md) | Generated tests, simulated clusters, and how to run PostgreSQL's own test suite |
 | [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
-| [Findings](docs/decisions) | What was tried and measured along the way |
+| [Decisions](docs/decisions/README.md) | Every major choice: why it was made, what else was possible, and what it costs |
 | [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax, and a map of every document |
 
 ## License

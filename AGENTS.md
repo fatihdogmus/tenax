@@ -8,27 +8,30 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 > and configuration are exempt.
 
 > **Read lazily.** Do not read every document up front. Open one when your task touches its topic. **If you change
-> something a document covers, you must read that document first.**
+> something a document covers, you must read that document first.** Of the decision records, read the index and open only
+> the ones your task touches.
 
 > **Keep documents current.** Update a document only when a change affects a lasting rule, design, interface or workflow,
 > and prefer an existing document to a new one. This file holds only what every task needs.
 
-> **Keep one-off content out.** Task reports, test output and temporary findings belong in the conversation. What an
-> investigation taught us goes to `docs/decisions/`, and current test numbers go to `docs/STATUS.md`.
+> **Keep one-off content out.** Task reports, test output and temporary findings belong in the conversation. What we
+> decided goes to `docs/decisions/`, the measurements behind it to `docs/decisions/evidence/`, and current test numbers to
+> `docs/STATUS.md`.
 
 ## Documents
 
 | Topic | Document | Read when | Contents |
 |---|---|---|---|
+| **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, making or questioning a major choice, or meeting an old D number | Index of all decision records by topic, replaced and rejected ones included, and the rules for writing one |
 | **Plan** | [docs/PLAN.md](docs/PLAN.md) | Starting, finishing or reviewing milestone work. Read the goals and your own milestone only. | Goals, phases, non-goals, milestones with exit criteria, known risks |
-| **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | System model, life of a statement, packages and their jobs, FFI isolation, security and deployment (D17) |
-| **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | D1, D2, D3, D11, D13 |
-| **FoundationDB** | [docs/foundationdb.md](docs/foundationdb.md) | Calling FoundationDB, or writing anything that waits, reads in parallel or can meet a limit | Limits and guarantees, client strategy and the thread rule (D18) |
-| **Storage** | [docs/storage.md](docs/storage.md) | Changing keys, row encoding or indexes | Key layout (D4), codecs (D5), index families (D16) |
-| **Transactions** | [docs/transactions.md](docs/transactions.md) | Changing transactions, savepoints, locking clauses, `COPY`, retries, commit handling or sequences | D6, D7, D9 |
-| **Catalog and DDL** | [docs/catalog.md](docs/catalog.md) | Changing the catalog, its cache, DDL or schema changes | Schema fencing (D8), online DDL (D15) |
-| **Execution** | [docs/execution.md](docs/execution.md) | Changing the planner or an operator | D10 |
-| **Testing** | [docs/testing.md](docs/testing.md) | Writing or changing any test, simulation, fuzzer or the regression runner | Property tests and simulation (D12), comparison modes (D14), tiers, ledger, the nine layers |
+| **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | The whole system in one page, life of a statement, packages and their jobs, FFI isolation, security and deployment |
+| **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | Parser, catalog data, versions, collations, errors |
+| **FoundationDB** | [docs/foundationdb.md](docs/foundationdb.md) | Calling FoundationDB, or writing anything that waits, reads in parallel or can meet a limit | Limits, the two clients and the thread rule |
+| **Storage** | [docs/storage.md](docs/storage.md) | Changing keys, row encoding or indexes | Key layout, key and row encoding, changing a stored format, index families |
+| **Transactions** | [docs/transactions.md](docs/transactions.md) | Changing transactions, savepoints, locking clauses, `COPY`, retries, commit handling or sequences | Isolation, row locks, foreign keys, automatic retry, `COPY`, savepoints, unknown commits, sequences |
+| **Catalog and DDL** | [docs/catalog.md](docs/catalog.md) | Changing the catalog, its cache, DDL or schema changes | The catalog and its cache, which transactions a schema change aborts, online schema changes |
+| **Execution** | [docs/execution.md](docs/execution.md) | Changing the planner or an operator | Executor and planner |
+| **Testing** | [docs/testing.md](docs/testing.md) | Writing or changing any test, simulation, fuzzer or the regression runner | Property tests and simulation, comparison modes, tiers, ledger, the nine layers |
 | **Regression runner** | [testkit/README.md](testkit/README.md) | Setting up a checkout, running or debugging PostgreSQL's tests, checking a statement against PostgreSQL, or moving to another PostgreSQL version | Setup, commands, results, how a test passes or fails |
 | **Parser library** | [parser-ffi/README.md](parser-ffi/README.md) | A build fails because `libpg_query` is missing, or its version changes | How to build `libpg_query` |
 | **Test audit** | [docs/audit/tier-a-dependencies.md](docs/audit/tier-a-dependencies.md) | Planning which features a milestone needs, working on `test_setup`, or proposing a tier change | Tier split and its reasons, hidden needs of the Tier A tests. [Counts for every test](docs/audit/regression-features.md) are generated |
@@ -37,11 +40,10 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
 | **Status** | [docs/STATUS.md](docs/STATUS.md) | Starting a milestone, and after every merge to update it | Current test numbers, ledger size, open owner decisions |
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
-| **Findings** | [docs/decisions/](docs/decisions/) | Touching FDB callbacks (0001), parser linking (0002), simulation speed (0003), the `fdbserver` simulator (0004) or anything from CockroachDB (0005) | What was tried, what was measured, and what follows from it |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
-**Decisions D1 to D18 are locked.** The table shows where each one is. If one looks wrong or blocks you, write down why in
-`docs/decisions/`, stop, and raise it with the owner.
+**Accepted decision records are locked.** Only the owner accepts, replaces or rejects one. If one looks wrong or blocks you,
+write a new record with status `proposed` that says why, stop, and raise it with the owner.
 
 ## Rules for every change
 
@@ -61,8 +63,8 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 - **Check versions before pinning them,** and record exact pins in `docs/VERSIONS.md`.
 - **No AGPL, GPL or source-available code.** Read such projects for ideas only. Code ported from PostgreSQL keeps its
   copyright header and gets an entry in `NOTICE`.
-- **Record choices that are not obvious** as a short document in `docs/decisions/NNNN-title.md`: context, decision,
-  consequences.
+- **Record every major choice** ([ADR-0085](docs/decisions/0085-decision-records.md)), also a serious idea that was turned
+  down, as [docs/decisions/README.md](docs/decisions/README.md) says, and add it to the index.
 - **No time estimates** in any document.
 
 ## Keep it simple
@@ -75,8 +77,9 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 
 ## No comments in code
 
-- **Do not write comments in code,** tests included: no `//`, no `///`, no `/* */`. Remove any that you generated. Say it
-  with names, types, small functions and test names. A reason that code cannot show goes to `docs/`.
+- **Do not write comments in code** ([ADR-0067](docs/decisions/0067-no-comments.md)), tests included: no `//`, no `///`, no
+  `/* */`. Remove any that you generated. Say it with names, types, small functions and test names. A reason that code
+  cannot show goes to `docs/`.
 - Two exceptions: `///` lines that a program prints, such as the help text of a `cli.Command`, and copyright headers of
   ported code.
 - Configuration files (TOML, YAML, Dockerfiles) may have comments. Leave comments that your change does not touch.
@@ -98,9 +101,10 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 - Blood is pre-alpha and changes often. Trust the skill, `blood guide <topic>` and
   `blood map --sig '<pattern>'` over what you remember about the language.
 - After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
-- **When Blood blocks you,** work around it (a small C shim inside an existing FFI package is fine), write a minimal
-  reproducer for an upstream report, and record it in `docs/decisions/`. Blood takes no outside pull requests, and we do
-  not maintain a fork. If there is no workaround, stop and raise it with the owner.
+- **When Blood blocks you** ([ADR-0011](docs/decisions/0011-work-around-blood.md)), work around it (a small C shim inside an
+  existing FFI package is fine), write a minimal reproducer for an upstream report, and keep both in
+  `docs/decisions/evidence/`. Blood takes no outside pull requests, and we do not maintain a fork. If there is no
+  workaround, stop and raise it with the owner.
 
 ## Updating the skill
 

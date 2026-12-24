@@ -1,6 +1,6 @@
 # Tenax plan
 
-What gets built, in which order, and what must be true before each step counts as done. *How* it is built is in the topic documents; [AGENTS.md](../AGENTS.md) says which one to read when.
+What gets built, in which order, and what must be true before each step counts as done. *How* it is built is in the topic documents; [AGENTS.md](../AGENTS.md) says which one to read when. *Why* is in the [decision records](decisions/README.md).
 
 Tenax is a stateless, horizontally scalable, ACID-compliant, PostgreSQL-compatible SQL engine written in **Blood** on top of FoundationDB **8.0.1+ (API version 800)**.
 
@@ -63,7 +63,7 @@ Questions it must answer in `docs/decisions/`:
 3. **Simulation speed:** How many simulated transactions per second does the interpreter manage with 3 SQL nodes and a minimal `SimKvStore`? This sets every DST seed budget.
 4. **`fdbserver` simulator bridge (paper study plus a minimal build):** Can Blood code compiled as a static library run inside FDB's single-threaded simulator at all? This decides how Milestone 10 is built.
 
-Answers: all four are yes, with limits. They are in `docs/decisions/0001` to `0004`, and the other documents already take them into account. The code is in the Git history at commit `2c4d284`.
+Answers: all four are yes, with limits. They are in [ADR-0001](decisions/0001-fdb-callbacks.md), [ADR-0002](decisions/0002-parser-linking.md), [ADR-0003](decisions/0003-simulation-speed.md) and [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md), and the other documents already take them into account. The code is in the Git history at commit `2c4d284`.
 
 **Exit criteria:**
 * [x] The `psql` session above works against real FDB, including after restarting the SQL node.
@@ -96,12 +96,12 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 ### Milestone 1: Wire Protocol, Sessions, Wire PBT & `pkg/verify`
 
 * Implement PostgreSQL v3 wire protocol natively in `tenax-wire`: startup, parameter status, trust & SCRAM-SHA-256 auth, simple query, extended query (`Parse`, `Bind`, `Describe`, `Execute`, `Sync`), cancel requests.
-* Watch idle connections from a few tasks with `std.sys.Poll`, and give a connection a task of its own only while it runs a statement (D18).
+* Watch idle connections from a few tasks with `std.sys.Poll`, and give a connection a task of its own only while it runs a statement ([ADR-0001](decisions/0001-fdb-callbacks.md)).
 * Implement the PostgreSQL session transaction state machine (`Idle`, `InTransaction`, `FailedTransaction`).
 * Implement the GUC settings registry (`SET`/`SHOW`/`RESET`), accepting unknown planner/storage GUCs from the regression suite as stored no-ops.
 * Support constant evaluation: `SELECT 1`, `SELECT version()`, `SHOW server_version`.
 * Build `pkg/verify` exhaustive state-space checks for the session state machine and `std.Tape`-driven PBT for wire message framing, arbitrary TCP chunk fragmentation, pipelining, and cancel races.
-* Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are the 43 of CockroachDB ([decision 0005](decisions/0005-code-from-cockroachdb.md)), with all replies recorded anew.
+* Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are the 43 of CockroachDB ([ADR-0005](decisions/0005-code-from-cockroachdb.md)), with all replies recorded anew.
 
 **Exit criteria:**
 * [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
@@ -112,25 +112,25 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 
 ### Milestone 2: Storage Foundation, Catalog Bootstrap & Multi-Node Blood DST Core
 
-* Implement the `KvStore` capability, `tenax-fdb-ffi` (FDB 8.0.1+, API version 800), and deterministic fault-injecting `SimKvStore` enforcing exact FDB limits (5s lifetime, 10 MB write size, 10 kB key, 100 kB value) plus injectable conflicts, timeouts, ambiguous commits (including ones that land after the client saw the error, D7), asymmetric network partitions, and clock skew. The limits are parameters, because a simulated seed cannot hold a transaction near 10 MB (D12).
-* `KvStore` lets a caller start several reads before waiting for any. `begin` fetches the read version, so SQL's `BEGIN` does not call it yet (D6). Every transaction gets a timeout (FDB sets none by default), and a wait slot is reused only after its callback has come (`docs/decisions/0001-fdb-callbacks.md`).
-* Build the `@budget`-gated order-preserving key codec (D5), versioned row codec with >100 kB chunking (D5), and random 128-bit keyless row ID generator (D4).
-* Build `tenax-txn` with `linear` transaction handles, write buffer (statement-level visibility, merged range scans, savepoint stack), shard-prefixed commit markers, and fail-closed `m_gc_watermark` sweeper + `linear CommitUnknownToken` recovery logic (D7).
-* Bootstrap `pg_catalog` from PostgreSQL 18 `*.dat` files (D2), implement `\xff/metadataVersion` cache validation, per-object schema and name key fencing, and transaction-local catalog overlays (D8), and expose `pg_catalog` tables to plain `SELECT`.
+* Implement the `KvStore` capability, `tenax-fdb-ffi` (FDB 8.0.1+, API version 800), and deterministic fault-injecting `SimKvStore` enforcing exact FDB limits (5s lifetime, 10 MB write size, 10 kB key, 100 kB value) plus injectable conflicts, timeouts, ambiguous commits (including ones that land after the client saw the error, [ADR-0032](decisions/0032-commit-marker-and-fence.md)), asymmetric network partitions, and clock skew. The limits are parameters, because a simulated seed cannot hold a transaction near 10 MB ([ADR-0003](decisions/0003-simulation-speed.md)).
+* `KvStore` lets a caller start several reads before waiting for any. `begin` fetches the read version, so SQL's `BEGIN` does not call it yet ([ADR-0074](decisions/0074-view-at-first-statement.md)). Every transaction gets a timeout (FDB sets none by default), and a wait slot is reused only after its callback has come ([ADR-0001](decisions/0001-fdb-callbacks.md)).
+* Build the `@budget`-gated order-preserving key codec ([ADR-0022](decisions/0022-key-encoding.md)), versioned row codec with >100 kB chunking ([ADR-0023](decisions/0023-row-encoding.md)), and random 128-bit keyless row ID generator ([ADR-0020](decisions/0020-rows-by-primary-key.md)).
+* Build `tenax-txn` with `linear` transaction handles, write buffer (statement-level visibility, merged range scans, savepoint stack), shard-prefixed commit markers, and fail-closed `m_gc_watermark` sweeper + `linear CommitUnknownToken` recovery logic ([ADR-0031](decisions/0031-write-buffer.md), [ADR-0032](decisions/0032-commit-marker-and-fence.md)).
+* Bootstrap `pg_catalog` from PostgreSQL 18 `*.dat` files ([ADR-0016](decisions/0016-postgresql-catalog-data.md)), implement `\xff/metadataVersion` cache validation, per-object schema and name key fencing, and transaction-local catalog overlays ([ADR-0034](decisions/0034-catalog-in-foundationdb.md), [ADR-0035](decisions/0035-schema-changes-abort-only-users.md)), and expose `pg_catalog` tables to plain `SELECT`.
 * Wire **multi-node Blood DST**: spin up 3–5 simulated stateless `tenax-server` instances under `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore`, with both workloads and fault schedules drawn from `std.Tape`, checked by [replaying the commits in FoundationDB's order](testing.md#the-history-checker) on the naive in-memory reference database.
 * A test can hold one chosen `SimKvStore` operation until another has happened, and can fail the Nth commit in a chosen way. The server itself gets no switches for this: faults come in only through capabilities.
 * Keep every internal size in one settings record that tests can draw ([the same tests under other settings](testing.md#the-same-tests-under-other-settings)).
-* Give every stored format a version, and keep example bytes of each (D5).
+* Give every stored format a version, and keep example bytes of each ([ADR-0078](decisions/0078-stored-format-versions.md)).
 
 **Exit criteria:**
 * [ ] Codec PBT passes for key-codec order preservation (all Phase 1 types, `ASC`/`DESC`, `NULLS FIRST`/`LAST`, `numeric`), row-codec round-trips, chunked rows >100 kB, and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
 * [ ] **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT** passes across randomized `std.Tape` operation sequences (reads, range scans, writes, clears, conflict ranges, concurrent commits).
-* [ ] **Stateful transaction/savepoint model PBT** passes comparing `tenax-txn` + write buffer against a naive in-memory reference database. It includes DDL that is undone by `ROLLBACK TO SAVEPOINT`, and fails when rolling back also forgets what was read (D7).
-* [ ] `pkg/verify` proves the D7 marker, fence and GC protocol never violates linearizability under arbitrary partition durations, **including an original commit that lands at any point during or after resolution**. Removing the fence from the model must make this check fail.
-* [ ] `pkg/verify` proves the foreign key protocol of D6: no order of steps leaves a child without its parent, and a change to a parent's other columns aborts nobody. Removing either conflict range from the model must make this check fail.
+* [ ] **Stateful transaction/savepoint model PBT** passes comparing `tenax-txn` + write buffer against a naive in-memory reference database. It includes DDL that is undone by `ROLLBACK TO SAVEPOINT`, and fails when rolling back also forgets what was read ([ADR-0031](decisions/0031-write-buffer.md)).
+* [ ] `pkg/verify` proves the marker, fence and GC protocol ([ADR-0032](decisions/0032-commit-marker-and-fence.md)) never violates linearizability under arbitrary partition durations, **including an original commit that lands at any point during or after resolution**. Removing the fence from the model must make this check fail.
+* [ ] `pkg/verify` proves the foreign key protocol of [ADR-0077](decisions/0077-foreign-key-reference-key.md): no order of steps leaves a child without its parent, and a change to a parent's other columns aborts nobody. Removing either conflict range from the model must make this check fail.
 * [ ] The history checker finds each of these when it is built in on purpose: a lost write, a write applied twice, a read from the wrong version, a store that ignores read conflicts, and a transaction that misses a commit which finished before it began.
 * [ ] Every FoundationDB error code is classified as "did not commit" or "unknown". A test goes through all of them, and an unlisted code counts as unknown.
-* [ ] A server refuses to read or write a stored format it does not know, and raising the cluster's format version aborts the writes of a server that has not noticed (D5).
+* [ ] A server refuses to read or write a stored format it does not know, and raising the cluster's format version aborts the writes of a server that has not noticed ([ADR-0078](decisions/0078-stored-format-versions.md)).
 * [ ] Multi-node Blood DST passes on marker recovery vs. GC watermark races (verifying fail-closed `08007` whenever `txn_epoch <= gc_watermark`) and concurrent DDL/DML fencing via schema and name keys: DDL aborts every write transaction that used the object or name, and no transaction that did not.
 * [ ] `SELECT typname FROM pg_type` and `SELECT proname FROM pg_proc` return exact bootstrap data.
 
@@ -141,8 +141,8 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Implement DDL (`CREATE`/`ALTER`/`DROP TABLE`, `SCHEMA`, `DATABASE`, `TEMP TABLE` per M0 audit, no-op `VACUUM`/`ANALYZE` if required by M0 audit) and DML (`INSERT`, `UPDATE`, `DELETE`, `SELECT`, `WHERE`, `ORDER BY`, `LIMIT`, `RETURNING`, `TRUNCATE`).
 * Implement PK point lookups, PK range scans, and full table scans via closed-enum Volcano operators over `std.mem.Arena`.
 * Implement full transaction lifecycle (`BEGIN`/`COMMIT`/`ROLLBACK`, savepoints, error-aborts-transaction, implicit-statement auto-retry, `commit_unknown_result` resolution).
-* Implement `COPY FROM`/`TO` (`STDIN`/`STDOUT` and server-side files) as specified in D6: all-or-nothing by default, chunked only with `tenax.copy_chunked` or `CHUNKED true`.
-* Implement row-locking clauses as conflict ranges, with `0A000` for `NOWAIT` and `SKIP LOCKED`, and the setting `tenax.skip_locked` (D6).
+* Implement `COPY FROM`/`TO` (`STDIN`/`STDOUT` and server-side files) as specified in [transactions.md](transactions.md#limits-and-copy): all-or-nothing by default, chunked only with `tenax.copy_chunked` or `CHUNKED true`.
+* Implement row-locking clauses as conflict ranges, with `0A000` for `NOWAIT` and `SKIP LOCKED`, and the setting `tenax.skip_locked` ([ADR-0027](decisions/0027-row-locks-conflict.md), [ADR-0076](decisions/0076-skip-locked-opt-in.md)).
 * Adopt YugabyteDB's `ddl_savepoint_toggle` as the first of the [borrowed scenarios](testing.md#borrowed-scenarios).
 * Implement native Blood equivalents for the regression suite's C helper functions declared in `test_setup.sql`, resolved by symbol name.
 * Join the audit with the scoreboard in `testkit`, so that every run also reports the [core statements](testing.md#the-core-statements), per file and in total.
@@ -161,7 +161,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
 * [ ] `SKIP LOCKED` is an error by default. With `tenax.skip_locked = for_update`, workers that take jobs from one queue under faults never both commit the same job, and every job is done in the end. Workers that took different jobs both commit.
 * [ ] A batch of writes that hits a conflict applies completely or not at all, whether it is sent as one simple query or as a pipeline before one `Sync`. The test fails when automatic retry is allowed for the last statement alone.
-* [ ] The Tier A files that pass also pass with the smallest internal sizes, and with every autocommit statement forced to retry once. A test covers each rule of the automatic retry in D6.
+* [ ] The Tier A files that pass also pass with the smallest internal sizes, and with every autocommit statement forced to retry once. A test covers each rule of the [automatic retry](transactions.md#automatic-retry).
 
 ### Milestone 4: Partition Tolerance, Failover & Rebalancing Proof (DST + Real Cluster)
 
@@ -188,7 +188,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * Secondary and unique B-tree indexes (composite, expression, partial, `INCLUDE` covering columns), transactionally maintained in the same FDB transaction as row writes; planner index selection and index-only scans.
 * `CHECK` and `FOREIGN KEY` constraints with referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`).
 * Joins (nested loop, `scope`-batched concurrent index nested loop, hash join, merge join), `GROUP BY`, aggregates, `HAVING`, `DISTINCT`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), scalar and correlated subqueries, CTEs (`WITH` and `WITH RECURSIVE`), `INSERT ... ON CONFLICT`.
-* Epoch-fenced sequences (D9), `SERIAL`/`IDENTITY` columns, simple views, `PREPARE`/`EXECUTE` with `metadataVersion` invalidation.
+* Epoch-fenced sequences ([ADR-0033](decisions/0033-sequence-blocks.md)), `SERIAL`/`IDENTITY` columns, simple views, `PREPARE`/`EXECUTE` with `metadataVersion` invalidation.
 * `psql` meta-commands (`\d`, `\dt`, `\di`, `\d <table>`) and the `pg_catalog` helper functions they depend on (`pg_get_expr`, `format_type`, `pg_get_indexdef`, etc.).
 * **A small part of arrays, and `row_number()`,** because Keycloak, Gitea, the JDBC driver and `\d <table>` need them ([audit](audit/application-sql.md#1-a-small-part-of-arrays)):
   * array values of the Phase 1 types as constants, parameters and results, in text and binary form;
@@ -259,7 +259,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
 
 ### Milestone 8: F1 Online Schema State Machine & Resumable Backfill
 
-* Implement the `ABSENT → DELETE_ONLY → WRITE_ONLY → PUBLIC` schema-change state machine (D15) in `tenax-catalog` and `tenax-server`, verified with `pkg/verify`.
+* Implement the `ABSENT → DELETE_ONLY → WRITE_ONLY → PUBLIC` schema-change state machine ([ADR-0036](decisions/0036-online-schema-changes.md)) in `tenax-catalog` and `tenax-server`, verified with `pkg/verify`.
 * Implement durable DDL job state under `("sys", "ddl", job_id)` with resumable, lease-protected range backfill workers in `tenax-server` so `CREATE INDEX`, `CREATE UNIQUE INDEX`, `ADD CONSTRAINT` (validated `CHECK`/`FOREIGN KEY`), and column default/rewrite backfills work cleanly on tables far larger than 10 MB without blocking live OLTP traffic.
 * Handle backfill cancellation, unique-violation abort rollback (reverting `WRITE_ONLY → DELETE_ONLY → ABSENT` and range-clearing partial index keys), and worker crash failover.
 
@@ -272,7 +272,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
 ### Milestone 9: Horizontal Write Scaling, Incremental Catalog & Batched Maintenance DML
 
 * Implement hot-range monitoring in `tenax-server` (combining FDB 8.0 boundary/metrics inspection with SQL-node write-rate telemetry).
-* Implement **hash-salted / write-sharded indexes and primary keys** (D4): opt-in syntax/storage parameter plus automatic hot-range advisory/re-bucketing via Milestone 8's online schema backfill, with `N`-way parallel merge-scans in `tenax-executor` preserving `ORDER BY` semantics.
+* Implement **hash-salted / write-sharded indexes and primary keys** ([ADR-0021](decisions/0021-hash-buckets.md)): opt-in syntax/storage parameter plus automatic hot-range advisory/re-bucketing via Milestone 8's online schema backfill, with `N`-way parallel merge-scans in `tenax-executor` preserving `ORDER BY` semantics.
 * Upgrade `tenax-catalog` from full-snapshot reload on `\xff/metadataVersion` bump to per-object incremental cache invalidation (preventing catalog-reload storms on clusters with thousands of tables).
 * Add explicit batched auto-commit DML execution for bulk maintenance (`UPDATE`/`DELETE` outside explicit transactions when opted in or configured for bulk jobs), preserving strict atomicity for all explicit `BEGIN ... COMMIT` transactions.
 
@@ -291,7 +291,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
   * Keep `tenax-fdb-ffi` (`libfdb_c` 8.0.1+) permanently available via runtime configuration flag and as the differential test oracle.
 * **Full-Stack `fdbserver` 8.0 C++20 Simulator Bridge:**
   * Build `tenax-fdb-sim`, a shared library that the released `fdbserver` loads through its `External` workload with the C API, so Tenax transaction, marker-recovery, sequence-epoch, and online-DDL workloads run directly inside its Buggify deterministic simulator.
-  * Give each simulated SQL node its own OS thread and hand control over strictly in turn, so the engine keeps its direct style and the run stays deterministic (`docs/decisions/0004-fdbserver-simulator-bridge.md`).
+  * Give each simulated SQL node its own OS thread and hand control over strictly in turn, so the engine keeps its direct style and the run stays deterministic ([ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)).
   * Run every seed twice and compare both FDB's `Unseed` and a hash of all events, because invariants alone do not reveal nondeterminism. Name the fault workloads in the test file and count what reaches Tenax.
   * This tests Tenax over `libfdb_c`. `tenax-fdb-wire` cannot run there, so `SimNet` stays its test.
 
@@ -311,8 +311,8 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 ### Milestone 11: Complex Data Types, GIN Inverted Indexes & ICU Collations
 
 * Complete the PostgreSQL array types begun in Milestone 5 (table columns, multi-dimensional, slicing, array operators/aggregates), `json` and `jsonb` (binary storage, path queries, containment `@>`, existence `?`, full `jsonb_*` OID family), and add range types, domains, enums, and composite types.
-* Implement **GIN inverted indexes** (D16) on FDB for `jsonb`, arrays, and `tsvector`/`tsquery` full-text search, integrated with Milestone 8 online backfill.
-* Implement **ICU collations** (D11): `CREATE COLLATION`, per-column/per-expression `COLLATE`, and ICU sort-key encoding inside the `@budget`-gated order-preserving key codec (D5).
+* Implement **GIN inverted indexes** ([ADR-0024](decisions/0024-index-families.md)) on FDB for `jsonb`, arrays, and `tsvector`/`tsquery` full-text search, integrated with Milestone 8 online backfill.
+* Implement **ICU collations** ([ADR-0039](decisions/0039-collations.md)): `CREATE COLLATION`, per-column/per-expression `COLLATE`, and ICU sort-key encoding inside the `@budget`-gated order-preserving key codec ([ADR-0022](decisions/0022-key-encoding.md)).
 
 **Exit criteria:**
 * [ ] Tier B test groups for arrays, `json`/`jsonb`, enums, domains, ranges, full-text search, GIN indexes, and ICU collations pass in order-aware mode.
@@ -324,7 +324,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * Implement **`PL/pgSQL`** parser/compiler/interpreter (variables, control flow, cursors, `EXCEPTION` blocks mapped onto savepoints, `RECORD` types, `RETURN NEXT`/`RETURN QUERY`) and SQL-language functions (`CREATE FUNCTION`/`PROCEDURE`).
 * Implement **triggers** (`BEFORE`/`AFTER`, `ROW`/`STATEMENT`, `INSTEAD OF`, transition tables) executing atomically inside the statement's write buffer.
 * Complete the **window functions** begun with `row_number()` in Milestone 5 (`OVER`, `PARTITION BY`, `ORDER BY`, frame clauses `ROWS`/`RANGE`/`GROUPS`, `FILTER`, `WITHIN GROUP` ordered-set aggregates, `GROUPING SETS`/`CUBE`/`ROLLUP`).
-* Implement **declarative table partitioning** (`RANGE`, `LIST`, `HASH` partition routing, partition pruning, `ATTACH`/`DETACH PARTITION` via D15), updatable views, materialized views (`REFRESH MATERIALIZED VIEW`), generated columns (`STORED`), and `MERGE`.
+* Implement **declarative table partitioning** (`RANGE`, `LIST`, `HASH` partition routing, partition pruning, `ATTACH`/`DETACH PARTITION` via [online schema changes](catalog.md#online-schema-changes)), updatable views, materialized views (`REFRESH MATERIALIZED VIEW`), generated columns (`STORED`), and `MERGE`.
 
 **Exit criteria:**
 * [ ] Tier B test groups for `plpgsql`, triggers, window functions, partitioning, views, generated columns, and `MERGE` pass in order-aware mode.
@@ -344,7 +344,7 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 
 ### Milestone 14: Production Security, Operations & v1.0 Certification
 
-* **Security:** Native TLS termination on `tenax-wire` using Blood's `pkg/tls` behind a replaceable interface (D17), full PostgreSQL roles & privilege enforcement (`CREATE ROLE`, `GRANT`/`REVOKE`, ownership checks), and Row-Level Security (`CREATE POLICY`, `ENABLE ROW LEVEL SECURITY`).
+* **Security:** Native TLS termination on `tenax-wire` using Blood's `pkg/tls` behind a replaceable interface ([ADR-0043](decisions/0043-blood-tls.md)), full PostgreSQL roles & privilege enforcement (`CREATE ROLE`, `GRANT`/`REVOKE`, ownership checks), and Row-Level Security (`CREATE POLICY`, `ENABLE ROW LEVEL SECURITY`).
 * **Kubernetes & Operations:** Production Kubernetes manifests/Helm chart (stateless `tenax` Deployment + PDB + HPA paired with FoundationDB Kubernetes Operator), Prometheus metrics, OpenTelemetry tracing, structured audit logging, and graceful SQL-node drain.
 * **Backup & Restore (FDB 8.0):** Point-in-time recovery (PITR) and cluster/database backup/restore CLI built cleanly over FDB 8.0's `fdbbackup`/`fdbrestore` (including range-targeted Bulk Dump/Load) with automated post-restore consistency verification via FDB 8.0's partition-independent `range_digest`.
 * **v1.0 Certification Soak:** Long-running multi-node certification combining Blood DST, `fdbserver` 8.0 Buggify simulation, real-cluster Jepsen partition chaos (on `tenax-fdb-wire`), TPC-C, and full Django/SQLAlchemy/application suites.
@@ -366,9 +366,9 @@ Phase 3 completes Tier B logical PostgreSQL compatibility and hardens Tenax for 
 * **`SKIP LOCKED` does not skip:** It is an error unless `tenax.skip_locked` is set. With the setting, workers that ask for the next job at the same time get the same one, and all but one fail at `COMMIT`. More workers do not make such a queue faster, and work outside the database may be done twice.
 * **5-second / 10 MB explicit transaction ceiling in v1.0:** Long-running interactive transactions or multi-10-MB atomic migrations fail cleanly until [long transactions](future/long-transactions.md) are implemented; bulk loads and DDL are solved in Phase 1–2 via opt-in chunked `COPY`, batched maintenance DML, and F1 online DDL. Milestone 7 measures how much this hurts real applications. Keycloak's normal first start is one known case: its tables must be installed from its SQL export.
 * **Blood is pre-alpha:** Weekly releases may break code, the ownership checker accepts some unsafe programs, and compiler bugs can look like engine bugs. Mitigated by an exact pin, weekly upgrades behind every gate, and Milestone P.
-* **FDB 8.0 is marked pre-release:** Mitigated by taking patch releases promptly and the v1.0 certification requirement in D3.
-* **Interpreted DST is slow and small:** Milestone P measured about 1,000 minimal transactions per second per process and about 2,400 per seed (D12). If Milestone 2's own measurement leaves too little to find real bugs, escalate to the owner.
-* **One OS thread per waiting task:** Blood stops at 256 to 512 threads per process, so a careless wait can stop a whole SQL node. Mitigated by the rule in D18 and the idle-connection gate in Milestone 1. Check on every Blood upgrade whether the limit is gone.
+* **FDB 8.0 is marked pre-release:** Mitigated by taking patch releases promptly and the v1.0 certification requirement in [ADR-0018](decisions/0018-foundationdb-8.md).
+* **Interpreted DST is slow and small:** Milestone P measured about 1,000 minimal transactions per second per process and about 2,400 per seed ([ADR-0003](decisions/0003-simulation-speed.md)). If Milestone 2's own measurement leaves too little to find real bugs, escalate to the owner.
+* **One OS thread per waiting task:** Blood stops at 256 to 512 threads per process, so a careless wait can stop a whole SQL node. Mitigated by the rule in [ADR-0001](decisions/0001-fdb-callbacks.md) and the idle-connection gate in Milestone 1. Check on every Blood upgrade whether the limit is gone.
 * **FDB 8.0 wire protocol maintenance (`tenax-fdb-wire`):** FoundationDB's internal RPC wire protocol is not guaranteed stable across major versions. Mitigated by pinning FDB 8.0.x, retaining `tenax-fdb-ffi` (`libfdb_c`) as a permanent fallback and differential oracle, and running continuous stateful conformance PBT between both clients.
 * **Analytical full-table scans:** Because FDB has no storage-side filter pushdown, wide analytical scans move every examined row over the network. Tenax v1.0 targets OLTP and indexed operational queries.
-* **Monotonic key hotspots:** Mitigated in Phase 1 for keyless tables via random 128-bit IDs and in Phase 2 for sequential primary keys/timestamps via hash-salted indexes (D4).
+* **Monotonic key hotspots:** Mitigated in Phase 1 for keyless tables via random 128-bit IDs and in Phase 2 for sequential primary keys/timestamps via hash-salted indexes ([ADR-0021](decisions/0021-hash-buckets.md)).

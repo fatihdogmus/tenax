@@ -1,13 +1,13 @@
 # The SQL that Gitea and Keycloak send
 
-Milestone 7 runs both applications unmodified. This audit checks early whether Phase 1 has what they need.
+Milestone 7 runs both applications unmodified ([ADR-0057](../decisions/0057-gitea-and-keycloak.md)). This audit checks early whether Phase 1 has what they need.
 
 **Result: Gitea nearly fitted the original plan. Keycloak did not, for three reasons:**
 
 | Problem | Who has it | Answer |
 |---|---|---|
 | [Arrays](#1-a-small-part-of-arrays) were planned for Phase 3 | Keycloak, Gitea, the JDBC driver, `psql` | Decided: a small part of arrays moves into Milestone 5 |
-| [`SKIP LOCKED`](#2-skip-locked) is an error by D6 | Keycloak | Decided: it stays an error by default, and a setting allows it |
+| [`SKIP LOCKED`](#2-skip-locked) is an error | Keycloak | Decided: it stays an error by default, and a setting allows it |
 | [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Decided: install the tables with Keycloak's own SQL export |
 
 ## How it was done
@@ -48,7 +48,7 @@ Not exercised:
 One of the driver's queries also uses a window function: `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
 Every call of `DatabaseMetaData.getColumns` sends it.
 
-**Decided.** These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
+**Decided** ([ADR-0069](../decisions/0069-part-of-arrays.md)). These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
 
 - array values of the Phase 1 types as constants, parameters and results, in text and binary form;
 - `= ANY (array)` and `<> ALL (array)`, with an index used for `= ANY`;
@@ -62,7 +62,7 @@ Dropping Keycloak from Milestone 7 instead would not have helped: JDBC metadata 
 ## 2. SKIP LOCKED
 
 `SELECT ... FOR UPDATE SKIP LOCKED` means "give me these rows, but leave out those another transaction has locked".
-D6 answers it with an error, because Tenax never waits for locks and job queues rely on this clause.
+Tenax [answers it with an error](../transactions.md#row-locks), because it never waits for locks and job queues rely on this clause.
 
 Keycloak uses it in normal work. In the log it was sent 27 times, for two purposes:
 
@@ -76,11 +76,11 @@ purpose, but not the second. This was not tried.
 In Tenax no row is ever locked, so there is nothing to skip: returning all rows and treating the clause like
 plain `FOR UPDATE` follows the rules of the statement. If two transactions take the same row, one of them gets
 `40001` when it commits. What gets lost is efficiency, and safety for work outside the database: two workers may both
-send the same e-mail before one of them fails. That is the case D6 protects.
+send the same e-mail before one of them fails. That is the case the error protects.
 
 **Decided.** The error stays the default, and the setting `tenax.skip_locked = for_update` allows the clause
-([D6](../transactions.md)). Keycloak can turn it on in its connection URL without being modified. D6 already does the same for
-chunked `COPY`: safe by default, with an opt-in. `NOWAIT` stays an error; neither application sent it.
+([ADR-0076](../decisions/0076-skip-locked-opt-in.md)). Keycloak can turn it on in its connection URL without being modified. Chunked `COPY`
+already [works the same way](../transactions.md#limits-and-copy): safe by default, with an opt-in. `NOWAIT` stays an error; neither application sent it.
 
 ## 3. The first start of Keycloak
 
@@ -98,7 +98,7 @@ These were the only long ones:
 
 The numbers are from one user on an idle machine. Milestone 7 measures them properly.
 
-**Decided.** Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
+**Decided** ([ADR-0071](../decisions/0071-keycloak-sql-export.md)). Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
 into a file, which `psql` then runs. Milestone 7 installs Keycloak that way, and the known limits say so. This is
 not tested yet, and the 3.1-second transaction leaves little room on a slower system. If it is not
 enough, the choice is between long transactions, which the plan has after v1.0, and another application.
@@ -111,7 +111,7 @@ None of these needs a decision now.
   statements by itself, but a failed `BEGIN ... COMMIT` block reaches the user as an error. Milestone 7 measures how often.
 - **Gitea runs Git commands inside open transactions**, for example when it deletes a branch
   (`services/repository/branch.go:631`). That is fast on a small repository, but on a large one it may pass 5 seconds.
-- **`FOR UPDATE` is everywhere in Keycloak**, over 100 times in the log. D6 covers it.
+- **`FOR UPDATE` is everywhere in Keycloak**, over 100 times in the log. [Row locks](../transactions.md#row-locks) cover it.
 - **Also needed, seen in the logs:** `ON CONFLICT ... DO UPDATE ... RETURNING`, `DELETE ... USING`, partial indexes, savepoints,
   `SET LOCAL synchronous_commit`, `SERIAL`, `to_regproc`, `pg_get_keywords`, `pg_indexes` and `information_schema.columns`.
 - **Also needed, found only in the source:** `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` (they can work like the

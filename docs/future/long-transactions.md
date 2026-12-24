@@ -4,11 +4,13 @@ How to add **arbitrary-duration (>5s) transactions, arbitrary-size (>10 MB) atom
 
 The owner decides after Milestone 7 whether this moves earlier.
 
+Record: [ADR-0058](../decisions/0058-long-transactions-later.md)
+
 ## Capability boundaries kept ready from Phase 1
 
 To make this additive rather than a rewrite, `tenax-txn` and `tenax-storage` enforce two boundaries starting in Milestone 2:
 1. `tenax-executor` never calls raw FDB APIs directly; it calls `tenax-txn::TxnContext` capability methods (`get`, `scan`, `put`, `delete`, `lock_row`, `refresh_statement_snapshot`).
-2. Every row key payload produced by D5 includes a version header byte so MVCC-encoded values/intents can coexist with v1.0 unversioned rows via online format upgrade.
+2. Every row key payload produced by the [row codec](../storage.md#key-and-row-encoding) includes a version header byte so MVCC-encoded values/intents can coexist with v1.0 unversioned rows via online format upgrade.
 
 ## Dual-path execution model
 
@@ -43,7 +45,7 @@ mvcc version:    (db, "v", table_oid, pk_cols..., inv(commit_ts))              -
      * If `COMMITTED(ts)` with `ts <= reader_read_ts`: treat the intent's value as visible (and optionally help resolve it).
      * If `ABORTED`: ignore the intent (and clean it up).
      * If `PENDING` and `heartbeat_ts` is expired beyond TTL: abort the dead transaction by atomically flipping `txn_record` to `ABORTED` (preventing stuck locks after a SQL-node crash).
-     * If `PENDING` and alive: wait using **FDB watches** on the `txn_record` key, with one task watching for many transactions (D18) (or fail immediately for `NOWAIT`, or skip the row for `SKIP LOCKED`), with cycle/deadlock detection via a lightweight wait-for graph or wound-wait timestamp priority.
+     * If `PENDING` and alive: wait using **FDB watches** on the `txn_record` key, with one task watching for many transactions ([the thread rule](../foundationdb.md#the-client)) (or fail immediately for `NOWAIT`, or skip the row for `SKIP LOCKED`), with cycle/deadlock detection via a lightweight wait-for graph or wound-wait timestamp priority.
 5. **PostgreSQL `READ COMMITTED` re-evaluation:** For `READ COMMITTED`, each statement acquires a fresh FDB read version (`statement_ts`). If an `UPDATE`/`DELETE`/`SELECT FOR UPDATE` waits on a live intent that subsequently commits, the executor re-fetches the newly committed row version and re-evaluates the `WHERE` predicate (matching PostgreSQL's `EvalPlanQual` semantics).
 6. **MVCC Garbage Collection:** A background GC worker tracks the minimum active `start_ts` across all live `PENDING` transactions (minus a configurable snapshot retention window) and range-deletes superseded `mvcc version` keys older than the watermark.
 7. **Fast-path ↔ Slow-path interoperability:** Fast-path 1:1 FDB transactions check the intent prefix `(db, "i", ...)` alongside the primary row key in the same FDB transaction—if an active slow-path intent is present, the fast-path transaction either aborts with `40001` or escalates onto the slow-path wait queue.

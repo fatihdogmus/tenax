@@ -5,7 +5,7 @@ rule, or the way the rest of the code already does the same job.
 
 ## What counts
 
-- Code that breaks a rule in `AGENTS.md`, a topic document or a locked decision (D1 to D18).
+- Code that breaks a rule in `AGENTS.md`, a topic document or an accepted record in `docs/decisions/`.
 - A document, README or comment that describes a command, path, number or behaviour that is no longer true.
 - Two documents that disagree.
 - A version or checksum that differs between `docs/VERSIONS.md` and the place that uses it.
@@ -42,12 +42,12 @@ Fields:
 2. Count a claimed pattern across the whole repository. An even split is one finding about two habits, not one per file.
 3. Check that Blood, a library or PostgreSQL's file formats do not force the difference.
 4. Decide the direction. Code that ignores a rule should change. If nearly all code has moved on, the document should.
-   A locked decision never changes this way: make it an open question.
+   An accepted record never changes this way: make it an open question.
 5. The same deviation in twelve places is one finding with twelve locations.
 
 ## Severity
 
-- **high**: it misleads or breaks something, such as a documented command that fails, or code against a locked decision.
+- **high**: it misleads or breaks something, such as a documented command that fails, or code against an accepted record.
 - **medium**: a real deviation from a written rule.
 - **low**: drift between siblings, naming.
 

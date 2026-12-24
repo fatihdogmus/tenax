@@ -5,9 +5,11 @@ How Tenax is tested: generated input, deterministic simulation, PostgreSQL's own
 * **PBT** is property-based testing: state a rule, check it against generated input, shrink any failure to its smallest form.
 * **DST** is deterministic simulation testing: run several nodes with a simulated clock, network and store, so that a seed replays exactly.
 
-Related: [workflow.md](workflow.md) for what CI runs on every push, [decisions/0003](decisions/0003-simulation-speed.md) for the speed and limits of simulation.
+Related: [workflow.md](workflow.md) for what CI runs on every push, [ADR-0003](decisions/0003-simulation-speed.md) for the speed and limits of simulation.
 
 ## The default method
+
+Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0066](decisions/0066-test-first.md)
 
 **DST and PBT are the default engineering methodology, not an afterthought.** This applies from Milestone 0 on. The Phase 0 prototype is exempt, and none of its code is carried over.
 
@@ -16,19 +18,23 @@ Related: [workflow.md](workflow.md) for what CI runs on every push, [decisions/0
 
 **Test first:** Write the failing test before the code, and see it fail for the expected reason. The `tdd` skill gives the steps, and shows where to start for each kind of change.
 
-## D12. Ubiquitous Blood-native DST, `pkg/verify` Model Checking & `std.Tape` PBT
+## Simulation, generated input and model checking
+
+Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)
 
 DST and PBT are architectural primitives across the entire workspace, not optional test suites:
 * **Capability-based determinism:** All storage (`KvStore`), networking (`Net`), wall clock (`Clock`), RNG (`Rng`), and concurrency (`Tasks`) are Blood `needs` capabilities swapped statically with `provide`.
 * **Unified `std.Tape` shrinking:** Both randomized client workloads and simulated fault schedules (partitions, packet drops, blackholes, clock jumps, kills) draw from `std.Tape`. Every DST or PBT failure shrinks automatically to a minimal reproducer with a deterministic `bt1_` replay token committed to CI.
-* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs (`docs/decisions/0003-simulation-speed.md`). Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
+* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs. Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
 * **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
 * **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
-* **Built-in finite-state model checking (`pkg/verify`):** Exhaustively verify protocol state machines (wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, D15 F1 online DDL) directly against the real Blood implementation.
+* **Built-in finite-state model checking (`pkg/verify`):** Exhaustively verify protocol state machines (wire sessions, the [marker-vs-GC protocol](transactions.md#unknown-commits), [sequence epochs](transactions.md#sequences), [F1 online DDL](catalog.md#online-schema-changes)) directly against the real Blood implementation.
 * **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT:** Continuously prove `SimKvStore` matches real FDB 8.0.1+ by firing identical `std.Tape`-generated random sequences of reads, range scans, writes, clears, conflict ranges, and concurrent commits against both backends.
-* **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this (`docs/decisions/0004-fdbserver-simulator-bridge.md`).
+* **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this.
 
-## D14. Dual regression comparison modes
+## Comparison modes
+
+Records: [ADR-0049](decisions/0049-two-comparison-modes.md), [ADR-0046](decisions/0046-postgresql-test-suite.md)
 
 `tenax-testkit` evaluates every PostgreSQL regression file in two modes and reports both on the scoreboard:
 * **strict:** Byte-for-byte identical to frozen PostgreSQL expected output.
@@ -38,6 +44,8 @@ Milestone gates use **order-aware** mode; every non-order discrepancy must eithe
 
 ## The same tests under other settings
 
+Record: [ADR-0079](decisions/0079-internal-settings.md)
+
 A test that passes takes one path through the code. With other internal settings it takes another path, and the answer must stay the same. So every internal size, such as rows per batch, bytes per read, the length of a sequence block or of a `COPY` chunk, is a field of one settings record.
 
 * In simulation and property tests the values are drawn from the `std.Tape`, and 0 means the production value. A failure so shrinks to the one setting that matters.
@@ -45,6 +53,8 @@ A test that passes takes one path through the code. With other internal settings
 * These settings are given by the tests. The released server has no switch for them.
 
 ## Regression tiers
+
+Records: [ADR-0050](decisions/0050-three-tiers.md), [ADR-0048](decisions/0048-no-special-cases.md)
 
 Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` during Milestone 0 and locked in `testkit/tiers.toml`. Only the project owner may reclassify a file between tiers.
 
@@ -56,6 +66,8 @@ Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` duri
 
 ### The core statements
 
+Records: [ADR-0068](decisions/0068-core-statements.md), [ADR-0069](decisions/0069-part-of-arrays.md)
+
 Whole files say little about joins, constraints or sequences, because every such file also needs some Tier B feature. So Phase 1 has a second gate that counts single statements: the 8,965 statements in the [37 core files](audit/tier-a-dependencies.md#the-core-files) that need only Tier A.
 
 * The owner sets the share that must pass at the start of Milestone 6. From then on it may never fall.
@@ -66,7 +78,9 @@ Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the ti
 
 ### Borrowed scenarios
 
-A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([decision 0005](decisions/0005-code-from-cockroachdb.md)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
+Records: [ADR-0080](decisions/0080-borrowed-tests.md), [ADR-0083](decisions/0083-serial-order.md)
+
+A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([ADR-0005](decisions/0005-code-from-cockroachdb.md)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
 
 * A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. [PLAN.md](PLAN.md) names the files.
 * Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
@@ -76,9 +90,13 @@ A few SQL files come from other open projects, for cases that PostgreSQL's suite
 
 ## The ledger (`testkit/ledger.toml`)
 
+Record: [ADR-0050](decisions/0050-three-tiers.md)
+
 Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
 
 ## The nine layers
+
+Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0047](decisions/0047-postgresql-as-oracle.md), [ADR-0055](decisions/0055-real-clusters-early.md)
 
 Because PostgreSQL's own regression suite only validates single-node SQL behavior, Tenax enforces a nine-layer verification pyramid where **DST and PBT run on every push**:
 
@@ -86,7 +104,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 |---|---|---|
 | 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. Also scripted exchanges of protocol messages, answered by PostgreSQL 18. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
 | 2. **Stateful Conformance & Model PBT** | `SimKvStore` ↔ real FDB 8.0 equivalence; `tenax-fdb-wire` ↔ `tenax-fdb-ffi` equivalence; `tenax-txn` + write buffer ↔ naive reference DB. | `std.Tape` stateful command generators (Ph. 1+; Ph. 2 M10) |
-| 3. **Finite-State Model Checking** | Exhaustive state-space verification of wire sessions, D7 marker-vs-GC protocol, D9 sequence epochs, and D15 F1 online DDL state machine. | Blood `pkg/verify` (Ph. 1+) |
+| 3. **Finite-State Model Checking** | Exhaustive state-space verification of wire sessions, the marker-vs-GC protocol, sequence epochs, and the F1 online DDL state machine. | Blood `pkg/verify` (Ph. 1+) |
 | 4. **Metamorphic Planner PBT** | Physical plan choice never alters results (`SeqScan ≡ IndexScan ≡ IndexOnlyScan ≡ HashSaltedScan ≡ CostPlan`), plus SQLancer TLP & NoREC properties. | `std.Tape` schema/query generator (Ph. 1 M5+) |
 | 5. **PostgreSQL Regression Suite** | Exact SQL/type/error compatibility against frozen PG 18 expected output. | `tenax-testkit` + live PG 18 oracle (Ph. 1 Tier A; Ph. 3 Tier B) |
 | 6. **Shrunk Differential Fuzzing** | Unseen randomly generated SQL queries compared live against PG 18 oracle and shrunk to minimal reproducers. | `std.Tape` SQL generator + PG 18 oracle (Ph. 1+) |
@@ -96,6 +114,8 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 ### The history checker
 
+Record: [ADR-0084](decisions/0084-replay-commits.md)
+
 Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the checker takes the stamps from `SimKvStore` and replays the committed transactions in that order on the naive in-memory reference database:
 
 * What a writing transaction read must be what the model holds at its place in the order.
@@ -104,9 +124,11 @@ Checkers such as Elle have to work out the order of transactions from what clien
 * If a transaction finished before another began, the later one sees it.
 * At the end, the whole database equals the model.
 
-Numbers from sequences are left out of the comparison, because they do not follow the order of transactions (D9).
+Numbers from sequences are left out of the comparison, because they do [not follow the order of transactions](transactions.md#sequences).
 
 ## Climbing with agents
+
+Record: [ADR-0073](decisions/0073-climbing-rules.md)
 
 Agents write most of Tenax, and they work towards whatever is measured. So the measurements must say what to do next, must be hard to fool, and must never slide back.
 

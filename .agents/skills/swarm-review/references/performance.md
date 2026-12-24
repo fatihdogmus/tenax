@@ -8,14 +8,15 @@ This mode looks for wrong shapes, not for tuning. Speed targets are set only aft
 
 ## Before slicing
 
-Read `docs/foundationdb.md`, `docs/execution.md` and findings 0001 and 0003 in `docs/decisions/`. Write the limits and
+Read `docs/foundationdb.md`, `docs/execution.md`, and files 0001 and 0003 in `docs/decisions/evidence/`. Write the limits and
 measured numbers that matter for the scope into `facts.md` in the run directory, each with its source, and add it to every
 brief. Take them from the documents each time; they change with Blood and FoundationDB versions.
 
 ## What counts
 
 - Reads awaited one after another that could start together, or one read per row where a range or a batch would do.
-- A task that waits per client, read or lock (D18), or a C call that blocks while many tasks are waiting.
+- A task that waits per client, read or lock ([ADR-0001](../../../../docs/decisions/0001-fdb-callbacks.md)), or a C call that
+  blocks while many tasks are waiting.
 - A transaction that stays open during work that does not need it, or can grow towards 5 seconds or 10 MB unnoticed.
 - Conflict ranges wider than needed, or one key that every transaction writes.
 - Whole results, files or tables held in memory where rows could pass through, and buffers without a limit.

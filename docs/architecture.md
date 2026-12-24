@@ -2,13 +2,22 @@
 
 What the system is made of, how a statement passes through it, and which package does what.
 
-Related: [foundationdb.md](foundationdb.md) for the limits underneath, [PLAN.md](PLAN.md) for what is built when.
+* [The system in one page](#the-system-in-one-page)
+* [Life of a statement](#life-of-a-statement)
+* [The ideas that shape everything](#the-ideas-that-shape-everything)
+* [Packages](#packages)
+* [Databases, security and deployment](#databases-security-and-deployment)
 
-## System model
+This describes the design. [STATUS.md](STATUS.md) says how much of it exists, and [PLAN.md](PLAN.md) what is built when. Why it was designed this way is in the [decision records](decisions/README.md).
 
-* **Strictly CP:** FoundationDB guarantees **strict serializability** (linearizability + serializability) and never allows split-brain. Under a network partition, the side holding coordinator/TLog quorum continues serving transactions; the minority side blocks or fails closed.
-* **Stateless, masterless SQL tier:** Every `tenax` SQL node is identical and holds zero durable state. Clients connect to any SQL node behind any L4/TCP load balancer; losing a SQL node drops only its active client sockets.
-* **Operationally masterless storage tier:** FDB has no static primary node. It dynamically elects internal stateless/stateful roles (Cluster Controller, Sequencer, Proxies, Resolvers, TLogs) and fails them over automatically in seconds.
+## The system in one page
+
+Records: [ADR-0009](decisions/0009-all-data-in-foundationdb.md), [ADR-0008](decisions/0008-written-in-blood.md)
+
+Tenax is a SQL database made of two layers:
+
+* **SQL nodes** (`tenax`) speak PostgreSQL's protocol, understand SQL, plan and run queries. All of them are the same, and none of them stores anything. They are written in Blood.
+* **FoundationDB** stores everything: rows, indexes, the catalog, sequences and Tenax's own bookkeeping. It is a distributed key-value store: sorted keys, each with a value, and transactions over any of them. It copies the data to several machines, spreads it, and replaces failed machines by itself.
 
 ```
       clients: psql, libpq, JDBC, psycopg, tokio-postgres, ORMs
@@ -22,20 +31,47 @@ Related: [foundationdb.md](foundationdb.md) for the limits underneath, [PLAN.md]
          [ FoundationDB 8.0 Cluster ]      replicated, auto-sharded, auto-rebalanced
 ```
 
+The line above FoundationDB names three ways to reach a store. A SQL node uses one of them and cannot tell the difference: FoundationDB's C client, from Phase 2 a client written in Blood, and in tests a simulated store that can fail on purpose.
+
+What follows from this split:
+
+* **Losing a SQL node loses no data.** Only its open connections break. Clients connect to any other node, behind any L4/TCP load balancer.
+* **There is no main server on either layer.** FoundationDB has no static primary node. It elects its internal roles (Cluster Controller, Sequencer, Proxies, Resolvers, TLogs) and fails them over automatically in seconds.
+* **Consistency comes before availability** (strictly CP). FoundationDB guarantees **strict serializability** (linearizability + serializability) and never allows split-brain. Under a network partition, the side holding coordinator/TLog quorum continues serving transactions; the minority side blocks or fails closed.
+* **FoundationDB's limits are Tenax's limits.** A transaction lasts at most about 5 seconds and writes at most 10 MB, and the store cannot filter or compute. [foundationdb.md](foundationdb.md#limits) lists them all.
+
 ## Life of a statement
 
-1. `tenax-wire` decodes the PostgreSQL v3 message and dispatches SQL to the session state machine.
-2. `tenax-parser` invokes `tenax-parser-ffi` (`libpg_query`) and converts the result into pure Blood AST structs.
-3. `tenax-txn` ensures an active `linear` transaction handle, snapshot-reads `\xff/metadataVersion`, and refreshes the node's catalog cache if stale.
-4. `tenax-binder` resolves identifiers, types, overloads, and implicit casts against the catalog merged with any uncommitted transaction-local DDL overlay, and adds a read-conflict range on the schema key of every object and name it used (D8).
-5. `tenax-planner` generates a physical plan (closed tagged enum tree pushing point lookups, index range scans, covering scans, and batched lookups where possible).
-6. `tenax-executor` executes the plan inside a query-scoped `std.mem.Arena`: reads merge FDB snapshots with the transaction's local write buffer; writes land only in the local write buffer tagged with the current statement ID.
-7. On `COMMIT`, `tenax-txn` consumes the `linear` transaction handle, writes the shard-prefixed transaction marker key, flushes buffered mutations to FDB, commits atomically, and forces compile-time consumption of any `linear` `CommitUnknownToken` if the commit outcome is ambiguous.
-8. `tenax-wire` encodes rows (text or binary) or PostgreSQL-exact errors back to the client.
+Take `UPDATE accounts SET balance = balance - 100 WHERE id = 1`:
+
+1. **Receive.** `tenax-wire` decodes the PostgreSQL v3 message and dispatches the SQL to the session state machine.
+2. **Parse.** `tenax-parser` invokes `tenax-parser-ffi` (`libpg_query`, PostgreSQL's own parser) and converts the result into pure Blood AST structs.
+3. **Take a view of the data.** `tenax-txn` ensures an active `linear` transaction handle, snapshot-reads `\xff/metadataVersion`, and refreshes the node's catalog cache if stale. From here on the transaction sees the database as it was at this moment.
+4. **Understand the names.** `tenax-binder` resolves identifiers, types, overloads, and implicit casts against the catalog merged with any uncommitted transaction-local DDL overlay, and adds a read-conflict range on the schema key of every object and name it used. If someone changes the table meanwhile, this transaction [cannot commit](catalog.md#which-transactions-a-schema-change-aborts).
+5. **Plan.** `tenax-planner` generates a physical plan (closed tagged enum tree pushing point lookups, index range scans, covering scans, and batched lookups where possible). Here it reads one row by its key.
+6. **Run.** `tenax-executor` executes the plan inside a query-scoped `std.mem.Arena`: reads merge FDB snapshots with the transaction's local write buffer; writes land only in the local write buffer tagged with the current statement ID.
+7. **Commit.** On `COMMIT`, `tenax-txn` consumes the `linear` transaction handle, writes the shard-prefixed transaction marker key, flushes buffered mutations to FDB, commits atomically, and forces compile-time consumption of any `linear` `CommitUnknownToken` if the commit outcome is ambiguous. If another transaction changed the row first, the client gets error `40001`. A statement on its own, outside `BEGIN`, commits at once and is [repeated automatically](transactions.md#automatic-retry) if that is safe.
+8. **Answer.** `tenax-wire` encodes rows (text or binary) or PostgreSQL-exact errors back to the client.
+
+## The ideas that shape everything
+
+| Idea | In short | Read more |
+|---|---|---|
+| **PostgreSQL's own parts are used where possible** | Its parser, its catalog files and its error texts. A real PostgreSQL server settles what is unclear | [postgres-compatibility.md](postgres-compatibility.md) |
+| **Rows are sorted keys** | A row is stored under its primary key, an index entry under the indexed values. Keys are encoded so that their bytes sort like the SQL values | [storage.md](storage.md) |
+| **One SQL transaction is one FoundationDB transaction** | Always the strictest isolation. Nobody waits for locks: on a conflict, one side fails with `40001` | [transactions.md](transactions.md) |
+| **An unknown commit is settled, never guessed** | Every writing transaction leaves a marker, by which a node finds out what became of its commit | [transactions.md](transactions.md#unknown-commits) |
+| **Schema changes are transactions too** | They abort only the transactions that used the changed object | [catalog.md](catalog.md) |
+| **Everything outside comes in through capabilities** | Clock, network, storage, tasks and random numbers can each be replaced. So a test can run several nodes on a simulated cluster, and repeat any failure exactly | [testing.md](testing.md) |
+| **Waiting is expensive** | Each waiting task holds a system thread, so a server never keeps one waiting task per client, read or lock | [foundationdb.md](foundationdb.md#the-client) |
 
 ## Packages
 
-**FFI isolation.** Only `tenax-parser-ffi`, `tenax-fdb-ffi` and, from Milestone 10, `tenax-fdb-sim` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these packages, which every package needs whose `main` or tests provide the C service; it appears nowhere else.) No program or other package may depend on `tenax-fdb-sim`. All other packages—including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`)—must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
+Record: [ADR-0064](decisions/0064-three-ffi-packages.md)
+
+A statement passes through the packages roughly in this order: `tenax-wire`, `tenax-parser`, `tenax-binder`, `tenax-planner`, `tenax-executor`, `tenax-txn`, `tenax-storage`, and then one of the FoundationDB clients.
+
+**FFI isolation.** Only `tenax-parser-ffi`, `tenax-fdb-ffi` and, from Milestone 10, `tenax-fdb-sim` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these packages, which every package needs whose `main` or tests provide the C service; it appears nowhere else.) No program or other package may depend on `tenax-fdb-sim`. All other packages, including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`), must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
 
 | Package | FFI? | Responsibility |
 |---|---|---|
@@ -56,16 +92,24 @@ Related: [foundationdb.md](foundationdb.md) for the limits underneath, [PLAN.md]
 | `tenax-server` | Pure Blood | Server binary, root supervisor `scope`, CLI, config, metrics, locality/hot-range reporter, Phase 2 backfill worker & marker GC sweeper, Phase 3 backup/restore CLI. |
 | `tenax-testkit` | Pure Blood | Regression runner, oracle differ, scoreboard, `std.Tape`-shrunk differential query fuzzer, Blood multi-node DST harness, `pkg/verify` specs, Jepsen-style real-cluster chaos harness, Phase 2 workloads for the `fdbserver` 8.0 simulator. |
 
-## D17. Security, multi-database tenancy, licensing & deployment
+## Databases, security and deployment
+
+Records: [ADR-0042](decisions/0042-databases-by-key-prefix.md), [ADR-0043](decisions/0043-blood-tls.md), [ADR-0044](decisions/0044-platforms.md), [ADR-0013](decisions/0013-phases-correct-first.md)
 
 * **Multi-database tenancy:** One FDB cluster hosts multiple logical SQL databases separated by database OID prefix (`CREATE DATABASE` / `DROP DATABASE` via range clear).
+* **FDB is not a security boundary:** anyone who can reach the FDB cluster can read and write every database. Deployment guides must keep it on a private network.
 * **Security:** Phase 1 ships SCRAM-SHA-256 and trust auth without TLS; Phase 3 adds TLS, roles/privileges (`GRANT`/`REVOKE`), and row-level security (RLS).
 * **TLS and cryptography:** Use Blood's own `pkg/tls` (server side, TLS 1.3 only) and `std.crypto`, behind a service interface so an audited library can replace them. Both are unaudited; say so in the README, the documentation, and a startup log line when TLS is on.
-* **FDB is not a security boundary:** anyone who can reach the FDB cluster can read and write every database. Deployment guides must keep it on a private network.
 * **Platforms:** Linux x86-64 and arm64. macOS may work for development but is not supported.
 * **Deployment:** Phase 1 targets Docker Compose; Phase 3 adds Kubernetes deployment manifests/operator integration and FDB 8.0 backup/restore tooling.
+
+### Licence and code from others
+
+Records: [ADR-0007](decisions/0007-apache-license.md), [ADR-0045](decisions/0045-no-copyleft-code.md), [ADR-0005](decisions/0005-code-from-cockroachdb.md)
+
 * **License:** `Apache-2.0` with top-level `NOTICE` for any PostgreSQL-derived code/data.
-* **Zero AGPL code.** Do not copy code from AGPL projects (such as `pgfdb` or `pgrust`); reading them for design reference only is permitted. Porting from PostgreSQL's own source is allowed under the PostgreSQL License; retain the PostgreSQL copyright header in every ported file and in a top-level `NOTICE`. The same rule covers GPL and source-available extensions ([future/extensions.md](future/extensions.md)): implement their documented behaviour, never copy their code.
+* **Zero AGPL code.** Do not copy code from AGPL projects (such as `pgfdb` or `pgrust`); reading them for design reference only is permitted. The same rule covers GPL and source-available extensions ([future/extensions.md](future/extensions.md)): implement their documented behaviour, never copy their code.
+* Porting from PostgreSQL's own source is allowed under the PostgreSQL License; retain the PostgreSQL copyright header in every ported file and in a top-level `NOTICE`.
 
 ## Sources
 

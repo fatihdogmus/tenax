@@ -16,7 +16,7 @@ the same change.
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
-([D3](postgres-compatibility.md)). FoundationDB marks 8.0.1 as a pre-release.
+([ADR-0065](decisions/0065-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.
 
 ## CI
 

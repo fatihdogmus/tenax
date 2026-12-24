@@ -2,6 +2,8 @@
 
 Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so that its results can be read next to theirs. `docs/PLAN.md` says when each one runs; this file says what it is and how to run it fairly.
 
+Records: [ADR-0060](decisions/0060-published-benchmarks.md) on which benchmarks, [ADR-0063](decisions/0063-one-development-machine.md) on where they run.
+
 ## 1. Rules
 
 1. **Correct first.** A run counts only if its consistency checks pass afterwards. A fast run that loses or duplicates data is a failed run.
@@ -66,7 +68,7 @@ Notes:
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
-**CockroachDB's benchmark code** may be used from `v23.2.15` only ([decision 0005](decisions/0005-code-from-cockroachdb.md)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
+**CockroachDB's benchmark code** may be used from `v23.2.15` only ([ADR-0005](decisions/0005-code-from-cockroachdb.md)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
 
 Pins go in `docs/VERSIONS.md`. `tenax-testkit` holds the configuration files and the runner that starts a cluster, loads data, runs the workload, checks consistency and writes one result file per run.
 
