@@ -78,12 +78,13 @@ Phase 1 also has [a small part of arrays and `row_number()`](PLAN.md). In the ti
 
 ### Isolation tests
 
-Records: [ADR-0086](decisions/0086-isolation-suites.md), [ADR-0083](decisions/0083-serial-order.md)
+Records: [ADR-0086](decisions/0086-isolation-suites.md), [ADR-0083](decisions/0083-serial-order.md), [ADR-0095](decisions/0095-judge-tenax-by-commit-order.md)
 
-Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier and no gate.
+Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier. [PLAN.md](PLAN.md) says from which milestone Tenax must pass which of them.
 
 * **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
 * **Serial orders:** For Hermitage, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
+* **Stricter for Tenax, from Milestone 3:** The order must be the one in which the transactions committed. One that only read takes its place at its first statement. And every `40001` must have a reason: after the failed transaction began, another session committed a transaction that wrote. So a stale read that changes a result fails, and so does a conflict that nothing can explain. A conflict with an unrelated write still passes here.
 
 ### Borrowed scenarios
 
@@ -95,7 +96,7 @@ A few SQL files come from other open projects, for cases that PostgreSQL's suite
 * Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
 * Once recorded, the files are frozen like PostgreSQL's. Each names its source, and `NOTICE` lists them.
 * They count in no tier and have a row of their own on the scoreboard.
-* Scenarios with several sessions are not judged by PostgreSQL's text, because PostgreSQL waits for locks and Tenax does not. The committed transactions must give the same reads and final tables as some one-after-another order of them on PostgreSQL 18, and at least one must commit.
+* Scenarios with several sessions are not judged by PostgreSQL's text, because PostgreSQL waits for locks and Tenax does not. They follow the stricter rule of the [isolation tests](#isolation-tests), and at least one transaction must commit.
 
 ## The ledger (`testkit/ledger.toml`)
 

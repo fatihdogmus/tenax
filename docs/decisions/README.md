@@ -183,6 +183,7 @@ All of these are `accepted`.
 | [0084](0084-replay-commits.md) | Check simulated runs by replaying the commits in FoundationDB's order |
 | [0086](0086-isolation-suites.md) | Run PostgreSQL's isolation tests and the Hermitage scenarios in the same runner |
 | [0087](0087-no-skipped-tests.md) | CI fails if a test is switched off |
+| [0095](0095-judge-tenax-by-commit-order.md) | Tenax must fit the order of its commits, and may not fail a transaction for nothing |
 
 ### Real applications and benchmarks
 

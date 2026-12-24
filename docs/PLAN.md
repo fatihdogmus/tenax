@@ -149,6 +149,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Implement `COPY FROM`/`TO` (`STDIN`/`STDOUT` and server-side files) as specified in [transactions.md](transactions.md#limits-and-copy): all-or-nothing by default, chunked only with `tenax.copy_chunked` or `CHUNKED true`.
 * Implement row-locking clauses as conflict ranges, with `0A000` for `NOWAIT` and `SKIP LOCKED`, and the setting `tenax.skip_locked` ([ADR-0027](decisions/0027-row-locks-conflict.md), [ADR-0076](decisions/0076-skip-locked-opt-in.md)).
 * Adopt YugabyteDB's `ddl_savepoint_toggle` as the first of the [borrowed scenarios](testing.md#borrowed-scenarios).
+* Teach `testkit` the stricter rule for Tenax in [isolation tests](testing.md#isolation-tests) ([ADR-0095](decisions/0095-judge-tenax-by-commit-order.md)), and adapt the specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders) that need only features built by now. `isolationtester` needs the function `pg_isolation_test_session_is_blocked`.
 * Implement native Blood equivalents for the regression suite's C helper functions declared in `test_setup.sql`, resolved by symbol name.
 * Join the audit with the scoreboard in `testkit`, so that every run also reports the [core statements](testing.md#the-core-statements), per file and in total.
 * Build the first four rules of [climbing with agents](testing.md#climbing-with-agents) into `testkit` and CI: the ranked list of what to fix next, no statement goes backwards, nightly queries nobody has seen, and counting work instead of time.
@@ -165,6 +166,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * [ ] A statement that reads many rows waits in one task only, `LIMIT 1` starts only a few reads, and answers in any order give the same result ([ADR-0092](decisions/0092-one-read-queue-per-statement.md)).
 * [ ] `COPY` tests pass: a default `COPY` over 10 MB writes nothing and names both opt-ins; a chunked one loads fully; a chunked one that fails partway reports exactly the rows that were committed; chunked inside an explicit transaction is rejected.
 * [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
+* [ ] All 14 Hermitage scenarios pass on Tenax at every isolation level under the stricter rule, and so do the adapted specs of group 2. The specs of [group 1](audit/isolation-specs.md#group-1-true-as-it-is) print PostgreSQL's text. Both as far as their features are built. The rule fails on a stale read and on a conflict without a reason, each built in on purpose.
 * [ ] `SKIP LOCKED` is an error by default. With `tenax.skip_locked = for_update`, workers that take jobs from one queue under faults never both commit the same job, and every job is done in the end. Workers that took different jobs both commit.
 * [ ] A batch of writes that hits a conflict applies completely or not at all, whether it is sent as one simple query or as a pipeline before one `Sync`. The test fails when automatic retry is allowed for the last statement alone.
 * [ ] The Tier A files that pass also pass with the smallest internal sizes, and with every autocommit statement forced to retry once. A test covers each rule of the [automatic retry](transactions.md#automatic-retry).
@@ -206,6 +208,7 @@ Executed early so distributed failure semantics are hardened before complex rela
   Array columns in users' tables, slices, changing single elements and everything else about arrays and window functions stay in Phase 3.
 * Adopt the [borrowed scenarios](testing.md#borrowed-scenarios) that need indexes and constraints: CockroachDB's eight files, and YugabyteDB's `ddl_txn_indices`, `ddl_txn_isolation` and `ddl_txn_fk`.
 * Adopt three of YugabyteDB's isolation specs, in which two sessions try to break a rule together: `fk-relationship`, `check-constraint-locking` and `fk_triggers_use_latest_snapshot`. In the last one, 16 of 37 permutations defer constraints. They wait for Phase 3, and the others run without `DEFERRABLE`.
+* Adapt the remaining isolation specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders) for which Phase 1 is enough, and propose a rule to the owner for the four of [group 3](audit/isolation-specs.md#group-3-table-changes).
 * The data checker that runs after every test, and the replay of statements recorded from real applications ([climbing with agents](testing.md#climbing-with-agents)).
 
 **Exit criteria:**
@@ -216,7 +219,7 @@ Executed early so distributed failure semantics are hardened before complex rela
 * [ ] Multi-node Blood DST passes for constraints: sessions add, move and delete parents and children, and update different columns of one `CHECK` rule, under faults. No child is ever left without its parent, no stored row breaks a `CHECK` or `NOT NULL` rule, and adding a child never fails because a parent's other columns changed.
 * [ ] Creating a table with a `SERIAL` or `IDENTITY` column and inserting into it works in one transaction. `nextval`, `setval`, `nextval` in one transaction gives what PostgreSQL gives, also after a rollback. Two databases never share cached sequence numbers.
 * [ ] A prepared statement is planned again after `ALTER TABLE` and after `ROLLBACK TO SAVEPOINT` in the same transaction, and fails as in PostgreSQL when its columns changed.
-* [ ] All borrowed scenarios pass in order-aware mode. In the three isolation specs, the committed transactions give the same reads and final tables as some one-after-another order of them on PostgreSQL 18, and at least one transaction commits.
+* [ ] All borrowed scenarios pass in order-aware mode. The three isolation specs, and PostgreSQL's own of groups 1 and 2 for which Phase 1 is enough, pass under the rules of [ADR-0095](decisions/0095-judge-tenax-by-commit-order.md).
 * [ ] The data checker finds an index entry that was removed, added or changed on purpose, and finds nothing after every regression file, simulation and cluster test.
 * [ ] The recorded Gitea and Keycloak statements replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [ ] `pgbench` initializes and runs its TPC-B-like workload against a 3-node Tenax cluster.

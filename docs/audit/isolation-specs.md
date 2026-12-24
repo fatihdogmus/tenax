@@ -1,6 +1,7 @@
 # What PostgreSQL's isolation specs say about Tenax
 
-Status: **proposed, waiting for the owner.** Nothing depends on it yet: the specs are in no tier and no gate.
+Status: **approved by the owner** ([ADR-0095](../decisions/0095-judge-tenax-by-commit-order.md)). The specs are in no tier. Those of groups 1 and 2 count from the
+milestone that builds what they need.
 
 ## Result
 
@@ -82,16 +83,14 @@ they need a rule of their own.
 
 A few of them would print the same text on Tenax, such as `serializable-parallel-2`. That would prove nothing, because what they test does not exist there.
 
-## Decisions for the owner
+## Decisions of the owner
 
-1. **The four groups.** *Proposal:* confirm.
-2. **Which serial order counts for Tenax.** Any order is right for PostgreSQL, but it lets a stale read pass. Tenax promises more: the order must be the one in which the
-   transactions committed. `isolationtester` runs one step at a time, so that order is known. A transaction that only read takes its place at its first statement, where its view of
-   the data begins. *Proposal:* use the commit order for Tenax, and keep any order for PostgreSQL.
-3. **Needless conflicts.** Today it is enough that one transaction commits. *Proposal:* for Tenax, a `40001` must follow a commit of another session that wrote after
-   the failed transaction began.
-4. **When to rewrite group 2.** *Proposal:* each spec in the milestone that builds what it needs. The first can run in Milestone 3; those with unique constraints,
-   foreign keys or `ON CONFLICT` in Milestone 5.
+1. **The four groups** are as listed above. Group 3 still needs a rule.
+2. **For Tenax, the order must be the one in which the transactions committed.** Any order is right for PostgreSQL, but it lets a stale read pass. `isolationtester` runs one
+   step at a time, so the order is known. A transaction that only read takes its place at its first statement, where its view of the data begins.
+3. **No needless conflicts:** for Tenax, a `40001` must follow a commit of another session that wrote after the failed transaction began.
+4. **Each spec of group 2 is rewritten in the milestone that builds what it needs.** The first can run in Milestone 3; those with indexes, unique constraints, foreign
+   keys or `ON CONFLICT` in Milestone 5.
 
 ## Limits of this audit
 

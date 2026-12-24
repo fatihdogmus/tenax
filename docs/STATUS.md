@@ -46,7 +46,7 @@ Every run in CI attaches its scoreboard.
 
 ## Waiting for the owner
 
-- [Which isolation specs Tenax must pass, and how they are judged](audit/isolation-specs.md#decisions-for-the-owner)
+- The go-ahead for Milestone 1
 - [Decision records](decisions/README.md) with status `proposed`: none
 
 ## Regression seeds

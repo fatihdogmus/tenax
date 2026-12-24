@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0095
 ---
 
 # ADR-0083: Judge overlapping transactions by serial order, not by PostgreSQL's text

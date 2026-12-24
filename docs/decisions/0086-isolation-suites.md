@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0050 (the isolation tests are no longer in Tier C)
+amended-by: ADR-0095
 ---
 
 # ADR-0086: Run PostgreSQL's isolation tests and the Hermitage scenarios in the same runner
