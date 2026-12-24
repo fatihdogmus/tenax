@@ -9,8 +9,9 @@ You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Cl
 `curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [parser-ffi/README.md](../parser-ffi/README.md) says.
-2. Build the runner: `blood build testkit.main -o testkit/out/testkit`
-3. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
+2. Download the Blood packages in `package.lock`: `blood pkg fetch`
+3. Build the runner: `blood build testkit.main -o testkit/out/testkit`
+4. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
 
 ## Run
 
@@ -30,7 +31,7 @@ test another server, use `--host`, `--port` and `--user`; the address is as seen
 container. It drops and creates the database `regression` on that server.
 
 After a run that was interrupted, or whose server crashed, start with an empty server: run
-`docker compose down --volumes` and step 3 again. Roles and tablespaces are not part of a database, so they stay behind
+`docker compose down --volumes` and step 4 again. Roles and tablespaces are not part of a database, so they stay behind
 and make the next run fail.
 
 The results are in `testkit/out/` (or where `--out` says):
