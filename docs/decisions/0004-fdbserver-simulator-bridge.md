@@ -2,6 +2,8 @@
 
 Status: proposed (prototype finding)
 
+The code is in the Git history at commit `2c4d284`, in `prototype/`.
+
 ## Context
 
 Milestone 10 wants Tenax's SQL code to run inside `fdbserver`'s own deterministic simulator, so that
@@ -77,7 +79,7 @@ check phase proves that the total is unchanged and that every transfer left its 
 11. **`scope`/`fork`** works inside a suspended stack with `Tasks.Deterministic`; the forks run one
     after the other. Tried on fibers only.
 12. **The bridge and the FoundationDB client do not fit in one package.** The prototype keeps both in
-    `fdb_ffi`, because only two packages may declare `ffi` (PLAN rule 8). Two things went wrong:
+    `fdb_ffi`, because only two packages were allowed to declare `ffi` at the time ([architecture.md](../architecture.md#packages)). Two things went wrong:
     - `blood test` keeps the `@export` functions of every FFI package a test depends on, in case C code
       calls them. Three of the seven tests of `server` did not link (`undefined symbol:
       tnx_sim_event`), because only the simulator's library defines what the exports call. Weak
@@ -216,7 +218,8 @@ Blood v0.0.22:
 - `tenax-testkit` needs a `KvStore`, a `Clock` and a random layer over the shim, and must provide no live
   layer. `SimClock` cannot be used natively.
 - The bridge should be a package of its own that no program depends on and that links no library
-  (item 12). That would be a third package with `ffi`, which PLAN rule 8 does not allow today.
+  (item 12). That would be a third package with `ffi`, which the rules did not allow at the time;
+  [architecture.md](../architecture.md#packages) now has it as `tenax-fdb-sim`.
 - No lock may be held across a store call if two nodes in one process can share it.
 - The bridge tests Tenax over `libfdb_c`. `tenax-fdb-wire` cannot run there, because a workload gets no
   access to the simulator's network; `SimNet` stays its test.

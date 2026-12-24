@@ -2,6 +2,8 @@
 
 Status: proposed (prototype finding)
 
+The code is in the Git history at commit `2c4d284`, in `prototype/`.
+
 ## Context
 
 Milestone P asks: can `libpg_query` 18.1.0 be built and linked through a Blood package, and can its
@@ -184,17 +186,18 @@ Blood v0.0.22:
 
 ## Consequences
 
-- **Simulation cannot parse SQL.** Multi-node DST runs on the interpreter (PLAN D12), which cannot
+- **Simulation cannot parse SQL.** Multi-node DST runs on the interpreter (D12, [testing.md](../testing.md)), which cannot
   call libpg_query. A simulated workload has to start from ASTs, or from trees parsed natively
   beforehand and passed to `convert`. SQL text generated during a simulation cannot be parsed.
-- **Error fidelity (PLAN D13) needs more than libpg_query's API.** SQLSTATE, detail, hint and notices
+- **Error fidelity (D13, [postgres-compatibility.md](../postgres-compatibility.md)) needs more than
+  libpg_query's API.** SQLSTATE, detail, hint and notices
   are dropped before the result is returned. This needs a patch to libpg_query or a larger C file
   that calls its internals. Neither was tried.
-- **`allow_ffi` spreads.** PLAN rule 8 says it is set only on a `Dep` or `Grant` for an FFI
+- **`allow_ffi` spreads.** [architecture.md](../architecture.md#packages) says it is set only on a `Dep` or `Grant` for an FFI
   package. Every package whose tests or `main` provide the C service needs such a `Dep`. Blood's
   `service_wiring` hint also asks for it "on every `Dep` that leads to this package", which would
   include indirect ones. The indirect case was not tested.
-- **Version pin.** libpg_query 18.1.0 carries the PostgreSQL 18.6 grammar, so the oracle (PLAN D3)
+- **Version pin.** libpg_query 18.1.0 carries the PostgreSQL 18.6 grammar, so the oracle (D3)
   should be 18.6 for syntax comparisons.
 - **Licences.** libpg_query is BSD-3-Clause and carries PostgreSQL code under the PostgreSQL License;
   it also bundles upb (BSD-3-Clause), utf8_range (MIT) and xxHash (BSD-2-Clause). No code of theirs

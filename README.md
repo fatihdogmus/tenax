@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-prototype-f0a63c?style=flat-square" alt="Status: prototype">
+  <img src="https://img.shields.io/badge/status-early_development-f0a63c?style=flat-square" alt="Status: early development">
   <img src="https://img.shields.io/badge/PostgreSQL-18-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL 18">
   <img src="https://img.shields.io/badge/FoundationDB-8.0-2f7f77?style=flat-square" alt="FoundationDB 8.0">
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-a3262a?style=flat-square" alt="Written in Blood"></a>
@@ -26,7 +26,7 @@
 The name is Latin for *holding fast*.
 
 > [!WARNING]
-> **There is nothing to install yet.** Only a throwaway prototype has run so far, and this page describes what it is being built to do. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+> **There is nothing to install yet.** So far there are a throwaway prototype and the [tool that will measure Tenax](testkit/README.md) against PostgreSQL. This page describes what it is being built to do, and [Status](docs/STATUS.md) says where it stands. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
 
 ## The idea
 
@@ -113,11 +113,12 @@ Better to hear these now than in production. For v1.0:
 
 | Document | What's inside |
 |---|---|
+| [Status](docs/STATUS.md) | What works today, and current test numbers |
 | [Plan](docs/PLAN.md) | Goals, phases, milestones and what each one must prove |
 | [Architecture](docs/architecture.md) | How a statement travels through Tenax, and which package does what |
 | [Transactions](docs/transactions.md), [storage](docs/storage.md), [catalog](docs/catalog.md), [execution](docs/execution.md) | How the engine is designed |
 | [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
-| [Testing](docs/testing.md) | Generated tests, simulated clusters and PostgreSQL's own test suite |
+| [Testing](docs/testing.md) and [testkit](testkit/README.md) | Generated tests, simulated clusters, and how to run PostgreSQL's own test suite |
 | [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
 | [Findings](docs/decisions) | What was tried and measured along the way |
 | [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax, and a map of every document |

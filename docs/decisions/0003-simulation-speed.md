@@ -2,9 +2,11 @@
 
 Status: proposed (prototype finding)
 
+The code is in the Git history at commit `2c4d284`, in `prototype/`.
+
 ## Context
 
-In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (PLAN D12). So
+In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (D12, [testing.md](../testing.md)). So
 multi-node simulation tests run interpreted, and their seed budgets depend on its speed. This is
 question 3 of Milestone P: how many simulated transactions per second does the interpreter manage
 with 3 SQL nodes and a minimal `SimKvStore`?
@@ -282,7 +284,7 @@ an upper bound and measure again when Milestone 2 has its simulation.
 - Inference, not tested: a simulation test cannot build a transaction near FDB's 10 MB write
   limit cheaply, because bytes built count against 64 MiB. The limit checks may need smaller
   injected limits in `SimKvStore`.
-- PLAN D12 holds: keep simulated workloads small. It should also name the per-case heap cap.
+- D12 holds: keep simulated workloads small. It should also name the per-case heap cap.
 - A test cannot print from the interpreter (`dbg` is refused). The measurement tests report their
   counts by failing on purpose. Without `--frozen`, `blood test` keeps that failing seed and runs
   it again on the next plain run.

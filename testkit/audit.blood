@@ -1,0 +1,186 @@
+/// Finds out which features every statement of a suite needs (docs/audit/tier-a-dependencies.md).
+namespace testkit
+
+pub struct FileAudit {
+    pub name: str
+    pub statements: u64
+    /// Statements by the highest tier among the features they need.
+    pub tier_a: u64
+    pub tier_b: u64
+    pub tier_c: u64
+    /// How many of the statements in Tier C would not be there without EXPLAIN.
+    pub only_explain: u64
+    /// The lines of the statements that need each feature, by the feature's position in the rules.
+    pub features: Map<u64, Vec<u64>>
+    /// The lines of statements that are there to test a syntax error. They count as Tier A.
+    pub syntax_errors: Vec<u64>
+    /// Why statements count as "unclassified", with their lines.
+    pub unknown: Vec<str>
+    /// Tables, types and functions that another test creates, and which test that is.
+    pub borrowed: Map<str, str>
+    /// Everything its statements contain, as tags.
+    pub contents: Set<str>
+}
+
+/// The tier that a test gets by counting its statements:
+/// - A if no statement needs Tier B, and at most a tenth needs Tier C, not counting EXPLAIN.
+/// - C if more statements need Tier C than Tier B, and more than a tenth of all, not counting EXPLAIN.
+/// - B otherwise.
+///
+/// EXPLAIN does not count because it is spread over tests of everything. Whatever Tier C a test in
+/// Tier A or B has needs an entry in the ledger.
+pub fn FileAudit.tier_by_count(audit: FileAudit) -> str {
+    let c = audit.tier_c - audit.only_explain
+    let many = c * 10 > audit.statements
+    if many && c > audit.tier_b { "C" } else if audit.tier_b == 0 && !many { "A" } else { "B" }
+}
+
+/// The feature that `only_explain` is about.
+const EXPLAIN: str = "EXPLAIN output"
+
+/// The test whose objects all others may use. Milestone 3 must run it, so using them costs nothing.
+const SETUP: str = "test_setup"
+
+/// PostgreSQL's functions, operators and catalog columns, in the form `add_signatures` reads.
+pub const SIGNATURES: str = """
+    WITH names AS (
+      SELECT oid, CASE WHEN typelem <> 0 AND typlen = -1 THEN '[]' ELSE typname END AS name FROM pg_type
+    )
+    SELECT 'function|' || proname || '|' || (
+      SELECT string_agg(n.name, ',') FROM unnest(proargtypes::oid[] || prorettype) AS t(type) JOIN names n ON n.oid = t.type)
+    FROM pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace
+    UNION ALL
+    SELECT 'operator|' || oprname || '|' || (
+      SELECT string_agg(n.name, ',') FROM unnest(ARRAY[oprleft, oprright, oprresult]) AS t(type) JOIN names n ON n.oid = t.type)
+    FROM pg_operator WHERE oprnamespace = 'pg_catalog'::regnamespace
+    UNION ALL
+    SELECT 'column|' || c.relname || ' ' || a.attname || '|' || n.name
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN names n ON n.oid = a.atttypid
+    WHERE c.relnamespace IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) AND c.relkind IN ('r', 'v') AND a.attnum > 0
+    ORDER BY 1
+    """
+
+pub fn audit_suite(suite: Suite, rules: Rules) -> Vec<FileAudit> needs { std.sys.Fs, parser_ffi.Libpg } fails { BadSuite } {
+    let audits: Vec<FileAudit> = []
+    let shared: Map<str, Object> = Map.new()
+    for group in suite.groups {
+        for name in group {
+            let script = Lines.new(read_file("${suite.dir}/sql/$name.sql")?)
+            let expected = load_expected(suite, name)?
+            audits.push(audit_file(rules, name, script, expected[0].text, mut shared))
+        }
+    }
+    audits
+}
+
+/// Audits one test. `shared` holds what the tests before it left behind.
+pub fn audit_file(rules: Rules, name: str, script: Lines, expected: Lines, mut shared: Map<str, Object>) -> FileAudit needs { parser_ffi.Libpg } {
+    let audit = FileAudit { name: name.clone(), statements: 0, tier_a: 0, tier_b: 0, tier_c: 0, only_explain: 0, features: Map.new(), syntax_errors: [], unknown: [], borrowed: Map.new(), contents: Set.new() }
+    let units = split(script, expected)
+    let fails = units_with_errors(script, units, expected)
+    for i in 0..units.len() {
+        let unit = units[i]
+        audit.statements += 1
+        let parsed = contents_of_unit(script, unit)
+        let refused = parsed is .None
+        let found = parsed ?? no_contents()
+        for tag in found.tags.items_view() {
+            audit.contents.insert(tag.clone())
+            if shared.lookup(tag) is .Some(object) && object.file != name && object.file != "" && !found.drops.contains(tag) && !found.creates.contains(tag) {
+                audit.borrowed.insert(tag.clone(), object.file.clone())
+            }
+        }
+        let needs = features_of(rules, found, shared)
+        // A type that does not exist is what some of the failing statements are about.
+        if fails[i] { needs.remove(rules.unclassified) } else {
+            for tag in unknown_tags(rules, found, shared) { audit.unknown.push("line ${unit.first}: $tag") }
+        }
+        if refused && fails[i] { audit.syntax_errors.push(unit.first) }
+        if refused && !fails[i] {
+            needs.insert(rules.unclassified)
+            audit.unknown.push("line ${unit.first}: cannot be parsed, but gives no error")
+        }
+        if !fails[i] { remember(rules, found, needs, name, mut shared) }
+        for feature in needs.items_view() {
+            let lines = audit.features.lookup(feature) ?? []
+            lines.push(unit.first)
+            audit.features.insert(feature, lines)
+        }
+        match tier_of(rules, needs) {
+            "A" => audit.tier_a += 1,
+            "B" => audit.tier_b += 1,
+            _ => {
+                audit.tier_c += 1
+                let others = Set.new()
+                for feature in needs.items_view() {
+                    if rules.features[feature].name != EXPLAIN { others.insert(feature) }
+                }
+                if tier_of(rules, others) != "C" { audit.only_explain += 1 }
+            },
+        }
+    }
+    if name == SETUP {
+        for tag in shared.keys_view().to_vec() {
+            shared.insert(tag.clone(), Object { needs: [], is_view: false, file: name.clone() })
+        }
+    }
+    audit
+}
+
+/// What a unit contains, including its psql commands. `None` if PostgreSQL's parser refuses it.
+priv fn contents_of_unit(script: Lines, unit: Unit) -> Option<Contents> needs { parser_ffi.Libpg } {
+    if unit.sql is .Some(sql) && (try contents_of(sql)).ok() is .Some(found) { return .Some(found) }
+    let sql = ""
+    let commands: Vec<str> = []
+    for line in unit.echoed {
+        let text = std.text.from_utf8_lossy(script.at(line))
+        let at = command_start(text)
+        sql.push(text[0..at])
+        if at < text.len() {
+            sql.push(if text[at..text.len()].starts_with("\\;") { text[at + 1..text.len()] } else { ";\n" })
+            commands.push(text[at..text.len()].clone())
+        }
+    }
+    let found = (try contents_of(without_variables(sql))).ok()
+    if commands.len() == 0 { return found }
+    let all = found ?? no_contents()
+    for command in commands {
+        // Several commands may follow each other, as in `\a\t`.
+        let describes = false
+        for word in std.text.split_whitespace(command.replace("\\\\", " ").replace("\\", " \\")) {
+            if word.starts_with("\\") {
+                let name = std.text.trim_matches(std.text.trim_matches(word, "+"), "S")
+                describes = name.starts_with("\\d")
+                all.tags.insert("psql $name")
+            } else if describes {
+                all.tags.insert("relation $word")
+            }
+        }
+    }
+    .Some(all)
+}
+
+/// Where the first psql command of a line starts, or the end of the line.
+priv fn command_start(line: str) -> u64 {
+    let quoted = false
+    for i in 0..line.len() {
+        if line.byte(i) == '\'' { quoted = !quoted }
+        if !quoted && line[i..line.len()].starts_with("--") { return line.len() }
+        if !quoted && line.byte(i) == '\\' && i + 1 < line.len() && !std.text.is_ascii_space(line.byte(i + 1)) { return i }
+    }
+    line.len()
+}
+
+/// Turns psql's `:name`, `:'name'` and `:"name"` into something that parses.
+priv fn without_variables(sql: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..sql.len() {
+        let c = sql.byte(i)
+        let before: u8 = if i > 0 { sql.byte(i - 1) } else { ' ' }
+        let after: u8 = if i + 1 < sql.len() { sql.byte(i + 1) } else { ' ' }
+        let starts_name = std.text.is_ascii_alpha(after) || after == '_' || after == '\'' || after == '"'
+        if c == ':' && before != ':' && starts_name { continue }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

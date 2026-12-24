@@ -2,6 +2,8 @@
 
 Status: proposed (prototype finding)
 
+The code is in the Git history at commit `2c4d284`, in `prototype/`.
+
 ## Context
 
 `libfdb_c` finishes its futures on its own network thread, which the Blood runtime does not know.
@@ -204,7 +206,7 @@ For `tenax-fdb-ffi` in Milestone 2:
 
 * `KvStore` needs a way to start several reads before waiting. The prototype's interface reads one
   key at a time and cannot do this.
-* The lock waits planned after v1.0 (PLAN Section 12.4) use FDB watches. With one task per wait, about 500 blocked
+* The lock waits planned after v1.0 ([long-transactions.md](../future/long-transactions.md)) use FDB watches. With one task per wait, about 500 blocked
   transactions would stop the whole SQL node. One task has to watch for many transactions.
 * A task per client connection limits a node on 32 CPUs to about 500 clients, idle ones included, and
   fewer on a smaller machine. The server has to watch idle connections from a few tasks with

@@ -24,7 +24,13 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Catalog and DDL** | [docs/catalog.md](docs/catalog.md) | Changing the catalog, its cache, DDL or schema changes | Schema fencing (D8), online DDL (D15) |
 | **Execution** | [docs/execution.md](docs/execution.md) | Changing the planner or an operator | D10 |
 | **Testing** | [docs/testing.md](docs/testing.md) | Writing or changing any test, simulation, fuzzer or the regression runner | Property tests and simulation (D12), comparison modes (D14), tiers, ledger, the nine layers |
+| **Regression runner** | [testkit/README.md](testkit/README.md) | Setting up a checkout, running or debugging PostgreSQL's tests, checking a statement against PostgreSQL, or moving to another PostgreSQL version | Setup, commands, results, how a test passes or fails |
+| **Parser library** | [parser-ffi/README.md](parser-ffi/README.md) | A build fails because `libpg_query` is missing, or its version changes | How to build `libpg_query` |
+| **Test audit** | [docs/audit/tier-a-dependencies.md](docs/audit/tier-a-dependencies.md) | Planning which features a milestone needs, working on `test_setup`, or proposing a tier change | Tier split and its reasons, hidden needs of the Tier A tests. [Counts for every test](docs/audit/regression-features.md) are generated |
+| **Application audit** | [docs/audit/application-sql.md](docs/audit/application-sql.md) | Working on arrays, locking clauses, JDBC metadata or Milestone 7 | What Gitea and Keycloak really send, and what Phase 1 lacks for them |
 | **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | Commits, owner decisions, CI gate, weekly upgrade |
+| **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
+| **Status** | [docs/STATUS.md](docs/STATUS.md) | Starting a milestone, and after every merge to update it | Current test numbers, ledger size, open owner decisions |
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
 | **Findings** | [docs/decisions/](docs/decisions/) | Touching FDB callbacks (0001), parser linking (0002), simulation speed (0003) or the `fdbserver` simulator (0004) | What was tried, what was measured, and what follows from it |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |

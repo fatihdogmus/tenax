@@ -88,7 +88,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * **Mandatory Dependency Audit:** Parse `test_setup.sql` and every Tier A test file to catalog every hidden syntax or feature dependency (such as `TEMP` tables, no-op `VACUUM`/`ANALYZE`, `CREATE FUNCTION` C helpers, or minimal array/inheritance constructs) and record the exact Tier A/B/C split in `testkit/tiers.toml`.
 
 **Exit criteria:**
-* [ ] Regression runner reports 100% pass rate against the vanilla PostgreSQL 18 oracle.
+* [x] Regression runner reports 100% pass rate against the vanilla PostgreSQL 18 oracle.
 * [ ] CI fails immediately if any file under `third_party/postgres-regress/` is modified.
 * [ ] `testkit/tiers.toml` and `docs/audit/tier-a-dependencies.md` are committed and owner-approved.
 * [ ] Scoreboard artifact publishes on every commit.
