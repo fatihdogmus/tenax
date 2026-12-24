@@ -4,7 +4,7 @@ How work is split, checked, committed and approved, and what CI runs.
 
 ## Working agreement
 
-* **Coordination:** One orchestrator splits the work and integrates the results. Each worker gets its own Git worktree and a brief that names the files it may change; no two workers change the same file at the same time. The orchestrator reads every change in full and runs the checks itself before merging it; a worker's report is not proof. Every brief that touches Blood code tells the worker to load the `blood` skill first.
+* **Coordination:** One orchestrator splits the work and integrates the results. Each worker gets its own Git worktree and a brief that names the files it may change; no two workers change the same file at the same time. The orchestrator reads every change in full and runs the checks itself before merging it; a worker's report is not proof. Every brief that touches Blood code tells the worker to load the `blood` skill first, and every brief that changes behaviour tells it to load and follow the `tdd` skill. The orchestrator sends back work whose tests were never shown to fail.
 * **Small, atomic changes:** One behavior or bug fix per change, always paired with shrinking PBT or `bt1_` DST regression tests.
 * **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
 * **Owner decisions:** Work stops at the end of every milestone until the owner approves. Changes to the locked decisions (D1 to D18), ledger entries, tier changes and dependency changes always need the owner. The weekly Blood upgrade is the one exception.

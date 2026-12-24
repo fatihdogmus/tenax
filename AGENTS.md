@@ -2,6 +2,11 @@
 
 Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written in Blood.
 
+> **Test first, always.** Before you add or change behaviour or fix a bug, load the `tdd` skill and follow it: write the
+> test, **see it fail for the right reason**, and only then write the code. If your harness has no skill tool, read
+> `.agents/skills/tdd/SKILL.md`. This holds for every agent, subagents included. Only pure refactors, renames, documents
+> and configuration are exempt.
+
 > **Read lazily.** Do not read every document up front. Open one when your task touches its topic. **If you change
 > something a document covers, you must read that document first.**
 
@@ -40,9 +45,11 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 
 ## Rules for every change
 
-- **Test first with properties and simulation.** If a general rule can be stated, test it with generated input, not only
+- **Test with properties and simulation.** If a general rule can be stated, test it with generated input, not only
   with examples. Anything concurrent or stateful must run in deterministic simulation. See
   [docs/testing.md](docs/testing.md).
+- **Say how each test failed.** When you report a change, name its new tests and the failure you saw before the code
+  existed. If you may not run tests, say how each one should fail. A change without this is not finished.
 - **Real PostgreSQL is the oracle.** When behaviour is unclear, run the statement against the pinned PostgreSQL container
   and match its output, error message, detail, hint and SQLSTATE exactly.
 - **Never modify expected test output.** Files from PostgreSQL's regression suite are frozen, and CI fails if one changes.
