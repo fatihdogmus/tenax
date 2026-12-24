@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0034 (which cached catalog a transaction uses)
+amended-by: ADR-0096
 ---
 
 # ADR-0089: A transaction uses the catalog of its own view of the data until it ends

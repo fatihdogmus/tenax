@@ -57,7 +57,7 @@ Notes:
 * **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after every run. BenchBase does not do this itself.
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.
-* **TPC-H:** Queries longer than FoundationDB's 5-second limit fail in v1.0. Use a data size at which all queries fit, use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
+* **TPC-H:** Queries longer than five seconds must [renew their snapshot](transactions.md#renewing-the-snapshot), and fail if their data changes. Use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
 * **Not adopted:** TPC-E, TPC-DS and vector benchmarks. They test things v1.0 does not aim at.
 
 ### Tools and licences

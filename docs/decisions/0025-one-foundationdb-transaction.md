@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0096
 ---
 
 # ADR-0025: Run each SQL transaction as exactly one FoundationDB transaction

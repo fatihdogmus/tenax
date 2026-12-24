@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0106
 ---
 
 # ADR-0073: Measure progress so that it cannot be faked or slide back

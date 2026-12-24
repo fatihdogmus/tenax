@@ -6,7 +6,7 @@ Related: [foundationdb.md](foundationdb.md#limits) for key and value size limits
 
 ## Key layout
 
-Records: [ADR-0020](decisions/0020-rows-by-primary-key.md), [ADR-0021](decisions/0021-hash-buckets.md), [ADR-0094](decisions/0094-key-layout-from-the-catalog.md)
+Records: [ADR-0020](decisions/0020-rows-by-primary-key.md), [ADR-0021](decisions/0021-hash-buckets.md), [ADR-0094](decisions/0094-key-layout-from-the-catalog.md), [ADR-0104](decisions/0104-one-database-can-be-restored.md)
 
 Cluster table rows by primary key so point lookups take one FDB read and prefix-related rows stay adjacent.
 
@@ -32,18 +32,27 @@ sequence:          (db, "s", sequence_oid)                                      
 txn marker:        ("sys", "m", shard_byte, epoch_bucket, txn_id)                  -> 0x01 committed | 0x00 fenced (never committed)
 marker watermark:  ("sys", "m_gc_watermark")                                       -> u64 epoch_bucket
 format version:    ("sys", "format")                                               -> the stored-format version of the cluster
-schema job (Ph.2): ("sys", "ddl", job_id)                                          -> backfill checkpoint state
+schema job (Ph.2): (db, "j", job_id)                                               -> backfill checkpoint state
+cluster catalog:   ("sys", "c", catalog_table_oid, key_cols...)                    -> databases, roles, and the counter for new OIDs
+server:            ("sys", "n", server_no)                                         -> start id, address, heartbeat
+cancel mailbox:    ("sys", "x", server_no [, versionstamp])                        -> process number, secret
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [format version](#changing-a-stored-format) and [schema jobs](catalog.md#online-schema-changes).
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
+
+**One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
 ## Key and row encoding
 
-Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md), [ADR-0093](decisions/0093-room-in-the-stored-format.md)
+Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md), [ADR-0093](decisions/0093-room-in-the-stored-format.md), [ADR-0102](decisions/0102-rows-hold-every-column.md)
 
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
-* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently.
+* **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data.
+* **A row holds every column, also those of its primary key.** Keys give order and identity. Equal values have equal key bytes even if they look different, so a key cannot always give back what was stored.
+* **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, and later `jsonb` and text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
+* **"Changed" means that the stored bytes changed,** not that the SQL values differ. Index entries, `INCLUDE` columns and `ON UPDATE CASCADE` follow this rule.
+* **Descending order inverts the bytes.** That works because the key bytes of one value are never the beginning of those of another value of the same type. The mark for `NULL` is chosen from `NULLS FIRST` or `NULLS LAST` alone and never inverted.
 * **No hidden allocations:** Enforce `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on hot encode/decode routines so coding agents cannot introduce hidden allocations.
 * **Format byte:** Every row payload starts with one. So does the value of an index entry, unless it is empty, which means the oldest format. This leaves room for a mark of the commit that wrote the value, which [long transactions](future/long-transactions.md) need for old versions.
 * **Room in keys and values:** The key of one row is never the beginning of another row's key, so a suffix can always be added. Tenax's own limits stay below those of FDB. They are internal sizes that tests can lower, not options for users:

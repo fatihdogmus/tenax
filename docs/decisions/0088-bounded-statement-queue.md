@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0001 (also limits the number of running statements, not only of open transactions)
+amended-by: ADR-0101
 ---
 
 # ADR-0088: Statements wait in one short queue before they touch the database

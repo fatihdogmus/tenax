@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0097
 ---
 
 # ADR-0031: Keep a transaction's writes in memory until `COMMIT`

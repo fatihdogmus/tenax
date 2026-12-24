@@ -1,6 +1,6 @@
 # After v1.0: long transactions and lock waiting (Percolator-style MVCC)
 
-How to add **arbitrary-duration (>5s) transactions, arbitrary-size (>10 MB) atomic transactions, and PostgreSQL lock-waiting semantics (`READ COMMITTED`, `SELECT ... FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`)** after v1.0 without rewriting `tenax-parser`, `tenax-binder`, `tenax-planner`, or `tenax-executor`.
+How to add **transactions over 5 seconds on data that others change, arbitrary-size (>10 MB) atomic transactions, and PostgreSQL lock-waiting semantics (`READ COMMITTED`, `SELECT ... FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`)** after v1.0 without rewriting `tenax-parser`, `tenax-binder`, `tenax-planner`, or `tenax-executor`.
 
 The owner decides after Milestone 7 whether this moves earlier.
 
@@ -17,7 +17,7 @@ To make this additive rather than a rewrite, `tenax-txn` and `tenax-storage` enf
 Keep v1.0's 1:1 FDB transaction as the **fast path** (zero extra overhead for short OLTP work). Route a transaction onto the **Percolator slow path** automatically (or on explicit escalation) when any of the following occur:
 * The transaction requests row-level locking (`SELECT ... FOR UPDATE` / `FOR SHARE` / `NOWAIT` / `SKIP LOCKED`).
 * Buffered writes cross a promotion threshold (e.g., 4 MB, well below FDB's 10 MB limit).
-* Transaction elapsed duration approaches FDB's 5-second wall (e.g., 3 seconds) or the session explicitly enables long-transaction mode.
+* The session explicitly enables long-transaction mode. Being open for long is no reason by itself, because v1.0 already [renews the snapshot](../transactions.md#renewing-the-snapshot) of a transaction whose data nobody changes.
 * A `READ COMMITTED` statement encounters contention requiring lock-wait and re-evaluation rather than `40001`.
 
 ## Storage schema on FDB
@@ -29,7 +29,7 @@ txn record:      ("sys", "ptxn", shard_byte, txn_id)                           -
                                                                                    heartbeat_ts, priority, isolation }
 write intent:    (db, "i", table_oid, pk_cols...)                              -> { txn_id, start_ts, lock_mode: EXCLUSIVE | SHARED,
                                                                                    staged_value_or_tombstone }
-mvcc version:    (db, "v", table_oid, pk_cols..., inv(commit_ts))              -> versioned row payload (or tombstone)
+mvcc version:    (db, "h", table_oid, pk_cols..., inv(commit_ts))              -> versioned row payload (or tombstone)
 ```
 
 * **Timestamps (`start_ts`, `commit_ts`):** Sourced from FDB's own strictly monotonic 64-bit read/commit versionstamps (no external HLC or TrueTime clock hardware required, because FDB's sequencer already provides a strictly serializable cluster-wide logical clock).

@@ -8,17 +8,17 @@ Related: [postgres-compatibility.md](postgres-compatibility.md#types-functions-a
 
 ## The catalog and its cache
 
-Records: [ADR-0034](decisions/0034-catalog-in-foundationdb.md), [ADR-0089](decisions/0089-transaction-keeps-its-catalog.md), [ADR-0090](decisions/0090-reload-only-changed-objects.md)
+Records: [ADR-0034](decisions/0034-catalog-in-foundationdb.md), [ADR-0089](decisions/0089-transaction-keeps-its-catalog.md), [ADR-0090](decisions/0090-reload-only-changed-objects.md), [ADR-0096](decisions/0096-renew-the-snapshot.md)
 
 All catalog tables are stored in FDB.
 
 * Every SQL transaction **snapshot-reads `\xff/metadataVersion`** at startup (no conflict range), that is, when it [takes its read version](transactions.md#isolation-and-the-view-of-the-data). FDB returns it with the read version, so this adds no storage read, and it proves whether the cached catalog is current at that read version.
-* **A transaction uses the catalog of its read version until it ends,** also when a newer one has been loaded for others. Otherwise it could read through an index that is still empty in its own view of the data, and lose rows. Cached objects are unchangeable versions, shared by all catalogs that contain them.
+* **A transaction uses the catalog of its current read version,** also when a newer one has been loaded for others. It changes only when the transaction [renews its snapshot](transactions.md#renewing-the-snapshot): then `metadataVersion` is read again at the new version. Objects that the transaction has already used are the same there, because their schema and name keys were checked. A statement that is running keeps its plan. Otherwise it could read through an index that is still empty in its own view of the data, and lose rows. Cached objects are unchangeable versions, shared by all catalogs that contain them.
 * Maintain a **transaction-local catalog overlay** layered over the node's cached snapshot so uncommitted DDL (`BEGIN; CREATE TABLE t...; INSERT INTO t...; ROLLBACK;`) is visible only inside its own transaction and disappears cleanly on rollback or savepoint abort.
 * Temporary objects live in the session's own overlay and never bump `\xff/metadataVersion`.
 * Cached prepared statements and query plans record the version of every object and name they were bound to, and the `search_path`. They are used only if all of these are the same in the catalog of the transaction. Otherwise they are bound again.
   * They also re-bind when the transaction's own catalog overlay changes, through DDL or `ROLLBACK TO SAVEPOINT`. Uncommitted DDL does not move `metadataVersion`.
-  * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL.
+  * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL. The error also carries the routine name `RevalidateCachedQuery`, on this error only. pgJDBC and Rails prepare the statement again only if they see it.
 * **Reloading.** When `metadataVersion` has moved, the server reads the range of [schema keys](storage.md#key-layout), `(db, "v", "o")`, at the transaction's read version, and loads only the objects whose versionstamp differs from the cached one. If the rows of such an object are gone, it was dropped and leaves the cache.
   * The range is read as a snapshot, without a conflict range. Otherwise every schema change would abort every transaction that had to reload.
   * One reload runs at a time per server, and other transactions wait for it.
@@ -45,7 +45,7 @@ Inline DDL handles small tables fitting within FDB's 10 MB mutation limit in Pha
 
 `ABSENT` → `DELETE_ONLY` → `WRITE_ONLY` → `PUBLIC`
 
-Every state transition writes the table's schema key and bumps `\xff/metadataVersion`, so a write transaction bound to an earlier state cannot commit after it. The coordinator also waits for a drain window exceeding FDB's 5-second transaction lifetime before the next transition, as a second line of defence. (With schema-key fencing, `DELETE_ONLY` and the drain wait may be redundant. Remove them only if `pkg/verify` proves it, and record the result as an ADR.) Resumable backfill workers scan the primary-key range in bounded FDB transactions (e.g., 1,000 rows / 1 MB per txn) writing idempotent index entries while live `WRITE_ONLY` nodes maintain new mutations concurrently.
+Every state transition writes the table's schema key and bumps `\xff/metadataVersion`, so a write transaction bound to an earlier state cannot commit after it. The coordinator also waits for a drain window exceeding the 5 seconds that FDB keeps a version (a transaction may live longer, but it then checks the table's schema key when it renews) before the next transition, as a second line of defence. (With schema-key fencing, `DELETE_ONLY` and the drain wait may be redundant. Remove them only if `pkg/verify` proves it, and record the result as an ADR.) Resumable backfill workers scan the primary-key range in bounded FDB transactions (e.g., 1,000 rows / 1 MB per txn) writing idempotent index entries while live `WRITE_ONLY` nodes maintain new mutations concurrently.
 
 ## Sources
 

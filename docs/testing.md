@@ -20,15 +20,26 @@ Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0066
 
 ## Simulation, generated input and model checking
 
-Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)
+Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md), [ADR-0098](decisions/0098-the-tape-orders-the-simulation.md), [ADR-0105](decisions/0105-the-session-is-a-plain-function.md)
 
 DST and PBT are architectural primitives across the entire workspace, not optional test suites:
 * **Capability-based determinism:** All storage (`KvStore`), networking (`Net`), wall clock (`Clock`), RNG (`Rng`), and concurrency (`Tasks`) are Blood `needs` capabilities swapped statically with `provide`.
-* **Unified `std.Tape` shrinking:** Both randomized client workloads and simulated fault schedules (partitions, packet drops, blackholes, clock jumps, kills) draw from `std.Tape`. Every DST or PBT failure shrinks automatically to a minimal reproducer with a deterministic `bt1_` replay token committed to CI.
+* **Unified `std.Tape` shrinking:** Randomized client workloads, simulated fault schedules (partitions, packet drops, blackholes, clock jumps, kills) and the order of events draw from `std.Tape`. A failure shrinks to a small reproducer with a `bt1_` replay token that is committed to CI. Shrinking is a search, so the result is small but not always the smallest.
+* **The order of events is on the tape too.** In Blood 0.0.22, `Tasks.Deterministic` picks the next task from a private generator that the tape does not see, so a token alone may not repeat a failure ([anomalyco/blood#4429](https://github.com/anomalyco/blood/issues/4429)). So every operation of `SimKvStore` and `SimNet` sleeps for a simulated time drawn from the tape, where 0 means the ordinary order. The number of the node is added, so that no two nodes wake together. Never number the sleeps in the order they begin, because that order comes from the private generator. Each trial begins with `std.tasks.fiber_seed` and a number from the tape, for the choices that remain inside a node.
+* **Where the order matters:** at the read version, the commit, a message, and shared memory inside a node (locks, the catalog cache). A read at a fixed version gives the same answer whenever it runs.
+* **Every campaign has goals that must happen,** and fails if one never did (`verify.ReachTracker`). They are named before the test is written. The first ones: a commit with an unknown outcome that landed, one that did not, and one that landed after the client saw the error; `08007` because the marker may have been swept; an automatic retry, and one that was refused because something was sent; two open transactions that write the same key; a renewed snapshot, and one that could not be renewed; a schema change that aborts a writer, and one that leaves another alone; a transaction older than a schema change that reads after it; every fault once switched on and once off.
+* **Goals decide the number of runs.** Count in how many runs a goal was reached, not how often. For *m* goals that a run reaches with a chance of at least *p*, `(ln m + ln(1/e)) / p` fresh runs reach all of them, except with chance *e*. Seeds that never change learn nothing new, so the nightly run draws new ones.
+* **Each run draws its own shape:** mostly few nodes and few keys, sometimes many, and a random subset of the kinds of statements and faults (`swarm_mask`, `swarm_fault_mask`).
+* **Every step fails once.** Short scenarios run again and again: the Nth store operation fails, is slow, or its node stops, once and then from there on. From Milestone 3 the Nth reservation of memory is refused in the same way. Afterwards nothing may be left over: no reserved memory, no open transaction, no read without an answer, and the session answers the next statement.
+* **Every run ends quietly.** The faults stop, and each surviving session must complete a read and a write. A test names the outcomes that a fault may cause, never "any error".
 * **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs. Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
 * **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
 * **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
-* **Built-in finite-state model checking (`pkg/verify`):** Exhaustively verify protocol state machines (wire sessions, the [marker-vs-GC protocol](transactions.md#unknown-commits), [sequence epochs](transactions.md#sequences), [F1 online DDL](catalog.md#online-schema-changes)) directly against the real Blood implementation.
+* **Built-in model checking (`pkg/verify`):** Goes through every state of a small model: wire sessions, the [marker and its clean-up](transactions.md#unknown-commits), [renewing the snapshot](transactions.md#renewing-the-snapshot), [sequence epochs](transactions.md#sequences), [online DDL](catalog.md#online-schema-changes).
+  * Code that is a plain function from state and event to state and answer is checked **itself** against the model (`Spec.refine_out`). The session and the cache of sequence blocks are written that way.
+  * Protocols that wait in the middle, such as resolving an unknown commit, share only their *decision* with the model. The rest is tested by driving the real code through the orders that the model finds.
+  * PostgreSQL judges the model of the session: each of its steps becomes a wire script, recorded from PostgreSQL 18.
+  * The result holds for the size that was checked, such as three transactions. Say that size.
 * **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT:** Continuously prove `SimKvStore` matches real FDB 8.0.1+ by firing identical `std.Tape`-generated random sequences of reads, range scans, writes, clears, conflict ranges, and concurrent commits against both backends.
 * **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this.
 
@@ -84,7 +95,8 @@ Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs
 
 * **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
 * **Serial orders:** For Hermitage, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
-* **Stricter for Tenax, from Milestone 3:** The order must be the one in which the transactions committed. One that only read takes its place at its first statement. And every `40001` must have a reason: after the failed transaction began, another session committed a transaction that wrote. So a stale read that changes a result fails, and so does a conflict that nothing can explain. A conflict with an unrelated write still passes here.
+* **Stricter for Tenax, from Milestone 3:** The order must be the one in which the transactions committed. One that only read takes its place at its first statement, or at its last [renewal](transactions.md#renewing-the-snapshot). And every `40001` must have a reason: after the failed transaction began, another session committed a transaction that wrote. So a stale read that changes a result fails, and so does a conflict that nothing can explain. A conflict with an unrelated write still passes here, so the next rule covers it.
+* **Needless conflicts, from Milestone 3:** For every kind of plan, two transactions touch rows that have nothing to do with each other, at the same time. Both must commit. A second test changes a row that the first one depends on, also one that was filtered out, and exactly one must commit. The nightly run counts `40001` errors per workload, and a rise is reported like a loss of speed.
 
 ### Borrowed scenarios
 
@@ -100,9 +112,9 @@ A few SQL files come from other open projects, for cases that PostgreSQL's suite
 
 ## The ledger (`testkit/ledger.toml`)
 
-Record: [ADR-0050](decisions/0050-three-tiers.md)
+Records: [ADR-0050](decisions/0050-three-tiers.md), [ADR-0107](decisions/0107-postgresql-bugs-in-the-ledger.md)
 
-Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
+Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`, and `postgres-bug`, whose reason must name the proof that PostgreSQL is wrong. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
 
 ## The nine layers
 
@@ -124,7 +136,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 ### The history checker
 
-Record: [ADR-0084](decisions/0084-replay-commits.md)
+Records: [ADR-0084](decisions/0084-replay-commits.md), [ADR-0103](decisions/0103-replay-sql-histories-on-postgresql.md)
 
 Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the checker takes the stamps from `SimKvStore` and replays the committed transactions in that order on the naive in-memory reference database:
 
@@ -136,14 +148,32 @@ Checkers such as Elle have to work out the order of transactions from what clien
 
 Numbers from sequences are left out of the comparison, because they do [not follow the order of transactions](transactions.md#sequences).
 
+**SQL that the reference database cannot run** is judged by PostgreSQL. Several sessions send generated SQL to native Tenax nodes on a real FoundationDB. A wrapper around `KvStore` notes the versionstamp of every commit and the read version of every transaction, and can cause faults. The server has no switch for this. Afterwards PostgreSQL 18 runs the transactions one at a time:
+
+* Committed ones in the order of their stamps. One that only read, or that failed at `COMMIT`, takes the place of its last read version and is rolled back.
+* Every statement is repeated, also failed ones and savepoints. Result, command tag and SQLSTATE of each must agree, rows without `ORDER BY` as a multiset.
+* At the end every table agrees.
+* Not compared: numbers from sequences, times, and the question which transaction failed with `40001`. Whether an `08007` committed is looked up by its marker.
+* The generator lets one session write into a range, also an empty one, that another open transaction has just searched, and commit first. Otherwise a missing conflict range is never noticed.
+
+### Generated SQL
+
+* **Sequences, not only queries.** A case creates tables, changes them with data in between, writes and reads, and is compared with PostgreSQL after each statement. The tape decides whether it runs in a transaction, with savepoints and failing statements, as plain text or as prepared statements with parameters.
+* **Small cases.** Mostly one table, up to five rows, up to four statements in up to three transactions, and shallow expressions. Often: subqueries, outer joins, `DISTINCT`, grouping, mixed number types, `NULL`, empty tables, and a schema change that is used in the same transaction.
+* **Answers must be unique.** Rows are compared as a multiset unless the query orders them completely. `LIMIT` appears only with a complete order. Sums of `float` are compared with a tolerance. Nothing depends on the time or on a sequence.
+* **Only one side fails?** SQL does not fix which parts of an expression are computed, so one side may skip an error. Each part is run alone on both. If the parts agree, the case is set aside and *counted*. A rising count is a warning.
+* **A list says what the generator may use.** It only grows. `0A000` for a listed feature is a failure. Without that rule, a feature that breaks would silently leave the test. Accepted differences are on the list as well, or they hide the new ones.
+* **Wrong input too.** Some statements are invalid on purpose. SQLSTATE and message must agree.
+
 ## Climbing with agents
 
-Record: [ADR-0073](decisions/0073-climbing-rules.md)
+Records: [ADR-0073](decisions/0073-climbing-rules.md), [ADR-0106](decisions/0106-reviewers-plant-a-bug.md)
 
 Agents write most of Tenax, and they work towards whatever is measured. So the measurements must say what to do next, must be hard to fool, and must never slide back.
 
 | Rule | How | From |
 |---|---|---|
+| **Plant a bug in every change** | Whoever reviews a change of behaviour builds one likely mistake into it by hand. If no test notices, a test is missing. | Milestone 1 |
 | **Say what to fix next** | Every run ends with a ranked list. It groups failing statements by cause (the missing feature according to the audit, else the error, else the kind of difference) and says how many statements each cause holds back. | Milestone 3 |
 | **No statement goes backwards** | CI compares single statements, not totals: if a statement that passed on `main` fails now, CI fails. A change that has to give one up names it and the reason, and the owner decides. | Milestone 3 |
 | **Queries nobody has seen** | Every night, newly generated queries run against Tenax and PostgreSQL. The scoreboard shows this rate next to the suites' rates. If the suites improve and this does not, the engine is being fitted to the tests. Every failure is shrunk to a small task. | Milestone 3 |

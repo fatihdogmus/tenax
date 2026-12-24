@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 supersedes: ADR-0054
+amended-by: ADR-0103
 ---
 
 # ADR-0084: Check simulated runs by replaying the commits in FoundationDB's order

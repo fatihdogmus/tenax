@@ -2,7 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
-amended-by: ADR-0086
+amended-by: ADR-0086, ADR-0107
 ---
 
 # ADR-0050: Sort PostgreSQL's tests into three tiers, and list every accepted difference

@@ -38,7 +38,7 @@ What follows from this split:
 * **Losing a SQL node loses no data.** Only its open connections break. Clients connect to any other node, behind any L4/TCP load balancer.
 * **There is no main server on either layer.** FoundationDB has no static primary node. It elects its internal roles (Cluster Controller, Sequencer, Proxies, Resolvers, TLogs) and fails them over automatically in seconds.
 * **Consistency comes before availability** (strictly CP). FoundationDB guarantees **strict serializability** (linearizability + serializability) and never allows split-brain. Under a network partition, the side holding coordinator/TLog quorum continues serving transactions; the minority side blocks or fails closed.
-* **FoundationDB's limits are Tenax's limits.** A transaction lasts at most about 5 seconds and writes at most 10 MB, and the store cannot filter or compute. [foundationdb.md](foundationdb.md#limits) lists them all.
+* **FoundationDB's limits are Tenax's limits.** A transaction writes at most 10 MB, and lasts longer than about 5 seconds only while nobody changes what it has read. The store cannot filter or compute. [foundationdb.md](foundationdb.md#limits) lists them all.
 
 ## Life of a statement
 

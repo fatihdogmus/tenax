@@ -10,7 +10,7 @@ These hold for FDB 8.0.1+ and API version 800. Verify exact numeric limits again
 
 | Property / Limit | Value | Architectural Consequence for Tenax |
 |---|---|---|
-| Transaction duration | ~5 seconds | FDB retains ~5s of MVCC version history. Transactions open longer fail with `transaction_too_old`. Long bulk loads and index builds cannot run inside a single FDB transaction. |
+| Transaction duration | ~5 seconds | FDB retains ~5s of MVCC version history. A snapshot older than that fails with `transaction_too_old`, so longer SQL transactions [renew theirs](transactions.md#renewing-the-snapshot). Long bulk loads and index builds cannot run inside a single FDB transaction. |
 | Transaction write size | 10 MB | One atomic transaction cannot exceed 10 MB of mutations. The limit is 10,000,000 bytes and also counts conflict-range keys. FDB recommends staying under 1 MB, so batch jobs target about 1 MB per transaction. Transactions reject >10 MB; only [opted-in `COPY`](transactions.md#limits-and-copy) and Phase 2 online DDL chunk across transactions. |
 | Key size | 10 kB | Indexed key values have an enforced size ceiling. |
 | Value size | 100 kB | Large rows are transparently chunked across adjacent KV entries. |
@@ -47,6 +47,7 @@ An overloaded server refuses work early instead of doing all of it slowly.
 * **Background work** (backfill, marker sweeper) runs with FDB's batch priority. The resolver of unknown commits does not, because FDB may stop batch work completely.
 * **One at a time per server:** catalog reload, resolving unknown commits, and reserving a block of each sequence. Others wait for the result.
 * **Refusing is cheap.** Refusals are counted, and only some of them are logged.
+* **The log holds no SQL.** Each statement writes at most one line when it ends, also when it fails: numbers, times, the SQLSTATE, a fingerprint of the statement and the counts of FoundationDB trips. Never the text, a parameter, an error's `DETAIL` or its filled-in message, because these can contain passwords and data.
 
 | Situation | SQLSTATE |
 |---|---|
@@ -60,6 +61,38 @@ An overloaded server refuses work early instead of doing all of it slowly.
 | Shutting down | `57P01` |
 
 **Health checks.** A load balancer asks only about the server itself: started, catalog loaded, not shutting down. Trouble with FoundationDB is reported to monitoring and never removes or restarts a server, because it hits all servers at once.
+
+### Slow clients
+
+Record: [ADR-0101](decisions/0101-slow-clients-hold-memory-not-threads.md)
+
+* **A slow client never holds a thread.** Writing to a client's socket does not block. What does not fit is kept as data, and the tasks that watch idle connections send it later. A message that was begun is always finished, or the connection is closed.
+* **Results run ahead of the client,** up to `tenax.result_buffer` bytes per session, taken from the memory budget. A reading statement outside `BEGIN` whose result fits ends its FoundationDB transaction before the client has read it.
+* **At the limit the statement pauses,** gives its place back, and keeps no thread. Its [snapshot is renewed](transactions.md#renewing-the-snapshot) like that of any open transaction. It goes on ahead of new statements. If its data has changed meanwhile, it fails with `40001`, and the `HINT` says that the client read too slowly for a result of this size.
+* **Portals** (results fetched in portions) follow the same rule.
+* A connection that accepts no byte for `tenax.client_write_timeout` is closed, and its transaction is rolled back. `tcp_keepalives_*` and `tcp_user_timeout` work as in PostgreSQL.
+
+### Before login
+
+A client that has not proved who it is gets little:
+
+* `authentication_timeout` (one minute, as in PostgreSQL) for everything until the login is complete.
+* At most 10,000 bytes for the first message, 1,024 for a SCRAM message and 65,535 for a password. A length is checked before memory is reserved for it. After login, a message that does not fit into the budget is read and thrown away, and the statement gets `53200`.
+* Its own limit for the number of unfinished logins, so that they cannot use up `max_connections`. Too many get `53300`.
+* No message is acted on out of turn: nothing but login messages before the login is complete, and nothing that arrived in the same packet as a request for encryption.
+
+### Cancel requests
+
+Record: [ADR-0099](decisions/0099-a-cancel-finds-its-server.md)
+
+A cancel request arrives on a new connection, and so perhaps at another server.
+
+* The process number is a positive `int4`: 11 bits for the server, 20 bits for the session. It is what `pg_backend_pid()` returns. The secret is random, 4 bytes long, or 32 if the client asked for protocol 3.2.
+* A cancel is read before login, and also when the queue or the number of connections is full. The server answers nothing and closes the connection. A wrong secret is ignored, and secrets are compared in constant time.
+* It cancels a statement that is running or waiting in the queue. An idle session is never disturbed.
+* If the server part names another live server, the request goes into that server's [mailbox](storage.md#key-layout), which its owner watches. A server passes on only a limited number at a time and drops the rest. A request is passed on once.
+* A server takes a free number in one transaction when it starts, and gives it up when it stops. A number whose heartbeat has stopped may be taken again. That is safe, because the secret of an old session does not match. In Milestone 1, without storage, the number is a setting.
+* `pg_cancel_backend()` and `pg_terminate_backend()` use the same way. The server that receives the call checks the rights.
 
 ## Sources
 

@@ -1,0 +1,640 @@
+namespace renewal
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Fault {
+    None
+    ContinuesAtHelperVersion
+    HelperMissesARead
+    UncheckedHelperCountsAsSuccess
+    ForgetsReadsAfterRenewal
+    HelperChecksOnlyNewReads
+    KeepsUnrecordedReads
+    KeepsOldCatalog
+    HelperTakesFreshVersion
+    UnknownCountsAsSuccess
+    TakesLateReply
+    IgnoresReadsDuringHelper
+    NoFence
+    TakesFenceForCommit
+    BeginsAtAnOldVersion
+    HelperWritesReadRows
+    HelperWritesMarker
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Stage { Waiting, Open, Committing, Settling, Done }
+
+@derive(Copy, Eq, Hash)
+pub enum Outcome { Unsettled, Committed, Aborted }
+
+@derive(Copy, Eq, Hash)
+pub enum Status { Absent, Sent, Passed, Failed }
+
+@derive(Copy, Eq, Hash)
+pub struct Request {
+    pub status: Status = .Absent
+    pub snapshot: u8 = 0
+    pub reads: u8 = 0
+    pub covers: u8 = 0
+    pub version: u8 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Txn {
+    pub stage: Stage = .Waiting
+    pub outcome: Outcome = .Unsettled
+    pub snapshot: u8 = 0
+    pub first_snapshot: u8 = 0
+    pub seen: [u8; 3] = [0, 0, 0]
+    pub recorded: u8 = 0
+    pub renewed: u8 = 0
+    pub held: u8 = 0
+    pub held_at: u8 = 0
+    pub stuck: bool = false
+    pub read_on: bool = false
+    pub moves: u8 = 0
+    pub writes: u8 = 0
+    pub finished_before: u8 = 0
+    pub helper: Request = Request {}
+    pub late: Request = Request {}
+    pub final: Request = Request {}
+    pub fence: Request = Request {}
+    pub late_fence: Request = Request {}
+}
+
+@derive(Copy, Eq, Hash)
+pub struct World {
+    pub txns: [Txn; 3]
+    pub data: [u16; 12]
+    pub written: [u8; 12]
+    pub newest: u8 = 0
+    pub visible: u8 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Slot { Helper, Late, Final, Fence, LateFence }
+
+const SLOTS: [Slot; 5] = [.Helper, .Late, .Final, .Fence, .LateFence]
+
+@derive(Copy, Eq, Hash)
+pub enum Act {
+    Begin { t: u8 }
+    Ask { t: u8, key: u8 }
+    Take { t: u8 }
+    Renew { t: u8, with_held: bool }
+    HelperAnswer { t: u8 }
+    HelperLost { t: u8 }
+    LateAnswer { t: u8 }
+    Finish { t: u8 }
+    Commit { t: u8, writes: u8 }
+    CommitAnswer { t: u8 }
+    CommitLost { t: u8 }
+    Settle { t: u8 }
+    FenceAnswer { t: u8 }
+    FenceLost { t: u8 }
+    Land { t: u8, slot: Slot, join: bool }
+    Publish
+}
+
+@derive(Copy)
+pub struct Protocol {
+    pub txns: u64 = 2
+    pub renewing: u64 = 2
+    pub keys: u64 = 2
+    pub batches: u64 = 2
+    pub versions: u64 = VERSIONS
+    pub held_reads: bool = true
+    pub lost_answers: bool = true
+    pub lost_fences: bool = false
+    pub count_moves: bool = false
+    pub compact: bool = true
+    pub check_open: bool = true
+    pub fault: Fault = .None
+}
+
+pub const VERSIONS: u64 = 12
+pub const HELPER_KEY: u8 = 64
+const MARKER_COMMITTED: u16 = 1
+pub const MARKER_FENCED: u16 = 2
+
+pub fn key_bit(key: u64) -> u8 { let one: u8 = 1; one << key.to_u8() }
+
+pub fn marker_bit(t: u64) -> u8 { let first: u8 = 8; first << t.to_u8() }
+
+pub fn value_at(data: u16, place: u64) -> u8 { ((data >> (2 * place).to_u16()) & 3).to_u8() }
+
+priv fn with_value(data: u16, place: u64, value: u16) -> u16 {
+    let shift = (2 * place).to_u16()
+    let mask: u16 = 3
+    (data & ~(mask << shift)) | (value << shift)
+}
+
+pub fn marker_at(data: u16, t: u64) -> u16 { value_at(data, 3 + t).to_u16() }
+
+pub fn conflicts(w: World, snapshot: u8, reads: u8) -> bool {
+    for v in snapshot.to_u64() + 1..w.newest.to_u64() + 1 {
+        if (w.written[v] & reads) != 0 { return true }
+    }
+    false
+}
+
+pub fn first_world() -> World {
+    World { txns: [Txn {}, Txn {}, Txn {}], data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], written: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+priv fn finished(w: World) -> u8 {
+    let mask: u8 = 0
+    for t in 0..3 {
+        if w.txns[t].stage == .Done && w.txns[t].outcome == .Committed { mask |= key_bit(t) }
+    }
+    mask
+}
+
+priv fn untouched(w: World) -> bool {
+    for t in 0..3 {
+        let x = w.txns[t]
+        if x.held != 0 || x.writes != 0 || x.seen != [0, 0, 0] { return false }
+    }
+    true
+}
+
+priv fn close(x: Txn, outcome: Outcome) -> Txn {
+    Txn {
+        stage: .Done, outcome, seen: x.seen, read_on: x.read_on, moves: x.moves, writes: x.writes, finished_before: x.finished_before
+        final: Request { status: x.final.status, snapshot: x.final.snapshot, reads: x.final.reads }
+    }
+}
+
+priv fn begin(p: Protocol, w: World, t: u64) -> Option<World> {
+    if w.txns[t].stage != .Waiting { return .None }
+    if t > 0 && t != p.renewing && w.txns[t - 1].stage == .Waiting { return .None }
+    let n = w
+    let snapshot = if p.fault == .BeginsAtAnOldVersion && w.visible > 0 { w.visible - 1 } else { w.visible }
+    n.txns[t] = Txn { stage: .Open, snapshot, first_snapshot: snapshot, finished_before: finished(w) }
+    if p.fault != .KeepsOldCatalog { n.txns[t].first_snapshot = 0 }
+    .Some(n)
+}
+
+priv fn ask(p: Protocol, w: World, t: u64, key: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Open || x.held != 0 || x.seen[key] != 0 { return .None }
+    if key != 0 && p.fault != .KeepsOldCatalog && untouched(w) { return .None }
+    let n = w
+    n.txns[t].held = key.to_u8() + 1
+    n.txns[t].held_at = if p.fault == .KeepsOldCatalog && key == 0 { x.first_snapshot } else { x.snapshot }
+    if p.held_reads { .Some(n) } else { take(p, n, t) }
+}
+
+priv fn take(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Open || x.held == 0 { return .None }
+    let key = x.held.to_u64() - 1
+    let n = w
+    n.txns[t].seen[key] = value_at(w.data[x.held_at.to_u64()], key) + 1
+    n.txns[t].recorded = x.recorded | key_bit(key)
+    if p.count_moves && x.stuck { n.txns[t].read_on = true }
+    n.txns[t].held = 0
+    n.txns[t].held_at = 0
+    .Some(n)
+}
+
+priv fn renew(p: Protocol, w: World, t: u64, with_held: bool) -> Option<World> {
+    let x = w.txns[t]
+    if t >= p.renewing || x.stage != .Open || x.helper.status != .Absent || x.stuck || x.recorded == 0 { return .None }
+    if with_held && x.held == 0 { return .None }
+    let covers = if with_held { x.recorded | key_bit(x.held.to_u64() - 1) } else { x.recorded }
+    let all_but_one = covers & (covers - 1)
+    if p.fault == .HelperMissesARead && all_but_one == 0 { return .None }
+    let reads = match p.fault {
+        .HelperMissesARead => all_but_one
+        .HelperChecksOnlyNewReads => covers & ~x.renewed
+        _ => covers
+    }
+    let snapshot = if p.fault == .HelperTakesFreshVersion { w.visible } else { x.snapshot }
+    let n = w
+    n.txns[t].helper = Request { status: .Sent, snapshot, reads, covers }
+    .Some(n)
+}
+
+priv fn move_to(p: Protocol, w: World, t: u64, snapshot: u8, covers: u8) -> World {
+    let x = w.txns[t]
+    let n = w
+    n.txns[t].helper = Request {}
+    n.txns[t].snapshot = snapshot
+    if p.fault == .HelperChecksOnlyNewReads { n.txns[t].renewed = x.recorded }
+    if p.fault == .ForgetsReadsAfterRenewal { n.txns[t].recorded = 0 }
+    if p.count_moves && x.moves < 2 { n.txns[t].moves = x.moves + 1 }
+    let held_is_covered = x.held != 0 && (covers & key_bit(x.held.to_u64() - 1)) != 0
+    if x.held != 0 && !held_is_covered && p.fault != .KeepsUnrecordedReads {
+        n.txns[t].held = 0
+        n.txns[t].held_at = 0
+    }
+    n
+}
+
+priv fn helper_answer(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Open { return .None }
+    let all_covered = (x.recorded & ~x.helper.covers) == 0
+    if p.fault == .UncheckedHelperCountsAsSuccess && x.helper.status == .Sent && all_covered {
+        return .Some(move_to(p, w, t, w.visible, x.helper.covers))
+    }
+    if !(x.helper.status is .Passed | .Failed) || x.helper.version > w.visible { return .None }
+    let n = w
+    if x.helper.status == .Failed {
+        n.txns[t].helper = Request {}
+        n.txns[t].stuck = true
+        return .Some(n)
+    }
+    if !all_covered && p.fault != .IgnoresReadsDuringHelper {
+        n.txns[t].helper = Request {}
+        return .Some(n)
+    }
+    let snapshot = if p.fault == .ContinuesAtHelperVersion { x.helper.version } else { x.helper.version - 1 }
+    .Some(move_to(p, w, t, snapshot, x.helper.covers))
+}
+
+priv fn helper_lost(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if !p.lost_answers || x.stage != .Open || x.helper.status == .Absent || x.late.status == .Sent { return .None }
+    if p.fault == .UnknownCountsAsSuccess { return .Some(move_to(p, w, t, w.visible, x.helper.covers)) }
+    let n = w
+    n.txns[t].helper = Request {}
+    if x.helper.status == .Sent || p.fault == .TakesLateReply { n.txns[t].late = x.helper }
+    .Some(n)
+}
+
+priv fn late_answer(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if p.fault != .TakesLateReply || x.stage != .Open || x.helper.status == .Absent { return .None }
+    if x.late.status != .Passed || x.late.version > w.visible || x.late.version <= x.snapshot { return .None }
+    if (x.recorded & ~x.helper.covers) != 0 { return .None }
+    let n = move_to(p, w, t, x.late.version - 1, x.helper.covers)
+    n.txns[t].late = Request {}
+    .Some(n)
+}
+
+priv fn finish(w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Open || x.seen == [0, 0, 0] { return .None }
+    let n = w
+    n.txns[t] = close(x, .Committed)
+    .Some(n)
+}
+
+priv fn commit(w: World, t: u64, writes: u8) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Open || x.helper.status != .Absent { return .None }
+    let n = w
+    n.txns[t] = Txn {
+        stage: .Committing, seen: x.seen, read_on: x.read_on, moves: x.moves, writes, finished_before: x.finished_before, late: x.late
+        final: Request { status: .Sent, snapshot: x.snapshot, reads: x.recorded | marker_bit(t) }
+    }
+    .Some(n)
+}
+
+priv fn commit_answer(w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Committing || x.final.version > w.visible { return .None }
+    let outcome: Outcome = match x.final.status {
+        .Passed => .Committed
+        .Failed => .Aborted
+        _ => return .None
+    }
+    let n = w
+    n.txns[t] = close(x, outcome)
+    .Some(n)
+}
+
+priv fn commit_lost(p: Protocol, w: World, t: u64) -> Option<World> {
+    if !p.lost_answers || w.txns[t].stage != .Committing { return .None }
+    let n = w
+    n.txns[t].stage = .Settling
+    .Some(n)
+}
+
+priv fn settle(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Settling || x.fence.status != .Absent { return .None }
+    let marker = marker_at(w.data[w.visible.to_u64()], t)
+    let n = w
+    let taken_for_commit = p.fault == .TakesFenceForCommit && marker == MARKER_FENCED
+    if marker == MARKER_COMMITTED || taken_for_commit { n.txns[t] = close(x, .Committed) }
+    else if marker == MARKER_FENCED || p.fault == .NoFence { n.txns[t] = close(x, .Aborted) }
+    else { n.txns[t].fence = Request { status: .Sent, snapshot: w.visible, reads: marker_bit(t) } }
+    .Some(n)
+}
+
+priv fn fence_answer(w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if x.stage != .Settling || x.fence.version > w.visible { return .None }
+    let n = w
+    match x.fence.status {
+        .Passed => n.txns[t] = close(x, .Aborted)
+        .Failed => n.txns[t].fence = Request {}
+        _ => return .None
+    }
+    .Some(n)
+}
+
+priv fn fence_lost(p: Protocol, w: World, t: u64) -> Option<World> {
+    let x = w.txns[t]
+    if !p.lost_fences || x.stage != .Settling || x.fence.status == .Absent || x.late_fence.status == .Sent { return .None }
+    let n = w
+    n.txns[t].fence = Request {}
+    if x.fence.status == .Sent { n.txns[t].late_fence = x.fence }
+    .Some(n)
+}
+
+priv fn request_in(x: Txn, slot: Slot) -> Request {
+    match slot { .Helper => x.helper, .Late => x.late, .Final => x.final, .Fence => x.fence, .LateFence => x.late_fence }
+}
+
+priv fn with_request(x: Txn, slot: Slot, request: Request) -> Txn {
+    let n = x
+    match slot {
+        .Helper => n.helper = request
+        .Late => n.late = request
+        .Final => n.final = request
+        .Fence => n.fence = request
+        .LateFence => n.late_fence = request
+    }
+    n
+}
+
+priv fn land(p: Protocol, w: World, t: u64, slot: Slot, join: bool) -> Option<World> {
+    let request = request_in(w.txns[t], slot)
+    if request.status != .Sent { return .None }
+    let is_helper = slot is .Helper | .Late
+    if is_helper && p.fault == .UncheckedHelperCountsAsSuccess { return .None }
+    let n = w
+    if conflicts(w, request.snapshot, request.reads) {
+        if join { return .None }
+        let failed = if slot is .Late | .LateFence { Request {} } else { Request { status: .Failed, version: w.newest } }
+        n.txns[t] = with_request(w.txns[t], slot, failed)
+        return .Some(n)
+    }
+    if join {
+        if w.newest == w.visible { return .None }
+    } else {
+        if (w.newest - w.visible).to_u64() >= p.batches || w.newest.to_u64() + 1 >= p.versions { return .None }
+        n.newest += 1
+        n.data[n.newest.to_u64()] = w.data[w.newest.to_u64()]
+        n.written[n.newest.to_u64()] = 0
+    }
+    let v = n.newest.to_u64()
+    let passed = Request { status: .Passed, covers: request.covers, version: n.newest }
+    match slot {
+        .Helper | .Late => {
+            n.written[v] |= HELPER_KEY
+            if p.fault == .HelperWritesReadRows { n.written[v] |= request.reads }
+            if p.fault == .HelperWritesMarker { n.written[v] |= marker_bit(t) }
+            let answer = if slot == .Late && p.fault != .TakesLateReply { Request {} } else { passed }
+            n.txns[t] = with_request(w.txns[t], slot, answer)
+        }
+        .Final => {
+            for key in 0..p.keys {
+                if (w.txns[t].writes & key_bit(key)) != 0 { n.data[v] = with_value(n.data[v], key, t.to_u16() + 1) }
+            }
+            n.data[v] = with_value(n.data[v], 3 + t, MARKER_COMMITTED)
+            n.written[v] |= w.txns[t].writes | marker_bit(t)
+            n.txns[t].final = passed
+        }
+        .Fence | .LateFence => {
+            n.data[v] = with_value(n.data[v], 3 + t, MARKER_FENCED)
+            n.written[v] |= marker_bit(t)
+            n.txns[t] = with_request(w.txns[t], slot, if slot == .Fence { passed } else { Request {} })
+        }
+    }
+    .Some(n)
+}
+
+priv fn versions_in_use(p: Protocol, w: World) -> [bool; 12] {
+    let used: [bool; 12] = [false, false, false, false, false, false, false, false, false, false, false, false]
+    for v in w.visible.to_u64()..w.newest.to_u64() + 1 { used[v] = true }
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        if x.stage == .Open {
+            used[x.snapshot.to_u64()] = true
+            if x.held != 0 { used[x.held_at.to_u64()] = true }
+            if p.fault == .KeepsOldCatalog { used[x.first_snapshot.to_u64()] = true }
+        }
+        for slot in SLOTS {
+            let request = request_in(x, slot)
+            if request.status == .Sent { used[request.snapshot.to_u64()] = true }
+            if request.status == .Passed && slot is .Helper | .Late {
+                used[request.version.to_u64()] = true
+                used[request.version.to_u64() - 1] = true
+            }
+        }
+    }
+    used
+}
+
+priv fn renumbered(request: Request, number: [u8; 12]) -> Request {
+    Request { snapshot: number[request.snapshot.to_u64()], version: number[request.version.to_u64()], ..request }
+}
+
+priv fn merge_unused_versions(p: Protocol, w: World) -> World {
+    let used = versions_in_use(p, w)
+    let number: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n = w
+    n.data = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    n.written = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let next: u8 = 0
+    let merged: u8 = 0
+    for v in 0..w.newest.to_u64() + 1 {
+        merged |= w.written[v]
+        number[v] = next
+        if !used[v] { continue }
+        n.data[next.to_u64()] = w.data[v]
+        if next > 0 { n.written[next.to_u64()] = merged }
+        merged = 0
+        next += 1
+    }
+    n.newest = number[w.newest.to_u64()]
+    n.visible = number[w.visible.to_u64()]
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        n.txns[t].snapshot = number[x.snapshot.to_u64()]
+        n.txns[t].first_snapshot = number[x.first_snapshot.to_u64()]
+        n.txns[t].held_at = number[x.held_at.to_u64()]
+        n.txns[t].helper = renumbered(x.helper, number)
+        n.txns[t].late = renumbered(x.late, number)
+        n.txns[t].final = renumbered(x.final, number)
+        n.txns[t].fence = renumbered(x.fence, number)
+        n.txns[t].late_fence = renumbered(x.late_fence, number)
+    }
+    n
+}
+
+priv fn forget_finished(p: Protocol, w: World) -> World {
+    let n = w
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        if x.stage != .Done || x.final.status == .Sent { continue }
+        n.txns[t].final = Request { status: x.final.status }
+        if x.outcome == .Aborted && x.final.status != .Passed {
+            n.txns[t] = Txn { stage: .Done, outcome: .Aborted, final: Request { status: x.final.status } }
+        }
+        for v in 0..w.newest.to_u64() + 1 {
+            n.data[v] = with_value(n.data[v], 3 + t, 0)
+            n.written[v] &= ~marker_bit(t)
+        }
+    }
+    n
+}
+
+pub fn tidy(p: Protocol, w: World) -> World { merge_unused_versions(p, forget_finished(p, w)) }
+
+pub fn next_world(p: Protocol, w: World, act: Act) -> Option<World> {
+    match act {
+        .Begin { t } => begin(p, w, t.to_u64())
+        .Ask { t, key } => ask(p, w, t.to_u64(), key.to_u64())
+        .Take { t } => take(p, w, t.to_u64())
+        .Renew { t, with_held } => renew(p, w, t.to_u64(), with_held)
+        .HelperAnswer { t } => helper_answer(p, w, t.to_u64())
+        .HelperLost { t } => helper_lost(p, w, t.to_u64())
+        .LateAnswer { t } => late_answer(p, w, t.to_u64())
+        .Finish { t } => finish(w, t.to_u64())
+        .Commit { t, writes } => commit(w, t.to_u64(), writes)
+        .CommitAnswer { t } => commit_answer(w, t.to_u64())
+        .CommitLost { t } => commit_lost(p, w, t.to_u64())
+        .Settle { t } => settle(p, w, t.to_u64())
+        .FenceAnswer { t } => fence_answer(w, t.to_u64())
+        .FenceLost { t } => fence_lost(p, w, t.to_u64())
+        .Land { t, slot, join } => land(p, w, t.to_u64(), slot, join)
+        .Publish => {
+            if w.visible == w.newest { return .None }
+            let n = w
+            n.visible += 1
+            .Some(n)
+        }
+    }
+}
+
+pub fn took_effect(x: Txn) -> bool {
+    x.final.status == .Passed || x.stage == .Done && x.writes == 0 && x.outcome == .Committed
+}
+
+const ORDERS: [[u64; 3]; 6] = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+
+const NOBODY: u64 = 3
+
+priv fn order_explains(p: Protocol, w: World, order: [u64; 3], observer: u64) -> bool {
+    let store: [u8; 3] = [0, 0, 0]
+    let placed: u8 = 0
+    for t in order {
+        let x = w.txns[t]
+        if !took_effect(x) && t != observer { continue }
+        for earlier in 0..3 {
+            let is_placed = (placed & key_bit(earlier)) != 0
+            if is_placed && (w.txns[earlier].finished_before & key_bit(t)) != 0 { return false }
+        }
+        for key in 0..p.keys {
+            if x.seen[key] != 0 && x.seen[key] - 1 != store[key] { return false }
+        }
+        for key in 0..p.keys {
+            if took_effect(x) && (x.writes & key_bit(key)) != 0 { store[key] = t.to_u8() + 1 }
+        }
+        placed |= key_bit(t)
+    }
+    for key in 0..p.keys {
+        if store[key] != value_at(w.data[w.newest.to_u64()], key) { return false }
+    }
+    true
+}
+
+priv fn some_order_explains(p: Protocol, w: World, observer: u64) -> bool {
+    let orders: u64 = if p.txns == 3 { 6 } else { 2 }
+    for i in 0..orders {
+        if order_explains(p, w, ORDERS[i], observer) { return true }
+    }
+    false
+}
+
+pub fn strictly_serializable(p: Protocol, w: World) -> bool { some_order_explains(p, w, NOBODY) }
+
+pub fn saw_a_fitting_state(p: Protocol, w: World, t: u64) -> bool {
+    let x = w.txns[t]
+    took_effect(x) || x.seen == [0, 0, 0] || some_order_explains(p, w, t)
+}
+
+pub fn reads_match_snapshot(p: Protocol, w: World, t: u64) -> bool {
+    let x = w.txns[t]
+    if x.stage != .Open { return true }
+    for key in 0..p.keys {
+        if x.seen[key] != 0 && x.seen[key] - 1 != value_at(w.data[x.snapshot.to_u64()], key) { return false }
+    }
+    true
+}
+
+pub fn told_the_truth(x: Txn) -> bool {
+    match x.outcome {
+        .Unsettled => true
+        .Committed => x.writes == 0 || x.final.status == .Passed
+        .Aborted => x.final.status != .Passed
+    }
+}
+
+priv fn broken_rule(name: str) -> verify.FailureId { verify.FailureId.invariant(name, .Custom("broken")) }
+
+impl verify.Model<World, Act> for Protocol {
+    fn init(_p: Self, mut out: Vec<World>) { out.push(first_world()) }
+
+    fn actions(p: Self, w: World, mut out: Vec<Act>) {
+        out.push(.Publish)
+        for i in 0..p.txns {
+            let t = i.to_u8()
+            let x = w.txns[i]
+            match x.stage {
+                .Waiting => out.push(.Begin { t })
+                .Open => {
+                    for key in 0..p.keys { out.push(.Ask { t, key: key.to_u8() }) }
+                    out.push(.Take { t })
+                    out.push(.Renew { t, with_held: false })
+                    out.push(.Renew { t, with_held: true })
+                    out.push(.HelperAnswer { t })
+                    out.push(.HelperLost { t })
+                    out.push(.LateAnswer { t })
+                    out.push(.Finish { t })
+                    for writes in 1..key_bit(p.keys).to_u64() { out.push(.Commit { t, writes: writes.to_u8() }) }
+                }
+                .Committing => {
+                    out.push(.CommitAnswer { t })
+                    out.push(.CommitLost { t })
+                }
+                .Settling => {
+                    out.push(.Settle { t })
+                    out.push(.FenceAnswer { t })
+                    out.push(.FenceLost { t })
+                }
+                .Done => ()
+            }
+            for slot in SLOTS {
+                if request_in(x, slot).status == .Sent {
+                    out.push(.Land { t, slot, join: false })
+                    out.push(.Land { t, slot, join: true })
+                }
+            }
+        }
+    }
+
+    fn step(p: Self, w: World, act: Act) -> Option<World> {
+        let .Some(next) = next_world(p, w, act) else { return .None }
+        .Some(if p.compact { tidy(p, next) } else { next })
+    }
+
+    fn check(p: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for t in 0..p.txns {
+            if !told_the_truth(w.txns[t]) { broken.push(broken_rule("told outcome")) }
+        }
+        if !strictly_serializable(p, w) { broken.push(broken_rule("strict serializability")) }
+        if p.check_open {
+            for t in 0..p.txns {
+                if !reads_match_snapshot(p, w, t) { broken.push(broken_rule("one snapshot")) }
+                if !saw_a_fitting_state(p, w, t) { broken.push(broken_rule("open transactions see a fitting state")) }
+            }
+        }
+    }
+}

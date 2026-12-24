@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0104
 ---
 
 # ADR-0042: Keep many databases in one cluster, separated by a key prefix

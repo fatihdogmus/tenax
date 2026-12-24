@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 supersedes: ADR-0029
+amended-by: ADR-0100
 ---
 
 # ADR-0075: Retry by itself only a single statement of which nothing was sent

@@ -48,6 +48,8 @@ Before writing code, list what must hold: the normal case, NULL and other specia
 when each step fails halfway. For SQL behaviour, ask the pinned PostgreSQL container, never your memory: run the statement
 and note the result, message, detail, hint and SQLSTATE.
 
+Name the likely mistakes too, and choose input on which they give another answer.
+
 Turn each item into the most general rule you can state. "Encoding 1 gives these bytes" is an example. "Encoded values sort
 like the values" is a rule, and it finds cases nobody thinks of. Keep an example where the exact value matters, such as an
 error message or a stored format.
@@ -60,6 +62,10 @@ Write one test and run only that one, with `-k` and part of its name. Read the o
   signature with a wrong result, and see the check itself fail.
 - *Refused* (exit status 2) is not red. The test did not run.
 - If it passes at once, either the behaviour already exists or the test cannot fail. Find out which before going on.
+- If the test contradicts PostgreSQL or a document, stop and report it. Do not bend either one.
+
+`verify.property` draws numbers evenly, so 0, the limits and two equal values almost never appear. Draw a *kind* first
+(0 = the simplest), then the value. Build valid input instead of throwing invalid input away: rejected cases are not replaced.
 
 ### 3. Green
 
@@ -140,6 +146,17 @@ Watch for these in your own work and in reviews:
 - A loop over cases that may be empty.
 
 Never edit PostgreSQL's expected files, weaken a check or raise a limit to get to green.
+
+## Reviewing tests that somebody else wrote
+
+1. Where does the expected value come from? Could it be wrong in the same way as the code?
+2. Plant one likely bug yourself, on the changed lines. Does a test fail? If not, one is missing. Take the bug out again, and
+   compare the files afterwards. Name the bug and the test in the review.
+3. Would swapped, reversed or off-by-one code give another answer on the inputs that are drawn?
+4. How often does the input reach the interesting place, and does the test check that?
+5. What does the generator leave out, and was that added after a failure?
+6. Does the test look at the result, or only that nothing crashed?
+7. Does one test combine this feature with those that share its state?
 
 ## When the author cannot run tests
 

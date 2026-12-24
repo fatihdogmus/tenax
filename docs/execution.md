@@ -8,7 +8,9 @@ Related: [foundationdb.md](foundationdb.md#the-client) for the thread rule that 
 
 Record: [ADR-0037](decisions/0037-pull-based-executor.md)
 
-The executor is a pull-based Volcano executor: each operator asks the one below it for the next rows. The operators are closed tagged enums (`enum Executor { SeqScan(...), IndexScan(...), HashJoin(...), ... }`), which respects Blood's second-class closure rules and avoids dynamic dispatch overhead. Row batches live in a query-scoped `std.mem.Arena`, so zero-copy slices stay clean without lifetime cascades. All reads of a statement go through one [read queue](#the-read-queue).
+The executor is a pull-based Volcano executor: each operator asks the one below it for the next rows. The operators are closed tagged enums (`enum Executor { SeqScan(...), IndexScan(...), HashJoin(...), ... }`), which respects Blood's second-class closure rules and avoids dynamic dispatch overhead. Row batches live in an `std.mem.Arena` that lasts for one batch. An operator that keeps a row longer, such as a sort or a hash table, copies it into its own memory. All reads of a statement go through one [read queue](#the-read-queue).
+
+A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 
 `tenax-executor` never calls FDB directly. It goes through the `TxnContext` methods of `tenax-txn`, so that [future/long-transactions.md](future/long-transactions.md) can be added underneath it ([ADR-0058](decisions/0058-long-transactions-later.md)).
 
@@ -22,8 +24,9 @@ Record: [ADR-0092](decisions/0092-one-read-queue-per-statement.md)
 * The number of reads under way starts small, or at the `LIMIT` if no filter lies between, and doubles when the statement had to wait.
 * The queue has a budget in bytes. It estimates the size of an answer from earlier ones. The oldest read may always run, even over budget.
 * Equal keys are read once. Closing an operator cancels its reads.
-* Uncommitted writes of the transaction are merged when an answer is taken, not when the read is sent.
-* The same applies to unique checks and foreign key checks: all of a statement run together, and the error is the one PostgreSQL would report first.
+* Uncommitted writes of the transaction are merged when an answer is taken, not when the read is sent. **Unique checks are the exception:** they look into the write buffer when the row is written, before its own entry is added. Only if the buffer says nothing does the answer from FoundationDB decide. Otherwise a row would find its own entry, or that of a later row ([ADR-0097](decisions/0097-checks-see-the-latest-write.md)).
+* All unique and foreign key checks of a statement send their reads together. The view of the data is fixed, so sending early changes no answer.
+* **The error is the one that PostgreSQL would report first.** Every error has a position: the command, the row, and the step within the row (expressions, `NOT NULL`, `CHECK` by name, `ON CONFLICT`, unique indexes with the primary key first). Foreign keys come after all rows. An error is reported only when no earlier position can still fail. An error in a row that was computed ahead of need is kept with the row, and raised only if the row is needed.
 
 ## Planner
 

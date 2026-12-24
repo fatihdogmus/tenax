@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
+amended-by: ADR-0098, ADR-0105
 ---
 
 # ADR-0052: Test with generated input, simulation and model checking by default

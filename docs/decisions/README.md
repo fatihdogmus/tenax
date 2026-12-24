@@ -113,6 +113,8 @@ All of these are `accepted`.
 | [0078](0078-stored-format-versions.md) | Give every stored format a version |
 | [0093](0093-room-in-the-stored-format.md) | Index entries carry a format byte like rows, and keys and values stay below FoundationDB's limits |
 | [0094](0094-key-layout-from-the-catalog.md) | The catalog describes how a table's keys are built |
+| [0102](0102-rows-hold-every-column.md) | A stored row holds every column, also those of its key |
+| [0104](0104-one-database-can-be-restored.md) | The key layout allows one database to be restored alone |
 
 ### Transactions and sequences
 
@@ -129,6 +131,17 @@ All of these are `accepted`.
 | [0075](0075-retry-only-whole-transactions.md) | Retry by itself only a single statement of which nothing was sent |
 | [0076](0076-skip-locked-opt-in.md) | `SKIP LOCKED` is an error unless a setting turns it into a plain lock |
 | [0077](0077-foreign-key-reference-key.md) | Foreign key checks conflict on a reference key, not on the parent row |
+| [0096](0096-renew-the-snapshot.md) | A transaction renews its snapshot instead of ending after five seconds |
+| [0097](0097-checks-see-the-latest-write.md) | Queries see the writes of earlier commands, checks see the latest write |
+
+### Protocol and sessions
+
+| ADR | Decision |
+|---|---|
+| [0099](0099-a-cancel-finds-its-server.md) | The cancel key names its server, and other servers pass the request on |
+| [0100](0100-nothing-sent-means-no-byte-left.md) | "Nothing was sent" means that no byte has left the server |
+| [0101](0101-slow-clients-hold-memory-not-threads.md) | A slow client holds a limited amount of memory, and never a thread |
+| [0105](0105-the-session-is-a-plain-function.md) | The session is one plain function, and PostgreSQL judges its model |
 
 ### Catalog and schema changes
 
@@ -184,6 +197,9 @@ All of these are `accepted`.
 | [0086](0086-isolation-suites.md) | Run PostgreSQL's isolation tests and the Hermitage scenarios in the same runner |
 | [0087](0087-no-skipped-tests.md) | CI fails if a test is switched off |
 | [0095](0095-judge-tenax-by-commit-order.md) | Tenax must fit the order of its commits, and may not fail a transaction for nothing |
+| [0098](0098-the-tape-orders-the-simulation.md) | In simulation, the tape decides in which order things happen |
+| [0103](0103-replay-sql-histories-on-postgresql.md) | Runs with real SQL and several sessions are replayed on PostgreSQL |
+| [0107](0107-postgresql-bugs-in-the-ledger.md) | The ledger has a category for bugs of PostgreSQL |
 
 ### Real applications and benchmarks
 
@@ -204,6 +220,7 @@ All of these are `accepted`.
 | [0067](0067-no-comments.md) | Write no comments in code |
 | [0073](0073-climbing-rules.md) | Measure progress so that it cannot be faked or slide back |
 | [0085](0085-decision-records.md) | Write every major decision down as a record |
+| [0106](0106-reviewers-plant-a-bug.md) | Whoever reviews a change plants a bug in it, and a test must notice |
 
 ## Decisions that do not hold
 
