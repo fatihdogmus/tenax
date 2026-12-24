@@ -1,0 +1,127 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Tenax: PostgreSQL outside, FoundationDB inside. Distributed SQL that holds on when machines don't." width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-prototype-f0a63c?style=flat-square" alt="Status: prototype">
+  <img src="https://img.shields.io/badge/PostgreSQL-18-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL 18">
+  <img src="https://img.shields.io/badge/FoundationDB-8.0-2f7f77?style=flat-square" alt="FoundationDB 8.0">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-a3262a?style=flat-square" alt="Written in Blood"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4b5b5c?style=flat-square" alt="License: Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#the-idea">The idea</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#built-to-be-broken">Testing</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#known-limits">Known limits</a> ·
+  <a href="docs/PLAN.md">Full plan</a>
+</p>
+
+---
+
+**Tenax** is a distributed SQL database in the making. Your application talks to it as if it were PostgreSQL. Underneath, [FoundationDB](https://www.foundationdb.org/) keeps the data replicated, spread out and consistent.
+
+The name is Latin for *holding fast*.
+
+> [!WARNING]
+> **There is nothing to install yet.** Tenax is at the prototype stage, and this page describes what it is being built to do. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+
+## The idea
+
+One PostgreSQL server is wonderful until you outgrow it, or until it dies at 3 a.m. Tenax aims to keep the PostgreSQL you know and remove the single machine.
+
+| | |
+|---|---|
+| **Use what you have** | PostgreSQL's wire protocol, SQL and error codes, so existing drivers, ORMs and `psql` should just connect. |
+| **Lose a machine, keep going** | Every SQL node is identical and stores nothing. FoundationDB replaces failed storage nodes by itself. |
+| **Grow without sharding** | No shard keys to choose. Add machines and the data moves on its own. |
+| **The strictest isolation, always** | Every transaction is strictly serializable, across the whole cluster. |
+
+The goal is for this to be ordinary SQL, on any number of machines:
+
+```sql
+CREATE TABLE accounts (id int PRIMARY KEY, owner text, balance numeric);
+
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;
+```
+
+## How it works
+
+```mermaid
+flowchart TB
+    apps["Your app, psql, any PostgreSQL driver"]
+    lb["Load balancer"]
+    subgraph sql["Tenax: identical SQL nodes, no stored state"]
+        direction LR
+        n1["tenax"]
+        n2["tenax"]
+        n3["tenax"]
+    end
+    subgraph fdb["FoundationDB: replicated, sharded and rebalanced automatically"]
+        direction LR
+        s1[("storage")]
+        s2[("storage")]
+        s3[("storage")]
+        s4[("storage")]
+        s5[("storage")]
+    end
+    apps -->|PostgreSQL wire protocol| lb
+    lb --> n1 & n2 & n3
+    n1 & n2 & n3 -->|one transaction each| fdb
+```
+
+1. A statement arrives over PostgreSQL's own protocol and is parsed by PostgreSQL's own parser, through [`libpg_query`](https://github.com/pganalyze/libpg_query).
+2. Tenax resolves names and types, plans the query and runs it, reading rows from FoundationDB as sorted keys and values.
+3. Writes wait in memory until `COMMIT`, then reach FoundationDB as a single atomic transaction: all of it or none of it.
+
+## Built to be broken
+
+A database earns trust by surviving bad days, so Tenax is designed around causing them on purpose.
+
+- **Simulated clusters.** Several nodes run in one test with a fake clock, network and disk. Every failure comes with a token that replays it exactly.
+- **Real PostgreSQL as the judge.** PostgreSQL 18's own regression tests run unmodified, and random queries are compared against a live server.
+- **Generated tests.** Rules such as "encoding never changes sort order" are checked against random input, then shrunk to the smallest failing case.
+- **Real chaos.** Live clusters face killed processes, split networks and frozen disks while a checker looks for lost or duplicated writes.
+- **Benchmarks under fire.** Speed is measured [while things fail](docs/BENCHMARKS.md#5-performance-under-faults), not only on a good day.
+
+## Roadmap
+
+*Make it work, make it right, make it fast*, in that order.
+
+| Phase | What it brings | Status |
+|---|---|---|
+| **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | In progress |
+| **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications | Planned |
+| **2. Scale** | Schema changes without downtime, spreading out write hotspots, a FoundationDB client in pure Blood | Planned |
+| **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
+| **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |
+
+Each phase has concrete pass or fail gates in the [execution plan](docs/PLAN.md).
+
+## Known limits
+
+Better to hear these now than in production. For v1.0:
+
+- **Transactions are short and small:** about 5 seconds and 10 MB of writes, both inherited from FoundationDB. Large `COPY` loads and index builds will run in batches.
+- **Conflicts fail instead of waiting.** When two transactions change the same row, one gets error `40001` and must retry. `NOWAIT` and `SKIP LOCKED` are not supported.
+- **Not an analytics engine.** Scans over whole large tables travel across the network.
+- **No C extensions.** Popular ones are planned as built-in versions instead.
+
+## Documentation
+
+| Document | What's inside |
+|---|---|
+| [Architecture and execution plan](docs/PLAN.md) | Every design decision, milestone and gate |
+| [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
+| [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax |
+
+## License
+
+[Apache-2.0](LICENSE). Third-party notices are in [NOTICE](NOTICE).
+
+Tenax is an independent project. It is not affiliated with or endorsed by the PostgreSQL, FoundationDB or Blood projects.
