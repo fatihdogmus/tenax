@@ -1,6 +1,6 @@
 # What PostgreSQL's isolation specs say about Tenax
 
-Status: **approved by the owner** ([ADR-0095](../decisions/0095-judge-tenax-by-commit-order.md)). The specs are in no tier. Those of groups 1 and 2 count from the
+Status: **approved by the owner** ([ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md)). The specs are in no tier. Those of groups 1 and 2 count from the
 milestone that builds what they need.
 
 ## Result
@@ -42,7 +42,7 @@ No step waits, and every error comes at a `COMMIT`.
 This needs two things from Tenax:
 
 - At Serializable, the error must read `could not serialize access due to read/write dependencies among transactions`.
-- The two foreign key specs hold only if [ADR-0077](../decisions/0077-foreign-key-reference-key.md) is proven and used: foreign key checks conflict only with changes of the key.
+- The two foreign key specs hold only if [ADR-0047](../decisions/0047-foreign-key-reference-key.md) is proven and used: foreign key checks conflict only with changes of the key.
 
 ## Group 2: judged by serial orders
 
@@ -64,7 +64,7 @@ The question is the one `testkit` already asks for Hermitage: [could the committ
 `alter-table-1`, `alter-table-2`, `sequence-ddl` and `drop-index-concurrently-1` need only Phase 1. `alter-table-3`, `alter-table-4`, `create-trigger`,
 `ddl-dependency-locking`, `fk-partitioned-1`, `partition-concurrent-attach` and `detach-partition-concurrently-1` to `-4` need Phase 3.
 
-PostgreSQL makes one side wait. Tenax aborts the transactions that used the old table ([ADR-0035](../decisions/0035-schema-changes-abort-only-users.md)). The stories are good tests of that rule, but
+PostgreSQL makes one side wait. Tenax aborts the transactions that used the old table ([ADR-0024](../decisions/0024-schema-changes-abort-only-users.md)). The stories are good tests of that rule, but
 they need a rule of their own.
 
 ## Group 4: nothing about Tenax

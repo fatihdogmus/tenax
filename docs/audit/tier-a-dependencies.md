@@ -32,7 +32,7 @@ arrays, functions, partitions or triggers, which the plan has in Phase 3.
   cursors, rules, `COMMENT`, deferrable constraints, own aggregates, operators and base types, the types `timetz`, `bit`, `money`,
   `xml`, `xid` and `pg_lsn`, network and geometric types, `TABLESAMPLE`, `SEARCH` and `CYCLE`, large objects, event triggers, extended
   statistics, and server and database settings. Since then, `COMMENT`, deferrable foreign keys, stored JSON and `DISCARD ALL` have
-  [moved into Milestone 5](../decisions/0112-more-applications.md) for real applications. The tiers did not change.
+  [moved into Milestone 5](../choices.md#seven-more-applications) for real applications. The tiers did not change.
 - **The tests placed by hand** stay where [the table below](#placed-by-hand) puts them.
 
 ## How the split was made
@@ -114,7 +114,7 @@ Eight statements in Tier A print an `EXPLAIN` plan, which Tenax will never match
 ## Tests too large for one transaction
 
 FoundationDB allows 10 MB per transaction, counting keys and conflict ranges too, and Tenax never splits a statement
-([ADR-0025](../decisions/0025-one-foundationdb-transaction.md)). So some tests cannot pass before [long transactions](../future/long-transactions.md) exist, whatever else works.
+([ADR-0014](../decisions/0014-one-foundationdb-transaction.md)). So some tests cannot pass before [long transactions](../future/long-transactions.md) exist, whatever else works.
 
 | Test | Lines | What it writes at once | Size | Consequence |
 |---|---|---|---|---|

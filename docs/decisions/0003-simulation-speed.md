@@ -64,4 +64,4 @@ Milestone 2 measures the speed again with the real transaction layer. If too lit
 All measurements, a formula for the time a set of seeds takes, and how to repeat them: [evidence/0003](evidence/0003-simulation-speed.md). Its
 text first appeared in commit `2c4d284`. It was put into this form in December 2026, and the decision did not change.
 
-Related: [ADR-0052](0052-generated-input-and-simulation.md) on why Tenax is tested this way.
+Related: [ADR-0037](0037-generated-input-and-simulation.md) on why Tenax is tested this way.

@@ -1,6 +1,6 @@
 # After v1.0: built-in versions of 20 popular extensions
 
-Record: [ADR-0059](../decisions/0059-built-in-extensions.md)
+Record: [ADR-0041](../decisions/0041-built-in-extensions.md)
 
 Tenax never loads C extension modules. `CREATE EXTENSION <name>` enables a built-in Blood implementation with the same SQL names, types, operators and errors, checked against the real extension in the PostgreSQL oracle container. Until then, `CREATE EXTENSION` for these names raises `0A000` and says the extension is planned.
 

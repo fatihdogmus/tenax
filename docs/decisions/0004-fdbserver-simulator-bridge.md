@@ -2,7 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
-supersedes: ADR-0053
+supersedes: ADR-0038
 ---
 
 # ADR-0004: Load Tenax into FoundationDB's simulator as a shared library
@@ -24,7 +24,7 @@ written in a direct style: a read is a call that returns a value. How does Tenax
 * **`thread`:** each simulated SQL node has its own operating system thread, and control is handed over strictly in turn
 * **`fiber`:** each node has its own stack on the simulator's thread, and the library's thread-local memory is swapped at every switch
 * **`machine`:** the engine is rewritten as an explicit state machine that never waits
-* **Compile the workloads into `fdbserver`** ([ADR-0053](0053-workloads-inside-fdbserver.md)), as the first plan said
+* **Compile the workloads into `fdbserver`** ([ADR-0038](0038-workloads-inside-fdbserver.md)), as the first plan said
 
 ## Decision
 
@@ -43,7 +43,7 @@ The details are in [testing.md](../testing.md#simulation-generated-input-and-mod
 * Good, because the engine needs no change, as long as clock, random numbers and storage reach it from outside.
 * Good, because injected faults reached Blood and no money was lost or created in 24 runs of a bank transfer test.
 * Bad, because handing over between threads costs about 3 ms per transfer more than `fiber`.
-* Bad, because a third package has to call C ([ADR-0064](0064-three-ffi-packages.md)).
+* Bad, because a third package has to call C ([ADR-0042](0042-three-ffi-packages.md)).
 * Bad, because no lock may be held across a storage call if two nodes in one process can share it.
 * Bad, because the FoundationDB client that we write in Blood cannot run there. It is tested on a simulated network instead.
 

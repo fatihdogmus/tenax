@@ -8,7 +8,7 @@ decision-makers: owner
 
 ## Context and problem
 
-Tenax parses SQL with `libpg_query`, a C library that contains PostgreSQL's own parser ([ADR-0015](0015-postgresql-parser.md)). The library
+Tenax parses SQL with `libpg_query`, a C library that contains PostgreSQL's own parser ([ADR-0007](0007-postgresql-parser.md)). The library
 can hand over the parsed statement as JSON or as Protobuf, a binary format for which Blood can generate the reading code. How do we build the
 library into a Blood program, and how do we turn its result into Blood values?
 
@@ -43,7 +43,7 @@ The details are in [postgres-compatibility.md](../postgres-compatibility.md) and
 * Good, because an unsupported clause can never be ignored by accident.
 * Bad, because the converter is written by hand for every kind of statement we support.
 * Bad, because `libpg_query` returns only the message and position of an error. It drops the error code, detail, hint and notices, so we have
-  to patch it or add C code ([ADR-0040](0040-exact-errors.md)).
+  to patch it or add C code ([ADR-0029](0029-exact-errors.md)).
 * Bad, because Blood's interpreter cannot call C. Simulated tests cannot parse SQL text and start from parsed trees.
 * Bad, because every checkout has to build the archive once.
 

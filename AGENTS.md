@@ -23,6 +23,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | Topic | Document | Read when | Contents |
 |---|---|---|---|
 | **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, questioning a major choice, meeting an old D number, and **always before adding a decision record** | Index of all decision records by topic, replaced and rejected ones included, what deserves a record, and the rules for writing one |
+| **Other choices** | [docs/choices.md](docs/choices.md) | Questioning a licence, a version, the order of the plan, an application, a benchmark or a way of working, and before copying anything from another project | What the owner chose outside design, architecture and verification, why, and what was turned down |
 | **Plan** | [docs/PLAN.md](docs/PLAN.md) | Starting, finishing or reviewing milestone work. Read the goals and your own milestone only. | Goals, phases, non-goals, milestones with exit criteria, known risks |
 | **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | The whole system in one page, life of a statement, packages and their jobs, FFI isolation, security and deployment |
 | **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | Parser, catalog data, versions, collations, errors |
@@ -80,7 +81,7 @@ stop and tell the owner why. Write a new record only if the owner agrees.
 
 ## No comments in code
 
-- **Do not write comments in code** ([ADR-0067](docs/decisions/0067-no-comments.md)), tests included: no `//`, no `///`, no
+- **Do not write comments in code** ([no comments](docs/choices.md#no-comments-in-code)), tests included: no `//`, no `///`, no
   `/* */`. Remove any that you generated. Say it with names, types, small functions and test names. A reason that code
   cannot show goes to `docs/`.
 - Two exceptions: `///` lines that a program prints, such as the help text of a `cli.Command`, and copyright headers of
@@ -104,7 +105,7 @@ stop and tell the owner why. Write a new record only if the owner agrees.
 - Blood is pre-alpha and changes often. Trust the skill, `blood guide <topic>` and
   `blood map --sig '<pattern>'` over what you remember about the language.
 - After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
-- **When Blood blocks you** ([ADR-0011](docs/decisions/0011-work-around-blood.md)), work around it (a small C shim inside an
+- **When Blood blocks you** ([Blood's gaps](docs/choices.md#bloods-gaps)), work around it (a small C shim inside an
   existing FFI package is fine), write a minimal reproducer for an upstream report, and keep both in
   `docs/decisions/evidence/`. Blood takes no outside pull requests, and we do not maintain a fork. If there is no
   workaround, stop and raise it with the owner.

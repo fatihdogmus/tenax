@@ -12,7 +12,7 @@ This describes the design. [STATUS.md](STATUS.md) says how much of it exists, an
 
 ## The system in one page
 
-Records: [ADR-0009](decisions/0009-all-data-in-foundationdb.md), [ADR-0008](decisions/0008-written-in-blood.md)
+Records: [ADR-0006](decisions/0006-all-data-in-foundationdb.md), [ADR-0005](decisions/0005-written-in-blood.md)
 
 Tenax is a SQL database made of two layers:
 
@@ -67,7 +67,7 @@ Take `UPDATE accounts SET balance = balance - 100 WHERE id = 1`:
 
 ## Packages
 
-Record: [ADR-0064](decisions/0064-three-ffi-packages.md)
+Record: [ADR-0042](decisions/0042-three-ffi-packages.md)
 
 A statement passes through the packages roughly in this order: `tenax-wire`, `tenax-parser`, `tenax-binder`, `tenax-planner`, `tenax-executor`, `tenax-txn`, `tenax-storage`, and then one of the FoundationDB clients.
 
@@ -94,7 +94,7 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 
 ## Databases, security and deployment
 
-Records: [ADR-0042](decisions/0042-databases-by-key-prefix.md), [ADR-0043](decisions/0043-blood-tls.md), [ADR-0044](decisions/0044-platforms.md), [ADR-0013](decisions/0013-phases-correct-first.md)
+Records: [ADR-0031](decisions/0031-databases-by-key-prefix.md), [ADR-0032](decisions/0032-blood-tls.md), [Linux only](choices.md#linux-only), [correct first, fast later](choices.md#correct-first-fast-later)
 
 * **Multi-database tenancy:** One FDB cluster hosts multiple logical SQL databases separated by database OID prefix (`CREATE DATABASE` / `DROP DATABASE` via range clear).
 * **FDB is not a security boundary:** anyone who can reach the FDB cluster can read and write every database. Deployment guides must keep it on a private network.
@@ -105,7 +105,7 @@ Records: [ADR-0042](decisions/0042-databases-by-key-prefix.md), [ADR-0043](decis
 
 ### Licence and code from others
 
-Records: [ADR-0007](decisions/0007-apache-license.md), [ADR-0045](decisions/0045-no-copyleft-code.md), [ADR-0116](decisions/0116-recordings-are-code.md), [ADR-0005](decisions/0005-code-from-cockroachdb.md)
+Records: [Apache License 2.0](choices.md#apache-license-20), [no AGPL or GPL code](choices.md#no-agpl-gpl-or-source-available-code), [recordings count as code](choices.md#recordings-count-as-code), [CockroachDB's code](choices.md#code-from-cockroachdb)
 
 * **License:** `Apache-2.0` with top-level `NOTICE` for any PostgreSQL-derived code/data.
 * **Zero AGPL code.** Do not copy code from AGPL projects (such as `pgfdb` or `pgrust`); reading them for design reference only is permitted. The same rule covers GPL and source-available extensions ([future/extensions.md](future/extensions.md)): implement their documented behaviour, never copy their code.

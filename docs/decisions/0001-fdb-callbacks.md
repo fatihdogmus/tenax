@@ -2,7 +2,7 @@
 status: accepted
 date: 2026-12-24
 decision-makers: owner
-amended-by: ADR-0088
+amended-by: ADR-0053
 ---
 
 # ADR-0001: Wait for FoundationDB through one `eventfd` per transaction
@@ -78,4 +78,4 @@ in commit `2c4d284`. It was put into this form in December 2026, and the decisio
 `queue` can replace `eventfd` without changing its callers, if the network thread turns out to be the bottleneck. Look at this record again
 when Blood no longer holds a thread for each waiting task.
 
-Related: [ADR-0041](0041-two-foundationdb-clients.md) on the FoundationDB client.
+Related: [ADR-0030](0030-two-foundationdb-clients.md) on the FoundationDB client.

@@ -53,11 +53,11 @@ Ideas to put to the owner when their milestone begins. None of them is decided:
 | Milestone | Idea |
 |---|---|
 | 3 | Merge recorded ranges when a transaction has too many, instead of failing with `54000` |
-| 3 | How advisory locks work, and what `LOCK TABLE` and `lock_timeout` do ([ADR-0115](decisions/0115-advisory-locks-lock.md)) |
+| 3 | How advisory locks work, and what `LOCK TABLE` and `lock_timeout` do ([ADR-0074](decisions/0074-advisory-locks-lock.md)) |
 | 5 | Measure how many conflicts changed nothing that the statement used, to see whether such transactions are worth saving |
 | 5 | Choose between joins with FoundationDB's estimate of a range's size |
 | 5 | Turn outer joins into inner joins only with a small table of proven rules |
-| 7 | Measure the fixed number of running statements under many conflicts ([ADR-0088](decisions/0088-bounded-statement-queue.md)) |
+| 7 | Measure the fixed number of running statements under many conflicts ([ADR-0053](decisions/0053-bounded-statement-queue.md)) |
 | 8 | A foreign key that is still being added checks, but does not cascade |
 | 11 | Bring the extension `uuid-ossp` forward, for Fineract |
 | 12 | Let `CREATE EXTENSION pgcrypto` succeed, for Umami, and refuse only the functions that are missing |

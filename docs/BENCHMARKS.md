@@ -2,7 +2,7 @@
 
 Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so that its results can be read next to theirs. `docs/PLAN.md` says when each one runs; this file says what it is and how to run it fairly.
 
-Records: [ADR-0060](decisions/0060-published-benchmarks.md) on which benchmarks, [ADR-0063](decisions/0063-one-development-machine.md) on where they run.
+Records: [published benchmarks](choices.md#published-benchmarks) on which benchmarks, [one development machine](choices.md#one-development-machine) on where they run.
 
 ## 1. Rules
 
@@ -10,7 +10,7 @@ Records: [ADR-0060](decisions/0060-published-benchmarks.md) on which benchmarks,
 2. **Published numbers are a reference, not a target.** The owner sets targets after Milestone 7, from measured data. Nobody tunes for a benchmark before then.
 3. **No special cases.** Never detect a benchmark's tables or queries in engine code. Anything tuned for a run must be a documented setting any user can change.
 4. **Compare like with like.** Only put two results side by side if machine type, machine count, copies of the data, data size and client settings match, or the differences are listed next to the numbers. Count FoundationDB's machines as part of Tenax's cluster: the other systems store data on the same machines that run SQL.
-5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](decisions/0109-rocksdb-storage-engine.md), exact commands, raw output, and runs that went badly.
+5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](choices.md#rocksdb-for-fault-tests-and-benchmarks), exact commands, raw output, and runs that went badly.
 6. **Always report the retry rate.** Tenax answers contention with `40001` where others wait on locks. Report successful transactions per second, latency at p50, p95 and p99 **including retries**, the `40001` rate and the rate of other errors.
 7. **Name TPC workloads honestly.** Ours are "derived from TPC-C" and "derived from TPC-H", unaudited, and not comparable to published TPC results.
 
@@ -70,7 +70,7 @@ Notes:
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
-**CockroachDB's benchmark code** may be used from `v23.2.15` only ([ADR-0005](decisions/0005-code-from-cockroachdb.md)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
+**CockroachDB's benchmark code** may be used from `v23.2.15` only ([CockroachDB's code](choices.md#code-from-cockroachdb)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
 
 Pins go in `docs/VERSIONS.md`. `tenax-testkit` holds the configuration files and the runner that starts a cluster, loads data, runs the workload, checks consistency and writes one result file per run.
 

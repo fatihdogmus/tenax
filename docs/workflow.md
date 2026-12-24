@@ -7,7 +7,7 @@ How work is split, checked, committed and approved, and what CI runs.
 * **Coordination:** One orchestrator splits the work and integrates the results. Each worker gets its own Git worktree and a brief that names the files it may change; no two workers change the same file at the same time. The orchestrator reads every change in full and runs the checks itself before merging it; a worker's report is not proof. Every brief that touches Blood code tells the worker to load the `blood` skill first, and every brief that changes behaviour tells it to load and follow the `tdd` skill. The orchestrator sends back work whose tests were never shown to fail.
 * **Small, atomic changes:** One behavior or bug fix per change, always paired with shrinking PBT or `bt1_` DST regression tests.
 * **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
-* **Owner decisions:** Work stops at the end of every milestone until the owner approves. Accepted [decision records](decisions/README.md) are locked: only the owner accepts, replaces or rejects one, and nothing may be built on a proposed one. Ledger entries, tier changes and dependency changes always need the owner too. The [weekly Blood upgrade](decisions/0010-weekly-blood-upgrade.md) is the one exception.
+* **Owner decisions:** Work stops at the end of every milestone until the owner approves. Accepted [decision records](decisions/README.md) are locked: only the owner accepts, replaces or rejects one, and nothing may be built on a proposed one. Ledger entries, tier changes and dependency changes always need the owner too. The [weekly Blood upgrade](choices.md#weekly-blood-upgrade) is the one exception.
 * **Weekly Blood upgrade:** A separate change that updates the `toolchain` pin in `workspace.blood`, `docs/VERSIONS.md`, and the vendored skill with its version in `AGENTS.md`, then runs every gate. If anything fails and cannot be adapted, keep the old pin and report the problem upstream.
 * **Sweeps of the whole codebase:** The `swarm-review` skill sends many cheap reviewers through the code and reports only what was verified. It is useful before a milestone gate, when enough new code has built up. Its reports stay out of the repository.
 * **Concurrency lanes:** `tenax-builtins`, `tenax-types`, and Milestone 6 / Milestone 13 regression climbs parallelize cleanly across agents. `tenax-storage`, `tenax-txn`, `tenax-catalog`, and `tenax-binder` are shared foundations and must be modified serially.
@@ -15,7 +15,7 @@ How work is split, checked, committed and approved, and what CI runs.
 
 ## CI
 
-Record: [ADR-0056](decisions/0056-hosted-ci-only.md)
+Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 
 * **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
 * **CI cache:** CI caches what it downloads or builds from pinned sources, under keys made of those pins: Blood, its packages, `libpg_query` and the PostgreSQL image. It never caches test results or Blood's store, so every run really runs every test.
@@ -26,7 +26,7 @@ Record: [ADR-0056](decisions/0056-hosted-ci-only.md)
   4. Fixed-seed `std.Tape` differential SQL fuzz budget.
   5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
   6. From Milestone 3: no statement goes backwards, and no needless trips to FoundationDB ([climbing with agents](testing.md#climbing-with-agents)).
-  7. No skipped tests: CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([ADR-0087](decisions/0087-no-skipped-tests.md)).
+  7. No skipped tests: CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([no skipped tests](choices.md#no-skipped-tests)).
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).
 

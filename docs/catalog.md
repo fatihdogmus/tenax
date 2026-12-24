@@ -8,7 +8,7 @@ Related: [postgres-compatibility.md](postgres-compatibility.md#types-functions-a
 
 ## The catalog and its cache
 
-Records: [ADR-0034](decisions/0034-catalog-in-foundationdb.md), [ADR-0089](decisions/0089-transaction-keeps-its-catalog.md), [ADR-0090](decisions/0090-reload-only-changed-objects.md), [ADR-0096](decisions/0096-renew-the-snapshot.md)
+Records: [ADR-0023](decisions/0023-catalog-in-foundationdb.md), [ADR-0054](decisions/0054-transaction-keeps-its-catalog.md), [ADR-0055](decisions/0055-reload-only-changed-objects.md), [ADR-0061](decisions/0061-renew-the-snapshot.md)
 
 All catalog tables are stored in FDB.
 
@@ -27,7 +27,7 @@ All catalog tables are stored in FDB.
 
 ## Which transactions a schema change aborts
 
-Records: [ADR-0035](decisions/0035-schema-changes-abort-only-users.md), [ADR-0091](decisions/0091-drop-reads-its-dependents.md)
+Records: [ADR-0024](decisions/0024-schema-changes-abort-only-users.md), [ADR-0056](decisions/0056-drop-reads-its-dependents.md)
 
 A conflict range on the single global key would abort every running write transaction on every DDL anywhere in the cluster, which PostgreSQL's parallel regression schedule would trigger constantly. So every object and every name has a [key of its own](storage.md#key-layout).
 
@@ -39,7 +39,7 @@ A conflict range on the single global key would abort every running write transa
 
 ## Online schema changes
 
-Record: [ADR-0036](decisions/0036-online-schema-changes.md)
+Record: [ADR-0025](decisions/0025-online-schema-changes.md)
 
 Inline DDL handles small tables fitting within FDB's 10 MB mutation limit in Phase 1. For arbitrary-size tables in Phase 2, schema changes that backfill indexes or validate constraints execute through an explicit four-state online schema machine, after Google's F1, coordinated via the table's [schema key](#which-transactions-a-schema-change-aborts):
 

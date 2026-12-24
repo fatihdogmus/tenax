@@ -18,18 +18,18 @@ Related: [foundationdb.md](foundationdb.md) for the limits, [storage.md](storage
 
 ## Isolation and the view of the data
 
-Records: [ADR-0025](decisions/0025-one-foundationdb-transaction.md), [ADR-0026](decisions/0026-always-strictly-serializable.md), [ADR-0074](decisions/0074-view-at-first-statement.md)
+Records: [ADR-0014](decisions/0014-one-foundationdb-transaction.md), [ADR-0015](decisions/0015-always-strictly-serializable.md), [ADR-0044](decisions/0044-view-at-first-statement.md)
 
 Every SQL transaction maps to one FDB transaction at a time through v1.0. Only the last one writes. A transaction that outlives FDB's five seconds [renews its snapshot](#renewing-the-snapshot).
 
 * All isolation levels execute with FDB's strict serializability. `SHOW transaction_isolation` reports the level the client asked for (default `read committed`), as PostgreSQL does.
 * **The view of the data begins at the first statement, not at `BEGIN`,** as in PostgreSQL. `BEGIN`, `SET` and `SHOW` do not fetch the read version. Idle time after `BEGIN` therefore does not count towards the 5 seconds.
 * Commit-time conflicts map to SQLSTATE `40001` (`serialization_failure`).
-* Keep `tenax-txn` and `tenax-storage` capability interfaces cleanly decoupled from raw FDB handles, so that [long transactions](future/long-transactions.md) can be added after v1.0 without altering the binder, planner, or executor ([ADR-0058](decisions/0058-long-transactions-later.md)).
+* Keep `tenax-txn` and `tenax-storage` capability interfaces cleanly decoupled from raw FDB handles, so that [long transactions](future/long-transactions.md) can be added after v1.0 without altering the binder, planner, or executor ([ADR-0040](decisions/0040-long-transactions-later.md)).
 
 ## Renewing the snapshot
 
-Record: [ADR-0096](decisions/0096-renew-the-snapshot.md)
+Record: [ADR-0061](decisions/0061-renew-the-snapshot.md)
 
 FDB keeps a version for five seconds. A transaction that lives longer proves that nothing it has read has changed, and continues at a newer version. `tenax-txn` *records* every key and range a transaction has read with a conflict range, including the [reference and children keys](#foreign-keys) and the [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts). It does so for transactions that only read, too.
 
@@ -63,7 +63,7 @@ Rules that are easy to break:
 
 ### A lost snapshot
 
-Record: [ADR-0108](decisions/0108-a-lost-snapshot-stays-lost.md)
+Record: [ADR-0071](decisions/0071-a-lost-snapshot-stays-lost.md)
 
 A transaction is *lost* when its snapshot is gone and could not be renewed. It can never commit, and `tenax-txn` marks it so until the whole transaction ends:
 
@@ -73,7 +73,7 @@ A transaction is *lost* when its snapshot is gone and could not be renewed. It c
 
 ## Row locks
 
-Records: [ADR-0027](decisions/0027-row-locks-conflict.md), [ADR-0076](decisions/0076-skip-locked-opt-in.md)
+Records: [ADR-0016](decisions/0016-row-locks-conflict.md), [ADR-0046](decisions/0046-skip-locked-opt-in.md)
 
 Row-locking clauses conflict instead of waiting.
 
@@ -85,7 +85,7 @@ Row-locking clauses conflict instead of waiting.
 
 ## Foreign keys
 
-Records: [ADR-0077](decisions/0077-foreign-key-reference-key.md), [ADR-0110](decisions/0110-children-key.md)
+Records: [ADR-0047](decisions/0047-foreign-key-reference-key.md), [ADR-0072](decisions/0072-children-key.md)
 
 Foreign key checks conflict only with changes of the key. Rows are stored under one key each ([key layout](storage.md#key-layout)), so an ordinary read of the parent would make every new order fail when someone changes the customer's phone number. Instead:
 
@@ -94,13 +94,13 @@ Foreign key checks conflict only with changes of the key. Rows are stored under 
 * A check that finds no parent uses ordinary reads with conflict ranges.
 * Giving a child row a new foreign key value, by `INSERT` or `UPDATE`, adds a write-conflict range on the [children key](storage.md#key-layout) of that parent, which means "the set of children of this parent". Nothing is ever stored there either.
 * Deleting a parent, or changing its referenced columns, adds a read-conflict range on its children key, and searches for children **without** a conflict range. Each child that is found gets a read-conflict range on its row. So a new child, or a change to a child that was found, causes a conflict, and children of other parents do not, even without an index.
-* A **deferred** check runs just before the commit, or at `SET CONSTRAINTS ... IMMEDIATE` ([ADR-0113](decisions/0113-deferrable-foreign-keys.md)). It is the same check, on the rows as they are then. The list of checks still to do follows savepoints: what is rolled back is not checked.
+* A **deferred** check runs just before the commit, or at `SET CONSTRAINTS ... IMMEDIATE` ([deferrable foreign keys](choices.md#deferrable-foreign-keys-in-phase-1)). It is the same check, on the rows as they are then. The list of checks still to do follows savepoints: what is rolled back is not checked.
 * Both keys hold the value as the parent's index encodes it, because the two columns may have different types, such as `int4` and `int8`.
 * `pkg/verify` must prove this protocol in Milestone 2, before Milestone 5 uses it. If the proof fails for one of the two keys, ordinary reads take its place, and the needless `40001` errors become a known limit.
 
 ## Automatic retry
 
-Records: [ADR-0075](decisions/0075-retry-only-whole-transactions.md), [ADR-0100](decisions/0100-nothing-sent-means-no-byte-left.md)
+Records: [ADR-0045](decisions/0045-retry-only-whole-transactions.md), [ADR-0065](decisions/0065-nothing-sent-means-no-byte-left.md)
 
 Tenax repeats a transaction by itself only if all of this is true:
 
@@ -120,7 +120,7 @@ A repeat starts as if the first try had never happened:
 
 ## Limits and `COPY`
 
-Records: [ADR-0025](decisions/0025-one-foundationdb-transaction.md), [ADR-0030](decisions/0030-copy-all-or-nothing.md)
+Records: [ADR-0014](decisions/0014-one-foundationdb-transaction.md), [ADR-0019](decisions/0019-copy-all-or-nothing.md)
 
 * A transaction may last longer than five seconds while nobody changes what it has read ([renewing](#renewing-the-snapshot)). Otherwise it fails with `40001`.
 * What was read counts towards the 10 MB, about 90 bytes for a single row with a 32-byte key.
@@ -131,7 +131,7 @@ Records: [ADR-0025](decisions/0025-one-foundationdb-transaction.md), [ADR-0030](
 
 ## Writes and savepoints
 
-Records: [ADR-0031](decisions/0031-write-buffer.md), [ADR-0097](decisions/0097-checks-see-the-latest-write.md)
+Records: [ADR-0020](decisions/0020-write-buffer.md), [ADR-0062](decisions/0062-checks-see-the-latest-write.md)
 
 All mutations wait inside the SQL node, in an ordered in-memory map. Each write carries the number of the command that made it.
 
@@ -144,7 +144,7 @@ All mutations wait inside the SQL node, in an ordered in-memory map. Each write 
 
 ## Unknown commits
 
-Record: [ADR-0032](decisions/0032-commit-marker-and-fence.md)
+Record: [ADR-0021](decisions/0021-commit-marker-and-fence.md)
 
 After some errors nobody knows whether the commit happened: `commit_unknown_result`, `transaction_timed_out`, `cluster_version_changed`, and any commit cancelled after it was sent. So every read-write transaction leaves a *marker* that proves its commit. Finding no marker is not enough by itself: the original commit may still be in flight and land after the check, so a retry could apply the write twice. The resolver therefore **fences** the original.
 
@@ -162,7 +162,7 @@ After some errors nobody knows whether the commit happened: `commit_unknown_resu
 
 ## Sequences
 
-Record: [ADR-0033](decisions/0033-sequence-blocks.md)
+Record: [ADR-0022](decisions/0022-sequence-blocks.md)
 
 * `nextval()` draws from a node-local pre-allocated range (e.g., 1,000 values) reserved via a short, separate FDB transaction so concurrent inserts never contend on a single counter key.
 * **A sequence that the open transaction created or altered is served inside that transaction,** from its write buffer and without a block. A separate transaction could not see it, so `BEGIN; CREATE TABLE t (id serial, ...); INSERT INTO t ...` would fail. After a rollback the sequence is as it was before.

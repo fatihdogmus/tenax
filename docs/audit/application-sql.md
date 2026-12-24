@@ -1,6 +1,6 @@
 # The SQL that Gitea and Keycloak send
 
-Milestone 7 runs both applications unmodified ([ADR-0057](../decisions/0057-gitea-and-keycloak.md)). This audit checks early whether Phase 1 has what they need. Twelve more applications were [recorded later](../decisions/evidence/0112-applications.md).
+Milestone 7 runs both applications unmodified ([Gitea and Keycloak](../choices.md#gitea-and-keycloak)). This audit checks early whether Phase 1 has what they need. Twelve more applications were [recorded later](applications.md).
 
 **Result: Gitea nearly fitted the original plan. Keycloak did not, for three reasons:**
 
@@ -48,7 +48,7 @@ Not exercised:
 One of the driver's queries also uses a window function: `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
 Every call of `DatabaseMetaData.getColumns` sends it.
 
-**Decided** ([ADR-0069](../decisions/0069-part-of-arrays.md)). These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
+**Decided** ([a small part of arrays](../choices.md#a-small-part-of-arrays)). These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
 
 - array values of the Phase 1 types as constants, parameters and results, in text and binary form;
 - `= ANY (array)` and `<> ALL (array)`, with an index used for `= ANY`;
@@ -79,7 +79,7 @@ plain `FOR UPDATE` follows the rules of the statement. If two transactions take 
 send the same e-mail before one of them fails. That is the case the error protects.
 
 **Decided.** The error stays the default, and the setting `tenax.skip_locked = for_update` allows the clause
-([ADR-0076](../decisions/0076-skip-locked-opt-in.md)). Keycloak can turn it on in its connection URL without being modified. Chunked `COPY`
+([ADR-0046](../decisions/0046-skip-locked-opt-in.md)). Keycloak can turn it on in its connection URL without being modified. Chunked `COPY`
 already [works the same way](../transactions.md#limits-and-copy): safe by default, with an opt-in. `NOWAIT` stays an error; neither application sent it.
 
 ## 3. The first start of Keycloak
@@ -98,7 +98,7 @@ These were the only long ones:
 
 The numbers are from one user on an idle machine. Milestone 7 measures them properly.
 
-**Decided** ([ADR-0071](../decisions/0071-keycloak-sql-export.md)). Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
+**Decided** ([Keycloak's first start](../choices.md#the-first-start-of-keycloak)). Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
 into a file, which `psql` then runs. Milestone 7 installs Keycloak that way, and the known limits say so. This is
 not tested yet, and the 3.1-second transaction leaves little room on a slower system. If it is not
 enough, the choice is between long transactions, which the plan has after v1.0, and another application.

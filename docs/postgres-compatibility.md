@@ -4,7 +4,7 @@ How Tenax gets PostgreSQL's syntax, catalog, collations and errors right. How co
 
 ## The parser
 
-Records: [ADR-0015](decisions/0015-postgresql-parser.md), [ADR-0002](decisions/0002-parser-linking.md)
+Records: [ADR-0007](decisions/0007-postgresql-parser.md), [ADR-0002](decisions/0002-parser-linking.md)
 
 Parse SQL via `tenax-parser-ffi` wrapping `libpg_query` (PostgreSQL 18), which is PostgreSQL's own parser as a C library. Accept the isolated C dependency to eliminate grammar drift, syntax-error mismatch, and parser maintenance.
 
@@ -12,13 +12,13 @@ Link it as an archive built by its own Makefile, and convert its JSON tree by ha
 
 ## Types, functions and operators
 
-Record: [ADR-0016](decisions/0016-postgresql-catalog-data.md)
+Record: [ADR-0008](decisions/0008-postgresql-catalog-data.md)
 
 At build time, ingest `src/include/catalog/*.dat` from the pinned PostgreSQL 18 source (types, functions, operators, casts, aggregates, operator classes) to bootstrap `pg_catalog` and drive `tenax-binder`. Register Blood built-in implementations by PostgreSQL OID. Calling an unimplemented OID must raise a clear `FEATURE_NOT_SUPPORTED` (`0A000`) error naming the OID, never a silent wrong result.
 
 ## Versions
 
-Records: [ADR-0065](decisions/0065-postgresql-18-6.md), [ADR-0018](decisions/0018-foundationdb-8.md), [ADR-0019](decisions/0019-exact-pins.md)
+Records: [ADR-0075](decisions/0075-postgresql-18-6.md), [ADR-0009](decisions/0009-foundationdb-8.md), [exact pins](choices.md#exact-pins)
 
 One pair of versions is used everywhere:
 
@@ -29,13 +29,13 @@ The exact pins are in [VERSIONS.md](VERSIONS.md).
 
 ## Collations
 
-Record: [ADR-0039](decisions/0039-collations.md)
+Record: [ADR-0028](decisions/0028-collations.md)
 
 Phase 1 supports `C`/`POSIX` byte-order collation only. Phase 3 adds full ICU collation support by encoding ICU collation sort keys into the [order-preserving key codec](storage.md#key-and-row-encoding) for indexed text columns and using ICU comparison in sort/comparison operators.
 
 ## Errors
 
-Record: [ADR-0040](decisions/0040-exact-errors.md)
+Record: [ADR-0029](decisions/0029-exact-errors.md)
 
 Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact message templates, `DETAIL`, `HINT`, cursor positions, and 5-character SQLSTATE codes from the pinned PostgreSQL 18 source.
 

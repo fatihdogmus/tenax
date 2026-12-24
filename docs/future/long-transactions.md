@@ -4,7 +4,7 @@ How to add **transactions over 5 seconds on data that others change, arbitrary-s
 
 The owner decides after Milestone 7 whether this moves earlier.
 
-Record: [ADR-0058](../decisions/0058-long-transactions-later.md)
+Record: [ADR-0040](../decisions/0040-long-transactions-later.md)
 
 ## Capability boundaries kept ready from Phase 1
 

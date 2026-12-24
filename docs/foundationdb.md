@@ -2,7 +2,7 @@
 
 What FoundationDB 8.0 gives us, what it does not allow, and how Tenax talks to it.
 
-Related: [transactions.md](transactions.md#unknown-commits) for what we do with unknown commit results, [ADR-0009](decisions/0009-all-data-in-foundationdb.md) for why Tenax builds on it.
+Related: [transactions.md](transactions.md#unknown-commits) for what we do with unknown commit results, [ADR-0006](decisions/0006-all-data-in-foundationdb.md) for why Tenax builds on it.
 
 ## Limits
 
@@ -20,24 +20,24 @@ These hold for FDB 8.0.1+ and API version 800. Verify exact numeric limits again
 | Automatic idempotency | "In development and not ready for general use" in 8.0.1 | Not used. Tenax keeps its own [markers](transactions.md#unknown-commits). |
 | FDB 8.0 upgrades leveraged | API 800, C++20 `fdbserver`, `range_digest`, Bulk Dump/Load, gRPC `ControlService` | Leaner `fdb_c.h` surface (deprecated multitenancy/metaclusters/blob granules removed), cleaner simulator builds without the legacy Flow transpiler, and partition-independent storage fingerprinting for Phase 3 backup verification. |
 
-**Storage engine.** Fault tests and benchmarks run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`) from Milestone 4 on ([ADR-0109](decisions/0109-rocksdb-storage-engine.md)). Tenax itself never depends on the engine.
+**Storage engine.** Fault tests and benchmarks run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`) from Milestone 4 on ([RocksDB](choices.md#rocksdb-for-fault-tests-and-benchmarks)). Tenax itself never depends on the engine.
 
 ## The client
 
-Records: [ADR-0041](decisions/0041-two-foundationdb-clients.md), [ADR-0001](decisions/0001-fdb-callbacks.md)
+Records: [ADR-0030](decisions/0030-two-foundationdb-clients.md), [ADR-0001](decisions/0001-fdb-callbacks.md)
 
 Tenax first uses FoundationDB's C client, and later one written in Blood.
 
 * **Phase 1, `tenax-fdb-ffi`:** Thin (~1k–2k LOC) FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800) so Phase 1 ships rapidly on Apple's battle-tested client. A small C callback writes an `eventfd` per open transaction, and the task waits on it through `std.sys.Poll`.
 * **Never one waiting task per client, read or lock.** In Blood 0.0.22 every waiting task holds an operating system thread, and a process stops at 512 of them on 32 CPUs (256 on small machines); past that, all other tasks stop too. So one task starts many reads and then waits for them, a few tasks watch all idle client connections, and the number of open transactions has a hard limit. This is the *thread rule*.
-* **Read versions are never kept or shared by Tenax.** `libfdb_c` already fetches one read version for all transactions that ask at the same time, as long as the process uses one database object. FDB's read version cache (`use_grv_cache`) stays off: it can miss what another server committed in the last 100 ms, which breaks [strict serializability](decisions/0026-always-strictly-serializable.md). `tenax-fdb-wire` must follow the same rule: a fetched version may only be given to transactions that were already waiting when the fetch began.
+* **Read versions are never kept or shared by Tenax.** `libfdb_c` already fetches one read version for all transactions that ask at the same time, as long as the process uses one database object. FDB's read version cache (`use_grv_cache`) stays off: it can miss what another server committed in the last 100 ms, which breaks [strict serializability](decisions/0015-always-strictly-serializable.md). `tenax-fdb-wire` must follow the same rule: a fetched version may only be given to transactions that were already waiting when the fetch began.
 * **Phase 2, `tenax-fdb-wire`:** Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) built over `needs { Net, Clock, Tasks }`, eliminating `libfdb_c` C++ callback threads and unlocking TCP-level `SimNet` DST. Because `fdbgo` targets the older FDB 7.3 protocol, use `fdbgo` and `libfdb_c` for high-level client architecture (coordinator discovery, cluster-file parsing, location caching, GRV/commit proxy routing, retry loops), while deriving exact binary RPC framing from FDB 8.0.x source and verifying it continuously via differential PBT against `tenax-fdb-ffi`.
 * **Permanent oracle & fallback:** Retain `tenax-fdb-ffi` permanently behind a runtime configuration flag and as the differential test oracle for `tenax-fdb-wire`. `tenax-fdb-ffi` stays the default until every Milestone 10 gate passes; switching the default is an owner decision.
 * **Explicitly excluded:** Rewriting `fdbserver` itself in Blood is out of scope. The plan calls the C client Scope 1, the Blood client Scope 2 and this Scope 3.
 
 ## Overload
 
-Record: [ADR-0088](decisions/0088-bounded-statement-queue.md)
+Record: [ADR-0053](decisions/0053-bounded-statement-queue.md)
 
 An overloaded server refuses work early instead of doing all of it slowly.
 
@@ -66,7 +66,7 @@ An overloaded server refuses work early instead of doing all of it slowly.
 
 ### Slow clients
 
-Record: [ADR-0101](decisions/0101-slow-clients-hold-memory-not-threads.md)
+Record: [ADR-0066](decisions/0066-slow-clients-hold-memory-not-threads.md)
 
 * **A slow client never holds a thread.** Writing to a client's socket does not block. What does not fit is kept as data, and the tasks that watch idle connections send it later. A message that was begun is always finished, or the connection is closed.
 * **Results run ahead of the client,** up to `tenax.result_buffer` bytes per session, taken from the memory budget. A reading statement outside `BEGIN` whose result fits ends its FoundationDB transaction before the client has read it.
@@ -85,7 +85,7 @@ A client that has not proved who it is gets little:
 
 ### Cancel requests
 
-Record: [ADR-0099](decisions/0099-a-cancel-finds-its-server.md)
+Record: [ADR-0064](decisions/0064-a-cancel-finds-its-server.md)
 
 A cancel request arrives on a new connection, and so perhaps at another server.
 

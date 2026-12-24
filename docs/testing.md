@@ -9,7 +9,7 @@ Related: [workflow.md](workflow.md) for what CI runs on every push, [ADR-0003](d
 
 ## The default method
 
-Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0066](decisions/0066-test-first.md)
+Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [test first](choices.md#test-first)
 
 **DST and PBT are the default engineering methodology, not an afterthought.** This applies from Milestone 0 on. The Phase 0 prototype is exempt, and none of its code is carried over.
 
@@ -20,7 +20,7 @@ Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0066
 
 ## Simulation, generated input and model checking
 
-Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md), [ADR-0098](decisions/0098-the-tape-orders-the-simulation.md), [ADR-0105](decisions/0105-the-session-is-a-plain-function.md)
+Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md), [ADR-0063](decisions/0063-the-tape-orders-the-simulation.md), [ADR-0070](decisions/0070-the-session-is-a-plain-function.md)
 
 DST and PBT are architectural primitives across the entire workspace, not optional test suites:
 * **Capability-based determinism:** All storage (`KvStore`), networking (`Net`), wall clock (`Clock`), RNG (`Rng`), and concurrency (`Tasks`) are Blood `needs` capabilities swapped statically with `provide`.
@@ -50,7 +50,7 @@ DST and PBT are architectural primitives across the entire workspace, not option
 
 ## Comparison modes
 
-Records: [ADR-0049](decisions/0049-two-comparison-modes.md), [ADR-0046](decisions/0046-postgresql-test-suite.md)
+Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)
 
 `tenax-testkit` evaluates every PostgreSQL regression file in two modes and reports both on the scoreboard:
 * **strict:** Byte-for-byte identical to frozen PostgreSQL expected output.
@@ -60,7 +60,7 @@ Milestone gates use **order-aware** mode; every non-order discrepancy must eithe
 
 ## The same tests under other settings
 
-Record: [ADR-0079](decisions/0079-internal-settings.md)
+Record: [ADR-0049](decisions/0049-internal-settings.md)
 
 A test that passes takes one path through the code. With other internal settings it takes another path, and the answer must stay the same. So every internal size, such as rows per batch, bytes per read, the length of a sequence block or of a `COPY` chunk, is a field of one settings record.
 
@@ -70,7 +70,7 @@ A test that passes takes one path through the code. With other internal settings
 
 ## Regression tiers
 
-Records: [ADR-0050](decisions/0050-three-tiers.md), [ADR-0048](decisions/0048-no-special-cases.md)
+Records: [ADR-0036](decisions/0036-three-tiers.md), [no special cases for tests](choices.md#no-special-cases-for-tests)
 
 Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` during Milestone 0 and locked in `testkit/tiers.toml`. Only the project owner may reclassify a file between tiers.
 
@@ -82,7 +82,7 @@ Exact file assignments are derived from PostgreSQL 18's `parallel_schedule` duri
 
 ### The core statements
 
-Records: [ADR-0068](decisions/0068-core-statements.md), [ADR-0069](decisions/0069-part-of-arrays.md)
+Records: [ADR-0043](decisions/0043-core-statements.md), [a small part of arrays](choices.md#a-small-part-of-arrays)
 
 Whole files say little about joins, constraints or sequences, because every such file also needs some Tier B feature. So Phase 1 has a second gate that counts single statements: the 8,965 statements in the [37 core files](audit/tier-a-dependencies.md#the-core-files) that need only Tier A.
 
@@ -94,7 +94,7 @@ Milestone 5 also builds [what real applications need](PLAN.md#milestone-5-relati
 
 ### Isolation tests
 
-Records: [ADR-0086](decisions/0086-isolation-suites.md), [ADR-0083](decisions/0083-serial-order.md), [ADR-0095](decisions/0095-judge-tenax-by-commit-order.md)
+Records: [ADR-0052](decisions/0052-isolation-suites.md), [ADR-0050](decisions/0050-serial-order.md), [ADR-0060](decisions/0060-judge-tenax-by-commit-order.md)
 
 Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier. [PLAN.md](PLAN.md) says from which milestone Tenax must pass which of them.
 
@@ -106,9 +106,9 @@ Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs
 
 ### Borrowed scenarios
 
-Records: [ADR-0080](decisions/0080-borrowed-tests.md), [ADR-0083](decisions/0083-serial-order.md)
+Records: [borrowed tests](choices.md#borrowed-tests), [ADR-0050](decisions/0050-serial-order.md)
 
-A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([ADR-0005](decisions/0005-code-from-cockroachdb.md)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
+A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
 
 * A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. [PLAN.md](PLAN.md) names the files.
 * Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
@@ -118,13 +118,13 @@ A few SQL files come from other open projects, for cases that PostgreSQL's suite
 
 ## The ledger (`testkit/ledger.toml`)
 
-Records: [ADR-0050](decisions/0050-three-tiers.md), [ADR-0107](decisions/0107-postgresql-bugs-in-the-ledger.md)
+Records: [ADR-0036](decisions/0036-three-tiers.md), [PostgreSQL's bugs](choices.md#postgresqls-bugs)
 
 Any accepted difference inside Tier A or Tier B must be explicitly recorded with `(file, statement, category, one-line justification)` and approved by the owner. Allowed categories: `plan-output`, `physical`, `unordered-limit`, `concurrency-model`, `out-of-scope`, and `postgres-bug`, whose reason must name the proof that PostgreSQL is wrong. The CI scoreboard always prints **ledger count alongside pass rate** so ledger growth cannot mask regressions.
 
 ## The nine layers
 
-Records: [ADR-0052](decisions/0052-generated-input-and-simulation.md), [ADR-0047](decisions/0047-postgresql-as-oracle.md), [ADR-0055](decisions/0055-real-clusters-early.md)
+Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [ADR-0034](decisions/0034-postgresql-as-oracle.md), [real clusters early](choices.md#real-clusters-early)
 
 Because PostgreSQL's own regression suite only validates single-node SQL behavior, Tenax enforces a nine-layer verification pyramid where **DST and PBT run on every push**:
 
@@ -142,7 +142,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 ### The history checker
 
-Records: [ADR-0084](decisions/0084-replay-commits.md), [ADR-0103](decisions/0103-replay-sql-histories-on-postgresql.md)
+Records: [ADR-0051](decisions/0051-replay-commits.md), [ADR-0068](decisions/0068-replay-sql-histories-on-postgresql.md)
 
 Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the checker takes the stamps from `SimKvStore` and replays the committed transactions in that order on the naive in-memory reference database:
 
@@ -174,7 +174,7 @@ Numbers from sequences are left out of the comparison, because they do [not foll
 
 ## Climbing with agents
 
-Records: [ADR-0073](decisions/0073-climbing-rules.md), [ADR-0106](decisions/0106-reviewers-plant-a-bug.md)
+Records: [ADR-0076](decisions/0076-climbing-rules.md), [planted bugs](choices.md#planted-bugs)
 
 Agents write most of Tenax, and they work towards whatever is measured. So the measurements must say what to do next, must be hard to fool, and must never slide back.
 

@@ -6,7 +6,7 @@ Related: [foundationdb.md](foundationdb.md#limits) for key and value size limits
 
 ## Key layout
 
-Records: [ADR-0020](decisions/0020-rows-by-primary-key.md), [ADR-0021](decisions/0021-hash-buckets.md), [ADR-0094](decisions/0094-key-layout-from-the-catalog.md), [ADR-0104](decisions/0104-one-database-can-be-restored.md)
+Records: [ADR-0010](decisions/0010-rows-by-primary-key.md), [ADR-0011](decisions/0011-hash-buckets.md), [ADR-0059](decisions/0059-key-layout-from-the-catalog.md), [ADR-0069](decisions/0069-one-database-can-be-restored.md)
 
 Cluster table rows by primary key so point lookups take one FDB read and prefix-related rows stay adjacent.
 
@@ -46,7 +46,7 @@ What the special keys are for: [schema and name keys](catalog.md#which-transacti
 
 ## Key and row encoding
 
-Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-row-encoding.md), [ADR-0093](decisions/0093-room-in-the-stored-format.md), [ADR-0102](decisions/0102-rows-hold-every-column.md)
+Records: [ADR-0012](decisions/0012-key-encoding.md), [ADR-0013](decisions/0013-row-encoding.md), [ADR-0058](decisions/0058-room-in-the-stored-format.md), [ADR-0067](decisions/0067-rows-hold-every-column.md)
 
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
 * **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data. Deleting or shrinking a row clears each chunk by its own key, because clearing a range costs FoundationDB's RocksDB engine more. Ranges are cleared only for many rows at once, as in `TRUNCATE` and `DROP`.
@@ -66,7 +66,7 @@ Records: [ADR-0022](decisions/0022-key-encoding.md), [ADR-0023](decisions/0023-r
 
 ## Changing a stored format
 
-Record: [ADR-0078](decisions/0078-stored-format-versions.md)
+Record: [ADR-0048](decisions/0048-stored-format-versions.md)
 
 During an upgrade, old and new servers share one database. If the new one writes something the old one misreads, data is lost.
 
@@ -78,7 +78,7 @@ During an upgrade, old and new servers share one database. If the new one writes
 
 ## Index families
 
-Record: [ADR-0024](decisions/0024-index-families.md)
+Record: [B-tree indexes first](choices.md#b-tree-indexes-first)
 
 * **Phase 1:** Ordered B-tree indexes (unique, composite, partial, expression, `INCLUDE` covering columns) mapped directly onto FDB's sorted keyspace.
 * **Phase 3:** GIN inverted indexes for `JSONB`, arrays, and full-text search mapped onto FDB with the key [above](#key-layout), maintained transactionally alongside row writes and backfilled via [online schema changes](catalog.md#online-schema-changes). `category` says whether the entry is an ordinary element, a `NULL` element, an empty value or a `NULL` value, and only the first has an `extracted_key`. Without the last two, [some searches miss rows](https://github.com/postgres/postgres/blob/8aeee82acc8ace730fbc141bd33e2eeb2b258220/src/backend/access/gin/README).
