@@ -106,14 +106,14 @@ runner. (0019)
 ### Weekly Blood upgrade
 
 Blood is pinned and upgraded every week, in a change of its own that runs every check. If something fails and cannot be adapted, the old pin stays and the problem is
-reported. This is the one dependency that does not need the owner each time. No reason given.
+[written down](blood-problems.md). This is the one dependency that does not need the owner each time. No reason given.
 
 *Turned down:* upgrading between milestones, and always using the latest version. (0010)
 
 ### Blood's gaps
 
-When Blood blocks us, we work around it, report it with the smallest program that shows it, and wait. A workaround may be a small piece of C in a package that may already call C. Problem and
-workaround are written down in [`decisions/evidence/`](decisions/evidence/). Without a workaround, work stops and the owner decides. No reason given.
+When Blood blocks us, we work around it, write it down with the smallest program that shows it, and report it once the owner agrees. A workaround may be a small piece of C in a package that may
+already call C. Problems, workarounds and reports are listed in [blood-problems.md](blood-problems.md). Without a workaround, work stops and the owner decides. No reason given.
 
 *Turned down:* an own fork of Blood, and switching to Rust. Blood takes no outside pull requests. (0011)
 

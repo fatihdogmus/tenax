@@ -39,6 +39,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Isolation specs** | [docs/audit/isolation-specs.md](docs/audit/isolation-specs.md) | Testing overlapping transactions, or deciding which of PostgreSQL's isolation tests Tenax must pass | Every spec, sorted by what it says about Tenax |
 | **Application audit** | [docs/audit/application-sql.md](docs/audit/application-sql.md) | Working on arrays, locking clauses, JDBC metadata or Milestone 7 | What Gitea and Keycloak really send, and what Phase 1 lacks for them |
 | **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | Commits, owner decisions, CI gate, weekly upgrade |
+| **Problems with Blood** | [docs/blood-problems.md](docs/blood-problems.md) | Blood blocks or surprises you, before reporting anything upstream, and after upgrading Blood | Known problems, our workarounds, what was reported and what waits for the owner |
 | **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
 | **Status** | [docs/STATUS.md](docs/STATUS.md) | Starting a milestone, and after every merge to update it | Current test numbers, ledger size, open owner decisions |
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
@@ -106,8 +107,8 @@ stop and tell the owner why. Write a new record only if the owner agrees.
   `blood map --sig '<pattern>'` over what you remember about the language.
 - After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
 - **When Blood blocks you** ([Blood's gaps](docs/choices.md#bloods-gaps)), work around it (a small C shim inside an
-  existing FFI package is fine), write a minimal reproducer for an upstream report, and keep both in
-  `docs/decisions/evidence/`. Blood takes no outside pull requests, and we do not maintain a fork. If there is no
+  existing FFI package is fine), and write the problem, the workaround and a minimal reproducer into
+  [docs/blood-problems.md](docs/blood-problems.md). **Report nothing upstream without the owner's permission.** Blood takes no outside pull requests, and we do not maintain a fork. If there is no
   workaround, stop and raise it with the owner.
 
 ## Updating the skill

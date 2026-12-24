@@ -2,7 +2,8 @@
 
 Where the project stands. Update this after every merge.
 
-**Milestone 0 is done, and Milestone 1 has begun.** The owner approved it on 25 December 2026. There is no engine yet.
+**Milestone 0 is done, and Milestone 1 has begun.** On 25 December 2026 the owner approved Milestones 1 and 2 together. Work stops before
+Milestone 3. There is no engine yet.
 
 ## Regression tests
 
