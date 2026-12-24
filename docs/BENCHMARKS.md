@@ -17,14 +17,24 @@ Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so t
 | Place | Used for | Numbers may be used for |
 |---|---|---|
 | GitHub-hosted CI | Tiny data sizes, to show the benchmarks still work. Measures the previous and the new commit in the same job, because hosted machines vary too much to compare across jobs. | Catching large regressions |
-| Development machine | Larger runs before milestone gates, with all nodes sharing one machine | Tracking Tenax against itself |
-| Rented cloud machines | Runs that match the published setups | Comparing with other databases, and publishing |
+| Development machine | Every benchmark, before milestone gates | Tracking Tenax over time, and comparing it with other databases run on the same machine |
+| Rented cloud machines | Optional. Runs that match the published setups | Comparing with the vendors' published numbers |
 
-Rented machines cost money. The owner approves each round, with its expected cost, before anything is started.
+**Everything required for v1.0 runs on the development machine.** This is a solo project without a hardware budget, so no milestone gate may need rented machines. If the owner ever wants a rented run, they approve its expected cost first.
 
-On rented machines, run vanilla PostgreSQL 18 and YugabyteDB with the same tools and settings as Tenax. A side-by-side run is better evidence than a vendor's published number.
+**The machine** (December 2026): a virtual machine with 32 CPUs, 60 GB of memory and no swap, and one 250 GB virtual disk with 66 GB free. Other work was using about 30 GB of the memory.
 
-FoundationDB's `triple` mode keeps three copies, like the published results, but needs at least four machines to survive losing one, and is recommended for five or more. Use `triple` on three machines only for throughput comparisons, and say that it is not fault tolerant there. Fault runs use at least five.
+| Setup | Database nodes | Load generator |
+|---|---|---|
+| Normal and TPC-C derived | 3 × 8 CPU, 8 GB | The remaining 8 CPU |
+| Faults | 6 × 4 CPU, 4 GB | The remaining 8 CPU |
+
+* Run nodes as containers, and cap each one's CPU, memory **and disk I/O**. Without a disk cap, all nodes compete for the one disk and adding a node shows nothing. These sizes are starting points; confirm that FoundationDB is stable at them in Milestone 4.
+* Stop other work on the machine during a run. Repeat each run at least three times and report the spread, because other virtual machines on the same host can affect it.
+* Run vanilla PostgreSQL 18 and YugabyteDB on the same machine, one at a time, with the same tools, limits and number of data copies (PostgreSQL has one node; say so). This is the comparison that counts.
+* Say in every report that all nodes shared one machine and one disk. Such runs do not show real network cost, behaviour at large scale, or survival of hardware failure.
+
+FoundationDB's `triple` mode keeps three copies, like the published results, but needs at least four machines to survive losing one, and is recommended for five or more. Use `triple` on three machines only for throughput comparisons, and say that it is not fault tolerant there. Fault runs use at least five, which may be containers.
 
 ## 3. Workloads
 
@@ -41,6 +51,7 @@ FoundationDB's `triple` mode keeps three copies, like the published results, but
 Notes:
 
 * **TPC-C:** For headline results use the specification's keying and thinking times (BenchBase's `preExecutionWait` and `postExecutionWait`, commented out in its sample file). They cap throughput at 12.86 tpmC per warehouse, and **efficiency** is the share of that cap achieved. The result is the largest number of warehouses that stays at or above 85% efficiency. Runs without waits are contention stress tests; label them so.
+* **TPC-C size on the development machine:** A warehouse takes roughly 80 MB per copy, so start with 100 warehouses (about 24 GB with three copies). With waits, 100 warehouses cap at 1,286 tpmC, which shows efficiency and latency but probably not the machine's limit. Use the runs without waits to compare maximum throughput between databases.
 * **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after every run. BenchBase does not do this itself.
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.

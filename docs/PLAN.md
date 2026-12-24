@@ -413,7 +413,7 @@ Parallelizable agent loop (one failing Tier A file per agent, leveraging Blood's
 
 * Run every benchmark in `docs/BENCHMARKS.md` that works by now (KV, YCSB, sysbench, TPC-C derived, `pgbench`) on a 3-node cluster.
 * Run the first version of the performance-under-faults benchmark (`docs/BENCHMARKS.md` Section 5): baseline, disk stalls, network failures and node restarts, on at least five FDB machines (containers are fine on the development machine), with the TPC-C consistency checks afterwards.
-* Run the comparison round on rented machines matching the published setups, next to PostgreSQL 18 and YugabyteDB, if the owner approves the cost.
+* Run the same benchmarks against PostgreSQL 18 and YugabyteDB on the development machine, one database at a time with the same limits. No milestone gate needs rented machines.
 * Run the PostgreSQL backend test suites of Django and SQLAlchemy; triage every failure into `missing-tier-b-feature`, `optimistic-retry-app-assumption`, or `bug`.
 * Deploy **Gitea** (Go) and **Keycloak** (Java), unmodified, and run end-to-end smoke suites.
 * Restore a plain-format `pg_dump` of a Tier A schema from vanilla PostgreSQL 18 into Tenax (with chunked `COPY` enabled) and compare the contents.
@@ -456,7 +456,7 @@ Phase 2 removes Phase 1's operational scaling cliffs, introduces the pure-Blood 
 **Exit criteria:**
 * [ ] Metamorphic planner PBT passes for `HashSaltedScan(Q) ≡ SeqScan(Q)` across range predicates and `ORDER BY`.
 * [ ] Sequential `SERIAL` insert benchmark demonstrates linear horizontal throughput scaling when hash-salted across storage servers compared to raw monotonic baseline.
-* [ ] KV and TPC-C derived throughput is measured while adding machines one at a time, as CockroachDB and YugabyteDB do, and the scaling curve is published.
+* [ ] KV and TPC-C derived throughput is measured while adding nodes one at a time, each a container with the same CPU, memory and disk limits on the development machine, and the scaling curve is published.
 * [ ] Incremental catalog cache invalidation passes multi-node Blood DST with <1 ms reload overhead on a 10,000-table schema.
 
 ### Milestone 10: Pure-Blood FDB 8.0 Wire Client (`tenax-fdb-wire`) & Full-Stack `fdbserver` 8.0 Simulation
