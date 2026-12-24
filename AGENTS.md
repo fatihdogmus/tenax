@@ -73,6 +73,22 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 - Keep one current code path. When you replace something, delete the old one in the same change.
 - Handle failures that can really happen. Do not add guards for states that cannot occur.
 
+## No comments in code
+
+- **Do not write comments in code,** tests included: no `//`, no `///`, no `/* */`. Remove any that you generated. Say it
+  with names, types, small functions and test names. A reason that code cannot show goes to `docs/`.
+- Two exceptions: `///` lines that a program prints, such as the help text of a `cli.Command`, and copyright headers of
+  ported code.
+- Configuration files (TOML, YAML, Dockerfiles) may have comments. Leave comments that your change does not touch.
+
+## Command output
+
+- **Never shorten, filter or hide the output of a command you run.** No `| tail`, `| head`, `| grep`, `| sed`, `| awk`, no
+  `2>/dev/null` and no `|| true`. They hide errors, and the exit status you see is that of the last command in the pipe.
+- **Never send it to a file yourself** (`>`, `>>`, `tee`), not even for long or background commands. If your harness saves
+  long output to a file, search that file with its read and search tools.
+- For less output, use the command's own options, such as a test name or `--quiet`, as long as they do not hide errors.
+
 ## Blood code
 
 - **Before you create, edit or review any `.blood` file (including `package.blood` and
