@@ -54,7 +54,7 @@ Records: [ADR-0012](decisions/0012-key-encoding.md), [ADR-0013](decisions/0013-r
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
 * **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite. Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data. Deleting or shrinking a row clears each chunk by its own key, because clearing a range costs FoundationDB's RocksDB engine more. Ranges are cleared only for many rows at once, as in `TRUNCATE` and `DROP`.
 * **A row holds every column, also those of its primary key.** Keys give order and identity. Equal values have equal key bytes even if they look different, so a key cannot always give back what was stored.
-* **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, and later `jsonb` and text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
+* **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timetz`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, and later `jsonb` and text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
 * **"Changed" means that the stored bytes changed,** not that the SQL values differ. Index entries, `INCLUDE` columns and `ON UPDATE CASCADE` follow this rule.
 * **Descending order inverts the bytes.** That works because the key bytes of one value are never the beginning of those of another value of the same type. The mark for `NULL` is chosen from `NULLS FIRST` or `NULLS LAST` alone and never inverted.
 * **No hidden allocations:** Enforce `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on hot encode/decode routines so coding agents cannot introduce hidden allocations.
@@ -89,6 +89,7 @@ This is how a value lies in a row. It is the binary format in which PostgreSQL s
 | Bytea | `bytea` | The bytes |
 | Date | `date` | `i32`, days since 2000-01-01. The largest and the smallest number are the infinities |
 | Time | `time` | `i64`, microseconds since midnight, 0 to 86,400,000,000 |
+| TimeTz | `timetz` | `i64` microseconds since midnight as for `time`, then the zone as `i32`: how many seconds it lies west of Greenwich |
 | Timestamp | `timestamp`, `timestamptz` | `i64`, microseconds since 2000-01-01. The largest and the smallest number are the infinities |
 | Interval | `interval` | `i64` microseconds, `i32` days, `i32` months |
 | Uuid | `uuid` | 16 bytes |
@@ -113,6 +114,7 @@ After `01` comes the value. In a `DESC` column every byte of it is inverted (exc
 | Text, Bytea | Each byte `00` becomes `00 ff`. At the end comes `00 01` |
 | Char | The spaces at the end are cut off, then as for text |
 | Numeric | One byte for the class: `01` minus infinity, `02` negative, `03` zero, `04` positive, `05` infinity, `06` `NaN`. Only `02` and `04` have more: the weight as `i16` with the highest bit flipped, then each digit as a `u16` that is twice the digit, plus 1 if another digit follows. For `02`, all bytes after the class are inverted |
+| TimeTz | The time in Greenwich, which is the stored time plus the seconds west, as `i64` microseconds, then the seconds west as `i32`, both with the highest bit flipped |
 | Interval | The whole length, with 30 days to a month and 24 hours to a day, as two numbers: the days as `i64` with the highest bit flipped, and the microseconds that are left as `u64`, which are 0 to 86,399,999,999. The days are rounded down, so `-1` microsecond is day -1 and 86,399,999,999 |
 
 Why this works:
@@ -200,6 +202,7 @@ The first byte is the format, and the second the kind of layout. *Unique* is `01
 | `06` | Float4 | `0e` | Interval |
 | `07` | Float8 | `0f` | Uuid |
 | `08` | Text | `10` | Numeric, then `00`, or `01` and the display scale as `u16` |
+| `11` | TimeTz | | |
 
 ### The marker of a transaction and the watermark
 

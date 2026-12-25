@@ -57,6 +57,16 @@ The server refuses to start in these cases:
 * `tenax.max_running_statements` is more than Blood can run at a time on this machine. Some tasks are kept for the server itself and for `COMMIT` and `ROLLBACK`.
 * The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check, FoundationDB and a few more.
 * The cluster file cannot be read, or the client library cannot be loaded.
+* There are no [time zones](#time-zones).
+
+### Time zones
+
+The rules of all time zones come from the folder `/usr/share/zoneinfo` of the machine on which the server runs, and Tenax [has no table of its own](choices.md#a-chiselled-image). If the folder is missing or empty, the server refuses to start and names the package that fills it, `tzdata`.
+
+* **A changed table needs a restart.** The server lists the files at its start, reads each one when a zone is first used, and then keeps it. So after an update of `tzdata`, restart all servers. Until then, two servers can know different rules.
+* **A container has its own table** and does not see the one of its host. An update of the host changes nothing in the container: it needs a newer image.
+* **A name never leads out of the folder.** The server knows only the names it has listed. A link counts only if it leads to a file inside the folder.
+* **A damaged file** counts as a zone that does not exist, as in PostgreSQL.
 
 ### The file of users
 
