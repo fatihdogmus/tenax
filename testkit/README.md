@@ -320,23 +320,29 @@ testkit/out/testkit types
 testkit/out/testkit types --seed 7 --values 500
 ```
 
-It draws right, nearly right and wrong input with `pkg/types/io/draw_text.blood`, 2,000 values for each type and part, and gives each one to
-PostgreSQL and to `pkg/types`:
+It draws right, nearly right and wrong input with `pkg/types/io/draw_text.blood` and `draw_date_time.blood`, 2,000 values for each type, part and
+setting, and gives each one to PostgreSQL and to `pkg/types`:
 
-- **Text in:** a text and a modifier, such as that of `numeric(5,2)`.
-- **Text out:** a value, with every `extra_float_digits` for floats and both forms of `bytea_output` for `bytea`.
+- **Text in:** a text and a modifier, such as that of `numeric(5,2)`. Dates and times are read with every field order of `DateStyle` and in three
+  session time zones, and intervals with every `IntervalStyle`.
+- **Text out:** a value, with every `extra_float_digits` for floats, both forms of `bytea_output` for `bytea`, every `DateStyle` for dates and
+  timestamps, and every `IntervalStyle` for intervals.
 - **Binary in:** bytes as a parameter, or as an element of an array.
-- **Fitting:** a value of `varchar`, `bpchar` or `numeric` cast to a modifier, as an assignment or an explicit cast.
+- **Fitting:** a value of a type with a modifier cast to one, for strings as an assignment or an explicit cast.
 - **Modifiers:** the numbers in parentheses, and how the type is then written.
+
+Text is read inside one transaction for each type, so that words such as `now` and `today` mean the same on both sides. Tenax does not know the
+names of time zones yet. When it meets an unknown word in a date or time, the command asks PostgreSQL whether that is a time zone. If so, it leaves
+the text out and counts it. Any other unknown word is compared.
 
 Both must give the same bytes or text, or refuse with the same SQLSTATE, message, `DETAIL` and `HINT`. The command prints the first ten differences,
 one line for each part, and a total. It succeeds only if there is no difference, and PostgreSQL accepted some input in every part and refused some
-wherever it can. To see a difference again, use the same `--seed` and `--values`.
+wherever it can. To see a difference again, use the same `--seed` and `--values`. Only the current time is not the same again.
 
 It creates the database `tenax_types` (or `--database`) as `order` creates its own.
 
 It cannot see a modifier on binary input, which PostgreSQL applies only in `COPY` and in rows, nor the errors of a function called through the
-protocol. The property tests in `pkg/types/io` cover the first.
+protocol, nor the warning about a precision above 6. The tests in `pkg/types/io` cover the first and the last.
 
 ## Passwords
 
