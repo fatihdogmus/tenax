@@ -67,6 +67,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
+| `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
@@ -337,6 +338,45 @@ It creates the database `tenax_types` (or `--database`) as `order` creates its o
 
 It cannot see a modifier on binary input, which PostgreSQL applies only in `COPY` and in rows, nor the errors of a function called through the
 protocol. The property tests in `pkg/types/io` cover the first.
+
+## COPY
+
+`copy` checks that Tenax reads and writes `COPY` data as PostgreSQL 18.6 does.
+
+```
+blood build testkit.main -o testkit/out/testkit
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit copy
+testkit/out/testkit copy --seed 7 --cases 500
+```
+
+It draws tables, column lists, options, input bytes, splits, values and binary streams with `pkg/copy/draw.blood`, and
+gives each case to PostgreSQL and to `pkg/copy`:
+
+- **Options:** every option name and argument, alone or combined, for `COPY ... FROM STDIN`, `COPY ... TO STDOUT`
+  and `COPY (SELECT ...) TO STDOUT`.
+- **Text in, CSV in, binary in:** rows after copy, or the error, with notices before it, including `ON_ERROR ignore`
+  and `REJECT_LIMIT`.
+- **Text out, CSV out, binary out:** the concatenated bytes that `COPY ... TO STDOUT` sends.
+- **PostgreSQL's own tests:** `COPY ... FROM STDIN` blocks and `COPY ... TO STDOUT` statements from `copy.sql`,
+  `copy2.sql`, `copyselect.sql` and `copyencoding.sql`, run on fresh tables with the column names from those files.
+  Statements that need more than the formats, such as `WHERE`, psql variables, programs, other encodings or tables not
+  created there, are counted as left out.
+
+Both must give the same error code, message, `DETAIL`, `HINT`, position and context, or none; the same notices with
+their context; the same rows or output bytes. The command prints the first ten differences, one line for each part,
+the number of PostgreSQL tests left out, and a total. It succeeds only if there is no difference, every part accepted
+some input and refused some where it can, and the named goals occurred: cuts inside a character, an escape and a line
+end, `ON_ERROR` notices, a missing column after a wrong value, and a header mismatch. To see a difference again, use
+the same `--seed` and `--cases`.
+
+It creates the database `tenax_copy` (or `--database`) and drops it at the end.
+
+It cannot see table, trigger or transaction state around `COPY`, nor encodings other than UTF-8, which Tenax refuses with
+an error of its own. After a row was
+skipped with `ON_ERROR ignore`, PostgreSQL may show a stale column in the context of a later error. The comparison
+ignores the context only when Tenax skipped a row, both contexts begin with the same `COPY t, line N`, and
+PostgreSQL's goes on with `, column ` where Tenax's does not.
 
 ## Passwords
 

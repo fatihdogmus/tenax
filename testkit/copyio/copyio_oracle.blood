@@ -1,0 +1,565 @@
+namespace testkit
+
+const COPYIO_DEFAULT_TEXT: str = "7"
+const COPYIO_ROW_LIMIT: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+pub enum CopyTypes {
+    MixedInt4
+    MixedBytea
+    AllText
+    AllBytea
+}
+
+priv struct CopyState {
+    notices: Vec<copy.Notice> = []
+    rows: Vec<Vec<Option<Vec<u8>>>> = []
+    skipped: u64 = 0
+}
+
+pub struct CopyQuestion {
+    pub setup: str
+    pub copy_sql: str
+    pub pieces: Vec<Vec<u8>>
+    pub send_done: bool
+    pub after: str
+}
+
+pub struct CopyPrepared {
+    pub question: CopyQuestion
+    pub tenax: CopyAnswer
+}
+
+priv enum CopyField {
+    Value(Option<Vec<u8>>)
+    Soft(copy.Error)
+}
+
+pub fn copyio_full_hex(bytes: [u8]) -> str { "\\x${std.enc.hex_str(bytes)}" }
+
+pub fn copyio_relation_name(table: copy.Table) -> str {
+    match table.relation.clone() {
+        .Some(name) => name,
+        .None => "t",
+    }
+}
+
+pub fn copyio_default_stored(sql_type: types.SqlType) -> Vec<u8> {
+    match sql_type {
+        .Int4 => types.read_text(.Int4, COPYIO_DEFAULT_TEXT, types.NO_MODIFIER) catch {
+            types.TypeError { .. } => std.bytes.of_str(COPYIO_DEFAULT_TEXT),
+        },
+        _ => std.bytes.of_str(COPYIO_DEFAULT_TEXT),
+    }
+}
+
+pub fn copyio_constant_expr(sql_type: types.SqlType) -> str {
+    match sql_type {
+        .Int4 => "7",
+        .Bytea => "'\\x37'::bytea",
+        _ => "'7'::text",
+    }
+}
+
+pub fn copyio_table_ddl(table: copy.Table, column_types: Vec<types.SqlType>) -> str {
+    let out = "CREATE TEMP TABLE ${copyio_ident(copyio_relation_name(table))} ("
+    for i in 0..table.columns.len() {
+        if i > 0 { out.push(", ") }
+        let column = table.columns[i].clone()
+        let sql_type = column_types[i]
+        out.push(copyio_ident(column.name))
+        out.push(" ${sql_type.label()}")
+        if column.is_generated {
+            out.push(" GENERATED ALWAYS AS (${copyio_constant_expr(sql_type)}) STORED")
+        } else if column.has_default {
+            out.push(" DEFAULT ${copyio_constant_expr(sql_type)}")
+        }
+    }
+    out.push(")")
+    out
+}
+
+pub fn copyio_column_list_sql(named: Vec<str>) -> str {
+    if named.len() == 0 { return "" }
+    " ${copyio_ident_list(named)}"
+}
+
+pub fn copyio_query_table(table: copy.Table) -> copy.Table {
+    let columns: Vec<copy.TableColumn> = []
+    for column in table.columns {
+        columns.push(copy.TableColumn { name: column.name.clone(), is_generated: false, has_default: false })
+    }
+    copy.Table { relation: .None, columns }
+}
+
+pub fn copyio_review(table: copy.Table, named: Vec<str>, given: Vec<copy.GivenOption>, direction: copy.Direction) -> Result<(copy.Options, copy.Shape), copy.Error> {
+    let pre: Result<copy.Shape, copy.Error> = try { .Ok(copy.Shape.of(table, named, copy.Options {}, direction)?) } catch { e => .Err(e) }
+    match pre {
+        .Err(error) => return .Err(error),
+        .Ok(_) => (),
+    }
+    let options_result: Result<copy.Options, copy.Error> = try { .Ok(copy.read_options(given, direction)?) } catch { e => .Err(e) }
+    let options = match options_result {
+        .Err(error) => return .Err(error),
+        .Ok(options) => options,
+    }
+    let shape: Result<copy.Shape, copy.Error> = try { .Ok(copy.Shape.of(table, named, options.clone(), direction)?) } catch { e => .Err(e) }
+    match shape {
+        .Err(error) => .Err(error),
+        .Ok(shape) => .Ok((options, shape)),
+    }
+}
+
+pub fn copyio_draw_types(mut t: std.Tape, table: copy.Table, mode: CopyTypes) -> Vec<types.SqlType> {
+    let out: Vec<types.SqlType> = []
+    for _ in table.columns {
+        out.push(match mode {
+            .MixedInt4 => if t.pick(6) == 0 { .Int4 } else { .Text },
+            .MixedBytea => if t.pick(3) == 0 { .Bytea } else { .Text },
+            .AllText => .Text,
+            .AllBytea => .Bytea,
+        })
+    }
+    out
+}
+
+pub fn copyio_copy_statement(table: copy.Table, named: Vec<str>, direction: copy.Direction, given: Vec<copy.GivenOption>) -> CopyWritten {
+    let prefix = if table.relation is .None {
+        "COPY (SELECT * FROM ${copyio_ident(copyio_relation_name(table))}) TO STDOUT"
+    } else if direction is .From {
+        "COPY ${copyio_ident(copyio_relation_name(table))}${copyio_column_list_sql(named)} FROM STDIN"
+    } else {
+        "COPY ${copyio_ident(copyio_relation_name(table))}${copyio_column_list_sql(named)} TO STDOUT"
+    }
+    copyio_copy_sql(prefix, given)
+}
+
+priv fn copyio_setup(table: copy.Table, column_types: Vec<types.SqlType>, insert: str) -> str {
+    "ROLLBACK; BEGIN; ${copyio_table_ddl(table, column_types)}; ${insert}"
+}
+
+priv fn copyio_after(table: copy.Table, direction: copy.Direction) -> str {
+    if direction is .From {
+        "SELECT * FROM ${copyio_ident(copyio_relation_name(table))} ORDER BY ctid"
+    } else {
+        "ROLLBACK"
+    }
+}
+
+priv fn copyio_refused(table: copy.Table, column_types: Vec<types.SqlType>, direction: copy.Direction,
+                       copy_sql: str, error: copy.Error) -> CopyPrepared {
+    let question = CopyQuestion {
+        setup: copyio_setup(table, column_types, ""),
+        copy_sql: copy_sql.clone(),
+        pieces: [],
+        send_done: direction is .From,
+        after: copyio_after(table, direction),
+    }
+    CopyPrepared { question, tenax: CopyAnswer { error: .Some(error.clone()) } }
+}
+
+priv fn copyio_from_case(mut t: std.Tape, table: copy.Table, column_types: Vec<types.SqlType>, direction: copy.Direction,
+                         copy_sql: str, shape: copy.Shape, data: Option<Vec<u8>>, mut goals: CopyGoals) -> CopyPrepared fails { BadSuite } {
+    let input = match data.clone() {
+        .Some(bytes) => bytes,
+        .None => copy.draw_input(mut t, shape),
+    }
+    let pieces = copy.draw_pieces(mut t, input)
+    copyio_note_cuts(mut goals, shape.options.format, input, pieces)
+    let tenax = copyio_tenax_input(table, column_types, shape, pieces, mut goals)?
+    let question = CopyQuestion {
+        setup: copyio_setup(table, column_types, ""),
+        copy_sql: copy_sql.clone(),
+        pieces,
+        send_done: true,
+        after: copyio_after(table, direction),
+    }
+    CopyPrepared { question, tenax }
+}
+
+priv fn copyio_draw_rows(mut t: std.Tape, shape: copy.Shape) -> Vec<Vec<Option<Vec<u8>>>> {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let count: u64 = if t.pick(8) == 0 { 0 } else { 1 + t.pick(4) }
+    for _ in 0..count { rows.push(copy.draw_values(mut t, shape)) }
+    rows
+}
+
+priv fn copyio_fix_generated(table: copy.Table, column_types: Vec<types.SqlType>, shape: copy.Shape,
+                             mut rows: Vec<Vec<Option<Vec<u8>>>>) {
+    for r in 0..rows.len() {
+        for c in 0..shape.columns.len() {
+            let table_col = shape.columns[c].table_column
+            if table.columns[table_col].is_generated && c < rows[r].len() {
+                rows[r][c] = .Some(copyio_default_stored(column_types[table_col]))
+            }
+        }
+    }
+}
+
+priv fn copyio_to_case(mut t: std.Tape, table: copy.Table, column_types: Vec<types.SqlType>, direction: copy.Direction,
+                       copy_sql: str, shape: copy.Shape, data: Option<Vec<u8>>) -> CopyPrepared {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    if data is .None { rows.append_move(copyio_draw_rows(mut t, shape)) }
+    copyio_fix_generated(table, column_types, shape, mut rows)
+    let insert = copyio_insert_sql(table, column_types, shape, rows)
+    let out: Vec<u8> = []
+    let writer = copy.Writer.new(shape)
+    copy.Writer.start(writer, mut out)
+    for row in rows { copy.Writer.row(writer, row, mut out) }
+    copy.Writer.end(writer, mut out)
+    let question = CopyQuestion {
+        setup: copyio_setup(table, column_types, insert),
+        copy_sql: copy_sql.clone(),
+        pieces: [],
+        send_done: false,
+        after: copyio_after(table, direction),
+    }
+    CopyPrepared { question, tenax: CopyAnswer { bytes: out } }
+}
+
+pub fn copyio_prepare_case(mut t: std.Tape, table: copy.Table, column_types: Vec<types.SqlType>, named: Vec<str>,
+                           given: Vec<copy.GivenOption>, direction: copy.Direction, data: Option<Vec<u8>>, mut goals: CopyGoals)
+    -> CopyPrepared
+    fails { BadSuite }
+{
+    let written = copyio_copy_statement(table, named, direction, given)
+    let reviewed = copyio_review(table, named, written.options, direction)
+    match reviewed {
+        .Err(error) => copyio_refused(table, column_types, direction, written.sql, error),
+        .Ok(pair) => {
+            let (_, shape) = pair
+            if direction is .From { copyio_from_case(mut t, table, column_types, direction, written.sql, shape, data, mut goals)? }
+            else { copyio_to_case(mut t, table, column_types, direction, written.sql, shape, data) }
+        },
+    }
+}
+
+priv fn copyio_missing_or_defect(row: copy.Row) -> copy.Error {
+    match row.missing.clone() {
+        .Some(error) => error,
+        .None => copy.Error { sqlstate: "XX000", message: "the reader gave a short row without a reason" },
+    }
+}
+
+priv fn copyio_need_more_error() -> copy.Error {
+    copy.Error { sqlstate: "XX000", message: "the reader wanted more input after the end" }
+}
+
+priv fn copyio_value_error(relation: str, line: u64, column: str, value: Option<Vec<u8>>, error: types.TypeError) -> copy.Error {
+    copy.Error {
+        sqlstate: error.sqlstate.clone(),
+        message: error.message.clone(),
+        detail: error.detail.clone(),
+        hint: error.hint.clone(),
+        context: .Some(copy.value_context(relation, line, column, value)),
+    }
+}
+
+priv fn copyio_binary_error(relation: str, line: u64, column: str, error: types.TypeError) -> copy.Error {
+    copy.Error {
+        sqlstate: error.sqlstate.clone(),
+        message: error.message.clone(),
+        detail: error.detail.clone(),
+        hint: error.hint.clone(),
+        context: .Some(copy.column_context(relation, line, column)),
+    }
+}
+
+priv fn copyio_int4_field(shape: copy.Shape, row: copy.Row, field: u64, bytes: [u8]) -> CopyField {
+    let text = std.text.from_utf8_lossy(bytes)
+    let converted: Result<Vec<u8>, types.TypeError> = try { .Ok(types.read_text(.Int4, text, types.NO_MODIFIER)?) } catch { e => .Err(e) }
+    match converted {
+        .Ok(stored) => .Value(.Some(stored)),
+        .Err(error) => .Soft(copyio_value_error(shape.relation, row.line, shape.columns[field].name, row.value(field), error)),
+    }
+}
+
+priv fn copyio_binary_field(shape: copy.Shape, row: copy.Row, field: u64, bytes: [u8], text: bool) -> CopyField {
+    if !text { return .Value(.Some(bytes.to_vec())) }
+    let checked: Result<Vec<u8>, types.TypeError> = try {
+        .Ok(types.read_binary(.Text, bytes, types.NO_MODIFIER, .Parameter(1))?)
+    } catch { e => .Err(e) }
+    match checked {
+        .Ok(stored) => .Value(.Some(stored)),
+        .Err(error) => .Soft(copyio_binary_error(shape.relation, row.line, shape.columns[field].name, error)),
+    }
+}
+
+priv fn copyio_field_value(shape: copy.Shape, column_types: Vec<types.SqlType>, row: copy.Row, field: u64) -> CopyField {
+    let table_col = shape.columns[field].table_column
+    match row.fields[field] {
+        .Null => .Value(.None),
+        .Default => .Value(.Some(copyio_default_stored(column_types[table_col]))),
+        .Bytes { start, end } => {
+            let bytes = row.bytes[start..end]
+            let column_type = column_types[table_col]
+            if shape.options.format is .Binary {
+                let is_text = column_type is .Text
+                return copyio_binary_field(shape, row, field, bytes, is_text)
+            }
+            if column_type is .Int4 { return copyio_int4_field(shape, row, field, bytes) }
+            .Value(.Some(bytes.to_vec()))
+        },
+    }
+}
+
+priv fn copyio_present_wrong(shape: copy.Shape, column_types: Vec<types.SqlType>, row: copy.Row) -> bool {
+    let limit = std.num.min(row.fields.len(), shape.columns.len())
+    for field in 0..limit {
+        if copyio_field_value(shape, column_types, row, field) is .Soft(_) { return true }
+    }
+    false
+}
+
+priv fn copyio_consume_row(mut state: CopyState, table: copy.Table, column_types: Vec<types.SqlType>, shape: copy.Shape,
+                           row: copy.Row, mut reader: copy.Reader, mut goals: CopyGoals) fails { copy.Error } {
+    let values: Vec<Option<Vec<u8>>> = []
+    for _ in table.columns { values.push(.None) }
+    let was_copied = Vec.filled(table.columns.len(), false)
+    let row_skipped = false
+    let short = row.fields.len() < shape.columns.len()
+    if short && copyio_present_wrong(shape, column_types, row) { goals.missing_after_wrong += 1 }
+    for field_index in 0..shape.columns.len() {
+        if field_index >= row.fields.len() { fail copyio_missing_or_defect(row) }
+        let table_col = shape.columns[field_index].table_column
+        was_copied[table_col] = true
+        match copyio_field_value(shape, column_types, row, field_index) {
+            .Value(value) => values[table_col] = value,
+            .Soft(error) => if shape.options.on_error is .Ignore {
+                let skipped = copy.Reader.skip_row(mut reader, row, field_index)
+                state.skipped += 1
+                if skipped.notice.clone() is .Some(notice) { state.notices.push(notice) }
+                if skipped.error.clone() is .Some(limit_error) { fail limit_error }
+                row_skipped = true
+                break
+            } else {
+                fail error
+            },
+        }
+    }
+    if row_skipped { return }
+    copyio_fill_uncopied(table, column_types, mut values, was_copied)
+    state.rows.push(values)
+}
+
+priv fn copyio_fill_uncopied(table: copy.Table, column_types: Vec<types.SqlType>, mut values: Vec<Option<Vec<u8>>>, was_copied: Vec<bool>) {
+    for j in 0..table.columns.len() {
+        if was_copied[j] { continue }
+        let column = table.columns[j].clone()
+        if column.is_generated || column.has_default { values[j] = .Some(copyio_default_stored(column_types[j])) }
+    }
+}
+
+priv fn copyio_take_steps(mut state: CopyState, mut reader: copy.Reader, table: copy.Table, column_types: Vec<types.SqlType>,
+                          shape: copy.Shape, mut goals: CopyGoals, finished: bool) -> bool fails { copy.Error } {
+    while true {
+        match copy.Reader.next(mut reader)? {
+            .Row(row) => copyio_consume_row(mut state, table, column_types, shape, row, mut reader, mut goals)?,
+            .NeedMore => if finished { fail copyio_need_more_error() } else { return false },
+            .End => return true,
+        }
+    }
+    true
+}
+
+priv fn copyio_rows_as_text(rows: Vec<Vec<Option<Vec<u8>>>>, column_types: Vec<types.SqlType>) -> Vec<Vec<Option<Vec<u8>>>> fails { BadSuite } {
+    let out: Vec<Vec<Option<Vec<u8>>>> = []
+    for row in rows {
+        let text_row: Vec<Option<Vec<u8>>> = []
+        for j in 0..row.len() {
+            match row[j].clone() {
+                .None => text_row.push(.None),
+                .Some(stored) => {
+                    let sql_type = column_types[j]
+                    let value = types.Value.read(sql_type.kind(types.NO_MODIFIER), stored) catch {
+                        types.Damaged { reason } => fail BadSuite { reason },
+                    }
+                    let written: Vec<u8> = []
+                    types.write_text(sql_type, value, types.OutputSettings {}, mut written)
+                    text_row.push(.Some(written))
+                },
+            }
+        }
+        out.push(text_row)
+    }
+    out
+}
+
+pub fn copyio_tenax_input(table: copy.Table, column_types: Vec<types.SqlType>, shape: copy.Shape, pieces: Vec<Vec<u8>>, mut goals: CopyGoals)
+    -> CopyAnswer
+    fails { BadSuite }
+{
+    let reader = copy.Reader.new(shape, COPYIO_ROW_LIMIT)
+    let state = CopyState {}
+    let outcome: Result<(), copy.Error> = try {
+        let ended = false
+        for piece in pieces {
+            if ended { break }
+            copy.Reader.push(mut reader, piece)
+            ended = copyio_take_steps(mut state, mut reader, table, column_types, shape, mut goals, false)?
+        }
+        if !ended {
+            copy.Reader.finish(mut reader)
+            let _ = copyio_take_steps(mut state, mut reader, table, column_types, shape, mut goals, true)?
+        }
+        .Ok(())
+    } catch { error => .Err(error) }
+    match outcome {
+        .Err(error) => CopyAnswer { error: .Some(error), notices: state.notices.clone(), rows: [], bytes: [], skipped: state.skipped },
+        .Ok(_) => {
+            if copy.Reader.skipped_rows(reader) is .Some(notice) { state.notices.push(notice) }
+            let rows = copyio_rows_as_text(state.rows, column_types)?
+            CopyAnswer { notices: state.notices.clone(), rows, skipped: state.skipped }
+        },
+    }
+}
+
+priv fn copyio_insert_columns(table: copy.Table, shape: copy.Shape) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for c in 0..shape.columns.len() {
+        if !table.columns[shape.columns[c].table_column].is_generated { kept.push(c) }
+    }
+    kept
+}
+
+pub fn copyio_insert_sql(table: copy.Table, column_types: Vec<types.SqlType>, shape: copy.Shape, rows: Vec<Vec<Option<Vec<u8>>>>) -> str {
+    if rows.len() == 0 { return "" }
+    let relation = copyio_ident(copyio_relation_name(table))
+    let kept = copyio_insert_columns(table, shape)
+    if kept.len() == 0 {
+        let out = ""
+        for _ in 0..rows.len() {
+            if !out.is_empty() { out.push("; ") }
+            out.push("INSERT INTO ${relation} DEFAULT VALUES")
+        }
+        out.push("; ")
+        return out
+    }
+    let names: Vec<str> = []
+    for c in kept { names.push(copyio_ident(shape.columns[c].name)) }
+    let out = "INSERT INTO ${relation} (${std.text.join(names, ", ")}) VALUES "
+    for r in 0..rows.len() {
+        if r > 0 { out.push(", ") }
+        out.push("(")
+        for i in 0..kept.len() {
+            if i > 0 { out.push(", ") }
+            let c = kept[i]
+            match rows[r][c].clone() {
+                .None => out.push("NULL"),
+                .Some(bytes) => {
+                    let table_col = shape.columns[c].table_column
+                    if column_types[table_col] is .Bytea { out.push("decode('${std.enc.hex_str(bytes)}','hex')") }
+                    else { out.push(copyio_literal(bytes)) }
+                },
+            }
+        }
+        out.push(")")
+    }
+    out.push("; ")
+    out
+}
+
+pub fn copyio_question_sent(question: CopyQuestion) -> str {
+    let input: Vec<u8> = []
+    let lengths: Vec<str> = []
+    for piece in question.pieces {
+        input.push_bytes(piece)
+        lengths.push("${piece.len()}")
+    }
+    "${question.setup} ${question.copy_sql} ${question.after} input=${copyio_full_hex(input)} pieces=[${std.text.join(lengths, ",")}]"
+}
+
+priv fn copyio_answer_from_replies(replies: Vec<CopyReply>) -> CopyAnswer {
+    let error = replies[1].error.clone()
+    let rows = if error is .None { replies[2].rows.clone() } else { [] }
+    let final_error = if error is .Some(_) { error } else { replies[2].error.clone() }
+    CopyAnswer {
+        error: final_error,
+        notices: replies[1].notices.clone(),
+        rows,
+        bytes: replies[1].bytes.clone(),
+        skipped: copyio_pg_skipped(replies[1].notices.clone()),
+    }
+}
+
+pub fn copyio_ask(mut client: CopyClient, question: CopyQuestion) -> CopyAnswer needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let replies = copyio_exchange(mut client, question.setup, question.copy_sql, question.pieces, question.send_done, question.after)?
+    if replies[0].error.clone() is .Some(error) {
+        fail BadSuite { reason: "case setup failed: ${copyio_error_short(error)}" }
+    }
+    copyio_answer_from_replies(replies)
+}
+
+priv fn copyio_error_only(answer: CopyAnswer) -> CopyAnswer {
+    CopyAnswer { error: answer.error.clone(), notices: answer.notices.clone(), skipped: answer.skipped }
+}
+
+pub fn copyio_options_part(mut client: CopyClient, mut t: std.Tape, count: u64, mut goals: CopyGoals)
+    -> CopyPart
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let cases: Vec<CopyCase> = []
+    let asked: Vec<CopyAnswer> = []
+    for _ in 0..count {
+        let original = copy.draw_table(mut t)
+        let direction: copy.Direction = if t.bool() { .From } else { .To }
+        let query = direction is .To && t.pick(4) == 0
+        let table = if query { copyio_query_table(original) } else { original }
+        let column_types = copyio_draw_types(mut t, table, .AllText)
+        let named = if query { [] } else { copy.draw_named(mut t, table) }
+        let given = copy.draw_given(mut t, table, direction)
+        let prepared = copyio_prepare_case(mut t, table, column_types, named, given, direction, .Some([]), mut goals)?
+        let sent = copyio_question_sent(prepared.question)
+        let pg = copyio_error_only(copyio_ask(mut client, prepared.question)?)
+        let tenax = copyio_error_only(prepared.tenax)
+        copyio_note_answer_goals(mut goals, pg, tenax)
+        asked.push(pg)
+        cases.push(CopyCase { sent, tenax })
+    }
+    copyio_compare("options", true, cases, asked)
+}
+
+pub fn copyio_input_part(name: str, mut client: CopyClient, mut t: std.Tape, count: u64, format: copy.Format, mode: CopyTypes, mut goals: CopyGoals)
+    -> CopyPart
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let cases: Vec<CopyCase> = []
+    let asked: Vec<CopyAnswer> = []
+    for _ in 0..count {
+        let table = copy.draw_table(mut t)
+        let column_types = copyio_draw_types(mut t, table, mode)
+        let named = copy.draw_named(mut t, table)
+        let given = copy.draw_options(mut t, table, format, .From)
+        let prepared = copyio_prepare_case(mut t, table, column_types, named, given, .From, .None, mut goals)?
+        let sent = copyio_question_sent(prepared.question)
+        let pg = copyio_ask(mut client, prepared.question)?
+        copyio_note_answer_goals(mut goals, pg, prepared.tenax)
+        asked.push(pg)
+        cases.push(CopyCase { sent, tenax: prepared.tenax })
+    }
+    copyio_compare(name, true, cases, asked)
+}
+
+pub fn copyio_output_part(name: str, mut client: CopyClient, mut t: std.Tape, count: u64, format: copy.Format, mode: CopyTypes, mut goals: CopyGoals)
+    -> CopyPart
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let cases: Vec<CopyCase> = []
+    let asked: Vec<CopyAnswer> = []
+    for _ in 0..count {
+        let table = copy.draw_table(mut t)
+        let column_types = copyio_draw_types(mut t, table, mode)
+        let named = copy.draw_named(mut t, table)
+        let given = copy.draw_options(mut t, table, format, .To)
+        let prepared = copyio_prepare_case(mut t, table, column_types, named, given, .To, .None, mut goals)?
+        let sent = copyio_question_sent(prepared.question)
+        let pg = copyio_ask(mut client, prepared.question)?
+        copyio_note_answer_goals(mut goals, pg, prepared.tenax)
+        asked.push(pg)
+        cases.push(CopyCase { sent, tenax: prepared.tenax })
+    }
+    copyio_compare(name, true, cases, asked)
+}

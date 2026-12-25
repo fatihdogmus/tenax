@@ -1,0 +1,296 @@
+namespace testkit
+
+const COPYIO_NS_PER_MS: u64 = 1_000_000
+const COPYIO_TIMEOUT_MS: u64 = 30_000
+const COPYIO_LONGEST_MESSAGE: u64 = 100_000_000
+
+priv struct CopyLayouts {
+    auth_ok: WireLayout
+    parameter_status: WireLayout
+    backend_key: WireLayout
+    ready: WireLayout
+    error: WireLayout
+    notice: WireLayout
+    command: WireLayout
+    copy_in: WireLayout
+    copy_out: WireLayout
+    copy_data: WireLayout
+    copy_done: WireLayout
+    row_description: WireLayout
+    data_row: WireLayout
+}
+
+pub struct CopyClient {
+    priv socket: i32
+    priv unread: Vec<u8> = []
+    priv at: u64 = 0
+    priv layouts: CopyLayouts
+    priv timeout_ms: u64
+}
+
+pub struct CopyReply {
+    pub error: Option<copy.Error> = .None
+    pub notices: Vec<copy.Notice> = []
+    pub rows: Vec<Vec<Option<Vec<u8>>>> = []
+    pub bytes: Vec<u8> = []
+}
+
+priv fn copyio_layout(layouts: Vec<WireLayout>, name: str) -> WireLayout fails { BadSuite } {
+    for layout in layouts {
+        if layout.name == name { return layout.clone() }
+    }
+    fail BadSuite { reason: "the wire layouts have no $name" }
+}
+
+priv fn copyio_layouts() -> CopyLayouts fails { BadSuite } {
+    let all = wire_layouts()
+    let auth_ok = copyio_layout(all, "AuthenticationOk")?
+    let parameter_status = copyio_layout(all, "ParameterStatus")?
+    let backend_key = copyio_layout(all, "BackendKeyData")?
+    let ready = copyio_layout(all, "ReadyForQuery")?
+    let error = copyio_layout(all, "ErrorResponse")?
+    let notice = copyio_layout(all, "NoticeResponse")?
+    let command = copyio_layout(all, "CommandComplete")?
+    let copy_in = copyio_layout(all, "CopyInResponse")?
+    let copy_out = copyio_layout(all, "CopyOutResponse")?
+    let copy_data = copyio_layout(all, "CopyData")?
+    let copy_done = copyio_layout(all, "CopyDone")?
+    let row_description = copyio_layout(all, "RowDescription")?
+    let data_row = copyio_layout(all, "DataRow")?
+    CopyLayouts {
+        auth_ok, parameter_status, backend_key, ready, error, notice, command, copy_in,
+        copy_out, copy_data, copy_done, row_description, data_row,
+    }
+}
+
+pub fn copyio_connect(user: str, database: str) -> CopyClient needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let socket = WireNet.open() catch { NotReady { reason } => fail BadSuite { reason } }
+    let layouts = copyio_layouts()?
+    let client = CopyClient { socket, layouts, timeout_ms: COPYIO_TIMEOUT_MS }
+    errdefer WireNet.close(client.socket)
+    let parameters: Vec<WireValue> = []
+    for (key, value) in [("user", user.clone()), ("database", database.clone())] {
+        parameters.push(.Record([
+            WireField { name: "name", value: .Bytes(std.bytes.of_str(key)) },
+            WireField { name: "value", value: .Bytes(std.bytes.of_str(value)) },
+        ]))
+    }
+    let startup = encode_message(WireMessage {
+        name: "StartupMessage",
+        fields: [
+            WireField { name: "major", value: .Number(3) },
+            WireField { name: "parameters", value: .List(parameters) },
+        ],
+    }, true)?
+    WireNet.send(client.socket, startup) catch { NotReady { reason } => fail BadSuite { reason } }
+    copyio_login_loop(mut client)?
+    client
+}
+
+priv fn copyio_login_loop(mut client: CopyClient) needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let authenticated = false
+    let ready = false
+    while !ready {
+        let message = copyio_read_message(mut client)?
+        match message.name {
+            "AuthenticationOk" => { authenticated = true },
+            "ParameterStatus" => (),
+            "BackendKeyData" => (),
+            "NoticeResponse" => (),
+            "ReadyForQuery" => { ready = true },
+            "ErrorResponse" => fail BadSuite { reason: "the login was refused: ${copyio_error_short(copyio_error_from(message))}" },
+            _ => fail BadSuite { reason: "unexpected message during login: ${message.name}" },
+        }
+    }
+    if !authenticated { fail BadSuite { reason: "the server did not accept a trust login" } }
+}
+
+pub fn copyio_close(client: CopyClient) needs { WireNet } {
+    WireNet.close(client.socket)
+}
+
+priv fn copyio_read_message(mut client: CopyClient) -> WireMessage needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let deadline = std.sys.Clock.now() + client.timeout_ms * COPYIO_NS_PER_MS
+    while true {
+        let available = client.unread.len() - client.at
+        if available >= 5 {
+            let start = client.at
+            let length = std.bytes.load_u32_be(client.unread, start + 1).to_u64()
+            if length < 4 || length > COPYIO_LONGEST_MESSAGE {
+                fail BadSuite { reason: "a reply declares the length $length" }
+            }
+            if available >= length + 1 {
+                let message = copyio_decode(client.layouts, client.unread[start..start + length + 1])?
+                client.at = start + length + 1
+                if client.at == client.unread.len() {
+                    client.unread.clear()
+                    client.at = 0
+                }
+                return message
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail BadSuite { reason: "the server sent no complete reply in ${client.timeout_ms} ms" }
+        }
+        let wait_ms = (deadline - now) / COPYIO_NS_PER_MS
+        match WireNet.receive(client.socket, std.num.max(1, wait_ms)) {
+            .Bytes(bytes) => client.unread.append_copy(bytes),
+            .Nothing => (),
+            .Closed => fail BadSuite { reason: "the server closed the connection" },
+            .Broken(reason) => fail BadSuite { reason: "a broken connection: $reason" },
+        }
+    }
+    fail BadSuite { reason: "no reply" }
+}
+
+priv fn copyio_decode(layouts: CopyLayouts, frame: [u8]) -> WireMessage fails { BadSuite } {
+    let first = frame[0]
+    let message: Option<WireMessage> = match first {
+        'E' => decode_as(layouts.error, frame),
+        'N' => decode_as(layouts.notice, frame),
+        'C' => decode_as(layouts.command, frame),
+        'Z' => decode_as(layouts.ready, frame),
+        'G' => decode_as(layouts.copy_in, frame),
+        'H' => decode_as(layouts.copy_out, frame),
+        'd' => decode_as(layouts.copy_data, frame),
+        'c' => decode_as(layouts.copy_done, frame),
+        'T' => decode_as(layouts.row_description, frame),
+        'D' => decode_as(layouts.data_row, frame),
+        'S' => decode_as(layouts.parameter_status, frame),
+        'K' => decode_as(layouts.backend_key, frame),
+        'R' => decode_as(layouts.auth_ok, frame),
+        _ => fail BadSuite { reason: "unknown reply message type ${first}" },
+    }
+    let .Some(message) = message else {
+        fail BadSuite { reason: "cannot decode reply message type ${first}" }
+    }
+    message
+}
+
+priv fn copyio_append_query(mut batch: Vec<u8>, sql: str) {
+    batch.push('Q')
+    batch.push_u32_be((sql.len() + 5).to_u32())
+    batch.push_bytes(std.bytes.of_str(sql))
+    batch.push(0)
+}
+
+priv fn copyio_append_data(mut batch: Vec<u8>, piece: [u8]) {
+    batch.push('d')
+    batch.push_u32_be((piece.len() + 4).to_u32())
+    batch.push_bytes(piece)
+}
+
+priv fn copyio_append_done(mut batch: Vec<u8>) {
+    batch.push('c')
+    batch.push_u32_be(4)
+}
+
+priv fn copyio_build_batch(setup: str, copy_sql: str, pieces: Vec<Vec<u8>>, send_done: bool, after: str) -> Vec<u8> {
+    let batch: Vec<u8> = []
+    copyio_append_query(mut batch, setup)
+    copyio_append_query(mut batch, copy_sql)
+    for piece in pieces { copyio_append_data(mut batch, piece) }
+    if send_done { copyio_append_done(mut batch) }
+    copyio_append_query(mut batch, after)
+    batch
+}
+
+priv fn copyio_take_reply(mut replies: Vec<CopyReply>, at: u64, message: WireMessage) {
+    match message.name {
+        "ErrorResponse" => { if replies[at].error is .None { replies[at].error = .Some(copyio_error_from(message)) } },
+        "NoticeResponse" => replies[at].notices.push(copyio_notice_from(message)),
+        "DataRow" => replies[at].rows.push(copyio_row_from(message)),
+        "CopyData" => replies[at].bytes.append_copy(copyio_data_from(message)),
+        _ => (),
+    }
+}
+
+priv fn copyio_read_replies(mut client: CopyClient) -> Vec<CopyReply> needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let replies: Vec<CopyReply> = [CopyReply {}]
+    let ready: u64 = 0
+    while true {
+        let message = copyio_read_message(mut client)?
+        if message.name == "ReadyForQuery" {
+            ready += 1
+            if ready == 3 { break }
+            replies.push(CopyReply {})
+        } else {
+            copyio_take_reply(mut replies, replies.len() - 1, message)
+        }
+    }
+    replies
+}
+
+pub fn copyio_exchange(mut client: CopyClient, setup: str, copy_sql: str, pieces: Vec<Vec<u8>>, send_done: bool, after: str)
+    -> Vec<CopyReply>
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let batch = copyio_build_batch(setup, copy_sql, pieces, send_done, after)
+    WireNet.send(client.socket, batch) catch { NotReady { reason } => fail BadSuite { reason } }
+    copyio_read_replies(mut client)?
+}
+
+priv fn copyio_text_field(message: WireMessage, wanted: str) -> Option<str> {
+    for field in message.fields {
+        if field.name != wanted { continue }
+        if field.value is .Bytes(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    }
+    .None
+}
+
+priv fn copyio_parse_position(text: str) -> Option<u32> {
+    let number: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match number {
+        .Some(value) => if value > 4_294_967_295 { .None } else { .Some(value.to_u32()) },
+        .None => .None,
+    }
+}
+
+priv fn copyio_error_from(message: WireMessage) -> copy.Error {
+    let position: Option<u32> = if copyio_text_field(message, "position") is .Some(text) { copyio_parse_position(text) } else { .None }
+    copy.Error {
+        sqlstate: copyio_text_field(message, "code") ?? "",
+        message: copyio_text_field(message, "message") ?? "",
+        detail: copyio_text_field(message, "detail"),
+        hint: copyio_text_field(message, "hint"),
+        context: copyio_text_field(message, "where"),
+        position,
+    }
+}
+
+priv fn copyio_notice_from(message: WireMessage) -> copy.Notice {
+    copy.Notice { message: copyio_text_field(message, "message") ?? "", context: copyio_text_field(message, "where") }
+}
+
+priv fn copyio_row_from(message: WireMessage) -> Vec<Option<Vec<u8>>> {
+    let row: Vec<Option<Vec<u8>>> = []
+    for field in message.fields {
+        if field.name != "values" { continue }
+        if field.value is .List(items) {
+            for item in items {
+                match item {
+                    .Null => row.push(.None),
+                    .Bytes(bytes) => row.push(.Some(bytes.clone())),
+                    _ => row.push(.None),
+                }
+            }
+        }
+    }
+    row
+}
+
+priv fn copyio_data_from(message: WireMessage) -> Vec<u8> {
+    for field in message.fields {
+        if field.name == "data" {
+            if field.value is .Bytes(bytes) { return bytes.clone() }
+        }
+    }
+    []
+}

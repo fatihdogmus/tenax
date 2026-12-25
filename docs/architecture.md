@@ -89,6 +89,7 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 | `tenax-parser` | Pure Blood | Pure Blood AST definitions and conversion from `tenax-parser-ffi`. |
 | `tenax-settings` | Pure Blood | PostgreSQL's settings (`SET`, `SHOW`, `RESET`): their table, the check of each value, and what a transaction does to them. |
 | `tenax-types` | Pure Blood | Datum representation, text/binary I/O, casts, comparisons, hashing, `numeric`, date/time, Unicode normalization (NFKC), a small part of arrays, `json` and `jsonb` as stored values, and in Phase 3 all of arrays and JSON, and ICU collations. |
+| `tenax-copy` | Pure Blood | The formats of `COPY`: its options, and text, CSV and binary data read into rows of fields and written from them, with PostgreSQL's errors. It knows neither tables nor sockets. |
 | `tenax-builtins` | Pure Blood | Built-in functions, operators, aggregates, and window functions keyed by PostgreSQL OID. |
 | `tenax-catalog` | Pure Blood | Catalog model, build-time `*.dat` bootstrap, `pg_catalog`/`information_schema` tables, `metadataVersion` cache, transaction-local DDL overlay, Phase 2 F1 schema state machine. |
 | `tenax-binder` | Pure Blood | Name resolution, overload resolution, implicit coercion, view expansion, Phase 3 `PL/pgSQL` & trigger binding. |

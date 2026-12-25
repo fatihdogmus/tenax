@@ -1,0 +1,345 @@
+// Ported from src/backend/commands/copyfromparse.c of PostgreSQL 18.6.
+// Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+// Portions Copyright (c) 1994, Regents of the University of California
+namespace copy
+
+@derive(Copy, Eq)
+priv enum BinaryPhase {
+    Signature
+    Flags
+    ExtensionLength
+    SkippingExtension
+    RowCount
+    FieldSize
+    FieldData
+    AfterMarker
+}
+
+priv enum BinaryProgress {
+    Continue
+    Step(Step)
+}
+
+pub struct BinaryReader {
+    priv shape: Shape
+    priv row_limit: u64
+    priv phase: BinaryPhase
+    priv buffer: std.bytes.Bytes
+    priv start: u64
+    priv finished: bool
+    priv ended: bool
+    priv failure: Option<Error>
+    priv skipped: u64
+    priv line: u64
+    priv field_index: u64
+    priv field_start: u64
+    priv field_left: u64
+    priv row_size: u64
+    priv row_bytes: Vec<u8>
+    priv row_fields: Vec<Field>
+    priv last_line: Option<u64>
+}
+
+pub fn BinaryReader.new(shape: Shape, row_limit: u64) -> BinaryReader {
+    BinaryReader {
+        shape: shape.clone(),
+        row_limit,
+        phase: .Signature,
+        buffer: std.bytes.Bytes.new(),
+        start: 0,
+        finished: false,
+        ended: false,
+        failure: .None,
+        skipped: 0,
+        line: 0,
+        field_index: 0,
+        field_start: 0,
+        field_left: 0,
+        row_size: 0,
+        row_bytes: [],
+        row_fields: [],
+        last_line: .None,
+    }
+}
+
+pub fn BinaryReader.push(mut r: BinaryReader, piece: [u8]) {
+    if r.ended || r.failure is .Some(_) { return }
+    r.compact()
+    r.buffer.push_bytes(piece)
+}
+
+pub fn BinaryReader.finish(mut r: BinaryReader) {
+    if r.ended || r.failure is .Some(_) { return }
+    r.finished = true
+}
+
+pub fn BinaryReader.next(mut r: BinaryReader) -> Step fails { Error } {
+    if r.failure is .Some(error) { fail error.clone() }
+    if r.ended { return .End }
+    let step = try {
+        loop {
+            match r.phase {
+                .Signature => { if r.next_signature()? is .Step(step) { break step } },
+                .Flags => { if r.next_flags()? is .Step(step) { break step } },
+                .ExtensionLength => { if r.next_extension_length()? is .Step(step) { break step } },
+                .SkippingExtension => { if r.next_extension()? is .Step(step) { break step } },
+                .RowCount => { if r.next_row_count()? is .Step(step) { break step } },
+                .FieldSize => { if r.next_field_size() is .Step(step) { break step } },
+                .FieldData => { if r.next_field_data() is .Step(step) { break step } },
+                .AfterMarker => break r.next_after_marker()?,
+            }
+        }
+    } catch {
+        error => {
+            r.record_failure(error)
+            fail error
+        },
+    }
+    match step {
+        .Row(row) => {
+            if row.missing is .Some(error) { r.record_failure(error) }
+            .Row(row)
+        },
+        .NeedMore => .NeedMore,
+        .End => .End,
+    }
+}
+
+pub fn BinaryReader.held(r: BinaryReader) -> u64 {
+    (r.buffer.len() - r.start) + r.row_bytes.len()
+}
+
+pub fn BinaryReader.row_context(r: BinaryReader) -> str {
+    if r.last_line is .Some(line) { line_context(r.shape.relation, line) } else { "" }
+}
+
+priv fn BinaryReader.next_signature(mut r: BinaryReader) -> BinaryProgress fails { Error } {
+    if r.available() < 11 {
+        if r.finished { fail binary_header_error("COPY file signature not recognized") }
+        return .Step(.NeedMore)
+    }
+    if !std.bytes.eq(r.buffer.view_range(r.start, r.start + 11), BINARY_SIGNATURE) {
+        fail binary_header_error("COPY file signature not recognized")
+    }
+    r.start += 11
+    r.phase = .Flags
+    .Continue
+}
+
+priv fn BinaryReader.next_flags(mut r: BinaryReader) -> BinaryProgress fails { Error } {
+    if r.available() < 4 {
+        if r.finished { fail binary_header_error("invalid COPY file header (missing flags)") }
+        return .Step(.NeedMore)
+    }
+    let flags = r.take_u32()
+    if flags & 0x0001_0000 != 0 {
+        fail binary_header_error("invalid COPY file header (WITH OIDS)")
+    }
+    if flags & 0xfffe_0000 != 0 {
+        fail binary_header_error("unrecognized critical flags in COPY file header")
+    }
+    r.phase = .ExtensionLength
+    .Continue
+}
+
+priv fn BinaryReader.next_extension_length(mut r: BinaryReader) -> BinaryProgress fails { Error } {
+    if r.available() < 4 {
+        if r.finished { fail binary_header_error("invalid COPY file header (missing length)") }
+        return .Step(.NeedMore)
+    }
+    let length = r.take_u32()
+    if length & 0x8000_0000 != 0 {
+        fail binary_header_error("invalid COPY file header (missing length)")
+    }
+    r.skipped = length.to_u64()
+    r.phase = if r.skipped == 0 { .RowCount } else { .SkippingExtension }
+    .Continue
+}
+
+priv fn BinaryReader.next_extension(mut r: BinaryReader) -> BinaryProgress fails { Error } {
+    let available = r.available()
+    if available == 0 {
+        if r.finished { fail binary_header_error("invalid COPY file header (wrong length)") }
+        return .Step(.NeedMore)
+    }
+    let taken = std.num.min(available, r.skipped)
+    r.start += taken
+    r.skipped -= taken
+    if r.skipped == 0 { r.phase = .RowCount }
+    .Continue
+}
+
+priv fn BinaryReader.next_after_marker(mut r: BinaryReader) -> Step fails { Error } {
+    if r.available() > 0 {
+        let context = line_context(r.shape.relation, r.line)
+        fail binary_row_error("received copy data after EOF marker", context)
+    }
+    if r.finished {
+        r.ended = true
+        r.discard()
+        return .End
+    }
+    .NeedMore
+}
+
+priv fn BinaryReader.available(r: BinaryReader) -> u64 { r.buffer.len() - r.start }
+
+priv fn BinaryReader.take_u32(mut r: BinaryReader) -> u32 {
+    let value = std.bytes.load_u32_be(r.buffer.view_of(), r.start)
+    r.start += 4
+    value
+}
+
+priv fn BinaryReader.compact(mut r: BinaryReader) {
+    if r.start == 0 { return }
+    r.buffer.consume(r.start)
+    r.start = 0
+}
+
+priv fn BinaryReader.discard(mut r: BinaryReader) {
+    r.buffer = std.bytes.Bytes.new()
+    r.start = 0
+    r.skipped = 0
+    r.field_left = 0
+    r.row_bytes = []
+    r.row_fields = []
+}
+
+priv fn BinaryReader.record_failure(mut r: BinaryReader, error: Error) {
+    r.failure = .Some(error.clone())
+    r.discard()
+}
+
+priv fn BinaryReader.next_row_count(mut r: BinaryReader) -> BinaryProgress fails { Error } {
+    if r.available() < 2 {
+        if !r.finished { return .Step(.NeedMore) }
+        r.ended = true
+        r.discard()
+        return .Step(.End)
+    }
+    let count = std.bytes.load_i16_be(r.buffer.view_of(), r.start)
+    r.start += 2
+    r.line += 1
+    r.row_bytes = []
+    r.row_fields = []
+    r.row_size = 2
+    r.field_index = 0
+    r.field_start = 0
+    r.field_left = 0
+    if count == -1 {
+        r.phase = .AfterMarker
+        return .Continue
+    }
+    let expected = r.shape.columns.len()
+    if count.to_i64() != expected.to_i64() {
+        let message = "row field count is ${count}, expected ${expected}"
+        let context = line_context(r.shape.relation, r.line)
+        fail binary_row_error(message, context)
+    }
+    if r.row_size > r.row_limit {
+        let error = binary_row_limit_error(r.shape.relation, r.row_limit, r.line)
+        return .Step(r.deliver_missing(error))
+    }
+    if expected == 0 { return .Step(r.deliver_row()) }
+    r.phase = .FieldSize
+    .Continue
+}
+
+priv fn BinaryReader.next_field_size(mut r: BinaryReader) -> BinaryProgress {
+    r.field_start = r.row_bytes.len()
+    if r.available() < 4 {
+        if !r.finished { return .Step(.NeedMore) }
+        return .Step(r.field_failed("unexpected EOF in COPY data"))
+    }
+    let size = std.bytes.load_i32_be(r.buffer.view_of(), r.start)
+    r.start += 4
+    if size < -1 { return .Step(r.field_failed("invalid field size")) }
+    let length = if size == -1 { 0 } else { size }
+    let next = r.row_size + 4 + length.to_u64()
+    if next > r.row_limit {
+        let error = binary_row_limit_error(r.shape.relation, r.row_limit, r.line)
+        return .Step(r.deliver_missing(error))
+    }
+    r.row_size = next
+    if size == -1 {
+        r.row_fields.push(.Null)
+        r.field_index += 1
+        return r.after_field()
+    }
+    r.field_left = length.to_u64()
+    if length == 0 {
+        r.row_fields.push(.Bytes { start: r.field_start, end: r.row_bytes.len() })
+        r.field_index += 1
+        return r.after_field()
+    }
+    r.phase = .FieldData
+    .Continue
+}
+
+priv fn BinaryReader.next_field_data(mut r: BinaryReader) -> BinaryProgress {
+    let available = r.available()
+    if available > 0 {
+        let taken = std.num.min(available, r.field_left)
+        let piece = r.buffer.view_range(r.start, r.start + taken)
+        r.row_bytes.push_bytes(piece)
+        r.start += taken
+        r.field_left -= taken
+    }
+    if r.field_left == 0 {
+        r.row_fields.push(.Bytes { start: r.field_start, end: r.row_bytes.len() })
+        r.field_index += 1
+        return r.after_field()
+    }
+    if r.finished { return .Step(r.field_failed("unexpected EOF in COPY data")) }
+    .Step(.NeedMore)
+}
+
+priv fn BinaryReader.after_field(mut r: BinaryReader) -> BinaryProgress {
+    if r.field_index == r.shape.columns.len() { return .Step(r.deliver_row()) }
+    r.phase = .FieldSize
+    .Continue
+}
+
+priv fn BinaryReader.field_failed(mut r: BinaryReader, message: str) -> Step {
+    let column = r.shape.columns[r.field_index].name.clone()
+    let context = column_context(r.shape.relation, r.line, column)
+    let error = binary_row_error(message, context)
+    let keep = r.field_start
+    r.row_bytes.truncate(keep)
+    r.deliver_missing(error)
+}
+
+priv fn BinaryReader.deliver_row(mut r: BinaryReader) -> Step {
+    let fields = std.mem.replace(mut r.row_fields, [])
+    let bytes = std.mem.replace(mut r.row_bytes, [])
+    let row = Row { line: r.line, bytes, fields }
+    r.last_line = .Some(r.line)
+    r.field_left = 0
+    r.field_index = 0
+    r.phase = .RowCount
+    .Row(row)
+}
+
+priv fn BinaryReader.deliver_missing(mut r: BinaryReader, error: Error) -> Step {
+    let fields = std.mem.replace(mut r.row_fields, [])
+    let bytes = std.mem.replace(mut r.row_bytes, [])
+    let row = Row { line: r.line, bytes, fields, missing: .Some(error.clone()) }
+    r.last_line = .Some(r.line)
+    .Row(row)
+}
+
+priv fn binary_header_error(message: str) -> Error {
+    Error { sqlstate: "22P04", message: message.clone() }
+}
+
+priv fn binary_row_error(message: str, context: str) -> Error {
+    Error { sqlstate: "22P04", message: message.clone(), context: .Some(context.clone()) }
+}
+
+priv fn binary_row_limit_error(relation: str, limit: u64, line: u64) -> Error {
+    Error {
+        sqlstate: "54000",
+        message: "COPY row is larger than the limit of ${limit} bytes",
+        context: .Some(line_context(relation, line)),
+    }
+}
