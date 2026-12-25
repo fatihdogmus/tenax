@@ -37,13 +37,11 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 * **Builds:** `tenax` is built as it is shipped. `testkit` is a development build, because it mostly waits for servers and builds in less than half the time.
 * **Caches** hold only what is downloaded or built from pinned sources, under keys made of those pins. Test results and Blood's store are never cached, so every run really runs every test.
 
-### Checking a change before it is on `main`
+### Checking a change
 
 **Normal tests run on the development machine, heavy ones in CI.** `blood check`, `blood lint` and `blood test` with the seeds in the test files run locally before a push. Suites that need containers, and long runs with random input, such as many seeds or everything the nightly run does, run only in CI.
 
-1. The main session pushes the change to a branch `check/<topic>`. That runs everything a push to `main` runs.
-2. If the change touches the store, transactions or a comparison with a real server, it also starts the large sizes: `gh workflow run nightly.yaml --ref check/<topic>`.
-3. When both pass, the change goes to `main`, and the branch is deleted.
+**Nobody waits for CI.** The main session pushes a verified change straight to `main` and goes on with the next one. If the change touches the store, transactions or a comparison with a real server, it also starts the large sizes: `gh workflow run nightly.yaml --ref main`. When a run fails, the repair comes before other work. A milestone is only shown to the owner when both runs pass on its last commit.
 
 A planted mistake that only a real server can show gets a branch of its own, which never goes to `main`. Containers are used locally only for something quick, such as asking PostgreSQL about one statement or replaying one token. An orchestrator that needs such a suite says so in its report, because only the main session pushes.
 
