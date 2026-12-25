@@ -56,7 +56,7 @@ one per line, with `at` in parentheses. An empty list means that the rule holds.
 | Rule | What it reports |
 |---|---|
 | `uses_only_allowed(project, allowed)` | A use between packages that the list does not allow, a package with no entry, or an allowed use that nothing uses |
-| `matches_manifests(project)` | A use that `deps` or `test_deps` does not list, or a listed package that shipped code or tests do not use |
+| `matches_manifests(project)` | A used package that `deps` or `test_deps` does not list, or a listed package that shipped code or tests do not use |
 | `has_no_circles(project)` | Packages that use each other, directly or through others. Folders of one package may |
 | `has_no_folder_circles(project, packages)` | The same for folders of the named packages |
 | `declares_ffi_only_in(project, names)` | A package that declares `ffi` in its `package.blood`, but is not named |
@@ -71,7 +71,10 @@ one of the names may use that name, but another name in the same `Limit` or in `
   together. A package's uses of itself and of Blood's std are never reported, so the list does not name them.
 - `matches_manifests` compares shipped code with `deps` and tests with `deps` and `test_deps`. A shipped use must be
   in `deps`, a test use in `deps` or `test_deps`, every `deps` entry must be used by shipped code (if only tests use
-  it, that is reported), and every `test_deps` entry must be used by tests.
+  it, that is reported), and every `test_deps` entry must be used by tests. A missing package is reported once for each
+  pair of packages, with one of its uses in `at`; if shipped code and tests both need it, only the shipped use is
+  reported, because listing it in `deps` covers both. The text names only the packages, as in
+  `the package.blood of web does not list stock in deps, but web uses it`.
 - `has_no_circles` and `has_no_folder_circles` report each circle once, and every use that is part of a circle is part
   of a reported one.
 - `used_only_by` takes `Limit { names, users }`, saying that only code matching `users` may use `names`. An empty
