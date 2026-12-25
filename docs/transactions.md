@@ -197,5 +197,5 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every
 | Sweep old markers | `sweep_markers`. Nothing calls it regularly yet |
 
 * **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
-* **Errors.** `TxnError.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.
+* **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.
 * **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).
