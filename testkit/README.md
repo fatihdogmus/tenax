@@ -8,13 +8,27 @@ against it. It also runs tests of overlapping transactions: PostgreSQL's isolati
 ## Set up
 
 You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer, `make`,
-`curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
+`curl`, `diff`, `setpriv` (in util-linux) and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [pkg/parser-ffi/README.md](../pkg/parser-ffi/README.md) says.
 2. Download FoundationDB's client once, as [pkg/fdb-ffi/README.md](../pkg/fdb-ffi/README.md#the-library) says.
-3. Download the Blood packages in `package.lock`: `blood pkg fetch`
-4. Build the runner: `blood build testkit.main -o testkit/out/testkit`
-5. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
+3. Download FoundationDB's server once. Run this in `testkit/`:
+
+   ```sh
+   curl --fail --location --remote-name-all \
+     "https://github.com/apple/foundationdb/releases/download/8.0.1/fdbserver.$(uname -m)" \
+     "https://github.com/apple/foundationdb/releases/download/8.0.1/fdbcli.$(uname -m)"
+   sha256sum --check --ignore-missing foundationdb.sha256
+   mkdir -p foundationdb
+   mv "fdbserver.$(uname -m)" foundationdb/fdbserver
+   mv "fdbcli.$(uname -m)" foundationdb/fdbcli
+   chmod +x foundationdb/fdbserver foundationdb/fdbcli
+   ```
+
+   Git ignores the result. Only `testkit` uses it: Tenax [never ships FoundationDB's server](../docs/decisions/0078-deployed-and-scaled-separately.md).
+4. Download the Blood packages in `package.lock`: `blood pkg fetch`
+5. Build the runner: `blood build testkit.main -o testkit/out/testkit`
+6. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
 
 PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must prove a password with SCRAM. `scram_user` has the password
 `correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created, so after a change to it run
@@ -23,14 +37,18 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 
 ## A cluster for Tenax
 
-The program `tenax` needs a running FoundationDB cluster and FoundationDB's client library to start. So do the commands that start it:
-`wire --tenax`, `passwords --tenax`, `drivers --tenax`, `load` and `cluster`. Start the cluster:
+The program `tenax` needs a running FoundationDB cluster. The commands that start it (`wire --tenax`, `passwords --tenax`, `drivers --tenax`, `load` and
+`cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it at the end.
+So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
+
+With `--cluster-file FILE` they use a cluster that is already running, and start none. For the three processes of `compose.yaml`, start them with
+`docker compose up --detach --wait fdb-1 fdb-2 fdb-3` and write this line into the file:
 
 ```
-docker compose up --detach --wait fdb-1 fdb-2 fdb-3
+tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 ```
 
-The commands use this cluster of `compose.yaml` and the library of step 2. No option names others.
+`store` and `txn` always use such a cluster, never one of their own.
 
 ## Run
 
@@ -62,7 +80,7 @@ find out who waits, and it must allow 3 prepared transactions.
 Do not start two runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
 
 After a run that was interrupted, or whose server crashed, start with an empty server: run
-`docker compose down --volumes` and step 5 again. Roles and tablespaces are not part of a database, so they stay behind
+`docker compose down --volumes` and step 6 again. Roles and tablespaces are not part of a database, so they stay behind
 and make the next run fail.
 
 The results are in `testkit/out/` (or where `--out` says):
@@ -187,8 +205,7 @@ testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax
 testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax simple copy
 ```
 
-The command starts the program on a free port of `127.0.0.1`, and stops it at the end. It needs no PostgreSQL, but it needs
-[a cluster for Tenax](#a-cluster-for-tenax).
+The command starts the program on a free port of `127.0.0.1`, with [a cluster of its own](#a-cluster-for-tenax), and stops both at the end. It needs no PostgreSQL.
 It starts the program with `--login trust`, the databases `wire`, `postgres` and `template1`, and the version and time zone of the
 PostgreSQL that recorded the scripts. The users file has:
 
@@ -304,7 +321,7 @@ testkit/out/testkit passwords --seed 7 --passwords 500
 testkit/out/testkit passwords --every
 ```
 
-With `--tenax`, it also needs [a cluster for Tenax](#a-cluster-for-tenax).
+With `--tenax`, it also starts [a cluster for Tenax](#a-cluster-for-tenax).
 
 It compares NFKC of every code point, of each composite written in parts, of every combining mark next to one mark of every class, and of 5,000 drawn
 strings. Then PostgreSQL and Tenax make a verifier of 4,000 drawn passwords with the same salt. With `--every`, which takes minutes, each code point is
@@ -338,7 +355,7 @@ testkit/out/testkit drivers --tenax testkit/out/tenax
 testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
 ```
 
-It needs [a cluster for Tenax](#a-cluster-for-tenax).
+It starts [a cluster for Tenax](#a-cluster-for-tenax).
 
 It takes less than a minute. The programs and their drivers are in the image `tenax-drivers:1`, so nothing is installed on your computer. After a change
 in `testkit/drivers/`, build the image again.
@@ -378,7 +395,7 @@ testkit/out/testkit load --tenax testkit/out/tenax --only slow
 ```
 
 Each scenario starts its own server with fitting settings, prints what it measured next to the bounds, and stops the server. The command
-fails if a value is out of its bound. It needs [a cluster for Tenax](#a-cluster-for-tenax).
+fails if a value is out of its bound. All scenarios of a run share [one cluster](#a-cluster-for-tenax).
 
 | Scenario | What happens | What must hold |
 |---|---|---|
@@ -412,7 +429,7 @@ blood build server.main -o testkit/out/tenax
 testkit/out/testkit cluster --tenax testkit/out/tenax
 ```
 
-It needs [a cluster for Tenax](#a-cluster-for-tenax), which other servers may use at the same time. It prints what it measured next
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A cluster given with `--cluster-file` may have other servers at the same time. The command prints what it measured next
 to the bounds, and fails if a value is out of its bound.
 
 | What happens | What must hold |
@@ -594,6 +611,13 @@ seen from this computer.
 - The containers use this computer's network, because Tenax and the oracle listen on `127.0.0.1` only.
 - A program that takes longer than 90 seconds is stopped, and its container is removed.
 
+**A FoundationDB for each run** (`fdb_process.blood`)
+
+- `setpriv` asks the kernel to kill `fdbserver` when the thread that started it ends, so it never outlives a `testkit` that was killed. Blood ends idle
+  threads of its pool, so only the main thread may start `fdbserver`, never a forked task.
+- A `testkit` that was killed leaves its directory `testkit/out/fdb-<process number>`. The next run removes it.
+- Somebody else can take the free port before `fdbserver` does. `fdbserver` then ends, and the run tries another port.
+
 **Load test** (`load*.blood`, `tenax_process.blood`)
 
 - One task drives all clients with non-blocking sockets. A task for each client would measure the test tool, not the server.
@@ -699,6 +723,7 @@ seen from this computer.
 - `wire/`: our own wire scripts.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.
 - `drivers/`: the programs that use real drivers, and the image for them.
+- `foundationdb.sha256`: the checksums of `fdbserver` and `fdbcli`, which are the version of the client in `pkg/fdb-ffi/`.
 - `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`. `oracle/scram.sh` adds the logins with a password.
 
 To move to another PostgreSQL version, replace `third_party/postgres-regress/`, `third_party/postgres-isolation/` and

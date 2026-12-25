@@ -1,0 +1,298 @@
+namespace testkit
+
+const FDB_SERVER: str = "testkit/foundationdb/fdbserver"
+const FDB_CLI: str = "testkit/foundationdb/fdbcli"
+const FDB_ATTEMPTS: u64 = 5
+const FDB_JOIN_WAIT_NS: u64 = 10_000_000_000
+const FDB_READ_SLICE_NS: u64 = 100_000_000
+const FDB_CONFIGURE_SECONDS: u64 = 30
+const FDB_CONFIGURE_SPARE_SECONDS: u64 = 5
+const FDB_MEMORY_MB: u64 = 512
+const FDB_STORAGE_MB: u64 = 128
+const FDB_CACHE_MB: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum FdbStart { Waiting, Joined, PortTaken }
+
+@derive(Copy)
+priv enum FdbWait { Joined, PortTaken, Ended, Silent }
+
+linear struct FdbServer {
+    child: std.sys.IoChild
+    written: std.bytes.Bytes
+    ready_ns: u64
+    directory: str
+}
+
+linear struct OwnFdb {
+    cluster: str
+    server: Option<FdbServer>
+}
+
+pub fn fdb_start(written: str) -> FdbStart {
+    if written.contains("Local address in use") { return .PortTaken }
+    if written.contains("FDBD joined cluster.") { return .Joined }
+    .Waiting
+}
+
+pub fn fdb_cluster_text(pid: u32, port: u64) -> str { "testkit:$pid@127.0.0.1:$port" }
+
+pub fn fdb_server_command(directory: str, port: u64) -> std.sys.Command {
+    let command = std.sys.command("setpriv")
+    command.args = [
+        "--pdeathsig", "KILL", FDB_SERVER, "--public-address", "127.0.0.1:$port",
+        "--cluster-file", "$directory/fdb.cluster", "--datadir", "$directory/data", "--logdir", "$directory/logs",
+        "--memory", "${FDB_MEMORY_MB}MiB", "--storage-memory", "${FDB_STORAGE_MB}MiB",
+        "--cache-memory", "${FDB_CACHE_MB}MiB",
+    ]
+    command
+}
+
+pub fn fdb_configure_command(directory: str) -> std.sys.Command {
+    let command = std.sys.command(FDB_CLI)
+    command.args = [
+        "-C", "$directory/fdb.cluster", "--no-status", "--exec", "configure new single memory",
+        "--timeout", "$FDB_CONFIGURE_SECONDS",
+    ]
+    command.timeout_ns = (FDB_CONFIGURE_SECONDS + FDB_CONFIGURE_SPARE_SECONDS) * 1_000_000_000
+    command
+}
+
+pub fn on_free_port<T: ?Discard>(pick: || -> u64 fails E, start: |u64| -> Option<T> from { start } fails E) -> T
+    fails { NotReady, E }
+{
+    for _ in 0..FDB_ATTEMPTS {
+        match start(pick()?)? {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    fail NotReady { reason: "fdbserver found its port taken in each of $FDB_ATTEMPTS tries" }
+}
+
+priv fn free_port() -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?.to_u64()
+}
+
+pub fn fdb_directory_owner(name: str) -> Option<u64> {
+    let digits = text_after("fdb-", name)?
+    .Some(std.num.parse_u64(digits) ?? return .None)
+}
+
+pub fn sweep_fdb_directories() needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("testkit/out")? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let .Some(owner) = fdb_directory_owner(entry.name) else { continue }
+        let is_gone = try { !std.sys.Fs.exists("/proc/$owner")? } catch { std.sys.IoError { .. } => false }
+        if is_gone { std.sys.Fs.remove_tree("testkit/out/${entry.name}") ?? () }
+    }
+}
+
+priv fn what_it_wrote(wrote: str) -> str {
+    if wrote.is_empty() { "it wrote nothing" } else { "it wrote:\n$wrote" }
+}
+
+priv fn spawn_fdbserver(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { NotReady } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail NotReady {
+            reason: "cannot start ${command.program}: $kind. testkit starts fdbserver with setpriv, which is part of util-linux and stops fdbserver if testkit is killed",
+        },
+    }
+}
+
+priv fn wait_for_fdbserver(mut child: std.sys.IoChild, mut written: std.bytes.Bytes) -> FdbWait
+    needs { std.sys.Clock }
+{
+    let join_by = std.sys.Clock.now() + FDB_JOIN_WAIT_NS
+    loop {
+        let count: Option<u64> = try { .Some(child.read_stdout_within(mut written, FDB_READ_SLICE_NS)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            std.sys.IoError { .. } => .Some(0),
+        }
+        match fdb_start(std.text.from_utf8_lossy(written.view_of())) {
+            .Joined => return .Joined,
+            .PortTaken => return .PortTaken,
+            .Waiting => (),
+        }
+        if count == .Some(0) { return .Ended }
+        if std.sys.Clock.now() >= join_by { return .Silent }
+    }
+}
+
+priv fn read_the_rest(mut child: std.sys.IoChild, mut written: std.bytes.Bytes) {
+    while true {
+        let count: u64 = try { child.read_stdout_within(mut written, 0)? } catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { break }
+    }
+}
+
+priv fn configure_problem(command: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    try {
+        let output = std.sys.run_bytes(command, 0)?
+        let wrote = std.text.from_utf8_lossy(output.stdout)
+        wrote.push(std.text.from_utf8_lossy(output.stderr))
+        let succeeded = output.status == std.sys.Exit.Code { code: 0 }
+        if succeeded && wrote.contains("Database created") { return .None }
+        .Some("fdbcli did not create the database (${output.status}); ${what_it_wrote(wrote)}")
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("cannot run ${command.program}: $kind"),
+    }
+}
+
+priv fn launch_fdbserver(
+    command: std.sys.Command, configure: std.sys.Command, mut written: std.bytes.Bytes,
+) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { NotReady }
+{
+    let child = spawn_fdbserver(command)?
+    match wait_for_fdbserver(mut child, mut written) {
+        .Joined => (),
+        .PortTaken => {
+            child.abort()
+            return .None
+        },
+        .Ended => {
+            child.abort()
+            let wrote = what_it_wrote(std.text.from_utf8_lossy(written.view_of()))
+            fail NotReady { reason: "fdbserver ended before it joined the cluster; $wrote" }
+        },
+        .Silent => {
+            child.abort()
+            let wrote = what_it_wrote(std.text.from_utf8_lossy(written.view_of()))
+            fail NotReady { reason: "fdbserver did not join the cluster in 10 seconds; $wrote" }
+        },
+    }
+    if configure_problem(configure) is .Some(problem) {
+        read_the_rest(mut child, mut written)
+        child.abort()
+        let wrote = what_it_wrote(std.text.from_utf8_lossy(written.view_of()))
+        fail NotReady { reason: "$problem\nfdbserver: $wrote" }
+    }
+    .Some(child)
+}
+
+priv fn start_fdbserver(
+    directory: str, port: u64, cluster: str, mut written: std.bytes.Bytes,
+) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { NotReady, std.sys.IoError }
+{
+    std.sys.Fs.remove_tree(directory)?
+    std.sys.Fs.make_dir_all("$directory/logs")?
+    std.sys.write_text("$directory/fdb.cluster", cluster)?
+    written.clear()
+    let command = fdb_server_command(directory, port)
+    launch_fdbserver(command, fdb_configure_command(directory), mut written)?
+}
+
+priv fn fdbserver_end(mut child: std.sys.IoChild, mut written: std.bytes.Bytes) -> Option<str> {
+    let exit: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+    let status = exit?
+    read_the_rest(mut child, mut written)
+    let wrote = what_it_wrote(std.text.from_utf8_lossy(written.view_of()))
+    .Some("fdbserver ended by itself ($status); $wrote")
+}
+
+priv fn fdb_peak_mb(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    let status = read_process_file("/proc/$pid/status")?
+    .Some(status_number(status, "VmHWM")? / 1024)
+}
+
+priv fn fdb_summary(ready_ns: u64, peak_mb: Option<u64>) -> str {
+    let used = match peak_mb {
+        .Some(megabytes) => "$megabytes",
+        .None => "?",
+    }
+    "FoundationDB: ready after ${show_ms(ready_ns)}, used at most $used of $FDB_MEMORY_MB MB"
+}
+
+priv fn stop_fdbserver(move running: FdbServer) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+{
+    let FdbServer { child, written, ready_ns, directory } = move running
+    let peak_mb = fdb_peak_mb(child.pid())
+    let ended = fdbserver_end(mut child, mut written)
+    child.abort()
+    std.sys.Fs.remove_tree(directory) ?? ()
+    say(fdb_summary(ready_ns, peak_mb)) ?? ()
+    ended
+}
+
+priv fn stop_fdb(move fdb: OwnFdb) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let OwnFdb { cluster: _, server } = move fdb
+    match move server {
+        .Some(running) => stop_fdbserver(move running),
+        .None => .None,
+    }
+}
+
+fn close_fdb(move fdb: OwnFdb) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { NotReady } {
+    let ended = stop_fdb(move fdb)
+    if ended is .Some(reason) { fail NotReady { reason: reason.clone() } }
+}
+
+fn close_fdb_after_failure(move fdb: OwnFdb) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let ended = stop_fdb(move fdb)
+    if ended is .Some(reason) { std.sys.Stdio.eprintln(reason) }
+}
+
+fn open_fdb(cluster_file: str) -> OwnFdb
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { NotReady, std.sys.IoError }
+{
+    if !cluster_file.is_empty() {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(cluster_file)?)
+        return OwnFdb { cluster: text.trim().clone(), server: .None }
+    }
+    for program in [FDB_SERVER, FDB_CLI] {
+        if !std.sys.Fs.exists(program)? {
+            fail NotReady {
+                reason: "$program is missing. testkit/README.md says under \"Set up\" how to download it. Or name a running cluster with --cluster-file",
+            }
+        }
+    }
+    sweep_fdb_directories()
+    let pid = std.sys.Process.pid()
+    let directory = "testkit/out/fdb-$pid"
+    errdefer { std.sys.Fs.remove_tree(directory) ?? () }
+    let cluster = ""
+    let written = std.bytes.Bytes.new()
+    let started_at = std.sys.Clock.now()
+    let child = on_free_port<std.sys.IoChild>(
+        { => free_port()? },
+        { port =>
+            cluster = fdb_cluster_text(pid, port)
+            start_fdbserver(directory, port, cluster, mut written)?
+        },
+    )?
+    let ready_ns = std.sys.Clock.now() - started_at
+    let server = FdbServer { child, written, ready_ns, directory: directory.clone() }
+    OwnFdb { cluster, server: .Some(server) }
+}
+
+priv fn run_on_fdb<T>(move fdb: OwnFdb, body: |str| -> T from { body } fails E) -> T
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { NotReady, E }
+{
+    let value = {
+        errdefer close_fdb_after_failure(move fdb)
+        body(fdb.cluster)?
+    }
+    close_fdb(move fdb)?
+    value
+}
+
+pub fn with_fdb<T>(cluster_file: str, body: |str| -> T from { body } fails E) -> T
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { NotReady, std.sys.IoError, E }
+{
+    let fdb = open_fdb(cluster_file)?
+    run_on_fdb<T>(move fdb, body)?
+}
