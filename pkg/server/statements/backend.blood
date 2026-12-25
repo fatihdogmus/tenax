@@ -3,6 +3,7 @@ namespace server
 pub struct Identity {
     pub user: str
     pub database: str
+    pub database_oid: u32
     pub superuser: bool
     pub process: i32
     pub server_version: str
@@ -17,6 +18,7 @@ priv enum Plan {
     Empty
     Command(parser.StatementBody)
     Select { columns: Vec<OutputColumn>, rows: Vec<Vec<Typed>> }
+    Scan(TableScan)
 }
 
 priv struct Prepared {
@@ -111,7 +113,9 @@ priv fn is_transaction_end(body: parser.StatementBody) -> bool { body is .Commit
 
 priv fn plans_transaction_end(plan: Plan) -> bool { plan is .Command(body) && is_transaction_end(body) }
 
-pub fn Backend.run(mut b: Backend, work: wire.Work, in_block: bool) -> Answer needs { parser_ffi.SqlParser } {
+pub fn Backend.run(mut b: Backend, work: wire.Work, in_block: bool) -> Answer
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     if !(work is .Parse { .. }) { b.settings.begin() }
     b.watch_for(work)
     match work {
@@ -205,9 +209,13 @@ priv fn kind_of_statement(body: parser.StatementBody) -> wire.StatementKind {
     }
 }
 
-priv fn plan_of(statement: parser.Statement, mut analysis: Analysis) -> Plan fails { wire.Report } {
+priv fn plan_of(statement: parser.Statement, mut analysis: Analysis, identity: Identity) -> Plan
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
     match statement.body {
         .Select(targets) => analyze_targets(mut analysis, targets)?,
+        .SelectFrom { targets, table } => Plan.Scan(scan_now(identity, targets, table)?),
         .Values(lists) => analyze_values(mut analysis, lists)?,
         .Unsupported(report) => fail report.clone(),
         _ => Plan.Command(statement.body.clone()),
@@ -221,6 +229,7 @@ priv fn text_columns(names: Vec<str>) -> Option<Vec<OutputColumn>> {
 priv fn columns_of(plan: Plan, known: settings.Settings) -> Option<Vec<OutputColumn>> fails { wire.Report } {
     match plan {
         .Select { columns, .. } => .Some(columns.clone()),
+        .Scan(scan) => .Some(scan.columns.clone()),
         .Command(.Show(name)) => text_columns([known.show(name)?.name]),
         .Command(.ShowAll) => text_columns(["name", "setting", "description"]),
         _ => .None,
@@ -249,20 +258,22 @@ priv fn wire_columns(columns: Vec<OutputColumn>, formats: Vec<i16>) -> Vec<wire.
         let format = format_at(formats, out.len())
         out.push(wire.Column {
             name: column.name.clone(),
-            table: 0,
-            column: 0,
+            table: column.table,
+            column: column.number,
             type_oid: facts.oid,
             size: facts.size,
-            modifier: -1,
+            modifier: column.modifier,
             format,
         })
     }
     out
 }
 
-priv fn Backend.prepare(mut b: Backend, number: u64, types: Vec<u32>) -> Answer {
+priv fn Backend.prepare(mut b: Backend, number: u64, types: Vec<u32>) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     let prepared = try { b.prepared(types)? } catch { report => return only(.Failed(report)) }
-    if prepared.plan is .Select { .. } { b.has_queried = true }
+    if prepared.plan is .Select { .. } | .Scan(_) { b.has_queried = true }
     let parameters = prepared.parameters.len()
     let returns_rows = prepared.columns is .Some(_)
     while b.statements.len() <= number { b.statements.push(no_statement()) }
@@ -270,12 +281,15 @@ priv fn Backend.prepare(mut b: Backend, number: u64, types: Vec<u32>) -> Answer 
     only(.Prepared { parameters, returns_rows })
 }
 
-priv fn Backend.prepared(b: Backend, types: Vec<u32>) -> Prepared fails { wire.Report } {
+priv fn Backend.prepared(b: Backend, types: Vec<u32>) -> Prepared
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
     let analysis = extended_analysis(types, b.identity.database)?
     if b.parsed.is_empty() && types.any({ oid => is_undecided(oid) }) {
         fail unsupported("a parameter without a type in an empty statement")
     }
-    let plan = if b.parsed.is_empty() { Plan.Empty } else { plan_of(b.parsed[0], mut analysis)? }
+    let plan = if b.parsed.is_empty() { Plan.Empty } else { plan_of(b.parsed[0], mut analysis, b.identity)? }
     let parameters = parameter_kinds(analysis)?
     let columns = columns_of(plan, b.settings)?
     let fingerprint: Option<u64> = if b.parsed.is_empty() { .None } else { .Some(b.parsed[0].fingerprint) }
@@ -289,6 +303,10 @@ priv fn Backend.with_constants(mut b: Backend, plan: Plan, parameters: Vec<Value
             let folded: Vec<Vec<Typed>> = []
             for row in rows { folded.push(b.compute_row(row, parameters, mut progress)?) }
             Plan.Select { columns: columns.clone(), rows: folded }
+        },
+        .Scan(scan) => {
+            may_read(b.identity, scan.table)?
+            plan.clone()
         },
         .Empty | .Command(_) => plan.clone(),
     }
@@ -326,7 +344,7 @@ priv fn Backend.bind(
         let report = wrong_result_formats(result_formats.len(), shown.len())
         return only(.FailedAfterPlanning { report, returns_rows: true })
     }
-    if plan is .Select { .. } || !given.is_empty() { b.has_queried = true }
+    if plan is .Select { .. } | .Scan(_) || !given.is_empty() { b.has_queried = true }
     while b.portals.len() <= number { b.portals.push(no_portal()) }
     let _ = std.mem.replace(mut b.portals[number], new_portal(prepared.fingerprint, plan, columns, result_formats))
     only(.Bound)
@@ -382,11 +400,16 @@ priv fn Backend.describe_portal(b: Backend, number: u64) -> Answer {
     only(.Described { parameters: [], columns: described(b.portals[number].columns, b.portals[number].formats) })
 }
 
-priv fn Backend.run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer {
+priv fn Backend.run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     let statement = b.parsed[index].clone()
+    if statement.body is .SelectFrom { targets, table } {
+        return b.query_table(statement.fingerprint, targets, table, in_block)
+    }
     let plan = try {
         let analysis = simple_analysis(b.identity.database)
-        let undecided = plan_of(statement, mut analysis)?
+        let undecided = plan_of(statement, mut analysis, b.identity)?
         b.with_constants(undecided, [])?
     } catch { report => return only(.Failed(report)) }
     let columns = try { columns_of(plan, b.settings)? } catch {
@@ -398,7 +421,36 @@ priv fn Backend.run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
     b.advance(mut portal, 0, in_block, .Simple, first)
 }
 
-priv fn Backend.run_portal(mut b: Backend, number: u64, max_rows: i32, in_block: bool) -> Answer {
+priv fn Backend.query_table(
+    mut b: Backend,
+    fingerprint: u64,
+    targets: Vec<parser.Target>,
+    table: parser.TableName,
+    in_block: bool,
+) -> Answer needs { Databases, storage.KvStore, std.sys.Clock, Interruption } {
+    let (scan, outcome) = try { query_now(b.identity, targets, table, b.answer_limit)? } catch {
+        report => return only(.Failed(report)),
+    }
+    b.has_queried = true
+    let first: Vec<wire.Event> = [.Columns(wire_columns(scan.columns, []))]
+    match move outcome {
+        .Ok(rows) => {
+            let columns = scan.columns.clone()
+            let portal = new_portal(.Some(fingerprint), Plan.Scan(scan), .Some(columns), [])
+            portal.command_rows = rows
+            portal.has_run = true
+            b.advance(mut portal, 0, in_block, .Simple, first)
+        },
+        .Err(report) => {
+            first.push(.FailedAfterPlanning { report, returns_rows: true })
+            Answer { events: first, pause: .None }
+        },
+    }
+}
+
+priv fn Backend.run_portal(mut b: Backend, number: u64, max_rows: i32, in_block: bool) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     let portal = std.mem.replace(mut b.portals[number], no_portal())
     let answer = b.advance(mut portal, max_rows, in_block, .Extended, [])
     let _ = std.mem.replace(mut b.portals[number], portal)
@@ -419,7 +471,7 @@ priv fn Backend.advance(
     in_block: bool,
     protocol: Protocol,
     move first: Vec<wire.Event>,
-) -> Answer {
+) -> Answer needs { Databases, storage.KvStore, std.sys.Clock, Interruption } {
     let progress = new_progress(true, b.answer_limit)
     let returns_rows = portal.columns is .Some(_)
     let rest: Vec<wire.Event> = []
@@ -444,7 +496,7 @@ priv fn Backend.run_rows(
     in_block: bool,
     mut progress: Progress,
     mut events: Vec<wire.Event>,
-) fails { wire.Report } {
+) needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
     if !portal.has_run {
         portal.command_rows = b.start(portal.plan, in_block, mut progress)?
         portal.has_run = true
@@ -467,13 +519,17 @@ priv fn Backend.start(
     plan: Plan,
     in_block: bool,
     mut progress: Progress,
-) -> Vec<Vec<Value>> fails { wire.Report } {
+) -> Vec<Vec<Value>> needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
     match plan {
         .Empty => [],
         .Command(command) => b.run_command(command, in_block, mut progress)?,
         .Select { .. } => {
             b.has_queried = true
             []
+        },
+        .Scan(scan) => {
+            b.has_queried = true
+            contents_now(b.identity, scan, progress.answer_limit)?
         },
     }
 }
@@ -506,15 +562,23 @@ priv fn written_row(row: Vec<Value>, portal: Portal) -> Vec<Option<Vec<u8>>> fai
         for at in 0..columns.len() {
             let format = format_at(portal.formats, at)
             refuse_unknown_format(format)?
-            written.push(write_value(row[at], columns[at].kind, format))
+            written.push(written_value(row[at], columns[at], format)?)
         }
     }
     written
 }
 
+priv fn written_value(value: Value, column: OutputColumn, format: i16) -> Option<Vec<u8>> fails { wire.Report } {
+    if format == 0 && column.kind is .Stored(stored) && value is .Stored(bytes) {
+        let .Some(text) = stored_text(stored, bytes) else { fail damaged_column(column.name) }
+        return .Some(text)
+    }
+    write_value(value, column.kind, format)
+}
+
 priv fn tag_of(plan: Plan, rows: u64) -> str {
     match plan {
-        .Select { .. } => "SELECT ${rows}",
+        .Select { .. } | .Scan(_) => "SELECT ${rows}",
         .Command(.Begin { tag, .. }) => tag.clone(),
         .Command(.Show(_)) | .Command(.ShowAll) => "SHOW",
         .Command(.Reset(_)) | .Command(.ResetAll) => "RESET",

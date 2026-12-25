@@ -1,0 +1,164 @@
+namespace server
+
+@derive(Copy)
+priv struct UnusableRow {
+    oid: u32
+    since: u64
+}
+
+pub fn keep_catalog(
+    sizes: ClusterSizes,
+    gate: FormatGate,
+    tables: [catalog.BootTable],
+    wanted: Vec<str>,
+    open: OpenDatabases,
+    requests: std.sync.Channel<DatabaseRequest>,
+    stop: std.sync.WaitFlag,
+) needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random } {
+    if !start_format(sizes, gate, tables, stop) { return }
+    if !gate.wait_for_number(sizes, stop) { return }
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    for name in wanted {
+        if !prepare_database(sizes, gate, tables, name, oids, open, stop) { return }
+    }
+    ClusterTold.tell(.DatabasesReady)
+    while true {
+        let request: DatabaseRequest = try { requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let answer = if stop.is_set() { DatabaseAnswer.NoAnswer } else { look_up_database(sizes, gate, request, open) }
+        ClusterTold.tell(.Database { client: request.client, answer })
+    }
+}
+
+priv fn catalog_settings(timeout_ms: u32) -> catalog.CatalogSettings {
+    let patience_ms = timeout_ms.to_u64()
+    let transactions = txn.TxnSettings { store_timeout_ms: timeout_ms, patience_ms, ..txn.TxnSettings {} }
+    catalog.CatalogSettings { store_timeout_ms: timeout_ms, patience_ms, txn: transactions, ..catalog.CatalogSettings {} }
+}
+
+priv fn refused_version(error: catalog.Error) -> Option<u64> {
+    match error {
+        .UnknownFormat(found) if found.place == "cluster" => .Some(found.version),
+        .Txn(.UnknownFormat(found)) if found.place == "cluster" => .Some(found.version),
+        _ => .None,
+    }
+}
+
+priv fn tell_catalog_error(gate: FormatGate, error: catalog.Error) needs { ClusterTold } {
+    if refused_version(error) is .Some(version) { return gate.refuse(version) }
+    match error {
+        .Txn(.Store(failed)) => tell_cluster_trouble(.Catalog, failed),
+        other => ClusterTold.tell(.Trouble { work: .Catalog, problem: "$other" }),
+    }
+}
+
+priv fn start_format(sizes: ClusterSizes, gate: FormatGate, tables: [catalog.BootTable], stop: std.sync.WaitFlag) -> bool
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    while !stop.is_set() {
+        let pause = sizes.retry_pause
+        match (try catalog.start_cluster(tables, catalog_settings(sizes.store_timeout_ms))) {
+            .Ok(_) => {
+                gate.start()
+                return true
+            },
+            .Err(error) => if refused_version(error) is .Some(version) {
+                ClusterTold.tell(.FormatNotStarted { version })
+                pause = sizes.look_for_format_every
+            } else {
+                tell_catalog_error(gate, error)
+            },
+        }
+        let _ = stop.wait_timeout(pause)
+    }
+    false
+}
+
+priv fn prepare_database(
+    sizes: ClusterSizes,
+    gate: FormatGate,
+    tables: [catalog.BootTable],
+    name: str,
+    oids: catalog.OidSource,
+    open: OpenDatabases,
+    stop: std.sync.WaitFlag,
+) -> bool needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random } {
+    let unusable: Option<UnusableRow> = .None
+    while !stop.is_set() && !gate.is_refused() {
+        if open.named(name) is .Some(_) { return true }
+        match (try create_and_open(sizes, tables, name, oids, open, mut unusable)) {
+            .Ok(is_open) => if is_open { return true },
+            .Err(.DuplicateDatabase(_)) => (),
+            .Err(error) => tell_catalog_error(gate, error),
+        }
+        if !gate.is_refused() { let _ = stop.wait_timeout(sizes.look_for_database_every) }
+    }
+    false
+}
+
+priv fn create_and_open(
+    sizes: ClusterSizes,
+    tables: [catalog.BootTable],
+    name: str,
+    oids: catalog.OidSource,
+    open: OpenDatabases,
+    mut unusable: Option<UnusableRow>,
+) -> bool needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { catalog.Error } {
+    let .Some(oid) = find_or_create(sizes, tables, name, oids, mut unusable)? else { return false }
+    open_database(sizes, name, oid, open)?
+    true
+}
+
+priv fn find_or_create(
+    sizes: ClusterSizes,
+    tables: [catalog.BootTable],
+    name: str,
+    oids: catalog.OidSource,
+    mut unusable: Option<UnusableRow>,
+) -> Option<u32> needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { catalog.Error } {
+    let settings = catalog_settings(sizes.store_timeout_ms)
+    if catalog.find_database(name, settings)? is .Some(found) {
+        if found.is_usable { return .Some(found.oid) }
+        let now = std.sys.Clock.now()
+        let since = if unusable is .Some(before) && before.oid == found.oid { before.since } else { now }
+        unusable = .Some(UnusableRow { oid: found.oid, since })
+        if now - since < sizes.take_over_after { return .None }
+    }
+    .Some(catalog.create_database(name, tables, oids, settings)?)
+}
+
+priv fn open_database(sizes: ClusterSizes, name: str, oid: u32, open: OpenDatabases)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    let cache = catalog.CatalogCache.open(oid, catalog_settings(sizes.store_timeout_ms))?
+    cache.settings = catalog.CatalogSettings {}
+    open.keep(name, move cache)
+}
+
+priv fn look_up_database(sizes: ClusterSizes, gate: FormatGate, request: DatabaseRequest, open: OpenDatabases) -> DatabaseAnswer
+    needs { storage.KvStore, ClusterTold, std.sys.Clock }
+{
+    if open.named(request.name) is .Some(_) { return .Found }
+    let is_too_old = std.u64.saturating_sub(std.sys.Clock.now(), request.since) >= sizes.look_up_for
+    if is_too_old || gate.is_refused() { return .NoAnswer }
+    match (try find_and_open(sizes, request.name, open)) {
+        .Ok(answer) => answer,
+        .Err(.NoDatabase(_)) => .Missing,
+        .Err(.UnusableDatabase(_)) => .NotUsable,
+        .Err(error) => {
+            tell_catalog_error(gate, error)
+            .NoAnswer
+        },
+    }
+}
+
+priv fn find_and_open(sizes: ClusterSizes, name: str, open: OpenDatabases) -> DatabaseAnswer
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    let .Some(found) = catalog.find_database(name, catalog_settings(sizes.store_timeout_ms))? else { return .Missing }
+    if !found.is_usable { return .NotUsable }
+    open_database(sizes, name, found.oid, open)?
+    .Found
+}

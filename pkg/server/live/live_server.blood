@@ -1,17 +1,18 @@
 namespace server
 
-priv const CLUSTER_TASKS: u64 = 3
+priv const CLUSTER_TASKS: u64 = 4
 
 pub struct LiveStart {
     pub server: ServerStart
     pub clients: std.sys.SocketAddr
     pub health: Option<std.sys.SocketAddr>
     pub keepalive: parser_ffi.Keepalive
+    pub databases: Vec<str>
     pub cluster: ClusterSizes = ClusterSizes {}
     pub status_when_cut_off: u8 = 1
 }
 
-pub fn serve_live(move start: LiveStart) -> Ending
+pub fn serve_live(move start: LiveStart, tables: [catalog.BootTable]) -> Ending
     needs {
         Directory,
         parser_ffi.SqlParser,
@@ -28,7 +29,7 @@ pub fn serve_live(move start: LiveStart) -> Ending
     }
     fails { std.sys.IoError }
 {
-    let LiveStart { server: server_start, clients, health, keepalive, cluster, status_when_cut_off } = move start
+    let LiveStart { server: server_start, clients, health, keepalive, databases, cluster, status_when_cut_off } = move start
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer close_signals(move signals)
     let task_count = server_start.limits.running_statements + server_start.sizes.commit_tasks
@@ -49,49 +50,69 @@ pub fn serve_live(move start: LiveStart) -> Ending
     defer std.sync.Channel.release(move to_run)
     let ran = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move ran)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
     let told = std.sync.Channel.unbounded<ClusterNews>()
     defer std.sync.Channel.release(move told)
     let requests = std.sync.Channel.new<CancelRequest>(cluster.requests_waiting)
     defer std.sync.Channel.release(move requests)
+    let look_ups = std.sync.Channel.new<DatabaseRequest>(cluster.look_ups_waiting)
+    defer std.sync.Channel.release(move look_ups)
+    let open = OpenDatabases.new()
+    defer OpenDatabases.release(move open)
     let lines = std.sync.Channel.new<QueuedLine>(serving.sizes.waiting_log_lines)
     defer std.sync.Channel.release(move lines)
     let written = std.sync.WaitFlag.new()
     let stop = std.sync.WaitFlag.new()
+    let gate = FormatGate.new()
     let number_given_up = std.sync.WaitFlag.new()
     let requests_passed_on = std.sync.WaitFlag.new()
     let house_left = std.sync.WaitFlag.new()
+    let catalog_left = std.sync.WaitFlag.new()
     let markers = txn.TxnSettings { store_timeout_ms: cluster.store_timeout_ms, ..txn.TxnSettings {} }
     scope {
         let log_task = fork { write_log(lines, written) }
-        let statement_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..task_count { statement_tasks.push_linear(fork { run_jobs(to_run, ran, waker) }) }
+        let catalog_task = fork {
+            provide { ClusterTold.Live(told, waker) } {
+                keep_catalog(cluster, gate, tables, databases, open, look_ups, stop)
+            }
+            catalog_left.notify_all()
+        }
         let number_task = fork {
-            provide { ClusterTold.Live(told, waker) } { keep_number(cluster, start_id, stop) }
+            provide { ClusterTold.Live(told, waker) } { keep_number(cluster, gate, start_id, stop) }
             number_given_up.notify_all()
         }
         let request_task = fork {
-            provide { ClusterTold.Live(told, waker) } { pass_on_requests(cluster, requests) }
+            provide { ClusterTold.Live(told, waker) } { pass_on_requests(cluster, gate, requests) }
             requests_passed_on.notify_all()
         }
         let house_task = fork {
-            provide { ClusterTold.Live(told, waker) } { keep_house(cluster, markers, stop) }
+            provide { ClusterTold.Live(told, waker) } { keep_house(cluster, gate, markers, stop) }
             house_left.notify_all()
+        }
+        let statement_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..task_count {
+            statement_tasks.push_linear(fork {
+                provide { Databases.Live(open) } { run_jobs(to_run, ran, waker, interrupts) }
+            })
         }
         let ending = provide {
             Sockets.Live(move opened, signals, keepalive),
-            StatementTasks.Live(to_run, ran),
+            StatementTasks.Live(to_run, ran, interrupts),
             ServerLog.Live(lines),
-            Cluster.Live(told, requests),
+            Cluster.Live(told, requests, look_ups),
+            Databases.Live(open),
         } {
             serve(move serving)
         }
         to_run.close()
         requests.close()
+        look_ups.close()
         stop.notify_all()
         let patience = cluster.give_up_for + cluster.store_timeout_ms.to_u64() * MILLISECOND
         let until = std.u64.saturating_add(std.sys.Clock.now(), patience)
-        let is_cluster_left = !(ending is .Forced) && is_set_by(number_given_up, until)
-            && is_set_by(requests_passed_on, until) && is_set_by(house_left, until)
+        let is_cluster_left = ending is .Finished | .TimedOut && is_set_by(number_given_up, until)
+            && is_set_by(requests_passed_on, until) && is_set_by(house_left, until) && is_set_by(catalog_left, until)
         if !(ending is .Finished) {
             lines.close()
             let _ = written.wait_timeout(SECOND)
@@ -105,6 +126,7 @@ pub fn serve_live(move start: LiveStart) -> Ending
         number_task.join_ok()
         request_task.join_ok()
         house_task.join_ok()
+        catalog_task.join_ok()
         lines.close()
         if !written.wait_timeout(SECOND) { std.sys.Process.exit(0) }
         log_task.join_ok()

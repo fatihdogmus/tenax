@@ -1,27 +1,60 @@
 namespace server
 
-priv fn job_for(key: u64, query: str) -> Job needs { Directory, std.test.Asserts } {
+priv const WAITING_QUERIES: u64 = 8_000_000
+
+priv layer ParserWaitsForStore(interrupts: storage.Interrupts, longest: u64): parser_ffi.SqlParser
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock }
+{
+    fn tree(sql: str) -> parser_ffi.Tree fails { parser_ffi.Error } {
+        let value = if sql.starts_with("SELECT ") { sim_number(sql[7..]) ?? 0 } else { 0 }
+        if value >= WAITING_QUERIES {
+            provide { storage.Interruptible(interrupts, value - WAITING_QUERIES) } {
+                let until = std.sys.Clock.now() + longest
+                while std.sys.Clock.now() < until {
+                    if storage.KvStore.is_interrupted() {
+                        fail parser_ffi.Error { message: CANCELED[12..].clone(), cursor: 0, sqlstate: "57014" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+        }
+        parser_ffi.SqlParser.tree(sql)?
+    }
+}
+
+priv fn job_in(key: u64, query: str, need: Need) -> Job needs { Databases, Directory, std.test.Asserts } {
     let connection = new_connection()
     connection.push(startup_for("postgres"))
     while connection.next() is .Send(_) {}
     connection.push(query_bytes(query))
-    std.test.assert_eq("waiting to run", connection.next() is .Run(.NewStatement), true)
+    std.test.assert_eq("waiting to run", connection.next() == .Run(need), true)
     Job {
         key,
         connection,
         has_place: true,
-        longest_turn: SECOND,
+        longest_turn: 60 * SECOND,
         largest_output: 16_777_216,
         output: std.bytes.Bytes.new(),
         ends: [],
     }
 }
 
+priv fn job_for(key: u64, query: str) -> Job needs { Databases, Directory, std.test.Asserts } { job_in(key, query, .NewStatement) }
+
+priv fn jobs_back(count: u64, until: u64) -> Vec<Job> needs { StatementTasks, std.sys.Clock } {
+    let back: Vec<Job> = []
+    while back.len() < count && std.sys.Clock.now() < until {
+        StatementTasks.finished(mut back)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    back
+}
+
 test "an answer that waits for its client keeps little more memory than it has bytes" {
-    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test } {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test, WireDatabase, UnreadStore } {
         for size in [20_000u64, 1_000_000, 3_000_000] {
             let job = job_for(1, "SELECT repeat('x', ${size})")
-            job.run()
+            run_alone(mut job)
             assert shown_bytes(job.output.view_of(), 0).ends_with("| SELECT 1 | ready I")
             let spare = job.output.cap() - job.output.len()
             std.test.assert_msg(spare <= job.output.len() / 4, "${size}: ${spare}")
@@ -32,7 +65,7 @@ test "an answer that waits for its client keeps little more memory than it has b
 test "fifty jobs through four tasks each come back once, run, and wake a waiting server" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
         provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
-            provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+            provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, WireDatabase, UnreadStore } {
                 let signals = std.sys.Signals.open([.Term])?
                 defer close_signals(move signals)
                 let opened = open_sockets(loopback(), .None, signals)?
@@ -43,11 +76,13 @@ test "fifty jobs through four tasks each come back once, run, and wake a waiting
                 defer std.sync.Channel.release(move to_run)
                 let ran = std.sync.Channel.unbounded<Job>()
                 defer std.sync.Channel.release(move ran)
+                let interrupts = storage.Interrupts.new()
+                defer storage.Interrupts.release(move interrupts)
                 scope {
                     let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                    for _ in 0..4 { tasks.push_linear(fork { run_jobs(to_run, ran, waker) }) }
+                    for _ in 0..4 { tasks.push_linear(fork { run_jobs(to_run, ran, waker, interrupts) }) }
                     let back: Vec<Job> = []
-                    provide { Sockets.Live(move opened, signals, keepalive), StatementTasks.Live(to_run, ran) } {
+                    provide { Sockets.Live(move opened, signals, keepalive), StatementTasks.Live(to_run, ran, interrupts) } {
                         for key in 0..50 { StatementTasks.start(job_for(key, "SELECT 1")) }
                         let deadline = std.sys.Clock.now() + SECOND
                         while back.len() < 50 && std.sys.Clock.now() < deadline {
@@ -68,6 +103,118 @@ test "fifty jobs through four tasks each come back once, run, and wake a waiting
                         assert job.ends.len() == 1 && job.ends[0].end.sqlstate == "00000"
                     }
                     std.test.assert_eq("each once", times, Vec.filled(50, 1))
+                }
+            }
+        }
+    }
+}
+
+priv layer SilentStore(is_silent: std.sync.Shared<std.sync.Mutex<bool>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        if is_silent.with_mutex({ mut silent => silent }) { fail storage.KvError { code: 1037 } }
+        storage.KvStore.begin(options)?
+    }
+    fn begin_unless(options: storage.Begin, interrupts: storage.Interrupts, key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        if is_silent.with_mutex({ mut silent => silent }) { fail storage.KvError { code: 1037 } }
+        storage.KvStore.begin_unless(options, interrupts, key)?
+    }
+    ..
+}
+
+test "a catalog query that waits for a silent store ends soon after it is canceled" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let is_silent = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex<bool>(move is_silent)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            provide {
+                Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, storage.SimKvStore(world, 0), SilentStore(is_silent),
+                ClusterRandom(1),
+            } {
+                let cache = opened_catalog(select_boot())?
+                defer catalog.CatalogCache.release(move cache)
+                let signals = std.sys.Signals.open([.Term])?
+                defer close_signals(move signals)
+                let opened = open_sockets(loopback(), .None, signals)?
+                let waker = opened.waker()?
+                defer std.sys.Waker.release(move waker)
+                let keepalive = some_keepalive()
+                let to_run = std.sync.Channel.unbounded<Job>()
+                defer std.sync.Channel.release(move to_run)
+                let ran = std.sync.Channel.unbounded<Job>()
+                defer std.sync.Channel.release(move ran)
+                let interrupts = storage.Interrupts.new()
+                defer storage.Interrupts.release(move interrupts)
+                provide { GivenCatalog(cache) } {
+                    scope {
+                        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                        tasks.push_linear(fork { run_jobs(to_run, ran, waker, interrupts) })
+                        provide { Sockets.Live(move opened, signals, keepalive), StatementTasks.Live(to_run, ran, interrupts) } {
+                            is_silent.with_mutex { mut silent => silent = true }
+                            StatementTasks.start(job_for(1, "SELECT typname FROM pg_type"))
+                            let early = jobs_back(1, std.sys.Clock.now() + SECOND / 5)
+                            std.test.assert_eq("back before the cancel", early.len(), 0)
+                            let asked = std.sys.Clock.now()
+                            StatementTasks.interrupt(1, .Request, asked)
+                            let back = jobs_back(1, asked + 2 * SECOND)
+                            std.test.assert_eq("back after the cancel", back.len(), 1)
+                            std.test.assert_eq_str("canceled", shown_bytes(back[0].output.view_of(), 0), "${CANCELED} | ready I")
+                            is_silent.with_mutex { mut silent => silent = false }
+                        }
+                        to_run.close()
+                        Vec.drain_with(move tasks) { move task => task.join_ok() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "an interruption ends the wait of its own job, and neither another job nor the next one of its client" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            let interrupts = storage.Interrupts.new()
+            defer storage.Interrupts.release(move interrupts)
+            provide {
+                Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, storage.SimKvStore(world, 0),
+                ParserWaitsForStore(interrupts, SECOND), WireDatabase,
+            } {
+                let signals = std.sys.Signals.open([.Term])?
+                defer close_signals(move signals)
+                let opened = open_sockets(loopback(), .None, signals)?
+                let waker = opened.waker()?
+                defer std.sys.Waker.release(move waker)
+                let keepalive = some_keepalive()
+                let to_run = std.sync.Channel.unbounded<Job>()
+                defer std.sync.Channel.release(move to_run)
+                let ran = std.sync.Channel.unbounded<Job>()
+                defer std.sync.Channel.release(move ran)
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..2 { tasks.push_linear(fork { run_jobs(to_run, ran, waker, interrupts) }) }
+                    provide { Sockets.Live(move opened, signals, keepalive), StatementTasks.Live(to_run, ran, interrupts) } {
+                        let began = std.sys.Clock.now()
+                        StatementTasks.start(job_for(1, "SELECT 8000001"))
+                        StatementTasks.start(job_for(2, "SELECT 8000002"))
+                        StatementTasks.interrupt(1, .Request, std.sys.Clock.now())
+                        let first = jobs_back(1, began + SECOND / 2)
+                        std.test.assert_eq("back at once", first.map({ job => job.key }), [1])
+                        std.test.assert_eq_str("canceled", shown_bytes(first[0].output.view_of(), 0), "${CANCELED} | ready I")
+                        StatementTasks.interrupt(1, .Request, std.sys.Clock.now())
+                        StatementTasks.start(job_for(1, "SELECT 8000001"))
+                        let others = jobs_back(2, began + 5 * SECOND)
+                        std.test.assert_eq("both others are back", others.len(), 2)
+                        for job in others {
+                            std.test.assert_eq_str("job ${job.key}", shown_bytes(job.output.view_of(), 0), ONE_ROW)
+                        }
+                    }
+                    to_run.close()
+                    Vec.drain_with(move tasks) { move task => task.join_ok() }
                 }
             }
         }

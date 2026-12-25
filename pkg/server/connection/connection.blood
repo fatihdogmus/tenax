@@ -8,7 +8,6 @@ pub struct Role { pub superuser: bool }
 pub shareable service Directory {
     fn account(user: [u8]) -> wire.Account;
     fn role(user: [u8]) -> Option<Role>;
-    fn has_database(name: [u8]) -> bool;
 }
 
 pub struct ConnectionStart {
@@ -35,6 +34,7 @@ pub enum Step {
     Run(Need)
     Pause(u64)
     Cancel { process: i32, secret: Vec<u8> }
+    FindDatabase(str)
     Close
 }
 
@@ -116,7 +116,7 @@ pub fn Connection.push(mut c: Connection, bytes: [u8]) {
     if !c.is_closed { c.reader.push(bytes) }
 }
 
-pub fn Connection.next(mut c: Connection) -> Step needs { Directory } {
+pub fn Connection.next(mut c: Connection) -> Step needs { Databases, Directory } {
     while true {
         if !c.is_lost && c.outbox.ready().len() > 0 { return .Send(c.take_ready()) }
         if c.is_closed { return std.mem.take(mut c.cancel_request) ?? Step.Close }
@@ -129,7 +129,9 @@ pub fn Connection.next(mut c: Connection) -> Step needs { Directory } {
     Step.Close
 }
 
-pub fn Connection.run(mut c: Connection) needs { parser_ffi.SqlParser } {
+pub fn Connection.run(mut c: Connection)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     let .Some(served) = std.mem.take(mut c.served) else { return }
     served.run(mut c.outbox)
     c.keep(served)
@@ -154,6 +156,22 @@ pub fn Connection.reserved(c: Connection) -> u64 {
 }
 
 pub fn Connection.refuse_login(mut c: Connection, move report: wire.Report) { c.refusal = .Some(fatal(report)) }
+
+pub fn Connection.answer_database(mut c: Connection, answer: DatabaseAnswer) {
+    let .Some(report) = database_refusal(c.question, answer) else { return }
+    c.refuse_login(report)
+}
+
+priv fn database_refusal(question: Option<Question>, answer: DatabaseAnswer) -> Option<wire.Report> {
+    let .Some(.Open(request)) = question else { return .None }
+    match answer {
+        .Found => .None,
+        .Missing => .Some(missing_database(request.database)),
+        .NotUsable => .Some(unusable_database(request.database)),
+        .NoAnswer => .Some(unanswered_database(request.database)),
+        .TooManyWaiting => .Some(too_many_clients()),
+    }
+}
 
 pub fn Connection.take_ends(mut c: Connection) -> Vec<StatementEnd> { std.mem.take(mut c.ends) }
 
@@ -180,6 +198,10 @@ pub fn Connection.tell_time(mut c: Connection, now: u64) {
 
 pub fn Connection.statement_deadline(c: Connection) -> Option<u64> {
     if c.served is .Some(served) && served.clock is .Running { until } { .Some(until) } else { .None }
+}
+
+pub fn Connection.ends_transaction(c: Connection) -> bool {
+    c.served is .Some(served) && served.work is .Some(work) && served.need_of(work) is .TransactionEnd
 }
 
 pub fn Connection.cancel(mut c: Connection) { let _ = c.tell_session(.Cancel) }
@@ -246,14 +268,14 @@ priv fn read_message(
     try { .Ok(reader.next(expected, limit)?) } catch { error => .Err(error) }
 }
 
-priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Directory } {
+priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Databases, Directory } {
     let .Some(served) = std.mem.take(mut c.served) else { return c.advance_login() }
     let waiting = served.advance(mut c.reader, mut c.outbox)
     c.keep(served)
     waiting
 }
 
-priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Directory } {
+priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Databases, Directory } {
     let question = std.mem.take(mut c.question)
     if question is .Some(_) && c.refusal is .Some(report) {
         c.tell_login(.Refused(report.clone()), 0)
@@ -265,6 +287,10 @@ priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Dire
             return .None
         },
         .Some(.Open(request)) => {
+            if database_to_find(request) is .Some(name) {
+                c.question = .Some(.Open(request))
+                return .Some(.FindDatabase(name))
+            }
             let answer: wire.LoginEvent = try { c.open(request)? } catch { report => .Refused(fatal(report)) }
             c.tell_login(answer, 0)
             return .None
@@ -282,17 +308,23 @@ priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Dire
     Option.None
 }
 
+priv fn database_to_find(request: wire.StartupRequest) -> Option<str> needs { Databases, Directory } {
+    if Directory.role(request.user) is .None || Databases.named(request.database) is .Some(_) { return .None }
+    (try std.bytes.to_str(request.database)).ok()
+}
+
 priv fn Connection.open(
     mut c: Connection,
     request: wire.StartupRequest,
-) -> wire.LoginEvent needs { Directory } fails { wire.Report } {
+) -> wire.LoginEvent needs { Databases, Directory } fails { wire.Report } {
     let role = Directory.role(request.user) ?? fail missing_role(request.user)
-    if !Directory.has_database(request.database) { fail missing_database(request.database) }
+    let database_oid = Databases.named(request.database) ?? fail missing_database(request.database)
     let known = c.start_settings(request, role.superuser)?
     let parameters = known.report_all()
     let identity = Identity {
         user: std.text.from_utf8_lossy(request.user),
         database: std.text.from_utf8_lossy(request.database),
+        database_oid,
         superuser: role.superuser,
         process: c.process,
         server_version: c.server_version.clone(),
@@ -385,10 +417,16 @@ priv fn Served.need_of(s: Served, work: wire.Work) -> Need {
     if s.is_under_way { .OpenTransaction } else { .NewStatement }
 }
 
-priv fn Served.run(mut s: Served, mut outbox: wire.Outbox) needs { parser_ffi.SqlParser } {
+priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
     let .Some(work) = std.mem.take(mut s.work) else { return }
     if !(s.need_of(work) is .TransactionEnd) { s.is_under_way = true }
     let answer = s.backend.run(work, s.session.status() is .InTransaction)
+    if Interruption.is_abandoned() {
+        s.work = .Some(work)
+        return
+    }
     s.take_answer(answer, mut outbox)
 }
 

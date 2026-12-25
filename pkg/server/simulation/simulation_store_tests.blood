@@ -1,0 +1,205 @@
+namespace server
+
+@derive(Copy)
+priv struct SimInterruption {
+    by: storage.InterruptedBy
+    at: u64
+}
+
+priv layer SimWaitingParser(
+    state: std.sync.Shared<std.sync.Mutex<SimWorld>>,
+    interrupts: storage.Interrupts,
+    key: u64,
+): parser_ffi.SqlParser needs { parser_ffi.SqlParser, Interruption } {
+    fn tree(sql: str) -> parser_ffi.Tree fails { parser_ffi.Error } {
+        if sim_read_sql(sql) is .Some(.Store(time)) && !sim_wait_for_store(state, interrupts, key, time) {
+            fail sim_interrupted_read(Interruption.cause(), Interruption.cause())
+        }
+        parser_ffi.SqlParser.tree(sql)?
+    }
+}
+
+priv fn sim_interrupted_read(told: Option<InterruptCause>, again: Option<InterruptCause>) -> parser_ffi.Error {
+    if told != again { return parser_ffi.Error { message: "the cause of an interruption changes", cursor: 0 } }
+    match told {
+        .Some(.TimedOut) => parser_ffi.Error { message: TIMED_OUT[12..].clone(), cursor: 0, sqlstate: "57014" },
+        .Some(.Canceled) => parser_ffi.Error { message: CANCELED[12..].clone(), cursor: 0, sqlstate: "57014" },
+        .None => parser_ffi.Error { message: "a wait ended without a cause", cursor: 0 },
+    }
+}
+
+priv fn sim_wait_for_store(
+    state: std.sync.Shared<std.sync.Mutex<SimWorld>>,
+    interrupts: storage.Interrupts,
+    key: u64,
+    time: u64,
+) -> bool {
+    let start = state.with_mutex { mut w => w.task_clock }
+    let until = start + time * SIM_MILLISECOND
+    let at = start
+    loop {
+        let patience = interrupts.patience(key, at)
+        let is_over = patience is .Over
+        if is_over || at >= until {
+            state.with_mutex { mut w => sim_end_store_wait(mut w, start, is_over) }
+            return !is_over
+        }
+        let next = at + if patience is .For(most) { std.num.min(most, until - at) } else { until - at }
+        state.with_mutex { mut w =>
+            w.task_clock = next
+            sim_pass_interruptions(mut w, interrupts)
+        }
+        at = next
+    }
+}
+
+priv fn sim_end_store_wait(mut w: SimWorld, start: u64, is_cut: bool) {
+    let .Some(at) = w.task else { return }
+    let i = w.jobs[at].client
+    let front = w.clients[i].answered
+    if is_cut { w.clients[i].cut_front = .Some(front) }
+    let asked_at = if w.jobs[at].asks.is_empty() { SIM_NEVER } else { w.jobs[at].asks[0].at }
+    let limit = w.clients[i].limit
+    let out_of_time_at = if limit == 0 { SIM_NEVER } else { w.jobs[at].started + limit }
+    let first = std.num.min(asked_at, out_of_time_at)
+    if first != SIM_NEVER && w.task_clock > std.num.max(first, start) + SIM_TOLERANCE {
+        sim_fail(mut w, "client ${i} waits for the store long after its interruption")
+    }
+}
+
+priv fn sim_pass_interruptions(mut w: SimWorld, interrupts: storage.Interrupts) {
+    let .Some(at) = w.task else { return }
+    let key = w.jobs[at].key
+    while w.jobs[at].told < w.jobs[at].asks.len() {
+        let next = w.jobs[at].told
+        let ask = w.jobs[at].asks[next]
+        if ask.at > w.task_clock { return }
+        interrupts.ask(key, ask.by, ask.at)
+        w.jobs[at].told = next + 1
+    }
+}
+
+priv fn sim_note_interruption(mut w: SimWorld, key: u64, interruption: SimInterruption) {
+    if !sim_call(mut w) { return }
+    let .Some(at) = w.jobs.find_index({ entry => entry.key == key }) else { return }
+    let i = w.jobs[at].client
+    w.jobs[at].asks.push(interruption)
+    if w.jobs[at].phase is .Storing { w.jobs[at].at = std.num.min(w.jobs[at].at, w.now) }
+    sim_note(mut w, "the work of client ${i} is interrupted by ${interruption.by}")
+}
+
+priv fn sim_store_time(connection: Connection) -> Option<u64> {
+    if connection.served is .Some(served) && served.work is .Some(work) && work is .Parse { query } {
+        if sim_read_sql(query) is .Some(.Store(time)) { return .Some(time) }
+    }
+    Option.None
+}
+
+priv fn sim_starts_store_wait(mut w: SimWorld, at: u64) -> bool {
+    if !(w.jobs[at].phase is .Queued) { return false }
+    let time: Option<u64> = .None
+    let deadline = SIM_NEVER
+    if w.jobs[at].job is .Some(job) {
+        time = sim_store_time(job.connection)
+        deadline = job.connection.statement_deadline() ?? SIM_NEVER
+    }
+    let .Some(milliseconds) = time else { return false }
+    let is_interrupted = !w.jobs[at].asks.is_empty()
+    let end = std.num.min(w.now + milliseconds * SIM_MILLISECOND, deadline)
+    w.jobs[at].phase = .Storing
+    w.jobs[at].began = w.now
+    w.jobs[at].at = if is_interrupted { w.now } else { end }
+    let i = w.jobs[at].client
+    sim_note(mut w, "client ${i} waits for the store")
+    true
+}
+
+priv fn sim_waits_for_store(w: SimWorld, i: u64) -> bool {
+    w.jobs.any({ entry => entry.client == i && entry.phase is .Storing && entry.asks.is_empty() })
+}
+
+priv fn sim_was_cut(w: SimWorld, i: u64) -> bool { w.clients[i].cut_front == .Some(w.clients[i].answered) }
+
+priv fn sim_check_store_waits(mut w: SimWorld) {
+    let latest = w.stopped_at + w.limits.shutdown_timeout + SIM_TOLERANCE
+    let is_after_the_end = w.stops_told > 0 && w.now > latest
+    for i in 0..w.clients.len() {
+        if !sim_waits_for_store(w, i) { continue }
+        if is_after_the_end { return sim_fail(mut w, "client ${i} waits for the store after shutdown_timeout") }
+        let is_known_to_be_gone = w.clients[i].loss_round is .Some(round) && w.round > round
+        if is_known_to_be_gone { return sim_fail(mut w, "client ${i} is gone, but its statement waits for the store") }
+    }
+}
+
+priv fn sim_draw_store(mut t: std.Tape, limits: Limits, sizes: Sizes) -> SimPlan {
+    let gives_up = sim_talk(100, [.Store(4_000)])
+    gives_up.vanishes = .At(sim_one_of(mut t, [200, 400, 800]) * SIM_MILLISECOND)
+    gives_up.departure = if t.bool() { .Close } else { .Reset }
+    let extended: SimStep = .Ask { statement: .Store(300), is_extended: true, padding: 0 }
+    let clients: Vec<SimClient> = [
+        sim_talk(0, [.Store(4_000), .Select(1_000), .Store(50)]),
+        sim_canceler(0, .Running, .Right),
+        sim_talk(0, [.Limit(300), .Store(4_000), .Select(3_000)]),
+        gives_up,
+        sim_at(50, [.Login, extended, sim_say(.Select(5_000)), .Hear, .Leave]),
+        sim_block(0, 100, [.Store(50), .Select(6_000), .Commit]),
+    ]
+    if t.bool() { clients.push(sim_canceler(0, .Running, .Right)) }
+    let signals: Vec<SimMoment> = []
+    if t.bool() {
+        clients.push(sim_talk(500, [.Store(4_000)]))
+        signals.push(.At(1_000 * SIM_MILLISECOND))
+    }
+    let waiting = Limits {
+        max_connections: 20,
+        unfinished_logins: 20,
+        authentication_timeout: 5_000 * SIM_MILLISECOND,
+        running_statements: sim_one_of(mut t, [8, 3]),
+        waiting_statements: 8,
+        queue_timeout: 2_000 * SIM_MILLISECOND,
+        client_write_timeout: 3_000 * SIM_MILLISECOND,
+        receive_memory: 1_000_000,
+        send_memory: 1_000_000,
+        shutdown_timeout: 300 * SIM_MILLISECOND,
+        ..limits
+    }
+    SimPlan { limits: waiting, sizes, clients, signals }
+}
+
+test "a cancel ends a statement that waits for the store, and only that one" {
+    let clients: Vec<SimClient> = [
+        sim_talk(0, [.Store(5_000), .Select(2), .Store(50)]),
+        sim_canceler(0, .Running, .Right),
+        sim_talk(0, [.Store(400), .Select(3)]),
+    ]
+    let w = sim_scene(Limits {}, Sizes {}, clients, [])
+    expect_scene(w, ["0: SELECT 8005000 57014", "0: SELECT 2", "0: SELECT 8000050", "2: SELECT 8000400"], .Finished)
+    expect_goal(w, .CancelStoring)
+}
+
+test "statement_timeout ends a statement that waits for the store, and only that one" {
+    let clients: Vec<SimClient> = [sim_talk(0, [.Limit(100), .Store(5_000), .Store(50), .Select(3)])]
+    let w = sim_scene(Limits {}, Sizes {}, clients, [])
+    expect_scene(w, ["0: SELECT 8005000 57014", "0: SELECT 8000050", "0: SELECT 3"], .Finished)
+    expect_goal(w, .TimeoutStoring)
+}
+
+test "a statement that waits for the store ends when its client is gone, with one line in the log" {
+    let gone = sim_talk(0, [.Store(5_000)])
+    gone.vanishes = .At(100 * SIM_MILLISECOND)
+    let w = sim_scene(Limits {}, Sizes {}, [gone, sim_talk(0, [.Store(300), .Select(11)])], [])
+    expect_scene(w, ["1: SELECT 8000300", "1: SELECT 11"], .Finished)
+    expect_goal(w, .LostStoring)
+    std.test.assert_eq("the log", w.clients[0].logged, [SimEnd { sqlstate: "08006", rows: 0 }])
+    std.test.assert_msg(w.now < SIM_START + 2 * SECOND, "the server ends too late")
+}
+
+test "a statement that waits for the store hears 57P01 alone at the end of the shutdown time" {
+    let limits = Limits { shutdown_timeout: SECOND, ..Limits {} }
+    let w = sim_scene(limits, Sizes {}, [sim_talk(0, [.Store(9_000)])], [100])
+    expect_scene(w, ["0: 57P01"], .Finished)
+    std.test.assert_eq_str("outcomes", std.text.join(w.outcomes, "\n"), "0: 57P01")
+    expect_goal(w, .StopStoring)
+    let took = w.now - SIM_START - 100 * SIM_MILLISECOND
+    std.test.assert_msg(took >= SECOND && took < SECOND + SIM_TOLERANCE, "the shutdown takes ${took} ns")
+}

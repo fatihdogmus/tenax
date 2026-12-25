@@ -45,7 +45,7 @@ A conflict range on the single global key would abort every running write transa
 
 * **The cluster** is started in one transaction: the format version, the counter for OIDs and the shared catalog tables. Two servers may try it at once, and starting again changes nothing.
 * **OIDs** come in blocks from one counter for the whole cluster, in a short transaction of their own, beginning with 16384. A block that is not used up is lost. No OID is given out twice.
-* **A new database** does not fit into one transaction. Its row in `pg_database` is written first, with `datconnlimit` -2, which PostgreSQL also uses for a database that is not whole. Then come the rows of its catalog, in several transactions, and at last the limit becomes -1. A database with -2 cannot be opened. Creating the name again replaces it by a new one with another OID.
+* **A new database** does not fit into one transaction. Its row in `pg_database` is written first, with `datconnlimit` -2, which PostgreSQL also uses for a database that is not whole. Then come the rows of its catalog, in several transactions, and at last the limit becomes -1. A database with -2 cannot be opened. Creating the name again replaces it by a new one with another OID, also while the first creator is still at work. So whoever finds an unfinished database first waits [until its creator must have died](server.md#start).
 
 ## Using `tenax-catalog`
 
@@ -54,6 +54,7 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 | To | Call |
 |---|---|
 | Begin a cluster or a database | `start_cluster`, `create_database` |
+| Find a database by its name | `find_database`, which gives its OID and says whether it is complete |
 | Load the catalog of a database | `CatalogCache.open`, `share`, `release` |
 | Give out OIDs | `OidSource.new`, `share`, `release` |
 | Begin and end with a transaction | `TxnCatalog.open`, `close` |
