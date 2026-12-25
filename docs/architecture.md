@@ -115,12 +115,13 @@ Records: [ADR-0031](decisions/0031-databases-by-key-prefix.md), [ADR-0032](decis
 
 Record: [ADR-0077](decisions/0077-one-address-through-haproxy.md)
 
-An application, or its connection pool, knows one address: that of HAProxy, which we ship with a configuration of its own. Order from the client's side: application, its pool or PgBouncer if there is one, HAProxy, Tenax, FoundationDB.
+An application, or its connection pool, knows one address: that of HAProxy, which we ship with [a configuration of its own](../deploy/haproxy.cfg). `compose.servers.yaml` starts it with three servers. Order from the client's side: application, its pool or PgBouncer if there is one, HAProxy, Tenax, FoundationDB.
 
-* **HAProxy sends a new connection to the server with the fewest open ones.** The session stays there until it ends. If a server refuses the connection, HAProxy tries another one before the client notices.
+* **HAProxy sends a new connection to the server with the fewest open ones.** The session stays there until it ends. If a server refuses the connection or does not answer, HAProxy tries another one before the client notices. One case is left: a client that is waiting for a server in the moment when HAProxy gives this server up is cut together with its sessions, and has to connect again.
 * **The health check says what a server is doing.** 200: ready. 404: leaving, so it keeps its sessions and gets no new ones. No answer: gone, so its sessions are cut and clients can connect again at once. A server that is still starting is not ready.
 * **A server leaves in this order:** it says 404 and goes on accepting clients until HAProxy has noticed, and only then begins its [shutdown](server.md#shutdown).
-* **A new server** is found by its name in DNS, without a change of the configuration, and gets its share of new connections slowly at first.
+* **A new server** is found by its name in DNS, without a change of the configuration, and gets its share of new connections slowly at first, but none before it is ready.
+* **DNS only adds servers.** Many systems take a server out of DNS as soon as it is told to stop. So HAProxy keeps an address for some minutes after DNS has dropped it, and only the health check decides that a server is gone.
 * **Idle sessions are not cut.** The load balancer's own time limits are longer than Tenax's, and keepalive packets show when a client is gone.
 * **HAProxy has no limit of connections per server.** Tenax refuses with PostgreSQL's error, and a cancel request must get through when a server is full.
 * **HAProxy must not be a single point of failure.** In Kubernetes several run behind one address. On own machines one runs beside each application, which then connects to its own machine.

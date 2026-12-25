@@ -70,6 +70,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
+| `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -443,6 +444,37 @@ to the bounds, and fails if a value is out of its bound.
 Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
 [removes it](../docs/server.md#the-server-number). The command does not wait for that.
 
+## One address for clients
+
+Clients reach all servers at [one address](../docs/architecture.md#how-clients-reach-a-server), through HAProxy. `one-address` starts the containers of
+`compose.servers.yaml` (FoundationDB, three servers, HAProxy and PgBouncer), sends clients to that address, and disturbs the servers meanwhile.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit one-address
+testkit/out/testkit one-address --only restart --seed 7
+```
+
+It needs Docker, and FoundationDB's client library ([pkg/fdb-ffi/README.md](../pkg/fdb-ffi/README.md)). The containers belong to a project
+`tenax-one-address-<process number>` with free ports, and are removed at the end. If a run was killed, the next one removes what it left.
+
+In every scenario, short visits come all the time. A visit logs in, sends a few statements, checks the value of each answer and leaves. The command prints what it
+measured next to the bounds, and fails if a value is out of its bound. If something failed, it also prints the last lines of the servers' and
+HAProxy's logs, without the servers' lines about single statements.
+
+| Scenario | What happens | What must hold |
+|---|---|---|
+| `cancel` | Sleeping statements on all servers are cancelled through HAProxy, first one after another and then all at once | Each ends with `57014` within 2 seconds, and no other statement is hit. Some requests reach the server of their session, and some another one |
+| `kill` | One server is killed | Its sessions end at once. Nobody else loses a session or a statement, and new clients are served. Only a client that is just connecting to the lost server when HAProxy gives it up is cut too, and must connect again |
+| `restart` | Each server in turn is stopped and started again | No visit fails. A statement that can end before the shutdown timeout is answered, and a longer one gets `57P01` when the timeout is over, not before |
+| `pause` | Each server in turn stands still for 1 to 3 seconds | Everybody waits, and nobody loses anything |
+| `vanish` | One server is cut off from the network | Its clients are cut off within 12 seconds and served when they connect again. HAProxy gave it up because its health check got no answer. As in `kill`, a client that is just connecting to it at that moment is cut too |
+| `add` | A fourth server joins, and is taken away at the end | No client reaches it before it is ready. It fills slowly, and then holds its fair share of the open sessions and goes on getting new ones. HAProxy is not restarted |
+| `pool` | The clients use PgBouncer. Statements are cancelled, then one server is stopped and started again | PgBouncer needs fewer connections than it has clients. At most 1 in 100 statements is lost during the stop, and only together with its server connection |
+
+`--seed` changes the choices: what the visits do, how long statements sleep, and which server is hit.
+
 ## The simulated store against FoundationDB
 
 Most tests of Tenax run on a store in memory. This command runs the same scripts on that store and on a real FoundationDB 8.0.1, and fails if
@@ -630,6 +662,25 @@ seen from this computer.
 - In `large`, the test tool makes a message before it starts to measure, and sends the same bytes again. After each 1 MiB, or one call that sends more, it
   looks at the other client. This keeps its own work small, but that work is still part of the measured time.
 
+**One address for clients** (`one_address/`)
+
+- The part that talks to the servers only writes down what happened to each visit. Whether that was right is decided afterwards by functions that touch
+  nothing, so tests can hand them wrong records of every kind.
+- A scenario also fails if the thing it is about never happened, for example if no statement was still running when the shutdown timeout ended.
+- A Docker command takes a while, and nobody knows when in that time it took effect. The bounds hold for every moment between its start and its end.
+- The health check decides that a server is gone after several failures, not after one, so a short pause cuts nobody. That is also why the clients of a
+  vanished server wait for some seconds.
+- A killed container does not refuse connections. Docker removes its network, so there is only silence, as from a vanished server. HAProxy tries another
+  server after a short wait. But when it gives a server up, it cuts everybody who belongs to that server at once, also a client whose connection to it is
+  still being made. No setting avoids that while the sessions of a silent server are cut. So `kill` and `vanish` allow it at that moment only, and only for
+  clients that were not logged in yet. HAProxy's statistics tell when the moment was.
+- In `add`, longer sessions run beside the visits. Without them the servers would hold hardly any open sessions, and a server that is flooded would look like
+  one that is not.
+- HAProxy balances the open sessions, not the new connections. So in `add` the fair share is judged by the open sessions. The share of new connections swings
+  by chance, and its wide bounds only show that the new server goes on getting some.
+- PgBouncer closes a client's connection if it loses the server connection that runs the client's statement. So in `pool` a lost statement ends its visit
+  too, and the bound counts both as one. The client gets the server's `57P01`, or PgBouncer's own `08P01`.
+
 **The simulated store against FoundationDB** (`store_*.blood`)
 
 - Every script has keys of its own, below a prefix of fixed length, so that many can run at once and sizes are the same on both stores.
@@ -714,7 +765,7 @@ seen from this computer.
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `cluster/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `cluster/`, `one_address/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.

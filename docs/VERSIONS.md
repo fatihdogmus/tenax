@@ -22,6 +22,11 @@ the same change.
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
 | FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `pkg/fdb-ffi/libfdb_c.sha256`, `pkg/fdb-ffi/README.md`, `pkg/fdb-ffi/shim.c`, `.github/actions/tools/action.yaml` |
 | FoundationDB's `fdbserver` and `fdbcli`, only for tests | 8.0.1, the version of the client | release files for x86-64 and arm64, one SHA-256 for each | `testkit/foundationdb.sha256`, `testkit/README.md`, `.github/actions/fdbserver/action.yaml` |
+| HAProxy, the [one address](architecture.md#how-clients-reach-a-server) | 3.4.10, the line with long-term support | image `haproxy:3.4.10@sha256:8d21e6334057c422ccebaed3d02a5c477569fa7bb2580c5d44185c07dd358bad` | `compose.servers.yaml` |
+| PgBouncer, optional | 1.26.2 | image of the CloudNativePG project, `ghcr.io/cloudnative-pg/pgbouncer:1.26.2@sha256:8de393efefa500815547af9008474a8af5ae7b1d50ef2197a027443c345d7b28` | `compose.servers.yaml` |
+| Ubuntu, the base of the image of Tenax | 26.04 | image `ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `deploy/Dockerfile` |
+
+The program in the image of Tenax is built outside of it, so the C library of the base must be at least as new as that of the machine that built it.
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.
