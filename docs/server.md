@@ -103,8 +103,9 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
 | **Catalog task** | 1 | Checks or writes the stored format at the start, creates and opens the databases of `--database`, and later looks up [databases](#databases) that a client names. |
+| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all statements that run for long. |
 
-Only the last four wait for FoundationDB on behalf of the server. They tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
+Only the last five wait for FoundationDB on behalf of the server. All but the snapshot task tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
 One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 
@@ -184,6 +185,14 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 
 While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
+
+## Statements that must be alone
+
+Until [Milestone 3.2](plan/milestone-3.2.md) every statement has a FoundationDB transaction of its own. So a statement that writes, and a `SELECT` from a user table, is refused with `0A000` if it shares its transaction with others: inside `BEGIN`, in a query of several statements, or together with others before one `Sync`. Tables of the catalog can be read there.
+
+* **Every kind of statement counts as writing** unless `stands_alone` in `pkg/server/statements/alone.blood` names it as harmless.
+* **A writing `Execute` waits for the next message.** Only a `Sync` right behind it shows that the statement is alone. It then runs and is committed. Anything else, also a `Flush`, refuses it. While it waits it has no place, and a cancel, a timeout or a shutdown ends it without a write.
+* **A `SELECT` does not wait.** Outside `BEGIN`, if the first `Execute` before a `Sync` reads a user table, it is answered, whatever follows it. A second one that reads a user table is refused.
 
 ## The statement queue
 
