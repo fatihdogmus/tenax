@@ -1,0 +1,211 @@
+namespace testkit
+
+const NO_ROOM: str = "53000"
+const ASK_AGAIN_AFTER_NS: u64 = 10_000_000
+const RETRY_AFTER_NS: u64 = 50_000_000
+const IN_TRANSACTION_PAUSE_NS: u64 = 100_000_000
+
+@derive(Copy, Eq)
+priv enum TxStep {
+    Begin
+    Select
+    Commit
+    Rollback
+}
+
+priv struct OverloadTally {
+    finished: u64 = 0
+    full_queue: Vec<u64> = []
+    after_waiting: Vec<u64> = []
+    commits: Vec<u64> = []
+    refused_ends: u64 = 0
+    other_errors: u64 = 0
+    lost: u64 = 0
+}
+
+priv struct Overload {
+    sleep: Vec<u8>
+    begin: Vec<u8>
+    select: Vec<u8>
+    commit: Vec<u8>
+    rollback: Vec<u8>
+    queue_timeout_ns: u64
+    steps: Map<u64, TxStep> = Map.new()
+    waiting: Set<u64> = Set.new()
+    due: Vec<(u64, u64)> = []
+    is_running: bool = true
+    tally: OverloadTally = OverloadTally {}
+}
+
+priv fn Overload.question(o: Overload, client: u64) -> Vec<u8> {
+    match o.steps.lookup(client) {
+        .Some(.Begin) => o.begin.clone(),
+        .Some(.Select) => o.select.clone(),
+        .Some(.Commit) => o.commit.clone(),
+        .Some(.Rollback) => o.rollback.clone(),
+        .None => o.sleep.clone(),
+    }
+}
+
+priv fn Overload.send(mut o: Overload, mut pool: LoadPool, client: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let step = o.steps.lookup(client)
+    let starts_anew = step == .None || step == .Some(.Begin)
+    if starts_anew && !o.is_running || !pool.is_open(client) { return }
+    pool.ask(client, o.question(client))?
+    let _ = o.waiting.insert(client)
+}
+
+priv fn Overload.later(mut o: Overload, client: u64, delay_ns: u64) needs { std.sys.Clock } {
+    o.due.push((std.sys.Clock.now() + delay_ns, client))
+}
+
+priv fn Overload.note_refusal(mut o: Overload, after: u64) {
+    if after < o.queue_timeout_ns / 2 { o.tally.full_queue.push(after) } else { o.tally.after_waiting.push(after) }
+}
+
+priv fn Overload.statement_answered(mut o: Overload, client: u64, state: str, after: u64) needs { std.sys.Clock } {
+    if state.is_empty() {
+        o.tally.finished += 1
+        o.later(client, ASK_AGAIN_AFTER_NS)
+        return
+    }
+    if state == NO_ROOM { o.note_refusal(after) } else { o.tally.other_errors += 1 }
+    o.later(client, RETRY_AFTER_NS)
+}
+
+priv fn Overload.transaction_answered(
+    mut o: Overload, mut pool: LoadPool, client: u64, step: TxStep, state: str, after: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let is_ok = state.is_empty()
+    if !is_ok && state != NO_ROOM { o.tally.other_errors += 1 }
+    match step {
+        .Begin => if is_ok {
+            o.steps.insert(client, .Select)
+            o.send(mut pool, client)?
+        } else {
+            o.later(client, RETRY_AFTER_NS)
+        },
+        .Select => if is_ok {
+            o.steps.insert(client, .Commit)
+            o.later(client, IN_TRANSACTION_PAUSE_NS)
+        } else {
+            o.steps.insert(client, .Rollback)
+            o.send(mut pool, client)?
+        },
+        .Commit | .Rollback => {
+            if step == .Commit && is_ok { o.tally.commits.push(after) }
+            if state == NO_ROOM { o.tally.refused_ends += 1 }
+            o.steps.insert(client, .Begin)
+            if is_ok { o.send(mut pool, client)? } else { o.later(client, RETRY_AFTER_NS) }
+        },
+    }
+}
+
+priv fn Overload.note(mut o: Overload, mut pool: LoadPool, news: LoadNews)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if !o.waiting.remove(news.client) { return }
+    let .Heard(.Answered(state)) = news.signal.clone() else {
+        o.tally.lost += 1
+        return
+    }
+    match o.steps.lookup(news.client) {
+        .Some(step) => o.transaction_answered(mut pool, news.client, step, state, news.after)?,
+        .None => o.statement_answered(news.client, state, news.after),
+    }
+}
+
+priv fn Overload.turn(mut o: Overload, mut pool: LoadPool, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    let wake = until
+    for (at, _) in o.due { wake = std.num.min(wake, at) }
+    for news in pool.turn(wake)? { o.note(mut pool, news)? }
+    let now = std.sys.Clock.now()
+    for (at, client) in std.mem.take(mut o.due) {
+        if at <= now { o.send(mut pool, client)? } else { o.due.push((at, client)) }
+    }
+}
+
+priv fn run_overload(mut o: Overload, mut pool: LoadPool, clients: Vec<u64>, window_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    let start = std.sys.Clock.now()
+    for client in clients { o.send(mut pool, client)? }
+    let end = start + window_ns
+    while std.sys.Clock.now() < end { o.turn(mut pool, end)? }
+    let rate = per_second(o.tally.finished, std.sys.Clock.now() - start)
+    o.is_running = false
+    while o.waiting.len() > 0 || o.due.len() > 0 { o.turn(mut pool, pool.deadline)? }
+    rate
+}
+
+priv fn measure_base(mut pool: LoadPool, clients: Vec<u64>, window_ns: u64) -> LoadWindow
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let looping = LoadLoop.new(clients, load_query("SELECT pg_sleep(0.02)")?)
+    looping.start(mut pool)?
+    let window = looping.measure(mut pool, window_ns)?
+    looping.drain(mut pool)?
+    if looping.errors > 0 || looping.lost > 0 {
+        let what = "got ${looping.errors} errors and lost ${looping.lost} connections"
+        fail LoadFailed { reason: "${clients.len()} clients alone $what" }
+    }
+    window
+}
+
+pub fn overload_load(mut pool: LoadPool, mut table: LoadTable, plan: LoadPlan)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let count = plan.base_clients + plan.storm_clients + plan.transaction_clients
+    let all = log_in_clients(mut pool, count, load_startup("postgres")?)?
+    let base = all.slice(0, plan.base_clients)
+    let storm = all.slice(plan.base_clients, count)
+    let before = measure_base(mut pool, base, plan.base_window_ns)?
+
+    let overload = Overload {
+        sleep: load_query("SELECT pg_sleep(0.02)")?,
+        begin: load_query("BEGIN")?,
+        select: load_query("SELECT 1")?,
+        commit: load_query("COMMIT")?,
+        rollback: load_query("ROLLBACK")?,
+        queue_timeout_ns: plan.queue_timeout_ms * NS_PER_MS,
+    }
+    for client in all.slice(plan.base_clients + plan.storm_clients, count) { overload.steps.insert(client, .Begin) }
+    let storm_rate = run_overload(mut overload, mut pool, storm, plan.storm_window_ns)?
+    let after = measure_base(mut pool, base, plan.base_window_ns)?
+
+    let full_queue = load_spread(overload.tally.full_queue)
+    let after_waiting = load_spread(overload.tally.after_waiting)
+    let commits = load_spread(overload.tally.commits)
+    let worst_refusal = std.num.max(full_queue.worst, after_waiting.worst)
+    let timeout_bound = plan.queue_timeout_ms * NS_PER_MS + plan.refusal_margin_ns
+
+    table.note("few clients before", "${before.rate} per second, ${show_spread(before.spread)}")
+    table.note("clients in the storm", "${plan.storm_clients} and ${plan.transaction_clients} in transactions")
+    table.check_rate("rate of finished statements in the storm", storm_rate, before.rate, plan.storm_rate_percent)
+    table.check_at_least("statements refused with 53000", full_queue.count + after_waiting.count, 1, "statements")
+    table.check_equal("errors other than 53000", overload.tally.other_errors, 0)
+    table.check_equal("connections lost", overload.tally.lost, 0)
+    table.note("refused because the queue was full", show_spread(full_queue))
+    table.check_at_most_ms("refused because the queue was full, median", full_queue.median, plan.full_queue_median_ns)
+    table.note("refused after waiting", show_spread(after_waiting))
+    table.check_at_most_ms("worst refusal", worst_refusal, timeout_bound)
+    table.check_equal("COMMIT or ROLLBACK refused with 53000", overload.tally.refused_ends, 0)
+    table.check_at_least("transactions committed", commits.count, 1, "transactions")
+    table.note("COMMIT", show_spread(commits))
+    table.check_at_most_ms("COMMIT, worst", commits.worst, plan.commit_worst_ns)
+    table.note("few clients after", "${after.rate} per second, ${show_spread(after.spread)}")
+    table.check_rate("rate of the few clients after the storm", after.rate, before.rate, plan.recovery_percent)
+}

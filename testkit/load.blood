@@ -1,0 +1,178 @@
+namespace testkit
+
+const LOAD_SCENARIOS: [LoadOnly; 5] = [.Idle, .Logins, .Overload, .Slow, .Nested]
+const SPARE_FILES: u64 = 200
+const SERVER_BASE_MB: u64 = 100
+const KERNEL_MB_PER_SLOW_CLIENT: u64 = 4
+
+priv fn scenario_name(scenario: LoadOnly) -> str {
+    match scenario {
+        .All => "all",
+        .Idle => "idle",
+        .Logins => "logins",
+        .Overload => "overload",
+        .Slow => "slow",
+        .Nested => "nested",
+    }
+}
+
+priv fn most_clients(plan: LoadPlan) -> u64 {
+    let storm = plan.base_clients + plan.storm_clients + plan.transaction_clients
+    let idle = plan.idle_clients + plan.newcomers
+    let logins = plan.active_clients + plan.half_logins
+    let slow = plan.active_clients + plan.slow_clients
+    std.num.max(std.num.max(idle, logins), std.num.max(storm, slow))
+}
+
+priv fn memory_limit_kb(scenario: LoadOnly, plan: LoadPlan) -> u64 {
+    if scenario == .Nested { plan.nested_memory_limit_kb } else { plan.memory_limit_kb }
+}
+
+priv fn memory_estimate(scenario: LoadOnly, plan: LoadPlan) -> str {
+    let idle_mb = plan.idle_clients * plan.bytes_per_connection / 1_048_576
+    let server_mb = match scenario {
+        .Idle => SERVER_BASE_MB + idle_mb,
+        .Logins => SERVER_BASE_MB + plan.half_logins * plan.bytes_per_connection / 1_048_576,
+        .Slow => SERVER_BASE_MB + plan.slow_clients * 3,
+        .Nested => SERVER_BASE_MB + plan.nested_bytes * 120 / 1_048_576,
+        .All | .Overload => SERVER_BASE_MB,
+    }
+    let kernel_mb = plan.slow_clients * KERNEL_MB_PER_SLOW_CLIENT
+    let kernel = if scenario == .Slow { ", and the kernel up to $kernel_mb MB" } else { "" }
+    let limit_mb = memory_limit_kb(scenario, plan) / 1024
+    "memory: the server may take about $server_mb MB$kernel; the scenario stops above $limit_mb MB"
+}
+
+priv fn scenario_settings(scenario: LoadOnly, plan: LoadPlan) -> Vec<str> {
+    match scenario {
+        .All | .Nested => [],
+        .Idle => [
+            "max_connections=${plan.idle_clients + plan.newcomers + 100}",
+            "tenax.max_unfinished_logins=1000",
+            "tenax.max_waiting_statements=1000",
+            "tenax.queue_timeout=30s",
+        ],
+        .Logins => [
+            "max_connections=${plan.half_logins + 100}",
+            "tenax.max_unfinished_logins=${plan.half_logins + 100}",
+            "authentication_timeout=10min",
+        ],
+        .Overload => [
+            "max_connections=${plan.base_clients + plan.storm_clients + plan.transaction_clients + 100}",
+            "tenax.max_unfinished_logins=1000",
+            "tenax.max_running_statements=8",
+            "tenax.max_waiting_statements=16",
+            "tenax.queue_timeout=${plan.queue_timeout_ms}ms",
+        ],
+        .Slow => [
+            "max_connections=${plan.active_clients + plan.slow_clients + 100}",
+            "tenax.max_unfinished_logins=1000",
+            "tenax.max_waiting_statements=${plan.slow_clients * 3}",
+            "tenax.queue_timeout=120s",
+            "tenax.result_buffer=2MB",
+            "tenax.send_memory=4GB",
+            "tenax.client_write_timeout=${plan.write_timeout_s}s",
+        ],
+    }
+}
+
+priv fn load_serve_options(settings: Vec<str>) -> Vec<str> {
+    let options: Vec<str> = ["--login", "trust", "--database", "postgres"]
+    for setting in settings {
+        options.push("-c")
+        options.push(setting.clone())
+    }
+    options
+}
+
+priv fn load_users_file() -> str {
+    let file = superuser_line("postgres")
+    file.push(users_line("scram_user", SCRAM_USER_VERIFIER))
+    file
+}
+
+priv fn drive_load(scenario: LoadOnly, mut pool: LoadPool, mut table: LoadTable, plan: LoadPlan)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    match scenario {
+        .All => (),
+        .Idle => idle_load(mut pool, mut table, plan)?,
+        .Logins => logins_load(mut pool, mut table, plan)?,
+        .Overload => overload_load(mut pool, mut table, plan)?,
+        .Slow => slow_load(mut pool, mut table, plan)?,
+        .Nested => nested_load(mut pool, mut table, plan)?,
+    }
+}
+
+priv fn load_against(scenario: LoadOnly, server: TenaxServer, plan: LoadPlan, deadline: u64) -> LoadTable
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let table = LoadTable { name: scenario_name(scenario) }
+    let stopped: Option<str> = try {
+        let pool = LoadPool.new(server, deadline, memory_limit_kb(scenario, plan))?
+        let ran: Option<str> = try {
+            drive_load(scenario, mut pool, mut table, plan)?
+            .None
+        } catch {
+            LoadFailed { reason } => .Some(reason),
+            BadSuite { reason } => .Some(reason),
+            std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        }
+        if tenax_cpu_time_ns(server.pid) is .Some(time) { table.note("server CPU time", show_ms(time)) }
+        pool.close_all()
+        ran
+    } catch { std.sys.IoError { kind, .. } => .Some("cannot watch sockets: $kind") }
+    if stopped is .Some(reason) { table.check("stopped early", reason.clone(), "the scenario runs to its end", false) }
+    table
+}
+
+priv fn note_ending(mut table: LoadTable, end: TenaxEnd) {
+    table.check("server after SIGTERM", end.how, "exit code 0", end.is_clean)
+    table.note("server log lines", "${end.log.lines}")
+    for state in end.log.statements.keys_view() {
+        table.note("statements logged with $state", "${end.log.statements.lookup(state) ?? 0}")
+    }
+}
+
+priv fn run_scenario(scenario: LoadOnly, plan: LoadPlan, program: str, deadline: u64) -> LoadTable
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, NotReady }
+{
+    let spec = TenaxSpec {
+        program: program.clone(),
+        users: load_users_file(),
+        options: load_serve_options(scenario_settings(scenario, plan)),
+    }
+    let (table, end): (LoadTable, TenaxEnd) = with_tenax<LoadTable>(spec, { server =>
+        load_against(scenario, server, plan, deadline)
+    })?
+    note_ending(mut table, end)
+    table
+}
+
+pub fn run_load(options: LoadOptions) -> u8
+    needs {
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+        parser_ffi.OsCalls,
+    }
+    fails { std.sys.IoError, NotReady }
+{
+    let plan = if options.small { small_load_plan() } else { large_load_plan() }
+    let wanted = most_clients(plan) + SPARE_FILES
+    let allowed = parser_ffi.OsCalls.raise_open_files(wanted)
+    if allowed < wanted {
+        let needs_more = "the load test needs $wanted open files, but the hard limit allows $allowed"
+        return report("$needs_more. Raise it with ulimit -n")
+    }
+    let deadline = std.sys.Clock.now() + plan.run_limit_ns
+    let status: u8 = 0
+    for scenario in LOAD_SCENARIOS {
+        if options.only != .All && options.only != scenario { continue }
+        say("Running ${scenario_name(scenario)}; ${memory_estimate(scenario, plan)}")?
+        let table = run_scenario(scenario, plan, options.tenax, deadline)?
+        say(table.text())?
+        if !table.is_passed() { status = 1 }
+    }
+    status
+}

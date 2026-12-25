@@ -27,6 +27,8 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
   5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
   6. From Milestone 3: no statement goes backwards, and no needless trips to FoundationDB ([climbing with agents](testing.md#climbing-with-agents)).
   7. No skipped tests: CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([no skipped tests](choices.md#no-skipped-tests)).
+  8. The program `tenax` passes the wire scripts over a socket as listed, and the small [load test](../testkit/README.md#load-test).
+* **Before each milestone gate,** run the large load test on the development machine (`testkit/out/testkit load --tenax testkit/out/tenax`), and write its numbers into `docs/STATUS.md`. It needs about 12 GB of free memory and takes about three minutes.
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).
 

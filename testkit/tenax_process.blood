@@ -1,0 +1,250 @@
+namespace testkit
+
+const TENAX_READY_WAIT_NS: u64 = 10_000_000_000
+const TENAX_STOP_WAIT_NS: u64 = 10_000_000_000
+const TENAX_READ_SLICE_NS: u64 = 100_000_000
+const TENAX_SIGTERM: i32 = 15
+const TENAX_KEPT_LINES: u64 = 40
+const CPU_TICK_NS: u64 = 10_000_000
+
+pub struct TenaxSpec {
+    pub program: str
+    pub users: str
+    pub options: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TenaxReady {
+    pub port: u64
+    pub health_port: Option<u64>
+}
+
+@derive(Copy)
+pub struct TenaxServer {
+    pub pid: u32
+    pub port: u64
+}
+
+pub struct TenaxLog {
+    pub lines: u64 = 0
+    pub statements: Map<str, u64> = Map.new()
+    pub kept: Vec<str> = []
+    pub ready: Option<TenaxReady> = .None
+    priv partial: Vec<u8> = []
+}
+
+pub struct TenaxEnd {
+    pub how: str
+    pub is_clean: bool
+    pub log: TenaxLog
+}
+
+priv enum TenaxNews {
+    Ready { pid: u32, ready: TenaxReady }
+    Failed(str)
+}
+
+pub fn ready_line(line: str) -> Option<TenaxReady> {
+    try {
+        let document = std.json.Cursor.new(line)
+        if document.str_or("event", "")? != "ready" { return .None }
+        let port = document.field("port")?.as_u64()?
+        let health_port = document.opt_u64("health_port")?
+        .Some(TenaxReady { port, health_port })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn statement_state(line: str) -> Option<str> {
+    let parts = line.split("\"sqlstate\":\"")
+    if parts.len() != 2 { return .None }
+    let rest = parts[1].split("\"")
+    .Some(rest[0].clone())
+}
+
+pub fn TenaxLog.take(mut log: TenaxLog, bytes: [u8]) {
+    log.partial.push_bytes(bytes)
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(log.partial.view_of(), at, log.partial.len(), '\n')
+        if end == log.partial.len() { break }
+        let line = std.text.from_utf8_lossy(log.partial.view_of()[at..end])
+        log.note(line)
+        at = end + 1
+    }
+    log.partial.consume(at)
+}
+
+pub fn TenaxLog.finish(mut log: TenaxLog) {
+    if log.partial.len() > 0 { log.take(b"\n") }
+}
+
+priv fn TenaxLog.note(mut log: TenaxLog, line: str) {
+    log.lines += 1
+    if log.kept.len() < TENAX_KEPT_LINES { log.kept.push(line.clone()) }
+    if log.ready is .None { log.ready = ready_line(line) }
+    if statement_state(line) is .Some(state) {
+        let count = log.statements.lookup(state) ?? 0
+        log.statements.insert(state.clone(), count + 1)
+    }
+}
+
+pub fn status_number(status: str, name: str) -> Option<u64> {
+    for line in status.lines() {
+        if text_after("$name:", line) is .Some(rest) {
+            let words = std.text.split_whitespace(rest)
+            if words.len() == 0 { return .None }
+            return .Some(std.num.parse_u64(words[0]) ?? return .None)
+        }
+    }
+    .None
+}
+
+pub fn cpu_time_ns(stat: str) -> Option<u64> {
+    let parts = stat.split(")")
+    if parts.len() < 2 { return .None }
+    let fields = std.text.split_whitespace(parts[parts.len() - 1])
+    if fields.len() < 13 { return .None }
+    let user = std.num.parse_u64(fields[11]) ?? return .None
+    let kernel = std.num.parse_u64(fields[12]) ?? return .None
+    .Some((user + kernel) * CPU_TICK_NS)
+}
+
+@derive(Copy)
+pub struct TenaxUsage {
+    pub memory_kb: u64
+    pub threads: u64
+}
+
+priv fn read_process_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn tenax_usage(pid: u32) -> Option<TenaxUsage> needs { std.sys.Fs } {
+    let status = read_process_file("/proc/$pid/status")?
+    let memory_kb = status_number(status, "VmRSS")?
+    let threads = status_number(status, "Threads")?
+    .Some(TenaxUsage { memory_kb, threads })
+}
+
+pub fn tenax_cpu_time_ns(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    cpu_time_ns(read_process_file("/proc/$pid/stat")?)
+}
+
+pub fn tenax_open_files(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.list("/proc/$pid/fd")?.len()) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn kill_tenax(pid: u32) needs { std.sys.Process } {
+    std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) ?? ()
+}
+
+priv fn ask_tenax_to_stop(pid: u32, kill_at: std.sync.Atomic<u64>) needs { std.sys.Process, std.sys.Clock } {
+    kill_at.store(std.sys.Clock.now() + TENAX_STOP_WAIT_NS, std.sync.Ordering.Release)
+    std.sys.Process.kill(pid.to_u64(), TENAX_SIGTERM) ?? ()
+}
+
+priv fn tenax_command(spec: TenaxSpec, users: str) -> std.sys.Command {
+    let command = std.sys.command(spec.program)
+    command.args = ["serve", "--users", users.clone(), "--listen", "127.0.0.1:0"]
+    for option in spec.options { command.args.push(option.clone()) }
+    command
+}
+
+priv fn start_failure(was_killed: bool, how: str, log: TenaxLog) -> str {
+    let why = if was_killed { "it wrote no ready line in 10 seconds" } else { "it ended before it was ready" }
+    let wrote = if log.kept.len() == 0 { "it wrote nothing" } else { "it wrote:\n${std.text.join(log.kept, "\n")}" }
+    "$why ($how); $wrote"
+}
+
+priv fn watch_tenax(
+    command: std.sys.Command, news: std.sync.Channel<TenaxNews>, kill_at: std.sync.Atomic<u64>,
+) -> TenaxEnd
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = news.send(.Failed("cannot start ${command.program}: $kind"))
+            return TenaxEnd { how: "it did not start", is_clean: false, log: TenaxLog {} }
+        },
+    }
+    let pid = child.pid()
+    let log = TenaxLog {}
+    let bytes = std.bytes.Bytes.new()
+    let ready_by = std.sys.Clock.now() + TENAX_READY_WAIT_NS
+    let is_told = false
+    let was_killed = false
+    while true {
+        bytes.clear()
+        let count: Option<u64> = try { .Some(child.read_stderr_within(mut bytes, TENAX_READ_SLICE_NS)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            std.sys.IoError { .. } => .Some(0),
+        }
+        if count == .Some(0) { break }
+        log.take(bytes.view_of())
+        if !is_told && log.ready is .Some(ready) {
+            let _ = news.send(.Ready { pid, ready })
+            is_told = true
+        }
+        let now = std.sys.Clock.now()
+        let stop_by = kill_at.load(std.sync.Ordering.Acquire)
+        let is_overdue = !is_told && now >= ready_by || stop_by != 0 && now >= stop_by
+        if is_overdue && !was_killed {
+            kill_tenax(pid)
+            was_killed = true
+        }
+    }
+    log.finish()
+    let exit: Option<std.sys.Exit> = try { child.wait_within(TENAX_STOP_WAIT_NS)? } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    child.abort()
+    let how = match exit {
+        .Some(status) => if was_killed { "$status, after it had to be killed" } else { "$status" },
+        .None => "it had to be killed",
+    }
+    let is_clean = !was_killed && exit == .Some(std.sys.Exit.Code { code: 0 })
+    if !is_told {
+        let _ = news.send(.Failed(start_failure(was_killed, how, log)))
+    }
+    TenaxEnd { how, is_clean, log }
+}
+
+priv fn next_tenax_news(news: std.sync.Channel<TenaxNews>) -> TenaxNews {
+    try { news.recv()? } catch { std.sync.ChannelClosed {} => .Failed("nothing watches the program any more") }
+}
+
+pub fn with_tenax<T>(spec: TenaxSpec, body: |TenaxServer| -> T from { body }) -> (T, TenaxEnd)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { NotReady, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("testkit/out")?
+    let users = "testkit/out/users-${std.sys.Process.pid()}"
+    std.sys.write_text(users, spec.users)?
+    defer { std.sys.Fs.remove(users) ?? () }
+    let command = tenax_command(spec, users)
+    let news = std.sync.Channel.new<TenaxNews>(0)
+    let kill_at = std.sync.Atomic.new(0u64)
+    let (told, end): (Result<T, str>, TenaxEnd) = scope {
+        let watcher = fork { watch_tenax(command, news, kill_at) }
+        let told: Result<T, str> = match next_tenax_news(news) {
+            .Ready { pid, ready } => {
+                let value = body(TenaxServer { pid, port: ready.port })
+                ask_tenax_to_stop(pid, kill_at)
+                .Ok(value)
+            },
+            .Failed(reason) => .Err(reason.clone()),
+        }
+        (told, std.tasks.Task.join_ok(move watcher))
+    }
+    std.sync.Channel.release(move news)
+    match move told {
+        .Ok(value) => (value, end),
+        .Err(reason) => fail NotReady { reason },
+    }
+}

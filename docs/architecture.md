@@ -69,13 +69,13 @@ Take `UPDATE accounts SET balance = balance - 100 WHERE id = 1`:
 
 Record: [ADR-0042](decisions/0042-three-ffi-packages.md)
 
-A statement passes through the packages roughly in this order: `tenax-wire`, `tenax-parser`, `tenax-binder`, `tenax-planner`, `tenax-executor`, `tenax-txn`, `tenax-storage`, and then one of the FoundationDB clients. `tenax-server` holds them together: its `Connection` takes the bytes of one client and says what to do next.
+A statement passes through the packages roughly in this order: `tenax-wire`, `tenax-parser`, `tenax-binder`, `tenax-planner`, `tenax-executor`, `tenax-txn`, `tenax-storage`, and then one of the FoundationDB clients. `tenax-server` holds them together: its `Connection` takes the bytes of one client and says what to do next, and the server around it ([server.md](server.md)) owns the sockets, the tasks and the queue.
 
 **FFI isolation.** Only `tenax-parser-ffi`, `tenax-fdb-ffi` and, from Milestone 10, `tenax-fdb-sim` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these packages, or for a package that depends on one. It appears nowhere else.) No program or other package may depend on `tenax-fdb-sim`. All other packages, including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`), must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
 
 | Package | FFI? | Responsibility |
 |---|---|---|
-| `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). |
+| `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). Also the few operating system calls that Blood's library lacks: TCP keepalive, and the limit of open files. |
 | `tenax-fdb-ffi` | Declares `ffi` | Scope 1: Thin (~1k–2k LOC) C FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800), bridging FDB future callbacks into Blood's structured task runtime. Kept permanently as a config fallback and differential oracle. |
 | `tenax-fdb-sim` | Declares `ffi` | Phase 2 (Milestone 10): C shim and `KvStore`, clock and random layers that run Tenax inside FDB's own simulator. Built only as a shared library that `fdbserver` loads; nothing depends on it. |
 | `tenax-fdb-wire` | Pure Blood | Scope 2 (Phase 2): Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) over `needs { Net, Clock, Tasks }`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x. |
@@ -90,8 +90,8 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 | `tenax-executor` | Pure Blood | Closed-enum pull-based Volcano operators over query-scoped `std.mem.Arena` batches, many index lookups at once through the [read queue](execution.md#the-read-queue), Phase 3 `PL/pgSQL` VM & window/partition operators. |
 | `tenax-storage` | Pure Blood | Swappable `KvStore` capability, `@budget`-gated order-preserving key codec, versioned row codec + chunking, write buffer, deterministic fault-injecting `SimKvStore`. |
 | `tenax-txn` | Pure Blood | `linear` transaction handles, savepoints, `linear` `commit_unknown_result` marker + GC watermark resolution, automatic retry policy, FDB error mapping, epoch-fenced sequences. |
-| `tenax-server` | Pure Blood | One client's connection without its socket, answers to statements that need no storage, server binary, root supervisor `scope`, CLI, config, metrics, locality/hot-range reporter, Phase 2 backfill worker & marker GC sweeper, Phase 3 backup/restore CLI. |
-| `tenax-testkit` | Pure Blood | Regression runner, wire script runner, oracle differ, scoreboard, `std.Tape`-shrunk differential query fuzzer, Blood multi-node DST harness, `pkg/verify` specs, Jepsen-style real-cluster chaos harness, Phase 2 workloads for the `fdbserver` 8.0 simulator. |
+| `tenax-server` | Pure Blood | The program `tenax`: its options and file of users, one client's connection without its socket, the loop that serves all clients, the statement queue, the log, answers to statements that need no storage. Later metrics, locality/hot-range reporter, Phase 2 backfill worker & marker GC sweeper, Phase 3 backup/restore CLI. |
+| `tenax-testkit` | Pure Blood | Regression runner, wire script runner, load test, oracle differ, scoreboard, `std.Tape`-shrunk differential query fuzzer, Blood multi-node DST harness, `pkg/verify` specs, Jepsen-style real-cluster chaos harness, Phase 2 workloads for the `fdbserver` 8.0 simulator. |
 
 ## Databases, security and deployment
 

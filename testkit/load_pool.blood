@@ -1,0 +1,285 @@
+namespace testkit
+
+const LOAD_RECEIVE_AT_MOST: u64 = 65536
+const LOAD_LOOK_AT_SERVER_NS: u64 = 100_000_000
+
+pub struct LoadFailed { pub reason: str }
+
+@derive(Copy, Eq, Show)
+pub enum LoadMode {
+    Talks
+    Mute
+    Deaf
+}
+
+@derive(Eq, Show)
+pub enum LoadSignal {
+    Heard(LoadEvent)
+    Closed
+}
+
+pub struct LoadNews {
+    pub client: u64
+    pub signal: LoadSignal
+    pub after: u64
+}
+
+priv struct LoadSocket {
+    socket: i32
+    mode: LoadMode
+    session: LoadSession
+    out: std.bytes.Bytes
+    sent: u64 = 0
+    asked_at: u64
+    is_connecting: bool
+    is_open: bool = true
+    is_watched: bool = true
+}
+
+pub struct LoadPool {
+    priv poller: std.sys.Poller
+    priv address: std.sys.SocketAddr
+    priv sockets: Vec<LoadSocket> = []
+    priv events: Vec<std.sys.PollEvent> = []
+    priv news: Vec<LoadNews> = []
+    priv looked_at: u64 = 0
+    pub server: u32
+    pub deadline: u64
+    pub memory_limit_kb: u64
+    pub peak_memory_kb: u64 = 0
+    pub peak_threads: u64 = 0
+}
+
+pub fn LoadPool.new(server: TenaxServer, deadline: u64, memory_limit_kb: u64) -> LoadPool
+    needs { std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    LoadPool {
+        poller: std.sys.Poll.open()?,
+        address: std.sys.SocketAddr.localhost(server.port.to_u16()),
+        server: server.pid,
+        deadline,
+        memory_limit_kb,
+    }
+}
+
+priv fn finish_connecting(socket: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+priv fn send_some(socket: i32, out: std.bytes.Bytes, from: u64) -> Option<u64>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let fd = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.send_from(fd, out, from)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn receive_some(socket: i32, mut into: std.bytes.Bytes) -> Option<u64>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let fd = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, LOAD_RECEIVE_AT_MOST)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        _ => ?,
+    }
+}
+
+pub fn LoadPool.open(mut pool: LoadPool, mode: LoadMode, hello: Vec<u8>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let asked_at = std.sys.Clock.now()
+    let started = std.sys.Net.connect_start(pool.address)?
+    let (fd, is_connecting): (std.os.Fd, bool) = match move started {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    let socket = std.os.into_raw(move fd)
+    let client = pool.sockets.len()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hello.view_of())
+    pool.sockets.push(LoadSocket { socket, mode, session: LoadSession {}, out, asked_at, is_connecting })
+    std.sys.Poll.register(mut pool.poller, socket, std.sys.Token { raw: client }, std.sys.Interest.of(.Writable))?
+    client
+}
+
+priv fn LoadPool.shut(mut pool: LoadPool, client: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !pool.sockets[client].is_open { return }
+    pool.sockets[client].is_open = false
+    let socket = pool.sockets[client].socket
+    if pool.sockets[client].is_watched { std.sys.Poll.deregister(mut pool.poller, socket) ?? () }
+    std.sys.Net.close_quiet(move std.os.from_raw(socket))
+}
+
+priv fn LoadPool.lose(mut pool: LoadPool, client: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !pool.sockets[client].is_open { return }
+    pool.shut(client)
+    pool.news.push(LoadNews { client, signal: .Closed, after: 0 })
+}
+
+pub fn LoadPool.close(mut pool: LoadPool, client: u64) needs { std.sys.Net, std.sys.Poll } { pool.shut(client) }
+
+pub fn LoadPool.close_all(mut pool: LoadPool) needs { std.sys.Net, std.sys.Poll } {
+    for client in 0..pool.sockets.len() { pool.shut(client) }
+    std.sys.Poll.close(mut pool.poller) ?? ()
+}
+
+priv fn LoadPool.watch(mut pool: LoadPool, client: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let socket = pool.sockets[client].socket
+    let wants_to_write = pool.sockets[client].sent < pool.sockets[client].out.len()
+    let is_deaf = pool.sockets[client].mode == .Deaf
+    if is_deaf && !wants_to_write {
+        if pool.sockets[client].is_watched { std.sys.Poll.deregister(mut pool.poller, socket)? }
+        pool.sockets[client].is_watched = false
+        return
+    }
+    let interest = if is_deaf {
+        std.sys.Interest.of(.Writable)
+    } else if wants_to_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if pool.sockets[client].is_watched {
+        std.sys.Poll.modify(mut pool.poller, socket, std.sys.Token { raw: client }, interest)?
+    } else {
+        std.sys.Poll.register(mut pool.poller, socket, std.sys.Token { raw: client }, interest)?
+        pool.sockets[client].is_watched = true
+    }
+}
+
+priv fn LoadPool.flush(mut pool: LoadPool, client: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while pool.sockets[client].sent < pool.sockets[client].out.len() {
+        let socket = pool.sockets[client].socket
+        let sent = pool.sockets[client].sent
+        let moved: Result<Option<u64>, std.sys.IoError> = try send_some(socket, pool.sockets[client].out, sent)
+        match moved {
+            .Ok(.Some(count)) => { pool.sockets[client].sent += count },
+            .Ok(.None) => break,
+            .Err(_) => {
+                pool.lose(client)
+                return
+            },
+        }
+    }
+    pool.watch(client)?
+}
+
+pub fn LoadPool.send(mut pool: LoadPool, client: u64, bytes: Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    if !pool.sockets[client].is_open { return }
+    if pool.sockets[client].sent == pool.sockets[client].out.len() {
+        pool.sockets[client].out.clear()
+        pool.sockets[client].sent = 0
+    }
+    pool.sockets[client].out.push_bytes(bytes.view_of())
+    if !pool.sockets[client].is_connecting { pool.flush(client)? }
+}
+
+pub fn LoadPool.ask(mut pool: LoadPool, client: u64, question: Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    pool.sockets[client].session.ask()
+    pool.sockets[client].asked_at = std.sys.Clock.now()
+    pool.send(client, question)?
+}
+
+pub fn LoadPool.deafen(mut pool: LoadPool, client: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    pool.sockets[client].mode = .Deaf
+    if pool.sockets[client].is_open { pool.watch(client)? }
+}
+
+pub fn LoadPool.is_open(pool: LoadPool, client: u64) -> bool { pool.sockets[client].is_open }
+
+pub fn LoadPool.key(pool: LoadPool, client: u64) -> (i32, Vec<u8>) {
+    (pool.sockets[client].session.process, pool.sockets[client].session.secret.clone())
+}
+
+pub fn LoadPool.opening(pool: LoadPool) -> u64 {
+    let count: u64 = 0
+    for socket in pool.sockets {
+        if socket.is_open && (socket.is_connecting || socket.sent < socket.out.len()) { count += 1 }
+    }
+    count
+}
+
+priv fn LoadPool.listen(mut pool: LoadPool, client: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let got: Result<Option<u64>, std.sys.IoError> = try receive_some(pool.sockets[client].socket, mut bytes)
+    match got {
+        .Ok(.Some(count)) => if count == 0 {
+            pool.lose(client)
+        } else if pool.sockets[client].mode == .Talks {
+            let after = std.sys.Clock.now() - pool.sockets[client].asked_at
+            for event in pool.sockets[client].session.hear(bytes.view_of()) {
+                pool.news.push(LoadNews { client, signal: .Heard(event.clone()), after })
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => pool.lose(client),
+    }
+}
+
+priv fn LoadPool.serve_event(mut pool: LoadPool, client: u64, is_readable: bool, is_writable: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if !pool.sockets[client].is_open { return }
+    if is_writable {
+        if pool.sockets[client].is_connecting {
+            pool.sockets[client].is_connecting = false
+            if !finish_connecting(pool.sockets[client].socket) {
+                pool.lose(client)
+                return
+            }
+        }
+        pool.flush(client)?
+    }
+    if is_readable && pool.sockets[client].is_open && pool.sockets[client].mode != .Deaf { pool.listen(client) }
+}
+
+priv fn LoadPool.look_at_server(mut pool: LoadPool, now: u64) needs { std.sys.Fs } fails { LoadFailed } {
+    if now - pool.looked_at < LOAD_LOOK_AT_SERVER_NS { return }
+    pool.looked_at = now
+    let usage = tenax_usage(pool.server) ?? fail LoadFailed { reason: "the server ended during the scenario" }
+    pool.peak_memory_kb = std.num.max(pool.peak_memory_kb, usage.memory_kb)
+    pool.peak_threads = std.num.max(pool.peak_threads, usage.threads)
+    if usage.memory_kb > pool.memory_limit_kb {
+        let limit = "above the limit of ${pool.memory_limit_kb / 1024} MB"
+        fail LoadFailed { reason: "the server holds ${usage.memory_kb / 1024} MB, $limit" }
+    }
+}
+
+pub fn LoadPool.reset_peaks(mut pool: LoadPool) {
+    pool.peak_memory_kb = 0
+    pool.peak_threads = 0
+    pool.looked_at = 0
+}
+
+pub fn LoadPool.turn(mut pool: LoadPool, until: u64) -> Vec<LoadNews>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    let now = std.sys.Clock.now()
+    if now >= pool.deadline { fail LoadFailed { reason: "the run took longer than its time limit" } }
+    pool.look_at_server(now)?
+    let wait = if pool.news.len() > 0 { 0 } else { std.num.min(until.saturating_sub(now), LOAD_LOOK_AT_SERVER_NS) }
+    let _ = std.sys.Poll.wait(mut pool.poller, mut pool.events, .Some(wait))?
+    let ready = pool.events.clone()
+    for event in ready {
+        pool.serve_event(event.token.raw, event.readable || event.hangup || event.error, event.writable)?
+    }
+    std.mem.take(mut pool.news)
+}

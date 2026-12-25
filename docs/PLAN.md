@@ -110,12 +110,12 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 **Exit criteria:**
 * [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
 * [ ] Through JDBC, a new connection reports the isolation level `READ COMMITTED`, and after a change the level that was set. Keycloak [refuses to start](https://github.com/keycloak/keycloak/blob/ce60841c614732531770409d53d214b48e085335/quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/storage/database/jpa/QuarkusJpaConnectionProviderFactory.java) on any other answer than `READ COMMITTED`.
-* [ ] With 5,000 idle connections open, new clients still connect and get answers.
-* [ ] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
-* [ ] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
+* [x] With 5,000 idle connections open, new clients still connect and get answers.
+* [x] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
+* [x] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
 * [x] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
 * [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers.
-* [ ] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
+* [x] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
 * [x] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
 * [ ] The wire scripts that need only constant queries pass. The runner reports 100% against PostgreSQL 18, and fails on a script with one changed field.
 

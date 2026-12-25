@@ -39,7 +39,7 @@ Tenax first uses FoundationDB's C client, and later one written in Blood.
 
 Record: [ADR-0053](decisions/0053-bounded-statement-queue.md)
 
-An overloaded server refuses work early instead of doing all of it slowly.
+An overloaded server refuses work early instead of doing all of it slowly. This section holds the rules. [server.md](server.md) says how the program follows them, with every setting and its default.
 
 * **One queue.** At most `tenax.max_running_statements` run at a time, clearly fewer than the limit of the [thread rule](#the-client). Others wait in a queue that is limited in length and in time. They wait **before** the read version is fetched, as data and not as waiting threads.
 * **Order.** Statements of open transactions come before new transactions. `COMMIT`, `ROLLBACK` and the resolver of [unknown commits](transactions.md#unknown-commits) do not wait in the queue.

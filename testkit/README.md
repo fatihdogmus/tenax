@@ -159,6 +159,26 @@ time there. `tenax_wire.toml` lists the scripts that do not pass completely yet,
 
 So after a change that makes more steps pass, take the new number from the failure and write it into the list, or remove the entry.
 
+`wire --tenax` replays the same scripts against the real `tenax` program, over sockets:
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax
+testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax simple copy
+```
+
+The command starts the program on a free port of `127.0.0.1`, and stops it at the end. It needs no PostgreSQL.
+It starts the program with `--login trust`, the databases `wire`, `postgres` and `template1`, and the version and time zone of the
+PostgreSQL that recorded the scripts. The users file has:
+
+- `postgres`, a superuser without a password,
+- `scram_user`, with the same verifier as the test, and
+- `scram_nobody`, with a random verifier, so no password fits.
+
+It compares the number of passing steps of each script with `tenax_wire.toml`, by the same rules as the test. It fails if anything differs, better
+or worse, or if the program does not end with exit code 0 after `SIGTERM`. With script names, only those scripts and their entries count.
+
 ### Scripts from the session model
 
 The session model (`session_model*.blood`) says what a server answers to each message in each state. The files `testkit/wire/session_*.wire` take
@@ -216,6 +236,40 @@ message. Each is a step of its own, because the proof cannot be computed before 
 
 Everything else is compared, byte for byte.
 
+## Load test
+
+The load test shows how `tenax` behaves with far too many clients, and with clients that misbehave.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit load --tenax testkit/out/tenax
+testkit/out/testkit load --tenax testkit/out/tenax --small
+testkit/out/testkit load --tenax testkit/out/tenax --only slow
+```
+
+Each scenario starts its own server with fitting settings, prints what it measured next to the bounds, and stops the server. The command
+fails if a value is out of its bound.
+
+| Scenario | What happens | What must hold |
+|---|---|---|
+| `idle` | 5,000 clients log in and then do nothing. 50 new clients come one after the other | New clients are served quickly, a connection costs little memory, no new threads, and all 5,000 still answer |
+| `logins` | 20 clients run `SELECT 1` in a loop. Then 5,000 logins start and never finish | The 20 clients keep most of their rate and lose no connection, and a cancel request still works |
+| `overload` | 400 clients send more statements than the server may run or queue, while 20 others use transactions | Statements that are too many get error 53000 quickly, the rest keep their rate, `COMMIT` is never refused, and the rate comes back afterwards |
+| `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
+| `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
+
+`slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
+those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
+
+With `--small` there are about a twentieth of the clients, the times are short and the bounds are loose. It is for slow shared machines, and CI runs it.
+The large test belongs [before each milestone gate](../docs/workflow.md#ci). The numbers of clients, the times and the bounds are in `load_plan.blood`,
+one set for each size.
+
+The test needs Linux, because it reads the server's memory and threads from `/proc`. It raises its own limit of open files, and the server
+inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
+if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
+
 ## Why it works this way
 
 **Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_scram.blood`, `wire_run.blood`, `wire_net.blood`)
@@ -235,6 +289,16 @@ Everything else is compared, byte for byte.
 - The proof and the server's signature are computed with the SCRAM client of Blood's `pg` package.
 - No script sends `GSSENCRequest`. The oracle is built with GSSAPI, so it answers `G` and then expects GSSAPI data, and a server that answers
   `N` cannot be compared with it.
+
+**Load test** (`load*.blood`, `tenax_process.blood`)
+
+- One task drives all clients with non-blocking sockets. A task for each client would measure the test tool, not the server.
+- The client states read only what the scenarios need. Like the runner, they do not use `tenax-wire`. A test uses it to check them.
+- A refusal counts as "the queue was full" if it came in less than half of `tenax.queue_timeout`, and as "after waiting" otherwise.
+- In `overload`, a client waits 10 ms after an answer and 50 ms after a refusal. Clients that ask again at once would take every place in the queue
+  that becomes free, and no other client would ever get in.
+- The test client cannot see that the server closed a connection while unread data waits. So `slow` counts the server's open files.
+- The server's log is read all the time, because a server whose log is not read stops.
 
 **Scripts from the session model** (`session_scripts.blood`)
 
@@ -312,4 +376,4 @@ Everything else is compared, byte for byte.
 
 To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
 checksums in `oracle/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in
-`wire_run.blood`, record all wire scripts again, read what changed in them, and run `testkit/out/testkit list-vendored`.
+`wire_run.blood` and `wire_tenax.blood`, record all wire scripts again, read what changed in them, and run `testkit/out/testkit list-vendored`.

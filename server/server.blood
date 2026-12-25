@@ -1,0 +1,358 @@
+namespace server
+
+priv const SECRET_SIZE: u64 = 32
+priv const NONCE_SIZE: u64 = 18
+
+pub struct ServerStart {
+    pub number: u16
+    pub version: str
+    pub settings: Vec<(str, str)>
+    pub salt_secret: Vec<u8>
+    pub iterations: u32
+    pub limits: Limits
+    pub sizes: Sizes
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Finished
+    TimedOut
+    Forced
+}
+
+@derive(Copy)
+priv enum Stopping {
+    Serving
+    Finishing { until: u64 }
+    LastWords { until: u64 }
+    Forced
+}
+
+pub struct Server {
+    priv start: ServerStart
+    priv now: u64
+    priv turns: u64
+    priv accepted: u64
+    priv stopping: Stopping
+    priv reopens_at: Option<u64>
+    priv clients: Vec<Option<ServerClient>>
+    priv open_clients: u64
+    priv retired: Vec<i32>
+    priv sessions: wire.ServerSessions
+    priv timers: std.sys.TimerHeap
+    priv admission: Admission
+    priv queue: StatementQueue
+    priv refusals: RefusalLog
+    priv health: HealthVisits
+    priv received_bytes: u64
+    priv unsent_bytes: u64
+    priv input: std.bytes.Bytes
+}
+
+pub fn Server.new(move start: ServerStart) -> Server {
+    let limits = start.limits
+    let sizes = start.sizes
+    Server {
+        sessions: wire.ServerSessions.new(start.number),
+        start,
+        now: 0,
+        turns: 0,
+        accepted: 0,
+        stopping: .Serving,
+        reopens_at: .None,
+        clients: [],
+        open_clients: 0,
+        retired: [],
+        timers: std.sys.TimerHeap.new(),
+        admission: Admission.new(limits),
+        queue: StatementQueue.new(limits.running_statements, limits.waiting_statements),
+        refusals: RefusalLog.new(sizes.refusals_logged_every),
+        health: HealthVisits.new(sizes),
+        received_bytes: 0,
+        unsent_bytes: 0,
+        input: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Server.turn(mut s: Server) -> Option<Ending>
+    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
+{
+    let occurrences: Vec<Occurrence> = []
+    Sockets.wait(s.next_moment(), mut occurrences)
+    s.now = std.sys.Clock.now()
+    s.turns += 1
+    let doors: Vec<Door> = []
+    for occurrence in occurrences {
+        match occurrence {
+            .Arrival(door) => if !doors.contains(door) { doors.push(door) },
+            .Ready { key, can_read, can_write, is_gone } => s.answer_socket(key, can_read, can_write, is_gone),
+            .StatementFinished => s.take_back_jobs(),
+            .StopAsked => s.stop(),
+        }
+        if s.stopping is .Forced { return s.ending() }
+    }
+    for door in doors { s.accept(door) }
+    s.pass_time()
+    s.limit_send_memory()
+    for process in std.mem.take(mut s.retired) { s.sessions.close(process) }
+    s.ending()
+}
+
+pub fn serve(move start: ServerStart) -> Ending
+    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
+{
+    let server = Server.new(start)
+    while true {
+        if server.turn() is .Some(ending) { return ending }
+    }
+    Ending.Finished
+}
+
+pub fn Server.is_stopping(s: Server) -> bool { !(s.stopping is .Serving) }
+
+pub fn Server.later(s: Server, time: u64) -> u64 { std.u64.saturating_add(s.now, time) }
+
+priv fn Server.next_moment(s: Server) -> Option<u64> {
+    let expiry: Option<u64> = if s.queue.first_arrival() is .Some(since) {
+        .Some(std.u64.saturating_add(since, s.start.limits.queue_timeout))
+    } else {
+        .None
+    }
+    let patience: Option<u64> = match s.stopping {
+        .Finishing { until } => .Some(until),
+        .LastWords { until } => .Some(until),
+        .Serving | .Forced => .None,
+    }
+    let own = earlier_of(s.reopens_at, patience)
+    earlier_of(earlier_of(s.timers.next(), expiry), earlier_of(s.health.deadline(), own))
+}
+
+priv fn Server.answer_socket(mut s: Server, key: u64, can_read: bool, can_write: bool, is_gone: bool)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    if is_health_key(key) {
+        let is_stopping = s.is_stopping()
+        let now = s.now
+        return s.health.serve(key, is_stopping, now)
+    }
+    let .Some(c) = s.take_client(key) else { return }
+    if c.phase is .Leaving { .. } {
+        s.send(mut c)
+    } else if !c.is_lost {
+        if can_write && c.phase is .Sending { s.go_on(mut c) } else if can_write { s.send(mut c) }
+        if c.phase is .Receiving {
+            if can_read || is_gone { s.read(mut c) }
+        } else if is_gone && !(c.phase is .Leaving { .. }) {
+            s.lose(mut c)
+        }
+    }
+    s.put_back(c)
+}
+
+priv fn Server.read(mut s: Server, mut c: ServerClient) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    if c.read_in_turn == s.turns { return }
+    c.read_in_turn = s.turns
+    s.input.clear()
+    let sizes = s.start.sizes
+    let most = if c.reserved > 0 { sizes.read_of_large_message } else { sizes.read_at_once }
+    match Sockets.read(c.socket, mut s.input, most) {
+        .Moved(_) => {
+            c.heard_at = s.now
+            c.receive(s.input.view_of())
+            s.go_on(mut c)
+        },
+        .Blocked => (),
+        .Ended | .Failed => s.lose(mut c),
+    }
+}
+
+priv fn Server.take_back_jobs(mut s: Server)
+    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock }
+{
+    let jobs: Vec<Job> = []
+    StatementTasks.finished(mut jobs)
+    s.now = std.sys.Clock.now()
+    for job in move jobs { s.take_back(job) }
+}
+
+priv fn Server.accept(mut s: Server, door: Door)
+    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Random }
+{
+    if s.reopens_at is .Some(_) || (door is .Clients && s.is_stopping()) { return }
+    for _ in 0..s.start.sizes.accepted_at_once {
+        match Sockets.accept(door) {
+            .Socket(socket) => if door is .Clients { s.welcome(socket) } else { s.health.open(socket, s.now) },
+            .Nobody => return,
+            .Lost => (),
+            .NoRoom => return s.pause_doors(),
+        }
+    }
+}
+
+priv fn Server.pause_doors(mut s: Server) needs { Sockets } {
+    s.reopens_at = .Some(s.later(s.start.sizes.pause_without_descriptors))
+    let _ = s.set_doors(.Paused)
+}
+
+priv fn Server.set_doors(mut s: Server, state: DoorState) -> bool needs { Sockets } {
+    let clients = s.is_stopping() || Sockets.set_door(.Clients, state)
+    let health = Sockets.set_door(.Health, state)
+    clients && health
+}
+
+priv fn Server.welcome(mut s: Server, socket: i32)
+    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Random }
+{
+    let drawn = (try std.sys.Random.bytes(SECRET_SIZE + NONCE_SIZE)).ok()
+    let .Some(random) = drawn else { return Sockets.close(socket) }
+    let secret: Vec<u8> = random[..SECRET_SIZE].to_vec()
+    let .Some(process) = s.sessions.open(secret.clone()) else { return Sockets.close(socket) }
+    let connection = Connection.new(ConnectionStart {
+        login: wire.LoginSeed {
+            nonce: random[SECRET_SIZE..].to_vec(),
+            salt_secret: s.start.salt_secret.clone(),
+            iterations: s.start.iterations,
+        },
+        process,
+        secret,
+        server_version: s.start.version.clone(),
+        settings: s.start.settings.clone(),
+        sizes: s.start.sizes,
+    })
+    s.accepted += 1
+    let key = client_key(s.accepted, slot_of_process(process))
+    let refusal = s.admission.refusal()
+    let displaced: Option<u64> = .None
+    if refusal is .Some(reason) {
+        connection.refuse_login(too_many_clients())
+        s.count_refusal(reason)
+        displaced = s.admission.receive_visitor(key)
+    } else {
+        s.admission.admit()
+    }
+    s.open_clients += 1
+    s.put_back(ServerClient {
+        key,
+        socket,
+        process,
+        connection: .Some(connection),
+        phase: .Receiving,
+        standing: if refusal is .Some(_) { .Visitor } else { .LoggingIn },
+        login_deadline: .Some(s.later(s.start.limits.authentication_timeout)),
+        unsent: Unsent.new(),
+    })
+    if displaced is .Some(oldest) { s.drop_client(oldest) }
+}
+
+priv fn Server.drop_client(mut s: Server, key: u64) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let .Some(c) = s.take_client(key) else { return }
+    s.lose(mut c)
+    s.put_back(c)
+}
+
+priv fn Server.pass_time(mut s: Server) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let now = s.now
+    while s.timers.pop_due(now) is .Some(slot) { s.pass_deadline(slot) }
+    let timeout = s.start.limits.queue_timeout
+    if now >= timeout {
+        for waiter in s.queue.expired(now - timeout) { s.refuse_waiting(waiter, .QueueTimeout) }
+    }
+    s.health.expire(now)
+    if is_due(s.reopens_at, now) {
+        s.reopens_at = .None
+        if !s.set_doors(.Open) { s.pause_doors() }
+    }
+    if s.stopping is .Finishing { until } && until <= now { s.end_all() }
+}
+
+priv fn is_due(deadline: Option<u64>, now: u64) -> bool { deadline is .Some(at) && at <= now }
+
+priv fn Server.pass_deadline(mut s: Server, slot: u64) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let .Some(c) = s.take_slot(slot) else { return }
+    if is_due(c.login_deadline, s.now) {
+        c.login_deadline = .None
+        s.count_refusal(.LoginTimeout)
+        s.interrupt(mut c, .PassDeadline)
+    }
+    if c.phase is .Sleeping { until } && until <= s.now { s.interrupt(mut c, .Resume) }
+    if is_due(c.write_deadline(s.start.limits.client_write_timeout), s.now) {
+        s.count_refusal(.SlowClient)
+        s.lose(mut c)
+    }
+    if is_due(c.message_deadline(s.start.sizes.longest_gap_in_message), s.now) {
+        s.count_refusal(.StalledMessage)
+        s.lose(mut c)
+    }
+    if c.phase is .Leaving { until } && until <= s.now { s.lose(mut c) }
+    s.put_back(c)
+}
+
+priv fn Server.limit_send_memory(mut s: Server) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    while s.unsent_bytes > s.start.limits.send_memory {
+        let .Some(key) = s.slowest_client() else { return }
+        s.count_refusal(.NoMemoryForAnswers)
+        s.drop_client(key)
+    }
+}
+
+priv fn Server.slowest_client(s: Server) -> Option<u64> {
+    let slowest: Option<u64> = .None
+    let longest_since = std.u64.MAX
+    for slot in s.clients {
+        if slot is .Some(client) && client.unsent.waits_since() is .Some(since) && since < longest_since {
+            longest_since = since
+            slowest = .Some(client.key)
+        }
+    }
+    slowest
+}
+
+priv fn Server.stop(mut s: Server) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    if s.is_stopping() {
+        s.stopping = .Forced
+        return
+    }
+    s.stopping = .Finishing { until: s.later(s.start.limits.shutdown_timeout) }
+    ServerLog.write(.Stopping)
+    let _ = Sockets.set_door(.Clients, .Shut)
+    for slot in 0..s.clients.len() {
+        let .Some(c) = s.take_slot(slot) else { continue }
+        if !(c.standing is .Admitted) || !c.is_answering() { s.interrupt(mut c, .ShutDown) }
+        s.put_back(c)
+    }
+}
+
+priv fn Server.end_all(mut s: Server) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    s.stopping = .LastWords { until: s.later(s.start.sizes.time_for_last_words) }
+    for only_waiting in [true, false] {
+        for slot in 0..s.clients.len() {
+            let .Some(c) = s.take_slot(slot) else { continue }
+            if c.phase is .Away {
+                c.must_end = true
+            } else if !only_waiting || c.phase is .Waiting(_) {
+                s.interrupt(mut c, .ShutDown)
+            }
+            s.put_back(c)
+        }
+    }
+}
+
+priv fn Server.ending(mut s: Server) -> Option<Ending> needs { Sockets, ServerLog } {
+    match s.stopping {
+        .Serving => .None,
+        .Forced => .Some(s.end(.Forced)),
+        _ if s.open_clients == 0 => .Some(s.end(.Finished)),
+        .LastWords { until } if until <= s.now => .Some(s.end(.TimedOut)),
+        .Finishing { .. } | .LastWords { .. } => .None,
+    }
+}
+
+priv fn Server.end(mut s: Server, ending: Ending) -> Ending needs { Sockets, ServerLog } {
+    for slot in 0..s.clients.len() {
+        if s.take_slot(slot) is .Some(c) { Sockets.close(c.socket) }
+    }
+    s.health.close_all()
+    for (refusal, times) in s.refusals.take_rest() { ServerLog.write(.Refused { refusal, times }) }
+    ServerLog.write(.Stopped { left: s.open_clients })
+    ending
+}

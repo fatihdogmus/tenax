@@ -1,7 +1,6 @@
 namespace server
 
-priv const COMMAND_LIMIT: u64 = 67_108_864
-priv const OUTBOX_LIMIT: u64 = 65_536
+priv const CONNECTION_LOST: str = "08006"
 
 @derive(Copy)
 pub struct Role { pub superuser: bool }
@@ -18,15 +17,32 @@ pub struct ConnectionStart {
     pub secret: Vec<u8>
     pub server_version: str
     pub settings: Vec<(str, str)>
+    pub sizes: Sizes
+}
+
+@derive(Copy, Eq, Show)
+pub enum Need {
+    NewStatement
+    OpenTransaction
+    TransactionEnd
 }
 
 @derive(Eq)
 pub enum Step {
     Send(Vec<u8>)
     Receive
+    Reserve(u64)
+    Run(Need)
     Pause(u64)
     Cancel { process: i32, secret: Vec<u8> }
     Close
+}
+
+@derive(Eq, Show)
+pub struct StatementEnd {
+    pub fingerprint: Option<u64>
+    pub rows: u64
+    pub sqlstate: str
 }
 
 priv enum Question {
@@ -34,11 +50,25 @@ priv enum Question {
     Open(wire.StartupRequest)
 }
 
+@derive(Copy)
+priv enum Reservation {
+    Unasked
+    Refused
+    Granted(u64)
+}
+
 priv struct Served {
     session: wire.Session
     backend: Backend
+    sizes: Sizes
     work: Option<wire.Work>
     pause: Option<u64>
+    is_under_way: bool
+    answers: u64
+    reservation: Reservation
+    has_read_message: bool
+    rows: u64
+    ends: Vec<StatementEnd>
     is_closed: bool
 }
 
@@ -50,26 +80,32 @@ pub struct Connection {
     priv reader: wire.Reader
     priv outbox: wire.Outbox
     priv login: wire.Login
+    priv sizes: Sizes
     priv question: Option<Question>
+    priv refusal: Option<wire.Report>
     priv cancel_request: Option<Step>
     priv served: Option<Served>
+    priv ends: Vec<StatementEnd>
     priv is_lost: bool
     priv is_closed: bool
 }
 
 pub fn Connection.new(move start: ConnectionStart) -> Connection {
-    let ConnectionStart { login, process, secret, server_version, settings: own_settings } = move start
+    let ConnectionStart { login, process, secret, server_version, settings: own_settings, sizes } = move start
     Connection {
         process,
         secret,
         server_version,
         own_settings,
         reader: wire.Reader.new(),
-        outbox: wire.Outbox.new(OUTBOX_LIMIT),
+        outbox: wire.Outbox.new(sizes.held_back_answer),
         login: wire.Login.new(login),
+        sizes,
         question: .None,
+        refusal: .None,
         cancel_request: .None,
         served: .None,
+        ends: [],
         is_lost: false,
         is_closed: false,
     }
@@ -79,7 +115,7 @@ pub fn Connection.push(mut c: Connection, bytes: [u8]) {
     if !c.is_closed { c.reader.push(bytes) }
 }
 
-pub fn Connection.next(mut c: Connection) -> Step needs { Directory, parser_ffi.SqlParser } {
+pub fn Connection.next(mut c: Connection) -> Step needs { Directory } {
     while true {
         if !c.is_lost && c.outbox.ready().len() > 0 { return .Send(c.take_ready()) }
         if c.is_closed { return std.mem.take(mut c.cancel_request) ?? Step.Close }
@@ -91,6 +127,36 @@ pub fn Connection.next(mut c: Connection) -> Step needs { Directory, parser_ffi.
     }
     Step.Close
 }
+
+pub fn Connection.run(mut c: Connection) needs { parser_ffi.SqlParser } {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    served.run(mut c.outbox)
+    c.keep(served)
+}
+
+pub fn Connection.refuse_work(mut c: Connection, move report: wire.Report) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.gives_up_work() { let _ = served.feed(.Failed(report), mut c.outbox) }
+    c.keep(served)
+}
+
+pub fn Connection.answer_reservation(mut c: Connection, is_granted: bool) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.wanted_reservation(c.reader) is .Some(size) {
+        served.reservation = if is_granted { .Granted(size) } else { .Refused }
+    }
+    c.keep(served)
+}
+
+pub fn Connection.reserved(c: Connection) -> u64 {
+    if c.served is .Some(served) && served.reservation is .Granted(size) { size } else { 0 }
+}
+
+pub fn Connection.refuse_login(mut c: Connection, move report: wire.Report) { c.refusal = .Some(fatal(report)) }
+
+pub fn Connection.take_ends(mut c: Connection) -> Vec<StatementEnd> { std.mem.take(mut c.ends) }
+
+pub fn Connection.answers(c: Connection) -> u64 { if c.served is .Some(served) { served.answers } else { 0 } }
 
 pub fn Connection.told_secret(c: Connection) -> Vec<u8> {
     if c.served is .Some(_) { c.secret.clone() } else { [] }
@@ -127,6 +193,7 @@ priv fn Connection.take_ready(mut c: Connection) -> Vec<u8> {
 }
 
 priv fn Connection.keep(mut c: Connection, move served: Served) {
+    c.ends.append_move(std.mem.take(mut served.ends))
     if served.is_closed { c.is_closed = true } else { c.served = .Some(served) }
 }
 
@@ -168,7 +235,7 @@ priv fn read_message(
     try { .Ok(reader.next(expected, limit)?) } catch { error => .Err(error) }
 }
 
-priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Directory, parser_ffi.SqlParser } {
+priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Directory } {
     let .Some(served) = std.mem.take(mut c.served) else { return c.advance_login() }
     let waiting = served.advance(mut c.reader, mut c.outbox)
     c.keep(served)
@@ -177,6 +244,10 @@ priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Directory,
 
 priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Directory } {
     let question = std.mem.take(mut c.question)
+    if question is .Some(_) && c.refusal is .Some(report) {
+        c.tell_login(.Refused(report.clone()), 0)
+        return .None
+    }
     match move question {
         .Some(.Account(user)) => {
             c.tell_login(.Account(Directory.account(user)), 0)
@@ -218,9 +289,16 @@ priv fn Connection.open(
     c.secret.truncate(request.secret_length)
     c.served = .Some(Served {
         session: wire.Session.new(),
-        backend: Backend.new(identity, known),
+        backend: Backend.new(identity, known, c.sizes.largest_answer),
+        sizes: c.sizes,
         work: .None,
         pause: .None,
+        is_under_way: false,
+        answers: 0,
+        reservation: .Unasked,
+        has_read_message: false,
+        rows: 0,
+        ends: [],
         is_closed: false,
     })
     wire.LoginEvent.Opened { parameters, process: c.process, secret: c.secret.clone() }
@@ -263,21 +341,42 @@ priv fn Served.advance(
     mut s: Served,
     mut reader: wire.Reader,
     mut outbox: wire.Outbox,
-) -> Option<Step> needs { parser_ffi.SqlParser } {
+) -> Option<Step> {
     if s.pause is .Some(pause) { return .Some(.Pause(pause)) }
-    if std.mem.take(mut s.work) is .Some(work) {
-        let answer = s.backend.run(work, s.session.status() is .InTransaction)
-        s.take_answer(answer, mut outbox)
-        return .None
+    if s.work is .Some(work) { return .Some(.Run(s.need_of(work))) }
+    if s.has_read_message {
+        s.has_read_message = false
+        s.reservation = .Unasked
     }
-    let received = read_message(mut reader, .Command, COMMAND_LIMIT)
+    if s.wanted_reservation(reader) is .Some(size) { return .Some(.Reserve(size)) }
+    let limit = if s.reservation is .Refused { s.sizes.small_message } else { s.sizes.largest_message }
+    let received = read_message(mut reader, .Command, limit)
     let event: wire.Event = match move received {
         .Ok(.Some(message)) => .Message(message),
         .Err(error) => .BadMessage(error),
         .Ok(.None) => return .Some(.Receive),
     }
+    s.has_read_message = true
     let _ = s.feed(event, mut outbox)
     Option.None
+}
+
+priv fn Served.wanted_reservation(s: Served, reader: wire.Reader) -> Option<u64> {
+    if !(s.reservation is .Unasked) { return .None }
+    let .Some(size) = reader.announced() else { return .None }
+    if size > s.sizes.small_message && size <= s.sizes.largest_message { .Some(size) } else { .None }
+}
+
+priv fn Served.need_of(s: Served, work: wire.Work) -> Need {
+    if s.backend.ends_transaction(work) { return .TransactionEnd }
+    if s.is_under_way { .OpenTransaction } else { .NewStatement }
+}
+
+priv fn Served.run(mut s: Served, mut outbox: wire.Outbox) needs { parser_ffi.SqlParser } {
+    let .Some(work) = std.mem.take(mut s.work) else { return }
+    if !(s.need_of(work) is .TransactionEnd) { s.is_under_way = true }
+    let answer = s.backend.run(work, s.session.status() is .InTransaction)
+    s.take_answer(answer, mut outbox)
 }
 
 priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.Outbox) {
@@ -293,6 +392,12 @@ priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.
 
 priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outbox) -> bool {
     let is_in_block = s.session.status() is .InTransaction
+    let has_statement = s.session.has_statement()
+    let is_message = event is .Message(_)
+    if event is .ConnectionLost && has_statement {
+        if s.work is .Some(work) { s.backend.watch_for(work) }
+        s.end_statement(CONNECTION_LOST)
+    }
     let actions: Vec<wire.Action> = try { s.session.handle(event)? } catch {
         wire.OutOfTurn {} => {
             s.is_closed = true
@@ -300,12 +405,22 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
         },
     }
     if is_in_block && s.session.status() is .Failed { s.backend.fail() }
+    if is_message && actions.any({ action => action is .Send(.ErrorResponse(_)) }) { s.backend.watch(.None) }
     let is_said = true
+    let is_closing = actions.any({ action => action is .Close })
     for action in move actions {
         match move action {
             .Send(message) => {
                 if message is .NoticeResponse(notice) && !s.backend.lets_through(notice) { continue }
-                if message is .ReadyForQuery(_) { s.report_changes(mut outbox) }
+                if message is .ReadyForQuery(status) {
+                    s.answers += 1
+                    s.is_under_way = !(status is .Idle)
+                    s.report_changes(mut outbox)
+                }
+                if has_statement || !is_closing {
+                    let is_end = s.count(message)
+                    has_statement = has_statement && !is_end
+                }
                 if !say(mut outbox, message) { is_said = false }
             },
             .Flush => outbox.flush(),
@@ -321,6 +436,22 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
     is_said
 }
 
+priv fn Served.count(mut s: Served, message: wire.ServerMessage) -> bool {
+    if message is .DataRow(_) { s.rows += 1 }
+    let sqlstate = match message {
+        .CommandComplete(_) | .EmptyQueryResponse | .PortalSuspended | .FunctionCallResponse(_) => "00000",
+        .ErrorResponse(report) => report.sqlstate.clone(),
+        _ => return false,
+    }
+    s.end_statement(sqlstate)
+    true
+}
+
+priv fn Served.end_statement(mut s: Served, sqlstate: str) {
+    s.ends.push(StatementEnd { fingerprint: s.backend.next_fingerprint(), rows: s.rows, sqlstate: sqlstate.clone() })
+    s.rows = 0
+}
+
 priv fn Served.report_changes(mut s: Served, mut outbox: wire.Outbox) {
     for (name, value) in s.backend.report_changes() {
         if !say(mut outbox, .ParameterStatus { name: name.clone(), value: value.clone() }) { s.is_closed = true }
@@ -328,6 +459,12 @@ priv fn Served.report_changes(mut s: Served, mut outbox: wire.Outbox) {
 }
 
 priv fn Served.interrupt(mut s: Served, mut outbox: wire.Outbox) {
-    let answer = if std.mem.take(mut s.work) is .Some(_) { only(.Failed(canceled_by_user())) } else { s.backend.interrupt() }
+    let answer = if s.gives_up_work() { only(.Failed(canceled_by_user())) } else { s.backend.interrupt() }
     s.take_answer(answer, mut outbox)
+}
+
+priv fn Served.gives_up_work(mut s: Served) -> bool {
+    let .Some(work) = std.mem.take(mut s.work) else { return false }
+    s.backend.watch_for(work)
+    true
 }

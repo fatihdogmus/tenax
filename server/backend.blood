@@ -20,12 +20,14 @@ priv enum Plan {
 }
 
 priv struct Prepared {
+    fingerprint: Option<u64>
     plan: Plan
     parameters: Vec<ValueType>
     columns: Option<Vec<OutputColumn>>
 }
 
 priv struct Portal {
+    fingerprint: Option<u64>
     plan: Plan
     columns: Option<Vec<OutputColumn>>
     formats: Vec<i16>
@@ -53,22 +55,64 @@ pub struct Backend {
     priv statements: Vec<Prepared>
     priv portals: Vec<Portal>
     priv waiting: Waiting
+    priv fingerprints: Vec<u64>
+    priv finished: u64
+    priv answer_limit: u64
 }
 
-pub fn Backend.new(move identity: Identity, move settings: settings.Settings) -> Backend {
+pub fn Backend.new(move identity: Identity, move settings: settings.Settings, answer_limit: u64) -> Backend {
     Backend {
         identity,
         settings,
+        answer_limit,
         has_queried: false,
         parsed: [],
         statements: [],
         portals: [],
         waiting: nothing_waiting(),
+        fingerprints: [],
+        finished: 0,
     }
 }
 
+pub fn Backend.ends_transaction(b: Backend, work: wire.Work) -> bool {
+    match work {
+        .Commit { .. } => true,
+        .Parse { query } => starts_with_transaction_end(query),
+        .Prepare { .. } => !b.parsed.is_empty() && is_transaction_end(b.parsed[0].body),
+        .Bind { statement, .. } | .DescribeStatement { statement } => plans_transaction_end(b.statements[statement].plan),
+        .DescribePortal { portal } => plans_transaction_end(b.portals[portal].plan),
+        .RunParsed { .. } | .RunPortal { .. } | .CallFunction { .. } => false,
+    }
+}
+
+pub fn Backend.next_fingerprint(mut b: Backend) -> Option<u64> {
+    let at = b.finished
+    b.finished += 1
+    if b.fingerprints.is_empty() { .None } else { .Some(b.fingerprints[std.num.min(at, b.fingerprints.len() - 1)]) }
+}
+
+pub fn Backend.watch_for(mut b: Backend, work: wire.Work) {
+    match work {
+        .Prepare { .. } | .RunParsed { .. } | .Commit { .. } => (),
+        .Parse { .. } | .CallFunction { .. } => b.watch(.None),
+        .Bind { statement, .. } | .DescribeStatement { statement } => b.watch(b.statements[statement].fingerprint),
+        .DescribePortal { portal } | .RunPortal { portal, .. } => b.watch(b.portals[portal].fingerprint),
+    }
+}
+
+pub fn Backend.watch(mut b: Backend, fingerprint: Option<u64>) {
+    b.fingerprints = if fingerprint is .Some(known) { [known] } else { [] }
+    b.finished = 0
+}
+
+priv fn is_transaction_end(body: parser.StatementBody) -> bool { body is .Commit { .. } | .Rollback { .. } }
+
+priv fn plans_transaction_end(plan: Plan) -> bool { plan is .Command(body) && is_transaction_end(body) }
+
 pub fn Backend.run(mut b: Backend, work: wire.Work, in_block: bool) -> Answer needs { parser_ffi.SqlParser } {
     if !(work is .Parse { .. }) { b.settings.begin() }
+    b.watch_for(work)
     match work {
         .Parse { query } => b.parse(query),
         .Prepare { statement, types } => b.prepare(statement, types),
@@ -122,12 +166,17 @@ pub fn Backend.report_changes(mut b: Backend) -> Vec<(str, str)> { b.settings.re
 
 priv fn nothing_waiting() -> Waiting { Waiting { rest: [], canceled: [] } }
 
-priv fn no_statement() -> Prepared { Prepared { plan: .Empty, parameters: [], columns: .None } }
+priv fn no_statement() -> Prepared { Prepared { fingerprint: .None, plan: .Empty, parameters: [], columns: .None } }
 
-priv fn no_portal() -> Portal { new_portal(.Empty, .None, []) }
+priv fn no_portal() -> Portal { new_portal(.None, .Empty, .None, []) }
 
-priv fn new_portal(move plan: Plan, move columns: Option<Vec<OutputColumn>>, formats: Vec<i16>) -> Portal {
-    Portal { plan, columns, formats: formats.clone(), rows: [], has_run: false, sent: 0 }
+priv fn new_portal(
+    fingerprint: Option<u64>,
+    move plan: Plan,
+    move columns: Option<Vec<OutputColumn>>,
+    formats: Vec<i16>,
+) -> Portal {
+    Portal { fingerprint, plan, columns, formats: formats.clone(), rows: [], has_run: false, sent: 0 }
 }
 
 priv fn only(move event: wire.Event) -> Answer { Answer { events: [event], pause: .None } }
@@ -136,6 +185,7 @@ priv fn Backend.parse(mut b: Backend, query: str) -> Answer needs { parser_ffi.S
     let statements = try { parser.statements(query)? } catch { report => return only(.Failed(report)) }
     let kinds: Vec<wire.StatementKind> = []
     for statement in statements { kinds.push(kind_of_statement(statement.body)) }
+    b.fingerprints = statements.map({ statement => statement.fingerprint })
     b.parsed = statements
     only(.Parsed(kinds))
 }
@@ -221,13 +271,14 @@ priv fn Backend.prepared(b: Backend, types: Vec<u32>) -> Prepared fails { wire.R
     let plan = if b.parsed.is_empty() { Plan.Empty } else { plan_of(b.parsed[0], mut analysis)? }
     let parameters = parameter_kinds(analysis)?
     let columns = columns_of(plan, b.settings)?
-    Prepared { plan, parameters, columns }
+    let fingerprint: Option<u64> = if b.parsed.is_empty() { .None } else { .Some(b.parsed[0].fingerprint) }
+    Prepared { fingerprint, plan, parameters, columns }
 }
 
 priv fn Backend.with_constants(mut b: Backend, plan: Plan, parameters: Vec<Value>) -> Plan fails { wire.Report } {
     match plan {
         .Select { columns, values } => {
-            let progress = new_progress(false)
+            let progress = new_progress(false, b.answer_limit)
             let folded: Vec<Typed> = []
             for value in values {
                 folded.push(compute(value, parameters, b.identity, mut b.settings, mut progress)?)
@@ -261,7 +312,7 @@ priv fn Backend.bind(
     }
     if plan is .Select { .. } || !given.is_empty() { b.has_queried = true }
     while b.portals.len() <= number { b.portals.push(no_portal()) }
-    let _ = std.mem.replace(mut b.portals[number], new_portal(plan, columns, result_formats))
+    let _ = std.mem.replace(mut b.portals[number], new_portal(prepared.fingerprint, plan, columns, result_formats))
     only(.Bound)
 }
 
@@ -325,7 +376,7 @@ priv fn Backend.run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
     }
     let first: Vec<wire.Event> = []
     if columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
-    let portal = new_portal(plan, columns, [])
+    let portal = new_portal(.Some(statement.fingerprint), plan, columns, [])
     b.advance(mut portal, 0, in_block, .Simple, first)
 }
 
@@ -351,7 +402,7 @@ priv fn Backend.advance(
     protocol: Protocol,
     move first: Vec<wire.Event>,
 ) -> Answer {
-    let progress = new_progress(true)
+    let progress = new_progress(true, b.answer_limit)
     let returns_rows = portal.columns is .Some(_)
     let result: Vec<wire.Event> = try {
         if !portal.has_run {

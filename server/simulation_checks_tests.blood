@@ -1,0 +1,425 @@
+namespace server
+
+priv const SIM_PATIENCE: u64 = 3_000_000_000
+priv const SIM_SECRETS: [str; 7] = ["SELECT", "SHOW ALL", "pg_sleep", "BEGIN", "client_", "scram_", "swordfish"]
+
+priv enum SimReason {
+    Fine
+    Slow
+    Memory
+    LateLogin
+    PushedOut
+    Unexplained(str)
+}
+
+priv fn sim_check_round(mut w: SimWorld) {
+    if w.stops_told > 1 { return sim_fail(mut w, "the server goes on after the second signal") }
+    sim_check_stop(mut w)
+    sim_check_order(mut w)
+    sim_note_full_memory(mut w)
+    for i in 0..w.clients.len() { sim_check_client(mut w, i) }
+    sim_check_cancels(mut w)
+}
+
+priv fn sim_check_stop(mut w: SimWorld) {
+    if w.stops_told == 0 { return }
+    let is_told = w.round >= w.stop_round + 2
+    if is_told && !(w.client_door is .Shut) { sim_fail(mut w, "the server still accepts after the signal") }
+    let latest = w.stopped_at + w.limits.shutdown_timeout + w.sizes.time_for_last_words + 5 * SIM_TOLERANCE
+    if w.now > latest { sim_fail(mut w, "the server does not end in time after the signal") }
+}
+
+priv fn sim_check_order(mut w: SimWorld) {
+    for at in 0..w.starts.len() {
+        let start = w.starts[at]
+        if !start.is_new { continue }
+        for other in 0..w.clients.len() {
+            if other == start.client || !(sim_state(w.clients[other]) is .Waiting) { continue }
+            let since = sim_waits_since(w.clients[other]) ?? SIM_NEVER
+            if since == SIM_NEVER { continue }
+            if !sim_front_is_new(w.clients[other]) || since < start.asked_at {
+                sim_fail(mut w, "client ${start.client} goes before client ${other}, whose statement comes first")
+            }
+        }
+    }
+}
+
+priv fn sim_check_client(mut w: SimWorld, i: u64) {
+    let previous = w.clients[i].state
+    let state = sim_state(w.clients[i])
+    sim_note_waiting(mut w, i, state)
+    w.clients[i].state = state
+    w.clients[i].state_front = w.clients[i].answered
+    w.clients[i].was_behind = sim_is_behind(w.clients[i])
+    if sim_front_is_pending(w.clients[i]) && sim_has_no_memory_for(w, i) {
+        w.clients[i].requests[w.clients[i].answered].has_met_full = true
+    }
+    let problem = if sim_is_open(w.clients[i]) {
+        sim_overdue(w, w.clients[i], previous)
+    } else {
+        sim_overdue_at_the_door(w, w.clients[i])
+    }
+    if !problem.is_empty() { sim_fail(mut w, "client ${i} ${problem}") }
+}
+
+priv fn sim_note_waiting(mut w: SimWorld, i: u64, state: SimState) {
+    let front = w.clients[i].answered
+    let is_pending = state is .Waiting | .Idle && sim_front_is_pending(w.clients[i])
+    let is_new = w.clients[i].pending_since is .None || w.clients[i].pending_front != front
+    if !is_pending {
+        w.clients[i].pending_since = .None
+    } else if is_new {
+        w.clients[i].pending_since = .Some(w.now)
+        w.clients[i].pending_front = front
+    }
+    if !(state is .Waiting) {
+        w.clients[i].waiting_since = .None
+        return
+    }
+    let has_waited = w.clients[i].waiting_front == front
+    if has_waited && w.clients[i].waiting_since is .Some(since) {
+        w.clients[i].requests[front].waited = w.now - since
+    } else {
+        w.clients[i].waiting_since = .Some(w.now)
+        w.clients[i].waiting_front = front
+    }
+}
+
+priv fn sim_overdue_at_the_door(w: SimWorld, c: SimClient) -> str {
+    let stands = c.has_arrived && !c.is_accepted && !c.is_over && w.stops_told == 0
+    if stands && w.now > c.arrived_at + SIM_PATIENCE { "is not accepted" } else { "" }
+}
+
+priv fn sim_overdue(w: SimWorld, c: SimClient, previous: SimState) -> str {
+    if c.door is .Health {
+        let is_late = w.now > c.accepted_at + w.sizes.health_timeout + SIM_TOLERANCE
+        return if is_late { "stays too long at the health check" } else { "" }
+    }
+    let has_stopped = w.stops_told > 0 && w.round >= w.stop_round + 2
+    let is_blocked = c.is_stuck && c.written - c.taken >= c.room && !c.has_job
+    if is_blocked && w.now > c.stuck_since + w.limits.client_write_timeout + SIM_TOLERANCE {
+        return "takes no byte for longer than client_write_timeout and is not closed"
+    }
+    match c.state {
+        .Gone => {
+            let since = std.num.max(c.lost_at ?? 0, c.back_at)
+            if !c.has_job && w.now > since + SIM_TOLERANCE { "is gone, but its socket stays open" } else { "" }
+        },
+        .LoggingIn => {
+            let is_late = w.now > c.accepted_at + w.limits.authentication_timeout + SIM_TOLERANCE
+            if is_late { return "logs in for longer than authentication_timeout" }
+            if has_stopped && !c.is_stuck { return "still logs in after the signal" }
+            sim_unserved(w, c)
+        },
+        .Waiting => {
+            let waited = w.now - (c.waiting_since ?? w.now)
+            if sim_front_ends_transaction(c) && waited > SIM_TOLERANCE { return "waits to end its transaction" }
+            if waited > w.limits.queue_timeout + SIM_TOLERANCE { return "waits for longer than queue_timeout" }
+            let was_there = c.back_at < w.stopped_at
+            if has_stopped && was_there && sim_front_is_new(c) { "still waits after the signal" } else { "" }
+        },
+        .Sleeping => {
+            let is_late = w.stops_told > 0 && w.now > w.stopped_at + w.limits.shutdown_timeout + SIM_TOLERANCE
+            if is_late && !sim_is_behind(c) { "still sleeps after shutdown_timeout" } else { sim_unserved(w, c) }
+        },
+        .Idle => {
+            if has_stopped && previous is .Idle && !sim_goes_on(c) { return "is idle and outlives the signal" }
+            sim_unserved(w, c)
+        },
+        _ => sim_unserved(w, c),
+    }
+}
+
+priv fn sim_unserved(w: SimWorld, c: SimClient) -> str {
+    let is_prompt = c.bite == 0 && !c.stops_reading && c.acts_at == SIM_NEVER && c.taken == c.written
+    if !is_prompt || c.sent < c.to_send.len() || c.to_send.is_empty() { return "" }
+    if !c.is_welcome {
+        let since = std.num.max(c.sent_at, c.accepted_at)
+        return if w.now > since + SIM_PATIENCE { "gets no answer to its login" } else { "" }
+    }
+    if !sim_has_front(c) { return "" }
+    let request = c.requests[c.answered]
+    let sleep: u64 = match request.statement {
+        .Sleep(time) | .CommitAndSleep(time) => time * SIM_MILLISECOND,
+        _ => 0,
+    }
+    let due = std.num.max(request.sent_at, c.ready_at) + w.limits.queue_timeout + sleep + SIM_PATIENCE
+    if w.now > due { "gets no answer to ${sim_sql(request.statement)}" } else { "" }
+}
+
+priv fn sim_check_cancels(mut w: SimWorld) {
+    for at in 0..w.cancels.len() {
+        let record = w.cancels[at]
+        let i = record.target
+        let is_due = record.key is .Right && !record.is_used && record.is_whole && w.round >= record.round + 2
+        let was_busy = record.state is .Waiting | .Running | .Sleeping
+        let is_still_there = w.clients[i].state is .Waiting | .Sleeping && w.clients[i].answered == record.request
+        if is_due && was_busy && is_still_there && !sim_is_behind(w.clients[i]) { sim_fail(mut w, "a cancel for client ${i} ends nothing") }
+    }
+}
+
+priv fn sim_forgotten(w: SimWorld) -> Option<str> {
+    if !w.lobby.is_empty() { return .Some("clients stand at its door") }
+    for i in 0..w.clients.len() {
+        if !sim_is_open(w.clients[i]) { continue }
+        if w.clients[i].door is .Health { return .Some("visitor ${i} of the health check has no deadline") }
+        let state = sim_state(w.clients[i])
+        if !(state is .Idle | .Sending) || w.clients[i].is_stuck { return .Some("client ${i} is ${state}") }
+    }
+    Option.None
+}
+
+priv fn sim_owed(w: SimWorld) -> u64 {
+    let owed: u64 = 0
+    for client in w.clients {
+        if sim_is_open(client) { owed += client.owed }
+    }
+    owed
+}
+
+priv fn sim_owes_too_much(w: SimWorld) -> bool { sim_owed(w) + 4_096 > w.limits.send_memory }
+
+priv fn sim_note_full_memory(mut w: SimWorld) {
+    if !sim_owes_too_much(w) { return }
+    for i in 0..w.clients.len() {
+        if w.clients[i].is_stuck { w.clients[i].has_met_full_memory = true }
+    }
+}
+
+priv fn sim_close_reason(w: SimWorld, c: SimClient) -> SimReason {
+    if c.lost_at is .Some(_) || c.has_last_words { return .Fine }
+    if c.door is .Health { return sim_visit_reason(w, c) }
+    let latest = w.stopped_at + w.limits.shutdown_timeout + w.sizes.time_for_last_words
+    if w.stops_told > 1 || (w.stops_told == 1 && (c.is_stuck || w.now >= latest)) { return .Fine }
+    if c.is_stuck && w.now >= c.stuck_since + w.limits.client_write_timeout { return .Slow }
+    if c.is_stuck && (c.has_met_full_memory || sim_owes_too_much(w)) { return .Memory }
+    if w.stops_told > 0 {
+        if !c.is_welcome { return .Fine }
+        return .Unexplained("its session is closed without 57P01")
+    }
+    if c.is_welcome { return .Unexplained("its session is closed without a reason") }
+    if c.cancels is .Some(_) && c.read == c.to_send.len() { return .Fine }
+    if w.now >= c.accepted_at + w.limits.authentication_timeout { return .LateLogin }
+    let logins = w.clients.count({ other => sim_is_open(other) && other.door is .Clients && !other.is_welcome })
+    let is_full = c.has_met_full || sim_may_be_full(w)
+    if is_full && logins > w.limits.unfinished_logins { return .PushedOut }
+    SimReason.Unexplained("its login is closed without a reason")
+}
+
+priv fn sim_visit_reason(w: SimWorld, c: SimClient) -> SimReason {
+    let visits = w.clients.count({ other => sim_is_open(other) && other.door is .Health })
+    let is_late = w.now >= c.accepted_at + w.sizes.health_timeout
+    if is_late || visits > w.sizes.health_visits || w.stops_told > 0 { return .Fine }
+    SimReason.Unexplained("its health check is closed without an answer")
+}
+
+priv fn sim_judge_close(mut w: SimWorld, i: u64) {
+    sim_note_full_memory(mut w)
+    let is_quiet = w.clients[i].lost_at is .None && !w.clients[i].has_last_words && w.clients[i].cancels is .None
+    if is_quiet { w.outcomes.push("${i}: closed") }
+    match sim_close_reason(w, w.clients[i]) {
+        .Fine => (),
+        .Slow => {
+            w.told.slow += 1
+            sim_reach(mut w, .SlowIsClosed)
+        },
+        .Memory => {
+            w.told.slow += 1
+            sim_reach(mut w, .SendMemoryExceeded)
+        },
+        .LateLogin => { w.told.late_logins += 1 },
+        .PushedOut => sim_reach(mut w, .VisitorPushedOut),
+        .Unexplained(problem) => sim_fail(mut w, "client ${i}: ${problem}"),
+    }
+}
+
+priv fn sim_check_turn(mut w: SimWorld, counts: Counts, ending: Option<Ending>) -> bool {
+    w.counts = counts
+    if w.problem is .Some(_) { return false }
+    if ending is .Some(how) {
+        w.ending = ending
+        sim_note(mut w, "the server ends: ${how}")
+        sim_check_end(mut w, how)
+        return false
+    }
+    sim_check_counts(mut w, counts)
+    w.problem is .None
+}
+
+priv fn sim_uses_a_place(c: SimClient) -> bool {
+    if c.has_job { return c.needs_place }
+    c.is_asleep && sim_is_open(c) && !sim_is_behind(c)
+}
+
+priv fn sim_check_counts(mut w: SimWorld, counts: Counts) {
+    let limits = w.limits
+    let jobs = w.jobs.len()
+    let is_over = counts.places > limits.running_statements
+        || counts.waiting > limits.waiting_statements
+        || counts.unfinished_logins > limits.unfinished_logins
+        || counts.clients > limits.max_connections + limits.unfinished_logins
+        || counts.received_bytes > limits.receive_memory
+        || counts.unsent_bytes > limits.send_memory
+        || counts.health_visits > w.sizes.health_visits
+    if is_over { return sim_fail(mut w, "a limit is exceeded: ${counts}") }
+    let busy = w.clients.count({ client => sim_uses_a_place(client) })
+    if busy > limits.running_statements {
+        return sim_fail(mut w, "${busy} statements are at work, but only ${limits.running_statements} may be")
+    }
+    if counts.running != jobs { return sim_fail(mut w, "${jobs} connections are with statement tasks: ${counts}") }
+    if counts.waiting > 0 && counts.places < limits.running_statements {
+        return sim_fail(mut w, "a statement waits although a place is free: ${counts}")
+    }
+    if counts.sessions != counts.clients { return sim_fail(mut w, "a process number is lost: ${counts}") }
+    let open = sim_open_clients(w)
+    let visits = w.clients.count({ client => sim_is_open(client) && client.door is .Health })
+    if counts.clients != open || counts.health_visits != visits {
+        return sim_fail(mut w, "${open} clients and ${visits} visits are there: ${counts}")
+    }
+    if open >= limits.max_connections {
+        w.has_been_full = true
+        sim_reach(mut w, .AdmittedFull)
+    }
+    if open + jobs + visits > 0 { return }
+    if !sim_counts_nothing(counts) { return sim_fail(mut w, "nobody is there any more: ${counts}") }
+    if w.has_been_full && w.stops_told == 0 { sim_reach(mut w, .EmptyAfterFull) }
+}
+
+priv fn sim_counts_nothing(counts: Counts) -> bool {
+    let nothing = Counts {}
+    counts == nothing
+}
+
+priv fn sim_check_end(mut w: SimWorld, how: Ending) {
+    if w.stops_told == 0 { return sim_fail(mut w, "the server ends without a signal") }
+    let is_anybody_left = w.clients.any({ client => sim_is_open(client) }) || !w.jobs.is_empty()
+    let has_waited = w.now >= w.stopped_at + w.limits.shutdown_timeout
+    if has_waited { sim_reach(mut w, .StopTimesOut) }
+    match how {
+        .Forced => {
+            if w.stops_told < 2 { sim_fail(mut w, "the server ends by force after one signal") }
+            return
+        },
+        .Finished => {
+            let is_empty = !is_anybody_left && sim_counts_nothing(w.counts)
+            if !is_empty { return sim_fail(mut w, "the server is finished, but not empty: ${w.counts}") }
+        },
+        .TimedOut => {
+            if !has_waited { return sim_fail(mut w, "the server gives up before shutdown_timeout") }
+        },
+    }
+    if w.stopping_lines != 1 { return sim_fail(mut w, "${w.stopping_lines} log lines tell the start of the shutdown") }
+    for i in 0..w.clients.len() { sim_compare_log(mut w, i) }
+    sim_compare_refusals(mut w)
+}
+
+priv fn sim_compare_log(mut w: SimWorld, i: u64) {
+    let seen = w.clients[i].seen.len()
+    let logged = w.clients[i].logged.len()
+    if logged < seen { return sim_fail(mut w, "client ${i} saw ${seen} statements end, but the log has ${logged}") }
+    if logged > seen && w.clients[i].answered == w.clients[i].requests.len() {
+        return sim_fail(mut w, "the log has ${logged} statements of client ${i}, which saw ${seen}")
+    }
+    for at in 0..seen {
+        if w.clients[i].seen[at] != w.clients[i].logged[at] {
+            let told = "${w.clients[i].seen[at]} but the log says ${w.clients[i].logged[at]}"
+            return sim_fail(mut w, "statement ${at} of client ${i} ended with ${told}")
+        }
+    }
+}
+
+priv fn sim_refusals(w: SimWorld, first: Refusal, second: Refusal) -> u64 {
+    let sum: u64 = 0
+    for line in w.refused {
+        if line.refusal == first || line.refusal == second { sum += line.times }
+    }
+    sum
+}
+
+priv fn sim_compare_refusals(mut w: SimWorld) {
+    let unknown: u64 = 0
+    for client in w.clients {
+        if client.has_arrived && !client.has_last_words { unknown += 1 }
+        unknown += client.requests.len() - client.answered
+    }
+    let told = w.told
+    let cases: Vec<(str, u64, u64)> = [
+        ("the queue", told.queue, sim_refusals(w, .QueueFull, .QueueTimeout)),
+        ("logins", told.logins, sim_refusals(w, .TooManyConnections, .TooManyLogins)),
+        ("large messages", told.messages, sim_refusals(w, .NoMemoryForMessage, .NoMemoryForMessage)),
+        ("slow clients", told.slow, sim_refusals(w, .SlowClient, .NoMemoryForAnswers)),
+        ("late logins", told.late_logins, sim_refusals(w, .LoginTimeout, .LoginTimeout)),
+    ]
+    for (what, happened, logged) in cases {
+        if logged < happened || logged > happened + unknown {
+            return sim_fail(mut w, "${happened} refusals because of ${what} happened, but the log counts ${logged}")
+        }
+    }
+}
+
+priv fn sim_check_log(mut w: SimWorld, entry: LogEntry) {
+    if !sim_call(mut w) { return }
+    let text = "${entry}"
+    for secret in SIM_SECRETS {
+        if text.contains(secret) { return sim_fail(mut w, "a log entry tells a secret: ${text}") }
+    }
+    match entry {
+        .Statement(record) => sim_check_record(mut w, record),
+        .Refused { refusal, times } => sim_check_refused(mut w, refusal, times),
+        .Stopping => {
+            w.stopping_lines += 1
+            if w.stops_told == 0 { sim_fail(mut w, "the log tells a shutdown without a signal") }
+        },
+        .Stopped { .. } => {
+            w.stopped_lines += 1
+            if w.stopped_lines > 1 { sim_fail(mut w, "the log tells the end twice") }
+        },
+        .Ready { .. } => (),
+    }
+}
+
+priv fn sim_check_refused(mut w: SimWorld, refusal: Refusal, times: u64) {
+    if times == 0 { return sim_fail(mut w, "the log counts no ${refusal}") }
+    let now = w.now
+    let least = w.sizes.refusals_logged_every
+    let is_early = w.refused.any({ line => line.refusal == refusal && now < line.at + least })
+    if is_early && w.stops_told == 0 { return sim_fail(mut w, "two lines about ${refusal} follow each other too fast") }
+    w.refused.push(SimRefused { refusal, times, at: now })
+}
+
+priv fn sim_session_of(w: SimWorld, process: i32) -> u64 {
+    let found = SIM_NEVER
+    let latest: u64 = 0
+    for i in 0..w.clients.len() {
+        let is_later = w.clients[i].welcome_round >= latest
+        if w.clients[i].is_welcome && w.clients[i].process == process && is_later {
+            found = i
+            latest = w.clients[i].welcome_round
+        }
+    }
+    found
+}
+
+priv fn sim_check_record(mut w: SimWorld, record: StatementRecord) {
+    let i = sim_session_of(w, record.process)
+    if i == SIM_NEVER { return sim_fail(mut w, "the log names process ${record.process}, which is no session") }
+    let is_ordered = w.clients[i].accepted_at <= record.began && record.began <= record.ended && record.ended <= w.now
+    if !is_ordered || record.waited > record.ended - record.began {
+        return sim_fail(mut w, "the times in the log cannot be: ${record}")
+    }
+    let at = w.clients[i].logged.len()
+    w.clients[i].logged.push(SimEnd { sqlstate: record.sqlstate.clone(), rows: record.rows })
+    if !w.clients[i].has_asked_pairs { sim_compare_record(mut w, i, at, record) }
+}
+
+priv fn sim_compare_record(mut w: SimWorld, i: u64, at: u64, record: StatementRecord) {
+    let sent = w.clients[i].requests.len()
+    if at >= sent { return sim_fail(mut w, "the log has more than the ${sent} statements of client ${i}") }
+    let request = w.clients[i].requests[at]
+    if record.waited + SIM_TOLERANCE < request.waited {
+        return sim_fail(mut w, "client ${i} waited ${request.waited} ns, but the log says ${record.waited}")
+    }
+    if record.sqlstate == "00000" && record.fingerprint != .Some(sim_fingerprint(request.statement)) {
+        return sim_fail(mut w, "the fingerprint of ${sim_sql(request.statement)} is another one in the log")
+    }
+}

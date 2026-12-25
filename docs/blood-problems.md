@@ -16,6 +16,9 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 |---|---|---|
 | `std.sys.IoKind` has no variant for a connection that was reset, so a program has to compare the code of the operating system | 0.0.22 | `is_reset` in `testkit/wire_net.blood` compares `.Other { code }` with `std.os.ECONNRESET` |
 | `blood test` remembers no result for a package that links a C library of more than 16 MiB, so its tests run every time. It says `test verdict cache disabled ... file exceeds 16777216 byte limit`. Any package shows it whose `Ffi` links such an archive and that has one test | 0.0.22, with the 33 MB of `libpg_query.a` | Nothing. It costs some seconds in each run of the tests of `tenax-server` and `tenax-testkit` |
+| The library has no call for TCP keepalive times or `TCP_USER_TIMEOUT`, and none that raises the limit of open files. `std.sys.Net` can only switch keepalive on | 0.0.22 | Four small functions in `parser-ffi/shim.c`, behind the service `OsCalls` |
+| `blood lint --fix` changes nothing at all as soon as it has a proposal for a package in `.blood/pkgs`: `cannot edit .blood/pkgs/.../x509.blood (is inside a hidden directory); nothing was changed`. Any workspace shows it that depends on Blood's `verify` package | 0.0.22 | Fix by hand what `blood lint` shows |
+| After definitions were removed, `blood test server` sometimes refuses to run: `cannot locate retired K2 definitions without the accepted checkout catalog`. We have no small program that shows it | 0.0.22 | Run `blood test` once without a target |
 
 ## Reported
 

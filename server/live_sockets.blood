@@ -1,0 +1,313 @@
+namespace server
+
+priv const STATEMENT_TOKEN: u64 = 1 << 63
+priv const SIGNAL_TOKEN: u64 = STATEMENT_TOKEN + 1
+priv const CLIENTS_TOKEN: u64 = STATEMENT_TOKEN + 2
+priv const HEALTH_TOKEN: u64 = STATEMENT_TOKEN + 3
+
+@derive(Copy)
+priv struct Listener {
+    socket: i32
+    port: u16
+}
+
+@derive(Copy)
+priv struct Registration {
+    key: u64
+    watch: Watch
+}
+
+priv struct Polling {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    is_signal_polled: bool
+}
+
+priv struct Watching {
+    polling: Vec<Polling>
+    clients: Option<Listener>
+    health: Option<Listener>
+    watched: Map<i32, Registration>
+}
+
+struct OpenedSockets {
+    port: u16
+    health_port: Option<u16>
+    watching: Watching
+}
+
+priv fn open_sockets(
+    clients: std.sys.SocketAddr,
+    health: Option<std.sys.SocketAddr>,
+    signals: std.sys.SignalWatcher,
+) -> OpenedSockets needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let client_door = listen_on(clients)?
+    errdefer close_socket(client_door.socket)
+    let health_door: Option<Listener> = if health is .Some(address) { .Some(listen_on(address)?) } else { .None }
+    errdefer close_listener(health_door)
+    let poller = std.sys.Poll.open()?
+    register_door(mut poller, client_door.socket, CLIENTS_TOKEN)?
+    if health_door is .Some(listener) { register_door(mut poller, listener.socket, HEALTH_TOKEN)? }
+    let is_signal_polled = register_signals(mut poller, signals)?
+    let health_port: Option<u16> = if health_door is .Some(listener) { .Some(listener.port) } else { .None }
+    OpenedSockets {
+        port: client_door.port,
+        health_port,
+        watching: Watching {
+            polling: [Polling { poller, events: [], is_signal_polled }],
+            clients: .Some(client_door),
+            health: health_door,
+            watched: Map.new(),
+        },
+    }
+}
+
+priv fn listen_on(address: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true, backlog: std.i32.MAX })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    Listener { socket: std.os.into_raw(move fd), port }
+}
+
+priv fn register_door(mut poller: std.sys.Poller, socket: i32, token: u64)
+    needs { std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    std.sys.Poll.register(mut poller, socket, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn register_signals(mut poller: std.sys.Poller, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else { return false }
+    let token = std.sys.Token { raw: SIGNAL_TOKEN }
+    std.sys.Poll.register_fd(mut poller, fd, token, std.sys.Interest.of(.Readable))?
+    true
+}
+
+fn OpenedSockets.waker(mut opened: OpenedSockets) -> std.sys.Waker fails { std.sys.IoError } {
+    std.sys.Poller.waker(mut opened.watching.polling[0].poller, std.sys.Token { raw: STATEMENT_TOKEN })?
+}
+
+fn OpenedSockets.close_doors(opened: OpenedSockets) needs { std.sys.Net } {
+    close_listener(opened.watching.clients)
+    close_listener(opened.watching.health)
+}
+
+layer Sockets.Live(
+    move opened: OpenedSockets,
+    signals: std.sys.SignalWatcher,
+    keepalive: parser_ffi.Keepalive,
+): Sockets needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, parser_ffi.OsCalls } {
+    let watching: std.sync.Mutex<Watching> = guarded(move opened)
+    defer stop_watching(move watching)
+
+    fn wait(until: Option<u64>, mut into: Vec<Occurrence>) {
+        let polling = watching.with { mut w => std.mem.take(mut w.polling) }
+        wait_for_occurrences(watching, mut polling, signals, until, mut into)
+        watching.with { mut w => w.polling = std.mem.take(mut polling) }
+    }
+    fn set_door(door: Door, state: DoorState) -> bool { watching.with { mut w => w.set_door(door, state) } }
+    fn accept(door: Door) -> Accepted {
+        let listener = watching.with { mut w => w.listener(door) }
+        if listener is .Some(listening) { accept_client(listening.socket, keepalive) } else { .Nobody }
+    }
+    fn watch(socket: i32, key: u64, watch: Watch) -> bool {
+        watching.with { mut w => w.watch(socket, key, watch) }
+    }
+    fn read(socket: i32, mut into: std.bytes.Bytes, most: u64) -> Flow { read_socket(socket, mut into, most) }
+    fn write(socket: i32, bytes: std.bytes.Bytes, from: u64) -> Flow { write_socket(socket, bytes, from) }
+    fn close(socket: i32) {
+        watching.with { mut w => w.forget(socket) }
+        close_socket(socket)
+    }
+}
+
+priv fn guarded(move opened: OpenedSockets) -> std.sync.Mutex<Watching> {
+    let OpenedSockets { port: _, health_port: _, watching } = move opened
+    std.sync.Mutex.new(watching)
+}
+
+priv fn stop_watching(move watching: std.sync.Mutex<Watching>) needs { std.sys.Net, std.sys.Poll } {
+    let last = std.sync.Mutex.into_inner(move watching)
+    close_listener(last.clients)
+    close_listener(last.health)
+    for polling in mut last.polling { std.sys.Poll.close(mut polling.poller) ?? () }
+}
+
+priv fn close_listener(listener: Option<Listener>) needs { std.sys.Net } {
+    if listener is .Some(listening) { close_socket(listening.socket) }
+}
+
+priv fn close_socket(socket: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(move std.os.from_raw(socket)) }
+
+priv fn wait_for_occurrences(
+    watching: std.sync.Mutex<Watching>,
+    mut polling: Vec<Polling>,
+    signals: std.sys.SignalWatcher,
+    until: Option<u64>,
+    mut into: Vec<Occurrence>,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let before = into.len()
+    while true {
+        let is_over = polling[0].wait(until)
+        let is_signalled = watching.with { mut w => w.report(polling[0].events, mut into) }
+        if is_signalled || !polling[0].is_signal_polled { push_stops(signals, mut into) }
+        if is_over || into.len() > before { return }
+    }
+}
+
+priv fn Polling.wait(mut p: Polling, until: Option<u64>) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let left: Option<u64> = if until is .Some(at) {
+        .Some(std.u64.saturating_sub(at, std.sys.Clock.now()))
+    } else {
+        .None
+    }
+    let has_failed = (try std.sys.Poll.wait(mut p.poller, mut p.events, left)).is_err()
+    has_failed || p.poller.was_interrupted() || left is .Some(0)
+}
+
+priv fn Watching.report(w: Watching, events: Vec<std.sys.PollEvent>, mut into: Vec<Occurrence>) -> bool {
+    let is_signalled = false
+    for event in events {
+        let token = event.token.raw
+        if token == SIGNAL_TOKEN {
+            is_signalled = true
+        } else if token == STATEMENT_TOKEN {
+            into.push(.StatementFinished)
+        } else if token == CLIENTS_TOKEN {
+            into.push(.Arrival(.Clients))
+        } else if token == HEALTH_TOKEN {
+            into.push(.Arrival(.Health))
+        } else if w.watched.lookup(token.to_i32()) is .Some(registration) {
+            if registration.ready(event) is .Some(occurrence) { into.push(occurrence) }
+        }
+    }
+    is_signalled
+}
+
+priv fn Registration.ready(r: Registration, event: std.sys.PollEvent) -> Option<Occurrence> {
+    let can_read = event.readable && (r.watch is .Read | .ReadAndWrite)
+    let can_write = event.writable && (r.watch is .Write | .ReadAndWrite | .WriteAndHangup)
+    let is_gone = event.hangup || event.error
+    if !(can_read || can_write || is_gone) { return .None }
+    .Some(.Ready { key: r.key, can_read, can_write, is_gone })
+}
+
+priv fn push_stops(signals: std.sys.SignalWatcher, mut into: Vec<Occurrence>) needs { std.sys.Signals } {
+    while next_signal(signals) is .Some(_) { into.push(.StopAsked) }
+}
+
+priv fn next_signal(signals: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn Watching.listener(w: Watching, door: Door) -> Option<Listener> {
+    if door is .Clients { w.clients } else { w.health }
+}
+
+priv fn token_of(door: Door) -> u64 { if door is .Clients { CLIENTS_TOKEN } else { HEALTH_TOKEN } }
+
+priv fn Watching.set_door(mut w: Watching, door: Door, state: DoorState) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let .Some(listener) = w.listener(door) else { return true }
+    std.sys.Poll.deregister(mut w.polling[0].poller, listener.socket) ?? ()
+    if state is .Open {
+        return (try register_door(mut w.polling[0].poller, listener.socket, token_of(door))).is_ok()
+    }
+    if state is .Shut { w.shut(door) }
+    true
+}
+
+priv fn Watching.shut(mut w: Watching, door: Door) needs { std.sys.Net } {
+    let listener = if door is .Clients { std.mem.take(mut w.clients) } else { std.mem.take(mut w.health) }
+    close_listener(listener)
+}
+
+priv fn interest_of(watch: Watch) -> Option<std.sys.Interest> {
+    let reading = std.sys.Interest.of(.Readable)
+    match watch {
+        .Nothing => .None,
+        .Read => .Some(reading),
+        .Write => .Some(std.sys.Interest.of(.Writable)),
+        .ReadAndWrite => .Some(reading.with(.Writable)),
+        .Hangup => .Some(reading.with(.Edge)),
+        .WriteAndHangup => .Some(reading.with(.Writable).with(.Edge)),
+    }
+}
+
+priv fn Watching.watch(mut w: Watching, socket: i32, key: u64, watch: Watch) -> bool needs { std.sys.Poll } {
+    let .Some(interest) = interest_of(watch) else {
+        w.forget(socket)
+        return true
+    }
+    let token = std.sys.Token { raw: socket.to_u64() }
+    let changed = if w.watched.contains(socket) {
+        try std.sys.Poll.modify(mut w.polling[0].poller, socket, token, interest)
+    } else {
+        try std.sys.Poll.register(mut w.polling[0].poller, socket, token, interest)
+    }
+    if changed.is_err() { return false }
+    w.watched.insert(socket, Registration { key, watch })
+    true
+}
+
+priv fn Watching.forget(mut w: Watching, socket: i32) needs { std.sys.Poll } {
+    let _ = w.watched.remove(socket)
+    std.sys.Poll.deregister(mut w.polling[0].poller, socket) ?? ()
+}
+
+priv fn accept_client(listener: i32, keepalive: parser_ffi.Keepalive) -> Accepted
+    needs { std.sys.Net, parser_ffi.OsCalls }
+{
+    let borrowed = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    try {
+        let fd = std.sys.Net.accept_nonblocking(borrowed)?
+        let socket = std.os.into_raw(move fd)
+        if parser_ffi.OsCalls.keep_alive(socket, keepalive) {
+            .Socket(socket)
+        } else {
+            close_socket(socket)
+            .Lost
+        }
+    } catch {
+        error => refused_accept(error),
+    }
+}
+
+priv fn refused_accept(error: std.sys.IoError) -> Accepted {
+    match error.kind {
+        .WouldBlock => .Nobody,
+        .Other { code } if is_out_of_room(code) => .NoRoom,
+        _ => .Lost,
+    }
+}
+
+priv fn is_out_of_room(code: i32) -> bool {
+    code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM
+}
+
+priv fn read_socket(socket: i32, mut into: std.bytes.Bytes, most: u64) -> Flow needs { std.sys.Net } {
+    let borrowed = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    try {
+        let count = std.sys.Net.recv_upto(borrowed, mut into, most)?
+        if count == 0 { .Ended } else { .Moved(count) }
+    } catch {
+        error => failed_flow(error),
+    }
+}
+
+priv fn write_socket(socket: i32, bytes: std.bytes.Bytes, from: u64) -> Flow needs { std.sys.Net } {
+    let borrowed = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    try { .Moved(std.sys.Net.send_from(borrowed, bytes, from)?) } catch { error => failed_flow(error) }
+}
+
+priv fn failed_flow(error: std.sys.IoError) -> Flow {
+    if error.kind is .WouldBlock || error.is_interrupted() { .Blocked } else { .Failed }
+}

@@ -1,0 +1,283 @@
+namespace server
+
+pub fn Server.take_slot(mut s: Server, slot: u64) -> Option<ServerClient> {
+    if slot >= s.clients.len() { return .None }
+    std.mem.take(mut s.clients[slot])
+}
+
+pub fn Server.take_client(mut s: Server, key: u64) -> Option<ServerClient> {
+    let slot = slot_of_key(key)
+    let is_here = slot < s.clients.len() && s.clients[slot] is .Some(client) && client.key == key
+    if is_here { s.take_slot(slot) } else { .None }
+}
+
+pub fn Server.put_back(mut s: Server, move c: ServerClient)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    if !c.is_over() && !c.watch() {
+        s.lose(mut c)
+        let _ = c.watch()
+    }
+    if c.is_over() { return s.release(c) }
+    let slot = slot_of_key(c.key)
+    s.timers.set(slot, c.deadline(s.start.limits.client_write_timeout, s.start.sizes.longest_gap_in_message))
+    while s.clients.len() <= slot { s.clients.push(.None) }
+    s.clients[slot] = .Some(c)
+}
+
+priv fn Server.release(mut s: Server, move c: ServerClient) needs { Sockets } {
+    s.admission.leave(c.standing, c.key)
+    s.timers.set(slot_of_key(c.key), .None)
+    s.retired.push(c.process)
+    s.open_clients -= 1
+    Sockets.close(c.socket)
+}
+
+pub fn Server.go_on(mut s: Server, mut c: ServerClient) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    while s.has_room(mut c) {
+        if c.phase is .Sending { c.phase = .Receiving }
+        if s.is_stopping() && c.answers_now() != c.answers { s.tell(mut c, .ShutDown) }
+        let step = c.next_step()
+        s.note_progress(mut c)
+        if !s.follow(mut c, step) {
+            s.send(mut c)
+            return
+        }
+    }
+}
+
+pub fn Server.interrupt(mut s: Server, mut c: ServerClient, move order: ClientOrder)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    s.leave_queue(mut c)
+    s.tell(mut c, order)
+    s.go_on(mut c)
+}
+
+pub fn Server.lose(mut s: Server, mut c: ServerClient) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    if c.is_lost { return }
+    c.is_lost = true
+    s.unsent_bytes -= c.unsent.len()
+    c.unsent = Unsent.new()
+    if !(c.phase is .Away) { s.interrupt(mut c, .Lose) }
+}
+
+pub fn Server.send(mut s: Server, mut c: ServerClient) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let before = c.unsent.len()
+    if before == 0 { return }
+    let is_alive = c.unsent.send(c.socket, s.now)
+    s.unsent_bytes -= before - c.unsent.len()
+    if !is_alive { s.lose(mut c) }
+}
+
+pub fn Server.refuse_waiting(mut s: Server, waiter: Waiter, refusal: Refusal)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    let .Some(c) = s.take_client(waiter.key) else { return }
+    c.waited += s.now - waiter.since
+    s.refuse_work(mut c, refusal)
+    s.go_on(mut c)
+    s.put_back(c)
+}
+
+pub fn Server.take_back(mut s: Server, move job: Job) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let Job { key, connection, output, ends, .. } = move job
+    let .Some(c) = s.take_client(key) else { return }
+    for timed in move ends {
+        let TimedEnd { end, at } = move timed
+        c.record_end(end, at)
+    }
+    c.connection = .Some(connection)
+    c.phase = .Receiving
+    let is_canceled = c.canceled_answer == .Some(c.answers_now())
+    if c.is_lost {
+        s.tell(mut c, .Lose)
+    } else {
+        s.unsent_bytes += output.len()
+        c.unsent.push_block(output, s.now)
+    }
+    if c.must_end { s.tell(mut c, .ShutDown) }
+    if is_canceled { s.tell(mut c, .Cancel) }
+    s.note_progress(mut c)
+    s.go_on(mut c)
+    s.put_back(c)
+}
+
+pub fn Server.count_refusal(mut s: Server, refusal: Refusal) needs { ServerLog } {
+    if s.refusals.count(refusal, s.now) is .Some(times) { ServerLog.write(.Refused { refusal, times }) }
+}
+
+pub fn Server.pass_on_cancel(_s: Server, _server: u16, _process: i32, _secret: Vec<u8>) {}
+
+priv fn Server.has_room(mut s: Server, mut c: ServerClient) -> bool
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    let limit = s.start.limits.result_buffer
+    let most = if c.phase is .Sending { limit / 2 } else { limit }
+    if c.unsent.len() <= most { return true }
+    s.send(mut c)
+    if c.is_lost { return false }
+    if c.unsent.len() <= most { return true }
+    s.leave_place(mut c)
+    c.phase = .Sending
+    false
+}
+
+priv fn Server.follow(mut s: Server, mut c: ServerClient, move step: Step) -> bool
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    match move step {
+        .Send(bytes) => s.keep_unsent(mut c, bytes),
+        .Receive => {
+            s.leave_place(mut c)
+            c.began = .None
+            c.waited = 0
+            if !s.is_stopping() {
+                c.phase = .Receiving
+                return false
+            }
+            s.tell(mut c, .ShutDown)
+        },
+        .Reserve(size) => {
+            let is_granted = s.received_bytes + size <= s.start.limits.receive_memory
+            if !is_granted { s.count_refusal(.NoMemoryForMessage) }
+            s.tell(mut c, .AnswerReservation(is_granted))
+        },
+        .Run(need) => return s.let_run(mut c, need),
+        .Pause(time) => {
+            c.answers = c.answers_now()
+            c.phase = .Sleeping { until: s.later(time) }
+            return false
+        },
+        .Cancel { process, secret } => s.route_cancel(process, secret),
+        .Close => {
+            s.leave_place(mut c)
+            s.finish_login(mut c)
+            if !(c.phase is .Leaving { .. }) {
+                c.phase = .Leaving { until: s.later(s.start.sizes.time_for_last_words) }
+            }
+            return false
+        },
+    }
+    true
+}
+
+priv fn Server.let_run(mut s: Server, mut c: ServerClient, need: Need) -> bool
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    c.answers = c.answers_now()
+    if need is .NewStatement {
+        s.leave_place(mut c)
+        c.began = .None
+    }
+    if c.began is .None {
+        c.began = .Some(s.now)
+        c.waited = 0
+    }
+    if c.has_place || need is .TransactionEnd {
+        s.start_job(mut c)
+        return false
+    }
+    match s.queue.enter(c.key, need is .OpenTransaction, s.now) {
+        .Place => {
+            c.has_place = true
+            s.start_job(mut c)
+        },
+        .Waits => { c.phase = .Waiting(need) },
+        .WaitsInsteadOf(waiter) => {
+            c.phase = .Waiting(need)
+            s.refuse_waiting(waiter, .QueueFull)
+        },
+        .Refused => {
+            s.refuse_work(mut c, .QueueFull)
+            return true
+        },
+    }
+    false
+}
+
+priv fn Server.start_job(mut s: Server, mut c: ServerClient) needs { StatementTasks } {
+    let .Some(connection) = std.mem.take(mut c.connection) else { return }
+    c.phase = .Away
+    StatementTasks.start(Job {
+        key: c.key,
+        connection,
+        has_place: c.has_place,
+        longest_turn: s.start.sizes.longest_turn,
+        largest_output: s.start.limits.result_buffer - c.unsent.len(),
+        output: std.bytes.Bytes.new(),
+        ends: [],
+    })
+}
+
+priv fn Server.leave_place(mut s: Server, mut c: ServerClient)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    if !c.has_place { return }
+    c.has_place = false
+    let .Some(waiter) = s.queue.give_back() else { return }
+    let .Some(next) = s.take_client(waiter.key) else { return }
+    next.has_place = true
+    next.waited += s.now - waiter.since
+    s.start_job(mut next)
+    s.put_back(next)
+}
+
+priv fn Server.leave_queue(mut s: Server, mut c: ServerClient) {
+    if !(c.phase is .Waiting(_)) { return }
+    if s.queue.leave(c.key) is .Some(since) { c.waited += s.now - since }
+}
+
+priv fn Server.refuse_work(mut s: Server, mut c: ServerClient, refusal: Refusal) needs { ServerLog } {
+    s.count_refusal(refusal)
+    let report = if refusal is .QueueFull { too_many_waiting() } else { waited_too_long() }
+    s.tell(mut c, .RefuseWork(report))
+}
+
+priv fn Server.route_cancel(mut s: Server, process: i32, secret: Vec<u8>)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    match s.sessions.route(process, secret) {
+        .Cancel { .. } => s.cancel(process),
+        .PassOn { server } => s.pass_on_cancel(server, process, secret),
+        .Ignore => (),
+    }
+}
+
+priv fn Server.cancel(mut s: Server, process: i32) needs { Sockets, StatementTasks, ServerLog, Directory } {
+    let .Some(c) = s.take_slot(slot_of_process(process)) else { return }
+    if c.phase is .Away { c.canceled_answer = .Some(c.answers) } else { s.interrupt(mut c, .Cancel) }
+    s.put_back(c)
+}
+
+priv fn Server.keep_unsent(mut s: Server, mut c: ServerClient, bytes: [u8]) {
+    s.unsent_bytes += bytes.len()
+    c.unsent.push(bytes, s.now)
+}
+
+priv fn Server.tell(mut s: Server, mut c: ServerClient, move order: ClientOrder) needs { ServerLog } {
+    c.tell(order)
+    s.note_progress(mut c)
+}
+
+priv fn Server.note_progress(mut s: Server, mut c: ServerClient) needs { ServerLog } {
+    let .Some(connection) = std.mem.take(mut c.connection) else { return }
+    let ends = connection.take_ends()
+    let reserved = connection.reserved()
+    let told: Vec<u8> = if c.login_deadline is .Some(_) { connection.told_secret() } else { [] }
+    c.connection = .Some(connection)
+    for end in move ends { c.record_end(end, s.now) }
+    s.received_bytes -= c.reserved
+    s.received_bytes += reserved
+    c.reserved = reserved
+    if told.is_empty() { return }
+    s.sessions.replace_secret(c.process, told)
+    s.finish_login(mut c)
+}
+
+priv fn Server.finish_login(mut s: Server, mut c: ServerClient) {
+    c.login_deadline = .None
+    if !(c.standing is .LoggingIn) { return }
+    s.admission.finish_login()
+    c.standing = .Admitted
+}

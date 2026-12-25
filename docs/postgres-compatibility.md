@@ -84,6 +84,10 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **`GSSENCRequest`** is always answered with `N`.
 * **Passwords are taken as they are.** PostgreSQL first normalizes characters outside ASCII (SASLprep) when it stores a password. A client does so too, so such a password may not work in Tenax.
 * **`version()`** returns `PostgreSQL 18.6 (Tenax)`.
+* **A client that closes its sending side** counts as gone. PostgreSQL first answers what it has already read.
+* **No connections are kept for superusers** (`superuser_reserved_connections`).
+* **A result of `repeat`** may be as large as `tenax.result_buffer`. PostgreSQL allows 1 GB. The error is `53200 out of memory` with a `DETAIL`.
+* **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 
 Not supported yet, and refused with `0A000`:
 

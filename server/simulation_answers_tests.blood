@@ -1,0 +1,340 @@
+namespace server
+
+priv struct SimExpected {
+    shape: str
+    tag: str
+    sqlstate: str
+    rows: u64
+    status: u8
+}
+
+priv fn sim_hear(mut w: SimWorld, i: u64, part: [u8]) {
+    if w.clients[i].cancels is .Some(_) { return sim_fail(mut w, "the cancel request of client ${i} is answered") }
+    w.clients[i].tail.push_bytes(part)
+    if w.clients[i].door is .Health { return sim_hear_health(mut w, i) }
+    let bytes = std.mem.take(mut w.clients[i].tail)
+    let at: u64 = 0
+    while at + 5 <= bytes.len() {
+        let end = at + 1 + std.bytes.load_u32_be(bytes, at + 1).to_u64()
+        if end > bytes.len() { break }
+        let offset = w.clients[i].written - (bytes.len() - end)
+        sim_frame(mut w, i, bytes[at], bytes[at + 5..end], offset)
+        at = end
+    }
+    w.clients[i].tail = bytes[at..].to_vec()
+}
+
+priv fn sim_hear_health(mut w: SimWorld, i: u64) {
+    let text = std.text.from_utf8_lossy(w.clients[i].tail)
+    if !text.contains("\r\n\r\n") || w.clients[i].has_last_words { return }
+    w.clients[i].has_last_words = true
+    let is_healthy = text.starts_with("HTTP/1.1 200")
+    if !is_healthy && !text.starts_with("HTTP/1.1 503") {
+        return sim_fail(mut w, "visitor ${i} of the health check hears ${text}")
+    }
+    let has_stopped = w.stops_told > 0
+    if is_healthy && has_stopped && w.round > w.stop_round + 1 {
+        return sim_fail(mut w, "the health check answers 200 while the server stops")
+    }
+    if !is_healthy && !has_stopped { return sim_fail(mut w, "the health check answers 503 without a signal") }
+    let goal: SimGoal = if is_healthy { .HealthyAnswer } else { .StoppingAnswer }
+    sim_reach(mut w, goal)
+    w.outcomes.push(if is_healthy { "${i}: 200" } else { "${i}: 503" })
+}
+
+priv fn sim_frame(mut w: SimWorld, i: u64, kind: u8, body: [u8], offset: u64) {
+    if w.clients[i].has_last_words { return sim_fail(mut w, "client ${i} hears more after its last words") }
+    if w.clients[i].is_welcome { return sim_answer_frame(mut w, i, kind, body, offset) }
+    match kind {
+        'R' => match std.bytes.load_u32_be(body, 0) {
+            10 => w.clients[i].cues.push(SimCue { offset, kind: .Prove }),
+            11 => w.clients[i].cues.push(SimCue { offset, kind: .Challenge(body[4..].to_vec()) }),
+            _ => (),
+        },
+        'S' | 'N' => (),
+        'K' => {
+            w.clients[i].process = std.bytes.load_i32_be(body, 0)
+            w.clients[i].secret = body[4..].to_vec()
+        },
+        'Z' => sim_welcome(mut w, i, offset),
+        'E' => sim_judge_login_end(mut w, i, told_fields(body)),
+        _ => sim_fail(mut w, "client ${i} hears a frame ${kind} during its login"),
+    }
+}
+
+priv fn sim_welcome(mut w: SimWorld, i: u64, offset: u64) {
+    let process = w.clients[i].process
+    if w.clients.any({ other => sim_is_open(other) && other.is_welcome && other.process == process }) {
+        sim_fail(mut w, "client ${i} gets process number ${process}, which another session has")
+    }
+    w.clients[i].cues.push(SimCue { offset, kind: .Welcome })
+    w.clients[i].is_welcome = true
+    w.clients[i].welcome_round = w.round
+    w.clients[i].front_round = w.round
+    w.clients[i].ready_at = w.now
+    sim_note(mut w, "client ${i} is logged in")
+}
+
+priv fn sim_judge_login_end(mut w: SimWorld, i: u64, words: str) {
+    w.clients[i].has_last_words = true
+    w.outcomes.push("${i}: ${words}")
+    sim_note(mut w, "client ${i} hears ${words}")
+    if words.starts_with("FATAL 57P01 ") && w.stops_told > 0 { return }
+    if !words.starts_with("FATAL 53300 ") { return sim_fail(mut w, "the login of client ${i} ends with ${words}") }
+    w.told.logins += 1
+    let least = std.num.min(w.limits.max_connections, w.limits.unfinished_logins)
+    let was_full = w.clients[i].has_met_full || sim_open_clients(w) > least
+    if !was_full { return sim_fail(mut w, "client ${i} is refused although the server is not full") }
+    sim_reach(mut w, .VisitorRefused)
+}
+
+priv fn sim_answer_frame(mut w: SimWorld, i: u64, kind: u8, body: [u8], offset: u64) {
+    if kind == 'E' {
+        let words = told_fields(body)
+        if words.starts_with("FATAL ") { return sim_judge_last_words(mut w, i, words) }
+        w.clients[i].answer.sqlstate = words[6..11].clone()
+        sim_wake_up(mut w, i)
+    }
+    if !sim_front_is_pending(w.clients[i]) {
+        return sim_fail(mut w, "client ${i} gets an answer (frame ${kind}) to nothing it asked")
+    }
+    if kind == 'E' && w.clients[i].answer.sqlstate == "53000" {
+        let complaint = sim_refusal_problem(mut w, i)
+        w.clients[i].answer.complaint = complaint
+    }
+    match kind {
+        'Z' => {
+            w.clients[i].readies.push(offset)
+            sim_judge(mut w, i, body[0])
+        },
+        'D' => {
+            if !w.clients[i].answer.shape.ends_with("D") { w.clients[i].answer.shape.push("D") }
+            w.clients[i].answer.rows += 1
+            w.clients[i].answer.digest = sim_digest(w.clients[i].answer.digest, body)
+            if body.len() > 6 { w.clients[i].answer.value = std.text.from_utf8_lossy(body[6..]) }
+        },
+        _ => {
+            if kind == 'C' { w.clients[i].answer.tag = texts_of(body)[0].clone() }
+            w.clients[i].answer.shape.push(std.text.from_scalar(kind.to_u32()))
+        },
+    }
+}
+
+priv fn sim_judge_last_words(mut w: SimWorld, i: u64, words: str) {
+    w.clients[i].has_last_words = true
+    w.outcomes.push("${i}: ${words[6..11]}")
+    sim_note(mut w, "client ${i} hears ${words}")
+    if !words.starts_with("FATAL 57P01 ") { return sim_fail(mut w, "the session of client ${i} ends with ${words}") }
+    if w.stops_told == 0 { sim_fail(mut w, "client ${i} hears 57P01 without a signal") }
+}
+
+priv fn sim_tag(statement: SimStatement, status: u8) -> str {
+    match statement {
+        .Select(_) | .Sleep(_) | .CommitAndSleep(_) | .NoPortal => "SELECT 1",
+        .ShowAll => "SHOW",
+        .Begin => "BEGIN",
+        .Commit => if status == 'E' { "ROLLBACK" } else { "COMMIT" },
+        .Rollback => "ROLLBACK",
+        .DivideByZero => "",
+    }
+}
+
+priv fn sim_status_after(statement: SimStatement, status: u8) -> u8 {
+    match statement {
+        .Begin => 'T',
+        .Commit | .Rollback | .CommitAndSleep(_) => 'I',
+        _ => status,
+    }
+}
+
+priv fn sim_expected(request: SimRequest, status: u8, listing: SimListing) -> SimExpected {
+    let is_pair = request.statement is .CommitAndSleep(_)
+    let ends = is_pair || request.statement is .Commit | .Rollback
+    let returns_rows = is_pair || request.statement is .Select(_) | .Sleep(_) | .ShowAll | .DivideByZero
+    let has_notice = (ends && status == 'I') || (request.statement is .Begin && status == 'T')
+    let shape: str = if request.is_extended { "12" } else { "" }
+    if is_pair {
+        shape.push(if has_notice { "NCTD" } else { "CTD" })
+    } else {
+        if returns_rows { shape.push("TD") } else if request.is_extended { shape.push("n") }
+        if has_notice { shape.push("N") }
+    }
+    shape.push("C")
+    let sqlstate: str = "00000"
+    if request.statement is .DivideByZero { sqlstate = "22012" }
+    if request.statement is .NoPortal { sqlstate = "34000" }
+    if status == 'E' && !ends { sqlstate = "25P02" }
+    let is_good = sqlstate == "00000"
+    let rows: u64 = if !is_good || !returns_rows { 0 } else if request.statement is .ShowAll { listing.rows } else { 1 }
+    let after = if is_good { sim_status_after(request.statement, status) } else { sim_status_after_error(status) }
+    SimExpected { shape, tag: sim_tag(request.statement, status), sqlstate, rows, status: after }
+}
+
+priv fn sim_status_after_error(status: u8) -> u8 { if status == 'I' { 'I' } else { 'E' } }
+
+priv fn sim_judge(mut w: SimWorld, i: u64, status: u8) {
+    let answer = std.mem.replace(mut w.clients[i].answer, sim_no_answer())
+    let front = w.clients[i].answered
+    let request = w.clients[i].requests[front]
+    let expected = sim_expected(request, w.clients[i].status, w.listing)
+    let text = if answer.sqlstate.is_empty() { "00000" } else { answer.sqlstate.clone() }
+    let sql = sim_sql(request.statement)
+    w.outcomes.push(if text == "00000" { "${i}: ${sql}" } else { "${i}: ${sql} ${text}" })
+    sim_note(mut w, "client ${i} hears ${text} to ${sql}")
+    let problem = if text == "00000" {
+        sim_good_problem(w, request, answer, expected, status)
+    } else {
+        sim_bad_problem(mut w, i, answer, expected, status)
+    }
+    if !problem.is_empty() { sim_fail(mut w, "client ${i} asked ${sql}: ${problem}") }
+    if request.statement is .CommitAndSleep(_) && answer.shape.contains("C") {
+        w.clients[i].seen.push(SimEnd { sqlstate: "00000", rows: 0 })
+    }
+    w.clients[i].seen.push(SimEnd { sqlstate: text, rows: answer.rows })
+    sim_wake_up(mut w, i)
+    w.clients[i].status = status
+    w.clients[i].answered = front + 1
+    w.clients[i].front_round = w.round
+    w.clients[i].ready_at = w.now
+}
+
+priv fn sim_wake_up(mut w: SimWorld, i: u64) {
+    if w.clients[i].answered >= w.clients[i].sleeping_front { w.clients[i].is_asleep = false }
+}
+
+priv fn sim_good_problem(
+    w: SimWorld,
+    request: SimRequest,
+    answer: SimAnswer,
+    expected: SimExpected,
+    status: u8,
+) -> str {
+    if expected.sqlstate != "00000" { return "it succeeds, but ${expected.sqlstate} is due" }
+    if answer.shape != expected.shape { return "the answer is ${answer.shape} instead of ${expected.shape}" }
+    if answer.tag != expected.tag { return "the tag is ${answer.tag} instead of ${expected.tag}" }
+    if status != expected.status { return "the status is ${status} instead of ${expected.status}" }
+    if answer.rows != expected.rows { return "there are ${answer.rows} rows instead of ${expected.rows}" }
+    if request.statement is .ShowAll && answer.digest != w.listing.digest { return "the settings are damaged" }
+    if request.statement is .Select(value) && answer.value != "${value}" {
+        return "the row is ${answer.value}, perhaps of another client"
+    }
+    ""
+}
+
+priv fn sim_bad_problem(mut w: SimWorld, i: u64, answer: SimAnswer, expected: SimExpected, status: u8) -> str {
+    let before = answer.shape.replace("E", "")
+    let has_ended = before.contains("C")
+    let is_pair = w.clients[i].requests[w.clients[i].answered].statement is .CommitAndSleep(_)
+    let after = if has_ended { 'I' } else { sim_status_after_error(w.clients[i].status) }
+    if status != after { return "the status after ${answer.sqlstate} is ${status} instead of ${after}" }
+    let is_cut_short = answer.shape == "${before}E" && expected.shape.starts_with(before) && (is_pair || !has_ended)
+    if !is_cut_short { return "the answer with ${answer.sqlstate} is ${answer.shape}" }
+    if answer.rows > 0 { return "a failed statement gives rows" }
+    if answer.sqlstate == expected.sqlstate { return "" }
+    if is_pair && !has_ended && answer.sqlstate == "53000" { return "the end of a transaction is refused with 53000" }
+    match answer.sqlstate {
+        "53000" => answer.complaint.clone(),
+        "57014" => sim_cancel_problem(mut w, i),
+        "53200" => sim_memory_problem(mut w, i),
+        other => "the answer is ${other}, which nothing explains",
+    }
+}
+
+priv fn sim_is_working(c: SimClient) -> bool { c.has_job || (sim_is_open(c) && c.state is .Running | .Sleeping) }
+
+priv fn sim_keeps_its_place(c: SimClient) -> bool {
+    c.state is .Running | .Sleeping && c.state_front == c.answered && c.needs_place && !sim_is_behind(c)
+}
+
+priv fn sim_is_behind(c: SimClient) -> bool { c.is_stuck || c.owed > 0 }
+
+priv fn sim_front_is_new(c: SimClient) -> bool {
+    c.status == 'I' && !sim_front_ends_transaction(c) && c.begun != c.answered + 1
+}
+
+priv fn sim_goes_on(c: SimClient) -> bool { sim_front_is_pending(c) && !sim_front_is_new(c) }
+
+priv fn sim_asked_at(c: SimClient, now: u64) -> u64 {
+    let since = if c.pending_front == c.answered { c.pending_since ?? now } else { now }
+    let is_pipelined = c.requests[c.answered].sent_at <= c.ready_at
+    if is_pipelined { std.num.min(since, c.back_at) } else { since }
+}
+
+priv fn sim_refusal_problem(mut w: SimWorld, i: u64) -> str {
+    w.told.queue += 1
+    if sim_front_ends_transaction(w.clients[i]) { return "the end of a transaction is refused with 53000" }
+    if w.clients[i].was_behind { return "" }
+    let is_new = sim_front_is_new(w.clients[i])
+    let waited = w.now - sim_asked_at(w.clients[i], w.now)
+    let demand = w.clients.count({ client =>
+        sim_is_working(client) || (sim_is_open(client) && sim_front_is_pending(client))
+    })
+    if demand <= w.limits.running_statements { return "it is refused with 53000 although a place is free" }
+    if waited + SIM_MILLISECOND >= w.limits.queue_timeout {
+        sim_reach(mut w, .QueueTimeout)
+        return ""
+    }
+    let queued = w.clients.count({ client =>
+        sim_is_open(client) && sim_front_is_pending(client) && !sim_keeps_its_place(client)
+    })
+    if queued <= w.limits.waiting_statements { return "it is refused with 53000 although the queue has room" }
+    sim_reach(mut w, .QueueFull)
+    if is_new {
+        if sim_waits_since(w.clients[i]) is .Some(_) { sim_reach(mut w, .OpenPushesNewOut) }
+        return ""
+    }
+    for other in 0..w.clients.len() {
+        if other != i && sim_front_is_new(w.clients[other]) && sim_waits_since(w.clients[other]) is .Some(_) {
+            return "an open transaction is refused while the new statement of client ${other} waits"
+        }
+    }
+    ""
+}
+
+priv fn sim_explains(record: SimCancel, i: u64, c: SimClient) -> bool {
+    if record.target != i || record.is_used || !(record.key is .Right) { return false }
+    if record.request == c.answered { return true }
+    let first = c.requests[c.answered].first_round ?? SIM_NEVER
+    first <= record.round && (record.was_stuck || c.front_round == record.round)
+}
+
+priv fn sim_cancel_problem(mut w: SimWorld, i: u64) -> str {
+    let found = w.cancels.find_index({ record => sim_explains(record, i, w.clients[i]) })
+    let .Some(at) = found else { return "it is cancelled, but nobody cancelled this statement" }
+    let record = w.cancels[at]
+    w.cancels[at].is_used = true
+    if record.was_full { sim_reach(mut w, .CancelWhileFull) }
+    match record.state {
+        .Waiting => sim_reach(mut w, .CancelWaiting),
+        .Running => sim_reach(mut w, .CancelRunning),
+        .Sleeping => sim_reach(mut w, .CancelSleeping),
+        _ => (),
+    }
+    ""
+}
+
+priv fn sim_memory_problem(mut w: SimWorld, i: u64) -> str {
+    w.told.messages += 1
+    let size = w.clients[i].requests[w.clients[i].answered].size
+    if size <= w.sizes.small_message { return "a small message is refused with 53200" }
+    let has_met_full = w.clients[i].requests[w.clients[i].answered].has_met_full || sim_has_no_memory_for(w, i)
+    if !has_met_full { return "it is refused with 53200 although there is memory" }
+    sim_reach(mut w, .ReservationRefused)
+    ""
+}
+
+priv fn sim_has_no_memory_for(w: SimWorld, i: u64) -> bool {
+    let reserved = w.clients[i].requests[w.clients[i].answered].size
+    for other in 0..w.clients.len() {
+        if other == i || !w.clients[other].is_accepted { continue }
+        for at in w.clients[other].answered..w.clients[other].requests.len() {
+            let request = w.clients[other].requests[at]
+            let is_large = request.size > w.sizes.small_message
+            if is_large && request.start < w.clients[other].read { reserved += request.size }
+        }
+        if w.clients[other].front_round == w.round && w.clients[other].answered > 0 {
+            reserved += w.clients[other].requests[w.clients[other].answered - 1].size
+        }
+    }
+    reserved > w.limits.receive_memory
+}

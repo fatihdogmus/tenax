@@ -49,6 +49,18 @@ DST and PBT are architectural primitives across the entire workspace, not option
 * **Large runs without faults:** Faults keep a run small, and a small run never reaches a limit. [Turso](https://finance.biggo.com/news/202509030754_Turso_SQLite_Rewrite_1GB_Bug) missed a bug that damaged every database over 1 GB, because its injected faults kept the databases below that size. So from Milestone 4 on, some native runs on a real FoundationDB have no faults at all, and cross every limit: the size of a key, a value and a transaction, the pieces of a large row, five seconds, and the splitting of a range.
 * **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this.
 
+### The simulated server
+
+The files `server/simulation*_tests.blood` test the loop of the program `tenax` ([server.md](server.md#simulation)). `Server.turn` runs unchanged on one fiber. Sockets, clock, statement tasks, log and random bytes are simulated, and up to eight clients talk to it.
+
+* **The tape decides everything:** the limits, what each client does, every delay, how many bytes a read or a write moves, and the order of what the server is told. So a token repeats a run exactly.
+* **The clients are good and bad:** they work, sleep, read slowly or not at all, vanish, stay silent, or send cancel requests. Signals come at any moment.
+* **A model judges every answer.** `53000`, `53200`, `53300`, `57014`, `57P01` and a closed connection need a cause in the same run. The limits, the deadlines, the order of the queue and the log are checked too.
+* **The goals are the list `SIM_GOALS`.** The test prints in how many runs each was reached, and fails if one never was.
+* **More runs or other runs:** change `SIM_RUNS` or the seed in `server/simulation_tests.blood`. A failure prints its events and a token. Put the token into `regress:`.
+* **Scenarios:** `server/simulation_scenario_tests.blood` holds one exact story for each rule. There every choice of the tape is 0.
+* **What it cannot see:** real sockets, real threads and the C parser. A statement runs in one step there, so two tasks never touch memory at the same time.
+
 ## Comparison modes
 
 Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)

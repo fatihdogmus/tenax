@@ -1,7 +1,8 @@
 # tenax-parser-ffi
 
 PostgreSQL 18's own parser, through [libpg_query](https://github.com/pganalyze/libpg_query) 18.1.0.
-SQL text goes in, the parse tree comes out as JSON. The only C code is `shim.c`.
+SQL text goes in, the parse tree comes out as JSON, with one fingerprint for each statement. A few operating system
+calls live here too. The only C code is `shim.c`.
 
 - `shim.c` keeps its struct of pointers on the C side and copies its bytes into buffers that Blood owns. No C memory
   or pointer leaves this package.
@@ -15,6 +16,15 @@ SQL text goes in, the parse tree comes out as JSON. The only C code is `shim.c`.
 - A query with a NUL byte is refused, because C would silently stop there.
 - `tenax_pg_parse` returns `NULL` only when out of memory.
 - An error's `cursor` counts characters from 1, as PostgreSQL does. It is 0 if there is no position.
+- A fingerprint is libpg_query's hash of one statement's tree. It is made from the same tree as the JSON, so the text is
+  parsed once.
+- Constants and positions do not change a fingerprint. Equal items in some lists count once, so `select 1, 2` and
+  `select 1` have the same one. It groups statements and must not be used to tell two statements apart.
+- The fingerprint code does not call `check_stack_depth()`. It stops at 100 nodes deep, which bounds the stack it
+  needs. Two statements that differ only below that have the same fingerprint.
+- The operating system calls (`tenax_os_*`) are here because Blood gives raw system calls only to a package that
+  declares `ffi`, and [ADR-0042](../docs/decisions/0042-three-ffi-packages.md) allows no further one.
+- The calls are written for Linux. `TCP_KEEPIDLE` and `TCP_USER_TIMEOUT` do not exist on every system.
 
 Build the library once before you build or test anything. Run this in `parser-ffi/`. It needs
 `curl`, `make` and Clang.

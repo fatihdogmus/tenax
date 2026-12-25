@@ -26,7 +26,7 @@
 The name is Latin for *holding fast*.
 
 > [!WARNING]
-> **There is nothing to install yet.** So far there are a throwaway prototype and the [tool that will measure Tenax](testkit/README.md) against PostgreSQL. This page describes what it is being built to do, and [Status](docs/STATUS.md) says where it stands. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+> **There is nothing to install yet.** So far there are a throwaway prototype, the [tool that measures Tenax](testkit/README.md) against PostgreSQL, and a [server](docs/server.md) that logs clients in and answers statements without tables, such as `SELECT 1`. This page describes what it is being built to do, and [Status](docs/STATUS.md) says where it stands. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
 
 ## The idea
 
@@ -116,6 +116,7 @@ Better to hear these now than in production. For v1.0:
 | [Status](docs/STATUS.md) | What works today, and current test numbers |
 | [Plan](docs/PLAN.md) | Goals, phases, milestones and what each one must prove |
 | [Architecture](docs/architecture.md) | How a statement travels through Tenax, and which package does what |
+| [Server](docs/server.md) | How to start `tenax`, its settings, and how it serves many clients with few threads |
 | [Transactions](docs/transactions.md), [storage](docs/storage.md), [catalog](docs/catalog.md), [execution](docs/execution.md) | How the engine is designed |
 | [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
 | [Testing](docs/testing.md) and [testkit](testkit/README.md) | Generated tests, simulated clusters, and how to run PostgreSQL's own test suite |

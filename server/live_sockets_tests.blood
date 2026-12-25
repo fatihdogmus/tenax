@@ -1,0 +1,364 @@
+namespace server
+
+priv layer KeepAliveRefused: parser_ffi.OsCalls {
+    fn keep_alive(_socket: i32, _wanted: parser_ffi.Keepalive) -> bool { false }
+    fn raise_open_files(wanted: u64) -> u64 { wanted }
+}
+
+priv fn loopback() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+priv fn some_keepalive() -> parser_ffi.Keepalive {
+    parser_ffi.Keepalive { idle_seconds: 60, interval_seconds: 10, count: 6, user_timeout_ms: 60_000 }
+}
+
+priv fn dialed(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let patience = std.os.Timespec { sec: 2, nsec: 0 }
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(patience))?
+}
+
+priv fn refuses(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let client = dialed(port)?
+        std.sys.Net.close_quiet(move client)
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
+priv fn send_to_server(client: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    std.sys.Net.send(client, bytes) ?? ()
+}
+
+priv fn sees_end(client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(client, true) ?? ()
+    let deadline = std.sys.Clock.now() + SECOND
+    let into = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(client, mut into, 100)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if got is .Some(count) { return count == 0 }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    false
+}
+
+priv fn drain_client(client: std.os.Fd, wanted: u64) needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    let got: u64 = 0
+    while got < wanted {
+        into.clear()
+        let count = std.sys.Net.recv_upto(client, mut into, 65_536) ?? 0
+        if count == 0 { break }
+        got += count
+    }
+    assert got == wanted
+}
+
+priv fn heard_within(milliseconds: u64) -> Vec<Occurrence> needs { Sockets, std.sys.Clock } {
+    let heard: Vec<Occurrence> = []
+    Sockets.wait(.Some(std.sys.Clock.now() + milliseconds * MILLISECOND), mut heard)
+    heard
+}
+
+priv fn heard_now() -> Vec<Occurrence> needs { Sockets } {
+    let heard: Vec<Occurrence> = []
+    Sockets.wait(.Some(0), mut heard)
+    heard
+}
+
+priv fn accepted() -> i32 needs { Sockets, std.sys.Clock, std.test.Asserts } {
+    std.test.assert_eq("arrival", heard_within(500), [.Arrival(.Clients)])
+    match Sockets.accept(.Clients) {
+        .Socket(socket) => socket,
+        other => {
+            std.test.fail_msg("accept answered $other")
+            -1
+        },
+    }
+}
+
+priv fn ready(key: u64, can_read: bool, can_write: bool, is_gone: bool) -> Vec<Occurrence> {
+    [.Ready { key, can_read, can_write, is_gone }]
+}
+
+priv fn fill(socket: i32) -> u64 needs { Sockets, std.test.Asserts } {
+    let chunk = std.bytes.Bytes.from_vec(Vec.filled(65_536, 'x'))
+    let sent: u64 = 0
+    while sent < 268_435_456 {
+        match Sockets.write(socket, chunk, 0) {
+            .Moved(count) => sent += count,
+            .Blocked => return sent,
+            other => {
+                std.test.fail_msg("write answered $other")
+                return sent
+            },
+        }
+    }
+    std.test.fail_msg("the send buffer never filled")
+    sent
+}
+
+test "a client is accepted, read in pieces and reported again while bytes are left" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term, .Int])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let client = dialed(port)?
+                defer std.sys.Net.close_quiet(move client)
+                let socket = accepted()
+                std.test.assert_eq("nobody else", Sockets.accept(.Clients), Accepted.Nobody)
+                assert Sockets.set_door(.Health, .Open)
+                std.test.assert_eq("no health door", Sockets.accept(.Health), Accepted.Nobody)
+                assert Sockets.watch(socket, 7, .Read)
+                send_to_server(client, b"hello world")
+                std.test.assert_eq("bytes", heard_within(500), ready(7, true, false, false))
+                let into = std.bytes.Bytes.new()
+                std.test.assert_eq("first piece", Sockets.read(socket, mut into, 5), Flow.Moved(5))
+                std.test.assert_eq("still there", heard_within(500), ready(7, true, false, false))
+                std.test.assert_eq("the rest", Sockets.read(socket, mut into, 100), Flow.Moved(6))
+                assert std.bytes.eq(into.view_of(), "hello world")
+                std.test.assert_eq("empty", Sockets.read(socket, mut into, 100), Flow.Blocked)
+                std.test.assert_eq("nothing left", heard_now(), [])
+                std.sys.Net.shutdown_write(client) ?? ()
+                std.test.assert_eq("the end", heard_within(500), ready(7, true, false, true))
+                std.test.assert_eq("read the end", Sockets.read(socket, mut into, 100), Flow.Ended)
+                let answer = std.bytes.Bytes.from_vec(std.bytes.of_str("0123456789"))
+                std.test.assert_eq("from an offset", Sockets.write(socket, answer, 4), Flow.Moved(6))
+                let echoed = std.bytes.Bytes.new()
+                let count = std.sys.Net.recv_upto(client, mut echoed, 100) ?? 0
+                assert count == 6 && std.bytes.eq(echoed.view_of(), "456789")
+                Sockets.close(socket)
+            }
+        }
+    }
+}
+
+test "wait lasts until its deadline, and a deadline in the past only polls" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let before = std.sys.Clock.now()
+                std.test.assert_eq("nothing", heard_within(30), [])
+                assert std.sys.Clock.now() - before >= 30 * MILLISECOND
+                std.test.assert_eq("past", heard_now(), [])
+            }
+        }
+    }
+}
+
+test "a full send buffer blocks, and writing is reported again later and after every watch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let client = dialed(port)?
+                defer std.sys.Net.close_quiet(move client)
+                let socket = accepted()
+                let sent = fill(socket)
+                assert Sockets.watch(socket, 3, .WriteAndHangup)
+                drain_client(client, sent)
+                std.test.assert_eq("writable again", heard_within(500), ready(3, false, true, false))
+                assert Sockets.watch(socket, 3, .WriteAndHangup)
+                std.test.assert_eq("told again", heard_within(500), ready(3, false, true, false))
+                std.test.assert_eq("only on a change", heard_now(), [])
+                Sockets.close(socket)
+            }
+        }
+    }
+}
+
+test "a hangup watch reports a half-close once for each watch, loses no byte and ignores new bytes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let client = dialed(port)?
+                defer std.sys.Net.close_quiet(move client)
+                let socket = accepted()
+                assert Sockets.watch(socket, 4, .Hangup)
+                send_to_server(client, b"early")
+                std.test.assert_eq("bytes do not wake", heard_within(20), [])
+                std.sys.Net.shutdown_write(client) ?? ()
+                std.test.assert_eq("half-closed", heard_within(500), ready(4, false, false, true))
+                std.test.assert_eq("once", heard_now(), [])
+                assert Sockets.watch(socket, 4, .Hangup)
+                std.test.assert_eq("again", heard_within(500), ready(4, false, false, true))
+                let into = std.bytes.Bytes.new()
+                std.test.assert_eq("unread", Sockets.read(socket, mut into, 100), Flow.Moved(5))
+                std.test.assert_eq("the end", Sockets.read(socket, mut into, 100), Flow.Ended)
+                assert std.bytes.eq(into.view_of(), "early")
+                Sockets.close(socket)
+            }
+        }
+    }
+}
+
+test "a peer that closed before the watch is reported" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let cases: Vec<(Watch, bool)> = [(.Hangup, false), (.WriteAndHangup, true)]
+                for (watch, can_write) in cases {
+                    let client = dialed(port)?
+                    let socket = accepted()
+                    std.sys.Net.close_quiet(move client)
+                    assert Sockets.watch(socket, 5, watch)
+                    std.test.assert_eq("$watch", heard_within(500), ready(5, false, can_write, true))
+                    Sockets.close(socket)
+                }
+            }
+        }
+    }
+}
+
+test "a reset connection fails to read" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let client = dialed(port)?
+                let socket = accepted()
+                let unread = std.bytes.Bytes.from_vec(std.bytes.of_str("unread"))
+                std.test.assert_eq("sent", Sockets.write(socket, unread, 0), Flow.Moved(6))
+                std.sys.Net.close_quiet(move client)
+                assert Sockets.watch(socket, 6, .Read)
+                std.test.assert_eq("reset", heard_within(500), ready(6, true, false, true))
+                let into = std.bytes.Bytes.new()
+                std.test.assert_eq("read", Sockets.read(socket, mut into, 100), Flow.Failed)
+                Sockets.close(socket)
+            }
+        }
+    }
+}
+
+test "watching nothing stops the reports, closing ends the connection and a closed socket is refused" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let port = opened.port
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                let client = dialed(port)?
+                defer std.sys.Net.close_quiet(move client)
+                let socket = accepted()
+                assert Sockets.watch(socket, 1, .Read)
+                send_to_server(client, b"waiting")
+                std.test.assert_eq("watched", heard_within(500), ready(1, true, false, false))
+                assert Sockets.watch(socket, 1, .Nothing)
+                std.test.assert_eq("unwatched", heard_within(20), [])
+                assert Sockets.watch(socket, 2, .ReadAndWrite)
+                std.test.assert_eq("new key", heard_within(500), ready(2, true, true, false))
+                assert !Sockets.watch(999_999, 3, .Read)
+                let into = std.bytes.Bytes.new()
+                std.test.assert_eq("read", Sockets.read(socket, mut into, 100), Flow.Moved(7))
+                Sockets.close(socket)
+                assert sees_end(client)
+            }
+        }
+    }
+}
+
+test "a paused door waits, an opened one reports again and a shut one is gone for good" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .Some(loopback()), signals)?
+            let port = opened.port
+            let health_port = opened.health_port ?? 0
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                assert Sockets.set_door(.Clients, .Paused)
+                let client = dialed(port)?
+                defer std.sys.Net.close_quiet(move client)
+                std.test.assert_eq("paused", heard_within(20), [])
+                assert Sockets.set_door(.Clients, .Open)
+                Sockets.close(accepted())
+                let visitor = dialed(health_port)?
+                defer std.sys.Net.close_quiet(move visitor)
+                std.test.assert_eq("health", heard_within(500), [.Arrival(.Health)])
+                assert Sockets.set_door(.Health, .Shut) && Sockets.set_door(.Health, .Open)
+                assert refuses(health_port)
+                assert !refuses(port)
+            }
+        }
+    }
+}
+
+test "a client whose keepalive options are refused is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, KeepAliveRefused } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer close_signals(move signals)
+        let opened = open_sockets(loopback(), .None, signals)?
+        let port = opened.port
+        let keepalive = some_keepalive()
+        provide { Sockets.Live(move opened, signals, keepalive) } {
+            let client = dialed(port)?
+            defer std.sys.Net.close_quiet(move client)
+            std.test.assert_eq("arrival", heard_within(500), [.Arrival(.Clients)])
+            std.test.assert_eq("lost", Sockets.accept(.Clients), Accepted.Lost)
+            assert sees_end(client)
+        }
+    }
+}
+
+test "each asked stop is heard once, also when two come together" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib } {
+            let signals = std.sys.Signals.open([.Term, .Int])?
+            defer close_signals(move signals)
+            let opened = open_sockets(loopback(), .None, signals)?
+            let keepalive = some_keepalive()
+            provide { Sockets.Live(move opened, signals, keepalive) } {
+                std.sys.Signals.Test.inject(.Term)
+                std.sys.Signals.Test.inject(.Int)
+                std.test.assert_eq("both", heard_now(), [.StopAsked, .StopAsked])
+                std.test.assert_eq("once", heard_now(), [])
+            }
+        }
+    }
+}
+
+test "an accept error says whether there is no room or only one connection is lost" {
+    let cases: Vec<(i32, Accepted)> = [
+        (std.os.EAGAIN, .Nobody),
+        (std.os.EMFILE, .NoRoom),
+        (std.os.ENFILE, .NoRoom),
+        (std.os.ENOBUFS, .NoRoom),
+        (std.os.ENOMEM, .NoRoom),
+        (std.os.ECONNABORTED, .Lost),
+        (std.os.EPERM, .Lost),
+    ]
+    for (code, wanted) in cases {
+        std.test.assert_eq("errno $code", refused_accept(std.sys.io_of(code, "")), wanted)
+    }
+}
