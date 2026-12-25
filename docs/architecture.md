@@ -108,7 +108,23 @@ Records: [ADR-0031](decisions/0031-databases-by-key-prefix.md), [ADR-0032](decis
 * **Security:** Phase 1 ships SCRAM-SHA-256 and trust auth without TLS; Phase 3 adds TLS, roles/privileges (`GRANT`/`REVOKE`), and row-level security (RLS).
 * **TLS and cryptography:** Use Blood's own `pkg/tls` (server side, TLS 1.3 only) and `std.crypto`, behind a service interface so an audited library can replace them. Both are unaudited; say so in the README, the documentation, and a startup log line when TLS is on.
 * **Platforms:** Linux x86-64 and arm64. macOS may work for development but is not supported.
-* **Deployment:** Phase 1 targets Docker Compose; Phase 3 adds Kubernetes deployment manifests/operator integration and FDB 8.0 backup/restore tooling.
+* **Deployment:** Phase 1 targets Docker Compose; Phase 3 adds Kubernetes deployment manifests/operator integration and FDB 8.0 backup/restore tooling. Tenax and FoundationDB are deployed, scaled and upgraded separately. The image of Tenax holds FoundationDB's client library, never its server.
+
+### How clients reach a server
+
+Record: [ADR-0077](decisions/0077-one-address-through-haproxy.md)
+
+An application, or its connection pool, knows one address: that of HAProxy, which we ship with a configuration of its own. Order from the client's side: application, its pool or PgBouncer if there is one, HAProxy, Tenax, FoundationDB.
+
+* **HAProxy sends a new connection to the server with the fewest open ones.** The session stays there until it ends. If a server refuses the connection, HAProxy tries another one before the client notices.
+* **The health check says what a server is doing.** 200: ready. 404: leaving, so it keeps its sessions and gets no new ones. No answer: gone, so its sessions are cut and clients can connect again at once. A server that is still starting is not ready.
+* **A server leaves in this order:** it says 404 and goes on accepting clients until HAProxy has noticed, and only then begins its [shutdown](server.md#shutdown).
+* **A new server** is found by its name in DNS, without a change of the configuration, and gets its share of new connections slowly at first.
+* **Idle sessions are not cut.** The load balancer's own time limits are longer than Tenax's, and keepalive packets show when a client is gone.
+* **HAProxy has no limit of connections per server.** Tenax refuses with PostgreSQL's error, and a cancel request must get through when a server is full.
+* **HAProxy must not be a single point of failure.** In Kubernetes several run behind one address. On own machines one runs beside each application, which then connects to its own machine.
+* **PgBouncer is optional,** because an idle session costs a Tenax server only memory. It helps clients that connect very often. It belongs beside the application, in front of HAProxy.
+* **No load balancer between Tenax and FoundationDB.** Every Tenax server must reach every FoundationDB process directly. The client library learns from the coordinators where the data is, picks a copy, and follows when machines change.
 
 ### Licence and code from others
 

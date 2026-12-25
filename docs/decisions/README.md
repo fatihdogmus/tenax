@@ -196,6 +196,7 @@ All of these are `accepted`.
 |---|---|
 | [0031](0031-databases-by-key-prefix.md) | Keep many databases in one cluster, separated by a key prefix |
 | [0032](0032-blood-tls.md) | Use Blood's own TLS and cryptography, behind a replaceable interface |
+| [0077](0077-one-address-through-haproxy.md) | Clients reach Tenax at one address, through an HAProxy that we ship |
 
 ### Testing
 
