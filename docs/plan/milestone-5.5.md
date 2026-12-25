@@ -16,7 +16,7 @@ Drivers, ORMs and `psql` read the catalog with queries of their own before an ap
 * **`COMMENT`, `DISCARD ALL` and `DEALLOCATE ALL`** ([seven more applications](../choices.md#seven-more-applications)).
 * **`psql` meta-commands** (`\d`, `\dt`, `\di`, `\d <table>`) and the `pg_catalog` helper functions they depend on (`pg_get_expr`, `format_type`, `pg_get_indexdef`, etc.).
 * **The views of the catalog** that applications read: `information_schema.columns`, `information_schema.sequences`, `pg_indexes`, and [the functions seen in the logs](../audit/application-sql.md#other-things-to-know), such as `to_regproc` and `pg_get_keywords`.
-* **Advisory locks that really lock** ([ADR-0074](../decisions/0074-advisory-locks-lock.md)), with `LOCK TABLE` and `lock_timeout`, as the owner decided [before Milestone 3.1](milestone-3.md#to-decide-with-the-owner). Redmine takes such a lock at its first start, so [Milestone 7.2](milestone-7.2.md) cannot begin without them.
+* **Advisory locks that really lock** ([how](../transactions.md#advisory-locks)), with `LOCK TABLE` and `lock_timeout`. The model comes first. Redmine takes such a lock at its first start, so [Milestone 7.2](milestone-7.2.md) cannot begin without them.
 
 ## Exit criteria
 
