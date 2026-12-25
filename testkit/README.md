@@ -24,7 +24,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster and FoundationDB's client library to start. So do the commands that start it:
-`wire --tenax`, `passwords --tenax`, `drivers --tenax` and `load`. Start the cluster:
+`wire --tenax`, `passwords --tenax`, `drivers --tenax`, `load` and `cluster`. Start the cluster:
 
 ```
 docker compose up --detach --wait fdb-1 fdb-2 fdb-3
@@ -51,6 +51,7 @@ The commands use this cluster of `compose.yaml` and the library of step 2. No op
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
+| `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -400,6 +401,31 @@ The test needs Linux, because it reads the server's memory and threads from `/pr
 inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
+## Two servers on one cluster
+
+A cancel request may arrive at another server than the one of its session. That server
+[passes it on](../docs/server.md#cancel-requests) through FoundationDB. `cluster` checks this with two real `tenax` programs, A and B.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit cluster --tenax testkit/out/tenax
+```
+
+It needs [a cluster for Tenax](#a-cluster-for-tenax), which other servers may use at the same time. It prints what it measured next
+to the bounds, and fails if a value is out of its bound.
+
+| What happens | What must hold |
+|---|---|
+| Clients log in to both servers | Each server has one number, and the two differ |
+| Sleeping statements are cancelled through the other server, one at a time and several at once | Each ends with `57014` within 2 seconds |
+| A request with a wrong secret, and one for an idle session, go through the other server | No statement is cancelled by them |
+| B is killed, and a request for one of its sessions goes to A | A goes on serving its clients and cancelling their statements |
+| A stops | The record of A is gone, and that of B is still there |
+
+Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
+[removes it](../docs/server.md#the-server-number). The command does not wait for that.
+
 ## The simulated store against FoundationDB
 
 Most tests of Tenax run on a store in memory. This command runs the same scripts on that store and on a real FoundationDB 8.0.1, and fails if
@@ -664,7 +690,7 @@ seen from this computer.
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `cluster/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.

@@ -1,0 +1,346 @@
+namespace testkit
+
+const CLUSTER_A: u64 = 0
+const CLUSTER_B: u64 = 1
+const CLUSTER_SLEEPERS: u64 = 20
+const CLUSTER_ONE_AT_A_TIME: u64 = 15
+const CLUSTER_FENCE: u64 = CLUSTER_SLEEPERS - 1
+const CLUSTER_WRONG_SECRET: u64 = CLUSTER_SLEEPERS
+const CLUSTER_IDLE: u64 = CLUSTER_SLEEPERS + 1
+const CLUSTER_CLIENTS: u64 = CLUSTER_SLEEPERS + 2
+const CLUSTER_SLEEP: str = "SELECT pg_sleep(60)"
+const CLUSTER_SLICE_NS: u64 = 1_000_000
+const CLUSTER_GIVE_UP_NS: u64 = 10_000_000_000
+const CLUSTER_AFTER_KILL_NS: u64 = 500_000_000
+const CLUSTER_RUN_LIMIT_NS: u64 = 50_000_000_000
+const CLUSTER_MEMORY_LIMIT_KB: u64 = 1_048_576
+const CLUSTER_OPEN_TRANSACTIONS: u64 = 8
+
+priv struct ClusterHeard {
+    signal: LoadSignal
+    at: u64
+}
+
+priv struct ClusterSide {
+    name: str
+    pool: LoadPool
+    is_up: bool = true
+    awaited: Set<u64> = Set.new()
+    heard: Map<u64, ClusterHeard> = Map.new()
+}
+
+priv struct ClusterRun {
+    table: LoadTable
+    sides: Vec<ClusterSide> = []
+    stray: Vec<str> = []
+    stopped: Option<str> = .None
+}
+
+priv fn cluster_client(client: u64) -> str {
+    if client < CLUSTER_SLEEPERS { return "sleeper ${client + 1}" }
+    if client == CLUSTER_WRONG_SECRET { return "the wrong secret client" }
+    if client == CLUSTER_IDLE { return "the idle client" }
+    "a cancel connection"
+}
+
+priv fn cluster_side(name: str, server: TenaxServer, deadline: u64) -> ClusterSide
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let pool = LoadPool.new(server, deadline, CLUSTER_MEMORY_LIMIT_KB)?
+    let _ = log_in_clients(mut pool, CLUSTER_CLIENTS, load_startup("postgres")?)?
+    ClusterSide { name: name.clone(), pool }
+}
+
+priv fn ClusterSide.hear(mut side: ClusterSide, mut stray: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    for news in side.pool.turn(std.sys.Clock.now() + CLUSTER_SLICE_NS)? {
+        if side.awaited.remove(news.client) {
+            side.heard.insert(news.client, ClusterHeard { signal: news.signal.clone(), at: std.sys.Clock.now() })
+        } else {
+            stray.push("${cluster_client(news.client)} of ${side.name}: ${news.signal}")
+        }
+    }
+}
+
+priv fn ClusterSide.take_answer(mut side: ClusterSide, client: u64, asked_at: u64) -> CancelAnswer {
+    let _ = side.awaited.remove(client)
+    let name = "${cluster_client(client)} of ${side.name}"
+    match side.heard.remove(client) {
+        .Some(news) => CancelAnswer { name, signal: .Some(news.signal.clone()), after: news.at - asked_at },
+        .None => CancelAnswer { name, signal: .None, after: 0 },
+    }
+}
+
+priv fn ClusterSide.close(mut side: ClusterSide) needs { std.sys.Net, std.sys.Poll } {
+    if !side.is_up { return }
+    side.pool.close_all()
+    side.is_up = false
+}
+
+priv fn ClusterRun.listen(mut run: ClusterRun, until: u64, ends_when_heard: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    while std.sys.Clock.now() < until {
+        if ends_when_heard && run.sides.all({ side => side.awaited.len() == 0 }) { return }
+        for at in 0..run.sides.len() {
+            if run.sides[at].is_up { run.sides[at].hear(mut run.stray)? }
+        }
+    }
+}
+
+priv fn ClusterRun.ask(mut run: ClusterRun, side: u64, client: u64, sql: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    run.sides[side].pool.ask(client, load_query(sql)?)?
+}
+
+priv fn ClusterRun.send_cancels(
+    mut run: ClusterRun, through: u64, keys: Vec<(i32, Vec<u8>)>, target: u64, answering: Vec<u64>,
+) -> Vec<CancelAnswer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let sent_at = std.sys.Clock.now()
+    for client in answering { let _ = run.sides[target].awaited.insert(client) }
+    let requests: Vec<u64> = []
+    for (process, secret) in keys {
+        let request = run.sides[through].pool.open(.Mute, load_cancel(process, secret)?)?
+        let _ = run.sides[through].awaited.insert(request)
+        requests.push(request)
+    }
+    run.listen(sent_at + CLUSTER_GIVE_UP_NS, true)?
+    for request in requests {
+        if run.sides[through].awaited.contains(request) {
+            let server = run.sides[through].name.clone()
+            fail LoadFailed { reason: "server $server did not close the connection of a cancel request" }
+        }
+    }
+    let answers: Vec<CancelAnswer> = []
+    for client in answering { answers.push(run.sides[target].take_answer(client, sent_at)) }
+    answers
+}
+
+priv fn ClusterRun.cancel_sleepers(mut run: ClusterRun, target: u64, through: u64, clients: Vec<u64>) -> Vec<CancelAnswer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let keys: Vec<(i32, Vec<u8>)> = []
+    for client in clients { keys.push(run.sides[target].pool.key(client)) }
+    run.send_cancels(through, keys, target, clients)?
+}
+
+priv fn ClusterRun.cancel_one_at_a_time(mut run: ClusterRun, target: u64, through: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let answers: Vec<CancelAnswer> = []
+    for client in 0..CLUSTER_ONE_AT_A_TIME {
+        let answer = run.cancel_sleepers(target, through, [client])?
+        let has_failed = !answer.all({ one => is_cancelled_in_time(one) })
+        answers.append_move(answer)
+        if has_failed { break }
+    }
+    let label = "${run.sides[target].name} cancelled through ${run.sides[through].name}, one at a time"
+    judge_cancels(mut run.table, label, CLUSTER_ONE_AT_A_TIME, answers)
+}
+
+priv fn ClusterRun.cancel_at_once(mut run: ClusterRun, target: u64, through: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let clients: Vec<u64> = []
+    for client in CLUSTER_ONE_AT_A_TIME..CLUSTER_FENCE { clients.push(client) }
+    let answers = run.cancel_sleepers(target, through, clients)?
+    let label = "${run.sides[target].name} cancelled through ${run.sides[through].name}, all at once"
+    judge_cancels(mut run.table, label, clients.len(), answers)
+}
+
+priv fn ClusterRun.expect_select(mut run: ClusterRun, side: u64, label: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let asked_at = std.sys.Clock.now()
+    run.ask(side, CLUSTER_IDLE, "SELECT 1")?
+    let _ = run.sides[side].awaited.insert(CLUSTER_IDLE)
+    run.listen(asked_at + CLUSTER_GIVE_UP_NS, true)?
+    let answer = run.sides[side].take_answer(CLUSTER_IDLE, asked_at)
+    let is_good = answer.signal == .Some(.Heard(.Answered("")))
+    let shown = if is_good { "answered after ${show_ms(answer.after)}" } else { show_cancel_answer(answer) }
+    run.table.check(label, shown, "no error", is_good)
+}
+
+priv fn ClusterRun.send_harmless_requests(mut run: ClusterRun, target: u64, through: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    run.ask(target, CLUSTER_WRONG_SECRET, CLUSTER_SLEEP)?
+    run.listen(std.sys.Clock.now() + SLEEP_STARTS_NS, false)?
+    let (process, secret) = run.sides[target].pool.key(CLUSTER_WRONG_SECRET)
+    let wrong: Vec<u8> = [byte ^ 0xff for byte in secret]
+    let idle = run.sides[target].pool.key(CLUSTER_IDLE)
+    let _ = run.send_cancels(through, [(process, wrong)], target, [])?
+    let _ = run.send_cancels(through, [idle], target, [])?
+    let fence = run.cancel_sleepers(target, through, [CLUSTER_FENCE])?
+    let name = run.sides[target].name.clone()
+    judge_cancels(mut run.table, "$name cancelled behind two harmless requests", 1, fence)
+    run.expect_select(target, "SELECT 1 on $name after a cancel of its idle client")?
+    let own = run.cancel_sleepers(target, through, [CLUSTER_WRONG_SECRET])?
+    judge_cancels(mut run.table, "$name cancelled with the right secret after a wrong one", 1, own)
+}
+
+priv fn ClusterRun.processes(run: ClusterRun, side: u64) -> Vec<i32> {
+    let processes: Vec<i32> = []
+    for client in 0..CLUSTER_CLIENTS {
+        let (process, _) = run.sides[side].pool.key(client)
+        processes.push(process)
+    }
+    processes
+}
+
+priv fn ClusterRun.number(run: ClusterRun, side: u64) -> u16 {
+    let (process, _) = run.sides[side].pool.key(CLUSTER_IDLE)
+    server_of_process(process)
+}
+
+priv fn has_record(number: u16) -> bool
+    needs { storage.KvStore }
+    fails { storage.KvError, LoadFailed }
+{
+    let tx = begin_store()?
+    let found = read_store(tx, storage.server_key(number))
+    storage.KvStore.cancel(move tx)
+    if found is .Some(.Value(value)) { return value is .Some(_) }
+    if found is .Some(.Failed(error)) { fail error }
+    fail LoadFailed { reason: "reading the record of server $number gave no answer" }
+}
+
+priv fn ClusterRun.check_both_servers(mut run: ClusterRun)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, storage.KvStore }
+    fails { std.sys.IoError, LoadFailed, BadSuite, storage.KvError }
+{
+    let processes_a = run.processes(CLUSTER_A)
+    let processes_b = run.processes(CLUSTER_B)
+    judge_numbers(mut run.table, processes_a, processes_b)
+    for side in [CLUSTER_A, CLUSTER_B] {
+        for client in 0..CLUSTER_SLEEPERS { run.ask(side, client, CLUSTER_SLEEP)? }
+    }
+    run.listen(std.sys.Clock.now() + SLEEP_STARTS_NS, false)?
+    run.cancel_one_at_a_time(CLUSTER_A, CLUSTER_B)?
+    run.cancel_one_at_a_time(CLUSTER_B, CLUSTER_A)?
+    run.cancel_at_once(CLUSTER_A, CLUSTER_B)?
+    run.cancel_at_once(CLUSTER_B, CLUSTER_A)?
+    run.send_harmless_requests(CLUSTER_A, CLUSTER_B)?
+    run.send_harmless_requests(CLUSTER_B, CLUSTER_A)?
+    let has_a = has_record(run.number(CLUSTER_A))?
+    let has_b = has_record(run.number(CLUSTER_B))?
+    judge_records_before(mut run.table, has_a, has_b)
+}
+
+priv fn ClusterRun.check_a_alone(mut run: ClusterRun)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    run.ask(CLUSTER_A, 0, CLUSTER_SLEEP)?
+    run.listen(std.sys.Clock.now() + SLEEP_STARTS_NS, false)?
+    let former = run.sides[CLUSTER_B].pool.key(CLUSTER_IDLE)
+    let _ = run.send_cancels(CLUSTER_A, [former], CLUSTER_A, [])?
+    run.listen(std.sys.Clock.now() + CLUSTER_AFTER_KILL_NS, false)?
+    run.expect_select(CLUSTER_A, "SELECT 1 on A with B killed")?
+    let answers = run.cancel_sleepers(CLUSTER_A, CLUSTER_A, [0])?
+    judge_cancels(mut run.table, "A cancelled by itself with B killed", 1, answers)
+}
+
+priv fn cluster_with_both(a: TenaxServer, b: TenaxServer, deadline: u64) -> ClusterRun
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, storage.KvStore }
+{
+    let run = ClusterRun { table: LoadTable { name: "cluster" } }
+    let stopped: Option<str> = try {
+        run.sides.push(cluster_side("A", a, deadline)?)
+        run.sides.push(cluster_side("B", b, deadline)?)
+        run.check_both_servers()?
+        .None
+    } catch {
+        LoadFailed { reason } => .Some(reason),
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        storage.KvError { code } => .Some("FoundationDB failed with code $code"),
+    }
+    run.stopped = stopped
+    if run.sides.len() > CLUSTER_B { run.sides[CLUSTER_B].close() }
+    if run.stopped is .None { kill_tenax(b.pid) }
+    run
+}
+
+priv fn cluster_with_a(a: TenaxServer, spec: TenaxSpec, deadline: u64) -> ClusterRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, storage.KvStore }
+{
+    let run = ClusterRun { table: LoadTable { name: "cluster" } }
+    try {
+        let (both, end): (ClusterRun, TenaxEnd) = with_tenax<ClusterRun>(spec, { b =>
+            cluster_with_both(a, b, deadline)
+        })?
+        run = both
+        if run.stopped is .None {
+            run.table.check("server B after SIGKILL", end.how, "not a clean end", !end.is_clean)
+            run.check_a_alone()?
+        } else {
+            run.table.note("server B ended", end.how)
+        }
+    } catch {
+        NotReady { reason } => { run.stopped = .Some("server B: $reason") },
+        LoadFailed { reason } => { run.stopped = .Some(reason.clone()) },
+        BadSuite { reason } => { run.stopped = .Some(reason.clone()) },
+        std.sys.IoError { kind, path } => { run.stopped = .Some("$path: $kind") },
+    }
+    for side in mut run.sides { side.close() }
+    judge_disturbances(mut run.table, run.stray)
+    run
+}
+
+priv fn ClusterRun.check_records_left(mut run: ClusterRun) -> Option<str> needs { storage.KvStore } {
+    try {
+        let has_a = has_record(run.number(CLUSTER_A))?
+        let has_b = has_record(run.number(CLUSTER_B))?
+        judge_records_after(mut run.table, has_a, has_b)
+        .None
+    } catch {
+        storage.KvError { code } => .Some("FoundationDB failed with code $code"),
+        LoadFailed { reason } => .Some(reason),
+    }
+}
+
+pub fn run_cluster(options: ClusterOptions) -> u8
+    needs {
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+        storage.KvStore,
+    }
+    fails { std.sys.IoError }
+{
+    let spec = TenaxSpec { program: options.tenax.clone(), users: load_users_file(), options: load_serve_options([]) }
+    let deadline = std.sys.Clock.now() + CLUSTER_RUN_LIMIT_NS
+    let run = ClusterRun { table: LoadTable { name: "cluster" } }
+    try {
+        let (done, end): (ClusterRun, TenaxEnd) = with_tenax<ClusterRun>(spec, { a =>
+            cluster_with_a(a, spec, deadline)
+        })?
+        run = done
+        note_ending(mut run.table, end)
+    } catch {
+        NotReady { reason } => { run.stopped = .Some("server A: $reason") },
+        std.sys.IoError { kind, path } => { run.stopped = .Some("$path: $kind") },
+    }
+    if run.stopped is .None {
+        let unread = run.check_records_left()
+        run.stopped = unread
+    }
+    if run.stopped is .Some(reason) {
+        run.table.check("stopped early", reason.clone(), "the run goes to its end", false)
+    }
+    say(run.table.text())?
+    if run.table.is_passed() { 0 } else { 1 }
+}
