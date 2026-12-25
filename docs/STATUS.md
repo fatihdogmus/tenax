@@ -71,7 +71,7 @@ Every run in CI attaches its scoreboard.
 | Its [simulation](testing.md#the-simulated-server) | Done: 37 goals, all reached in the 400 runs of each `blood test`. With 35 of them, more than 300,000 other runs had no problem |
 | Load test | Done, numbers [below](#load-test) |
 | [Real drivers](../testkit/README.md#real-drivers) | Done: `psql`, `libpq`, `psycopg`, JDBC and `tokio-postgres` print the same with Tenax as with PostgreSQL 18.6, in 22 sections each |
-| arm64 | A workflow that is started by hand. It has never run |
+| arm64 | A workflow that is started by hand. It passed for `60760d2` on 25 December 2026 |
 
 | Exit criterion | State |
 |---|---|
@@ -110,6 +110,24 @@ The [large load test](../testkit/README.md#load-test) of 25 December 2026, with 
 | 25 messages of 64 MiB, one after the other | Another client waits at most 31.6 ms for its `SELECT 1`, with half of them at 0.3 ms. At most 405 MB of memory |
 
 The nested statements show a gap: the memory of the parser [has no limit yet](server.md#limits).
+
+## Milestone 2: values, keys, rows and layouts
+
+Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). Nothing writes these bytes to a store yet.
+
+| Part | State |
+|---|---|
+| Values of all Phase 1 types, and PostgreSQL's comparison (`tenax-types`) | Done. Text form, casts and functions come in Milestone 3, `json` and `jsonb` in Milestone 5 |
+| Key codec, and which types are faithful | Done |
+| Row codec, and large rows in pieces | Done |
+| Layouts, and all keys and ranges built from them | Done for the one layout of Phase 1. A test runs a second, invented layout |
+| Versions and example bytes | Done for rows, index entries, layouts and the cluster. Markers, sequences and schema jobs get theirs with their code |
+
+[`testkit order`](../testkit/README.md#sort-order) lets PostgreSQL 18.6 sort drawn values of 20 types in all four forms, and compares the result with
+`Value.compare` and with the key bytes. On 25 December 2026 there was no difference in 1,600,000 values and 60,246 rows of 2 to 4 columns. Every run in
+CI compares 160,000 values and about 60,000 rows.
+
+The first exit criterion of the milestone still lacks one thing: the limit on the bytes of a whole transaction, which comes with the write buffer.
 
 ## Waiting for the owner
 

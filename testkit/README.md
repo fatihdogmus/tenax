@@ -246,6 +246,33 @@ message. Each is a step of its own, because the proof cannot be computed before 
 
 Everything else is compared, byte for byte.
 
+## Sort order
+
+`order` checks that Tenax sorts values as PostgreSQL 18.6 does. It finds a mistake that the codec and its own tests share.
+
+```
+blood build testkit.main -o testkit/out/testkit
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit order
+testkit/out/testkit order --seed 7 --values 500
+```
+
+It draws difficult values with the generator in `types/draw.blood`: 2,000 for each type and each of the four forms (`ASC` or `DESC`, `NULLS
+FIRST` or `LAST`), and 200 lists of 2 to 4 columns. PostgreSQL gets them in the binary format, sorts them, and sends them back. The command then
+checks three things:
+
+- PostgreSQL sends back the same bytes. This proves the stored form.
+- The key bytes sort the values in PostgreSQL's order, with the same groups of equal values.
+- `Value.compare` says the same as PostgreSQL about neighbours and about other pairs.
+
+It prints the first ten differences, with both values in hexadecimal. Then it prints one line for each type and a total. It succeeds only if there
+is no difference, every `float4`, `float8`, `numeric`, `bpchar` and `interval` run had equal values with different bytes, and something was
+compared. To see a difference again, use the same `--seed` and `--values`.
+
+The command creates the database `tenax_order` (or `--database`) and drops it at the end. It does not drop a database that was there before. If a run
+was killed or crashed, drop the database yourself before the next run. It connects to the database `postgres` to do this. The options
+`--host`, `--port` and `--user` name the server, as seen from this computer.
+
 ## Real drivers
 
 Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
