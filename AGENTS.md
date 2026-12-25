@@ -124,4 +124,4 @@ update the version here.
 - Only the main session commits and pushes, after checking the change. Orchestrators and workers never commit.
 - Never add a line that credits an AI or a tool to a commit, issue, comment or file.
 - Move and rename tracked files with `git mv`.
-- Work stops at the end of each milestone until the owner approves the next one.
+- Work stops for the owner's approval only at the [gates](docs/plan/README.md#when-the-owner-approves), not after every part.

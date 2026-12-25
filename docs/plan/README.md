@@ -4,7 +4,7 @@ What gets built, in which order, and what must be true before each step counts a
 
 **Working on a milestone? Read only its file.** Each one lists the tasks and the exit criteria.
 
-**Large milestones have parts,** such as 3.1 to 3.4. Each part is a milestone of its own, with its own file, exit criteria and approval. The file of the large one says in which order the parts come and why. Where another document says "Milestone 3", it means all of its parts: something is due *from* Milestone 3 as soon as the part that builds it is done, and Milestone 3 *ends* with its last part.
+**Large milestones have parts,** such as 3.1 to 3.4. Each part is a milestone of its own, with its own file and exit criteria. The file of the large one says in which order the parts come and why. Where another document says "Milestone 3", it means all of its parts: something is due *from* Milestone 3 as soon as the part that builds it is done, and Milestone 3 *ends* with its last part.
 
 - A box is ticked when its criterion is met, together with the change that meets it.
 - Nothing else about progress is written down here: no results, dates, commits or test numbers. CI has them.
@@ -78,6 +78,12 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [14.2](milestone-14.2.md) | Kubernetes, metrics, tracing | |
 | [14.3](milestone-14.3.md) | Backup, restore, upgrades | |
 | [14.4](milestone-14.4.md) | Certification of v1.0 | |
+
+## When the owner approves
+
+Work stops for approval at the end of Milestones 4, 5 and 7, and from Milestone 8 on at the end of each whole milestone. Everything before a gate must be done by then: Milestones 2 and 3 belong to the first one. Work of a later round may already be going on beside the last part, as the tables below allow.
+
+Between the gates the owner sees each part when it is done, but nothing waits. What only the owner decides stays so, such as a new decision record, a dependency, a tier, a ledger entry and anything that costs money.
 
 ## What can run at the same time
 
