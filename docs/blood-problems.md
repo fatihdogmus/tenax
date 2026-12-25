@@ -15,46 +15,16 @@ Problems with the Blood language, its compiler, library or tools that made us wr
 
 ## Not reported
 
-**Code outside `std` cannot run a piece of work under a `CancelSource`.** Another task can cancel a `CancelSource`, but it is the scope of nothing: `scope_cancelled()`, `sleep` and the waits of the library see only an enclosing `scope`. A `scope_token()` does not help, because it is bound to its `scope` and must not outlive it, and the task that cancels does not know when that scope ends. The library itself uses `std.rt.exchange_scope`, which only `std` may name. This program prints `false`, and there is no call that runs `work` under `source`:
-
-```blood
-fn work() -> bool { std.tasks.scope_cancelled() }
-
-pub fn main() fails { std.sys.IoError } {
-    let source = std.tasks.CancelSource.new()
-    source.cancel()
-    let is_cancelled = work()
-    source.close()
-    provide { std.sys.Host } { std.sys.Stdio.write_out("${is_cancelled}\n")? }
-}
-```
-
-What we do instead: `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to, and every wait of a store that can be interrupted ends after at most 20 ms to look into it.
-
-**A layer of a `shareable service` cannot take a `linear struct`,** even if all it holds is a `Shared` over a `Mutex`: `layer_service_mismatch`. Without the word `linear` the same struct is accepted, and it still has to be released, because `Shared` is linear itself. This program is refused:
-
-```blood
-linear struct Counter {
-    count: std.sync.Shared<std.sync.Mutex<u64>>
-}
-
-shareable service Counting {
-    fn count() -> u64;
-}
-
-layer Counting.Of(counter: Counter): Counting {
-    fn count() -> u64 { counter.count.with_mutex { mut count => count } }
-}
-```
-
-What we do instead: `storage.Interrupts`, `catalog.Catalog`, `catalog.CatalogCache` and `server.OpenDatabases` are plain structs.
+Nothing.
 
 ## Reported
 
 | Problem | Issue | What we do instead |
 |---|---|---|
+| Code outside `std` cannot run a piece of work under a `CancelSource`, so a task cannot stop the work of another one | [#6205](https://github.com/anomalyco/blood/issues/6205) | `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to. Every wait of a store that can be interrupted ends after at most 20 ms to look into it |
 | `syntax.lex_line` takes text inside a string for a comment, after a quote inside `${ }` or in a string over several lines | [#5498](https://github.com/anomalyco/blood/issues/5498) | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string ends |
 | `test_caps` does not count in a helper function of a test, so a capability that only the helper needs lands in `caps`, and in the `Dep` of every package above | [#5499](https://github.com/anomalyco/blood/issues/5499) | `.Clock` stands in the `caps` of `storage`, `txn` and `fdb-ffi`, and in the `Dep`s on them |
+| A layer of a `shareable service` cannot take a `linear struct`, even if all it holds is a `Shared` over a `Mutex`: `layer_service_mismatch`. Without the word `linear` the same struct is accepted | [#971](https://github.com/anomalyco/blood/issues/971) | `storage.Interrupts`, `catalog.Catalog`, `catalog.CatalogCache` and `server.OpenDatabases` are plain structs. They still have to be released, because `Shared` is linear itself |
 | A `linear struct` that an `if` or `match` chooses cannot be lent to a function: `LinearAtExit`, in a loop `FillOccupied` | [#5305](https://github.com/anomalyco/blood/issues/5305) | Call the function in each branch, or keep the values in a `Vec.new_linear` (`txn_run` in `testkit/store/txn_orders.blood`) |
 | A build or test after an edit can use old code, so a test passes that should fail | [#2519](https://github.com/anomalyco/blood/issues/2519) | Run what matters with `BLOOD_QUERY_V2_COLD=1`. CI starts with empty caches |
 | A `bt1_` token does not repeat a failure that depends on the order of tasks | [#4429](https://github.com/anomalyco/blood/issues/4429) | The tape orders all events ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) |
