@@ -11,3 +11,7 @@ The end of Phase 1: programs that nobody wrote for Tenax run on it, unmodified. 
 | [7.3](milestone-7.3.md) | All benchmarks of Phase 1, also under faults and next to other databases | The owner can set performance targets |
 
 The benchmarks come last, because repairs for the applications can still change how the engine works.
+
+## The first pre-release
+
+When the owner has approved Phase 1, Tenax gets its first public version, marked as a pre-release: the program and the image for x86-64 and arm64, a guide for trying it, what works, and the [known limits](risks.md). It is for trying out, not for data that matters, because TLS, roles, online schema changes and tested backups come later. It promises no upgrade to the next version other than dumping the data and loading it again.
