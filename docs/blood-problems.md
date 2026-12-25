@@ -15,6 +15,7 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 | Problem | Found with | What we do instead |
 |---|---|---|
 | The lexer of the package `syntax` ends a string at the first quote inside `${ }`, so after `syntax.start("blood")`, `syntax.lex_line` takes `//")}"` in the line `"${f("//")}"` for a comment. Nor does it follow a plain `"` string over several lines: of the two lines `"a` and `// b"`, it takes the second for a comment | 0.0.23 | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string really ends. The test writes `_` over it and lexes the line again |
+| Only a `test` body may use `test_caps`, not a helper function in a test file. So a capability that only tests need lands in `caps`, and then in the `Dep` of every package above it. The compiler does this on purpose (`compiler/check/provide/policy.blood:358`), but `blood guide packages` does not say it. Smallest reproducer: `Package { name: "repro", caps: [], test_caps: [.Clock] }` with a test-file helper `priv fn f() -> u64 { provide { std.sys.Clock.Live } { std.sys.Clock.now() } }` called from a test is refused for `.Clock`. A comment on [#952](https://github.com/anomalyco/blood/issues/952) mentions it | 0.0.23 | Put `.Clock` in the `caps` of `storage` and `fdb-ffi`, and in the `Dep`s on them, because `sim_add_often` in `storage/sim_store_tests.blood` provides the simulated store |
 
 ## Reported
 
