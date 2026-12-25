@@ -71,7 +71,7 @@ Every run in CI attaches its scoreboard.
 | Its [simulation](testing.md#the-simulated-server) | Done: 37 goals, all reached in the 400 runs of each `blood test`. With 35 of them, more than 300,000 other runs had no problem |
 | Load test | Done, numbers [below](#load-test) |
 | [Real drivers](../testkit/README.md#real-drivers) | Done: `psql`, `libpq`, `psycopg`, JDBC and `tokio-postgres` print the same with Tenax as with PostgreSQL 18.6, in 22 sections each |
-| arm64 | A workflow that is started by hand. It passed for `60760d2` on 25 December 2026 |
+| arm64 | A workflow that is started by hand. It passed for `a91b0af` on 25 December 2026 |
 
 | Exit criterion | State |
 |---|---|
@@ -136,7 +136,7 @@ The capability [`KvStore`](foundationdb.md#the-capability-kvstore), with Foundat
 | Part | State |
 |---|---|
 | `KvStore` (`tenax-storage`) | Done |
-| FoundationDB 8.0.1 behind it (`tenax-fdb-ffi`) | Done on x86-64. The workflow for arm64 has not run with it yet |
+| FoundationDB 8.0.1 behind it (`tenax-fdb-ffi`) | Done. On arm64 it is built and its tests pass, but it was not compared with a cluster there |
 | Error codes | Done: all 325 of FoundationDB and 3 of our own. After 30 of these 328 the commit did not happen, after any other code that is unknown |
 | `SimKvStore` with its faults | Done. A list says [what is simpler](testing.md#the-simulated-store) than in FoundationDB |
 | Planted bug that needs one order of two commits | Done. It shrinks to two transactions, and its token repeats it |
