@@ -1,0 +1,214 @@
+namespace testkit
+
+pub fn WorkTally.since(now: WorkTally, before: WorkTally) -> WorkTally {
+    WorkTally {
+        requests: now.requests - before.requests,
+        rounds: now.rounds - before.rounds,
+        keys_read: now.keys_read - before.keys_read,
+        bytes_read: now.bytes_read - before.bytes_read,
+        keys_written: now.keys_written - before.keys_written,
+        bytes_written: now.bytes_written - before.bytes_written,
+    }
+}
+
+@derive(Copy)
+priv struct CountedRead {
+    transaction: u64
+    asked_as: u64
+    sent_as: u64
+    key_bytes: u64
+}
+
+pub struct WorkCounter {
+    priv tally: WorkTally
+    priv reads: Vec<CountedRead>
+    priv next_tag: u64
+    priv asking: Set<u64>
+    priv writing: Set<u64>
+}
+
+pub fn work_counter() -> std.sync.Shared<std.sync.Mutex<WorkCounter>> {
+    let counter = WorkCounter { tally: WorkTally {}, reads: [], next_tag: 0, asking: Set.new(), writing: Set.new() }
+    std.sync.Shared.new_mutex<WorkCounter>(move counter)
+}
+
+pub fn work_tally(counter: std.sync.Shared<std.sync.Mutex<WorkCounter>>) -> WorkTally {
+    counter.with_mutex { mut work => work.tally }
+}
+
+priv fn WorkCounter.begins(mut work: WorkCounter, options: storage.Begin) {
+    if options.at is .None {
+        work.tally.requests += 1
+        work.tally.rounds += 1
+    }
+}
+
+priv fn WorkCounter.asks(mut work: WorkCounter, transaction: u64, asked_as: u64, read: storage.Read) -> u64 {
+    let sent_as = work.next_tag
+    work.next_tag += 1
+    let key_bytes: u64 = match read {
+        .Get { key, .. } => key.len(),
+        .Range { .. } | .Size => 0,
+    }
+    if !(read is .Size) {
+        work.tally.requests += 1
+        let _ = work.asking.insert(transaction)
+    }
+    work.reads.push(CountedRead { transaction, asked_as, sent_as, key_bytes })
+    sent_as
+}
+
+priv fn WorkCounter.hears(mut work: WorkCounter, transaction: u64, sent_as: u64, found: storage.Found) -> u64 {
+    let .Some(at) = work.reads.find_index({ read => read.transaction == transaction && read.sent_as == sent_as }) else {
+        return sent_as
+    }
+    let .Some(read) = work.reads.try_remove(at) else { return sent_as }
+    match found {
+        .Value(value) => {
+            work.tally.keys_read += 1
+            work.tally.bytes_read += read.key_bytes + if value is .Some(bytes) { bytes.len() } else { 0 }
+        },
+        .Rows { rows, .. } => {
+            work.tally.keys_read += rows.len()
+            work.tally.bytes_read += rows.bytes.len()
+        },
+        .Size(_) | .Failed(_) => (),
+    }
+    read.asked_as
+}
+
+priv fn WorkCounter.waits(mut work: WorkCounter, transaction: u64) {
+    if work.asking.remove(transaction) { work.tally.rounds += 1 }
+}
+
+priv fn WorkCounter.stops(mut work: WorkCounter, transaction: u64, asked_as: u64) -> Vec<u64> {
+    let stopped: Vec<u64> = [read.sent_as for read in work.reads if read.transaction == transaction && read.asked_as == asked_as]
+    work.reads.retain({ read => !(read.transaction == transaction && read.asked_as == asked_as) })
+    stopped
+}
+
+priv fn WorkCounter.writes(mut work: WorkCounter, transaction: u64, bytes: u64) {
+    work.tally.keys_written += 1
+    work.tally.bytes_written += bytes
+    let _ = work.writing.insert(transaction)
+}
+
+priv fn WorkCounter.claims(mut work: WorkCounter, transaction: u64, access: storage.Access) {
+    if access is .Write { let _ = work.writing.insert(transaction) }
+}
+
+priv fn WorkCounter.ends(mut work: WorkCounter, transaction: u64) {
+    let _ = work.asking.remove(transaction)
+    let _ = work.writing.remove(transaction)
+    work.reads.retain({ read => read.transaction != transaction })
+}
+
+priv fn WorkCounter.commits(mut work: WorkCounter, transaction: u64) {
+    if work.writing.contains(transaction) {
+        work.tally.requests += 1
+        work.tally.rounds += 1
+    }
+    work.ends(transaction)
+}
+
+priv fn WorkCounter.watches(mut work: WorkCounter) { work.tally.requests += 1 }
+
+priv fn counted_answer(
+    counter: std.sync.Shared<std.sync.Mutex<WorkCounter>>,
+    transaction: u64,
+    move answer: Option<storage.Answer>,
+) -> Option<storage.Answer> {
+    let .Some(given) = move answer else { return .None }
+    let storage.Answer { tag, found } = move given
+    let asked_as = counter.with_mutex { mut work => work.hears(transaction, tag, found) }
+    .Some(storage.Answer { tag: asked_as, found })
+}
+
+pub layer CountedStore(counter: std.sync.Shared<std.sync.Mutex<WorkCounter>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        counter.with_mutex { mut work => work.begins(options) }
+        storage.KvStore.begin(options)?
+    }
+    fn begin_unless(
+        options: storage.Begin,
+        interrupts: storage.Interrupts,
+        key: u64,
+    ) -> storage.Transaction fails { storage.KvError } {
+        counter.with_mutex { mut work => work.begins(options) }
+        storage.KvStore.begin_unless(options, interrupts, key)?
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        let transaction = tx.id
+        let sent_as = counter.with_mutex { mut work => work.asks(transaction, tag, read) }
+        storage.KvStore.start_read(tx, sent_as, read)
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let transaction = tx.id
+        counted_answer(counter, transaction, storage.KvStore.take_answer(tx))
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.waits(transaction) }
+        counted_answer(counter, transaction, storage.KvStore.wait_answer(tx))
+    }
+    fn wait_answer_unless(tx: storage.Transaction, interrupts: storage.Interrupts, key: u64) -> Option<storage.Answer> {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.waits(transaction) }
+        counted_answer(counter, transaction, storage.KvStore.wait_answer_unless(tx, interrupts, key))
+    }
+    fn stop_read(tx: storage.Transaction, tag: u64) {
+        let transaction = tx.id
+        for sent_as in counter.with_mutex({ mut work => work.stops(transaction, tag) }) {
+            storage.KvStore.stop_read(tx, sent_as)
+        }
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.writes(transaction, key.len() + value.len()) }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.writes(transaction, key.len()) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn clear_range(tx: storage.Transaction, begin: [u8], end: [u8]) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.writes(transaction, begin.len() + end.len()) }
+        storage.KvStore.clear_range(tx, begin, end)
+    }
+    fn mutate(tx: storage.Transaction, atomic: storage.Atomic, key: [u8], operand: [u8]) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.writes(transaction, key.len() + operand.len()) }
+        storage.KvStore.mutate(tx, atomic, key, operand)
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.claims(transaction, access) }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.commits(transaction) }
+        storage.KvStore.commit(move tx)?
+    }
+    fn commit_unless(
+        move tx: storage.Transaction,
+        interrupts: storage.Interrupts,
+        key: u64,
+    ) -> Option<storage.Commit> fails { storage.CommitError } {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.commits(transaction) }
+        storage.KvStore.commit_unless(move tx, interrupts, key)?
+    }
+    fn cancel(move tx: storage.Transaction) {
+        let transaction = tx.id
+        counter.with_mutex { mut work => work.ends(transaction) }
+        storage.KvStore.cancel(move tx)
+    }
+    fn watch(tx: storage.Transaction, watcher: storage.Watcher, tag: u64, key: [u8]) {
+        counter.with_mutex { mut work => work.watches() }
+        storage.KvStore.watch(tx, watcher, tag, key)
+    }
+    ..
+}
