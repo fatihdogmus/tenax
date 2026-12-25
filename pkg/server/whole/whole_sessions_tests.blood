@@ -1,0 +1,452 @@
+namespace server
+
+priv const WHOLE_TASKS: u64 = 6
+priv const WHOLE_TRIES: u64 = 2
+priv const WHOLE_LAST_TRIES: u64 = 10
+priv const WHOLE_LOOK_MS: i64 = 5
+priv const WHOLE_MOST_LOOKS: u64 = 1_000
+priv const WHOLE_RAISED_FORMAT: u32 = 2
+priv const WHOLE_NOT_READY: str = "the servers were not ready in time"
+
+@derive(Copy)
+priv struct WholeSeat {
+    session: u64
+    home: u64
+    actor: u64
+    renewer: u64
+    fate: StageFate
+}
+
+priv fn whole_actors(setup: WholeSetup) -> u64 { setup.stage.fates.len() * WHOLE_TASKS + setup.homes.len() + 1 }
+
+priv fn whole_seat(setup: WholeSetup, session: u64) -> WholeSeat {
+    let home = setup.homes[session]
+    WholeSeat {
+        session,
+        home,
+        actor: setup.stage.fates.len() * WHOLE_TASKS + session,
+        renewer: (home + 1) * WHOLE_TASKS - 1,
+        fate: setup.stage.fates[home],
+    }
+}
+
+priv fn whole_sizes(setup: WholeSetup, home: u64) -> ClusterSizes {
+    let sizes = setup.stage.sizes
+    if setup.sweeper == .Some(home) { sizes.sweep_every = setup.sweep_every }
+    sizes
+}
+
+priv fn whole_house_settings(setup: WholeSetup, home: u64) -> txn.TxnSettings {
+    let settings = setup.settings
+    settings.store_timeout_ms = setup.stage.sizes.store_timeout_ms
+    if setup.mistake is .SweepsTooEarly && setup.sweeper == .Some(home) { settings.markers.retention_ms = 0 }
+    settings
+}
+
+priv fn whole_session_catalog(setup: WholeSetup) -> catalog.CatalogSettings {
+    catalog.CatalogSettings {
+        kept_catalogs: setup.kept_catalogs,
+        oids_at_once: setup.oids_at_once,
+        store_timeout_ms: setup.settings.store_timeout_ms,
+        patience_ms: setup.settings.patience_ms,
+        reload_wait_ms: setup.settings.patience_ms,
+        ..catalog.CatalogSettings {}
+    }
+}
+
+priv fn take_whole_sent(run: WholeRun, actor: u64) {
+    let sent = run.sent.with_mutex { mut held => std.mem.take(mut held.sent[actor]) }
+    note_whole_upkeep(run, sent)
+}
+
+priv fn note_whole_upkeep(run: WholeRun, sent: Vec<u64>) {
+    run.notes.with_mutex { mut held =>
+        for id in sent { held.upkeep.push(id) }
+    }
+}
+
+priv fn whole_step(
+    run: WholeRun,
+    server: WholeServer,
+    mut c: catalog.TxnCatalog,
+    mut t: txn.ActiveTxn,
+    mut own: WholeAttempt,
+    mut memory: txn.SimulatedMemory,
+    step: WholeDo,
+    value: str,
+) needs { storage.KvStore, std.sys.Clock } fails { catalog.Error } {
+    match step {
+        .Schema(deed) => {
+            let is_write = deed is .Write
+            if is_write { c.refresh(mut t)? }
+            catalog.catsim_step(run.world, run.told, mut c, mut t, server.oids, mut own.schema, deed, .Nothing)?
+            if is_write { note_whole_write(mut own) }
+        },
+        .Data(deed) => {
+            c.refresh(mut t)?
+            let version = t.open_view() catch { error => fail catalog.Error.Txn(move error) }
+            if own.schema.began == 0 { own.schema.began = version }
+            txn.simulated_do(mut t, mut memory, run.sent, deed, value) catch { error => fail catalog.Error.Txn(move error) }
+            if deed is .Read(key) {
+                own.reads.push(WholeRead { key: txn.simulated_key_text(key), landed: catalog.catsim_landed(run.world) })
+            }
+            if deed is .Write(_) | .Delete(_) { note_whole_write(mut own) }
+        },
+    }
+}
+
+priv fn note_whole_write(mut own: WholeAttempt) {
+    own.schema.has_written = true
+    if own.wrote_at is .None { own.wrote_at = .Some(std.tasks.fiber_now()) }
+}
+
+priv fn whole_end(told: history.Told, has_sent: bool, was_in_doubt: bool, has_reached_commit: bool) -> catalog.CatsimEnd {
+    match told {
+        .Committed => if !has_sent {
+            .NothingSent
+        } else if was_in_doubt {
+            .SettledCommitted
+        } else {
+            .Committed
+        },
+        .Conflict => if has_reached_commit { .Refused } else { .LostBefore },
+        .NotCommitted => .SettledNot,
+        .Unknown => .Unresolved,
+        .RolledBack | .Failed => .Failed,
+    }
+}
+
+priv fn whole_met(run: WholeRun, seat: WholeSeat, noted: u64, ended: u64) -> Vec<history.Trouble> {
+    run.sent.with_mutex { mut held =>
+        let met: Vec<history.Trouble> = []
+        for at in noted..held.notes.len() {
+            let note = held.notes[at]
+            let is_shared = note.actor == seat.renewer && (note.trouble is .SnapshotExpired | .FalseConflict)
+            if note.actor == seat.actor || (is_shared && note.at <= ended) { met.push(note.trouble) }
+        }
+        met
+    }
+}
+
+priv fn whole_try(
+    run: WholeRun,
+    server: WholeServer,
+    cache: catalog.CatalogCache,
+    setup: WholeSetup,
+    seat: WholeSeat,
+    script: Vec<WholeDo>,
+    label: str,
+    is_last: bool,
+) -> history.Told needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let noted = run.sent.with_mutex { mut held => held.notes.len() }
+    let began = std.tasks.fiber_now()
+    let own = WholeAttempt {
+        schema: catalog.CatsimAttempt { session: seat.session, server: seat.home, is_last },
+        data: history.Transaction { session: seat.session, began, ended: began, told: .Failed },
+    }
+    let memory = txn.SimulatedMemory { look_ns: 0, is_rows_only: false }
+    let t = txn.ActiveTxn.begin(server.renewals, setup.settings)
+    let c = catalog.TxnCatalog.open(cache)
+    let ran = try {
+        for at in 0..script.len() {
+            whole_step(run, server, mut c, mut t, mut own, mut memory, script[at], "${label}.${at}")?
+        }
+    }
+    c.close()
+    take_whole_sent(run, seat.actor)
+    let has_reached_commit = ran is .Ok(_)
+    if has_reached_commit { own.sent_at = .Some(std.tasks.fiber_now()) }
+    let ending: txn.SimulatedEnding = match ran {
+        .Ok(_) => txn.simulated_commit(move t, run.sent, setup.settings, setup.resolve_ms, 0, seat.actor),
+        .Err(error) => txn.simulated_abandon(move t, if error is .Txn(.Serialization) { .Conflict } else { .Failed }),
+    }
+    take_whole_sent(run, seat.actor)
+    let ended = std.tasks.fiber_now()
+    let has_sent = !ending.sent.is_empty()
+    let told: history.Told = if !is_crashed(seat.fate) {
+        ending.told
+    } else if has_sent {
+        .Unknown
+    } else {
+        .Failed
+    }
+    let met = whole_met(run, seat, noted, ended)
+    own.schema.sent = ending.sent.clone()
+    own.schema.end = whole_end(told, has_sent, met.contains(.CommitInDoubt), has_reached_commit)
+    own.schema.landed_by_end = catalog.catsim_landed(run.world)
+    own.data = history.Transaction {
+        session: seat.session,
+        began,
+        ended,
+        version: ending.version,
+        steps: memory.steps.clone(),
+        sent: ending.sent.clone(),
+        told,
+        is_renewal_refused: ending.is_refused,
+        met,
+    }
+    run.notes.with_mutex { mut held => held.attempts.push(own.clone()) }
+    told
+}
+
+priv fn has_whole_ended(server: WholeServer, seat: WholeSeat) -> bool { server.stop.is_set() || is_crashed(seat.fate) }
+
+priv fn whole_last_script(setup: WholeSetup, session: u64) -> Vec<WholeDo> {
+    let script: Vec<WholeDo> = [whole_look("t0"), .Data(.Read(session % txn.SIMULATED_KEYS)), whole_own(session)]
+    let first = setup.homes.find_index({ home => !setup.stage.fates[home].has_crash })
+    if first == .Some(session) { script.push(.Schema(.Toggle("last"))) }
+    script
+}
+
+priv fn run_whole_scripts(
+    run: WholeRun,
+    server: WholeServer,
+    cache: catalog.CatalogCache,
+    setup: WholeSetup,
+    seat: WholeSeat,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    for number in 0..setup.scripts[seat.session].len() {
+        for attempt in 0..WHOLE_TRIES {
+            if has_whole_ended(server, seat) { return }
+            let label = "${seat.session}.${number}.${attempt}"
+            let told = whole_try(run, server, cache, setup, seat, setup.scripts[seat.session][number], label, false)
+            if !(told is .Conflict) { break }
+        }
+    }
+    sleep_until_stage(setup.calm + seat.actor)
+    let last = whole_last_script(setup, seat.session)
+    for attempt in 0..WHOLE_LAST_TRIES {
+        if has_whole_ended(server, seat) { return }
+        let label = "${seat.session}.last.${attempt}"
+        if whole_try(run, server, cache, setup, seat, last, label, true) is .Committed { return }
+    }
+}
+
+priv fn whole_database(server: WholeServer) -> Option<u32> needs { std.sys.Clock } {
+    for _ in 0..WHOLE_MOST_LOOKS {
+        if server.open.named("one") is .Some(oid) { return .Some(oid) }
+        if server.stop.is_set() { return .None }
+        std.sys.Clock.sleep(std.time.millis(WHOLE_LOOK_MS))
+    }
+    .None
+}
+
+priv fn use_whole_catalog(
+    run: WholeRun,
+    server: WholeServer,
+    move opened: catalog.CatalogCache,
+    setup: WholeSetup,
+    seat: WholeSeat,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let cache = move opened
+    cache.settings = whole_session_catalog(setup)
+    defer catalog.CatalogCache.release(move cache)
+    run_whole_scripts(run, server, cache, setup, seat)
+}
+
+priv fn serve_whole_session(run: WholeRun, server: WholeServer, setup: WholeSetup, seat: WholeSeat)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    catalog.catsim_await(run.told, WHOLE_READY)
+    let .Some(oid) = whole_database(server) else { return catalog.catsim_blame(run.told, WHOLE_NOT_READY) }
+    match server.open.catalog(oid) {
+        .Some(cache) => use_whole_catalog(run, server, move cache, setup, seat),
+        .None => catalog.catsim_blame(run.told, WHOLE_NOT_READY),
+    }
+}
+
+priv fn act_whole_session(run: WholeRun, server: WholeServer, setup: WholeSetup, session: u64) needs { std.sys.Clock } {
+    let seat = whole_seat(setup, session)
+    let place = whole_place(setup, session)
+    let rate = setup.stage.rates[seat.home]
+    let skew = setup.stage.faults.skew(place).ns
+    let refuses = txn.simulated_refuses(setup.stage.faults, place)
+    let is_forgetful = setup.mistake is .ForgetsFormat && seat.home == 0
+    sleep_until_stage(std.num.max(WHOLE_OPENS_AT, seat.fate.starts_at) + place)
+    provide { storage.SimKvStore(run.world, place) } {
+        provide { txn.SimulatedRecorder(run.sent, seat.actor, refuses) } {
+            provide { WholeNotes(run.notes) } {
+                provide { WholeForgets(is_forgetful) } {
+                    provide {
+                        StageStore(run.stage, seat.home, seat.fate), StageClock(rate, seat.fate, skew),
+                        ClusterRandom(setup.stage.schedule * 100 + seat.actor),
+                    } {
+                        serve_whole_session(run, server, setup, seat)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn renew_whole(server: WholeServer, setup: WholeSetup) needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks } {
+    while !server.stop.is_set() {
+        let _ = server.renewals.renew_due(setup.settings)
+        std.sys.Clock.sleep(std.time.millis(setup.renewer_look_ms))
+    }
+}
+
+priv fn run_whole_task(
+    run: WholeRun,
+    server: WholeServer,
+    setup: WholeSetup,
+    tables: Vec<catalog.BootTable>,
+    home: u64,
+    task: u64,
+) needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let sizes = whole_sizes(setup, home)
+    provide { WholeTold(run.notes, home, server.stop, server.requests, server.look_ups) } {
+        match task {
+            0 => keep_number(sizes, server.gate, stage_start_id(home), server.stop),
+            1 => pass_on_requests(sizes, server.gate, server.requests),
+            2 => keep_house(sizes, server.gate, whole_house_settings(setup, home), server.stop),
+            4 => keep_catalog(sizes, server.gate, tables, ["one"], server.open, server.look_ups, server.stop),
+            _ => renew_whole(server, setup),
+        }
+    }
+}
+
+priv fn act_whole_task(run: WholeRun, server: WholeServer, setup: WholeSetup, tables: Vec<catalog.BootTable>, actor: u64)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let home = actor / WHOLE_TASKS
+    let task = actor % WHOLE_TASKS
+    let fate = setup.stage.fates[home]
+    let rate = setup.stage.rates[home]
+    sleep_until_stage(fate.starts_at)
+    if task == STAGE_DRIVER {
+        drive_stage(run.stage, server.stop, server.requests, setup.stage, home)
+        return server.look_ups.close()
+    }
+    provide { storage.SimKvStore(run.world, home) } {
+        provide { txn.SimulatedRecorder(run.sent, actor, false) } {
+            provide { WholeNotes(run.notes) } {
+                provide {
+                    StageStore(run.stage, home, fate), StageTold(run.stage, home, rate, fate),
+                    StageClock(rate, fate, setup.stage.faults.skew(home).ns),
+                    ClusterRandom(setup.stage.schedule * 100 + actor),
+                } {
+                    run_whole_task(run, server, setup, tables, home, task)
+                }
+            }
+        }
+    }
+    let now = std.tasks.fiber_now()
+    run.notes.with_mutex { mut held => held.left[home] = std.num.max(held.left[home], now) }
+}
+
+priv fn write_whole_base(
+    mut c: catalog.TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: catalog.OidSource,
+    rows: Vec<history.Row>,
+) needs { storage.KvStore, std.sys.Clock } fails { catalog.Error } {
+    catalog.base_make(mut c, mut t, oids)?
+    let command = t.begin_command()
+    for row in rows {
+        t.write(command, std.bytes.of_str(row.key), .Set(std.bytes.of_str(row.value))) catch {
+            error => fail catalog.Error.Txn(move error),
+        }
+    }
+    t.end_command(command)
+}
+
+priv fn lay_whole_base(run: WholeRun, server: WholeServer, cache: catalog.CatalogCache, setup: WholeSetup, actor: u64) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let t = txn.ActiveTxn.begin(server.renewals, setup.settings)
+    let c = catalog.TxnCatalog.open(cache)
+    let made = try write_whole_base(mut c, mut t, server.oids, setup.rows)
+    c.close()
+    let ending: txn.SimulatedEnding = match made {
+        .Ok(_) => txn.simulated_commit(move t, run.sent, setup.settings, setup.resolve_ms, 0, actor),
+        .Err(_) => txn.simulated_abandon(move t, .Failed),
+    }
+    note_whole_upkeep(run, ending.sent)
+    ending.told is .Committed
+}
+
+priv fn found_whole(run: WholeRun, server: WholeServer, move opened: catalog.CatalogCache, setup: WholeSetup, actor: u64) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let cache = move opened
+    defer catalog.CatalogCache.release(move cache)
+    for _ in 0..WHOLE_LAST_TRIES {
+        if !lay_whole_base(run, server, cache, setup, actor) { continue }
+        let seen = try catalog.catsim_seen_last(cache)
+        if seen is .Ok(state) {
+            let first = catalog.base_state(state)
+            run.notes.with_mutex { mut held => held.first = first.clone() }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn raise_whole_format(run: WholeRun, server: WholeServer, setup: WholeSetup, actor: u64) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    for flag in 0..3u64 { catalog.catsim_await(run.told, flag) }
+    std.sys.Clock.sleep(std.time.millis(setup.raise_after_ms))
+    let t = txn.ActiveTxn.begin(server.renewals, setup.settings)
+    let raised = try catalog.raise_format_version(mut t, WHOLE_RAISED_FORMAT)
+    let ending: txn.SimulatedEnding = match raised {
+        .Ok(_) => txn.simulated_commit(move t, run.sent, setup.settings, setup.resolve_ms, 0, actor),
+        .Err(_) => txn.simulated_abandon(move t, .Failed),
+    }
+    note_whole_upkeep(run, ending.sent)
+    ending.told is .Committed
+}
+
+priv fn prepare_whole(run: WholeRun, server: WholeServer, setup: WholeSetup, actor: u64)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let is_founded = match whole_database(server) {
+        .Some(oid) => match server.open.catalog(oid) {
+            .Some(cache) => found_whole(run, server, move cache, setup, actor),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !is_founded || std.tasks.fiber_now() > WHOLE_OPENS_AT { catalog.catsim_blame(run.told, WHOLE_NOT_READY) }
+    run.told.with_mutex { mut held => held.told.push(WHOLE_READY) }
+    if !(setup.theme is .Raised) { return }
+    if !raise_whole_format(run, server, setup, actor) { catalog.catsim_blame(run.told, "the format could not be raised") }
+    run.told.with_mutex { mut held => held.told.push(WHOLE_RAISED) }
+}
+
+priv fn act_whole_founder(run: WholeRun, server: WholeServer, setup: WholeSetup, actor: u64) needs { std.sys.Clock } {
+    let always = StageFate { starts_at: 0, ends_at: std.u64.MAX }
+    provide { storage.SimKvStore(run.world, whole_place(setup, setup.homes.len())) } {
+        provide { txn.SimulatedRecorder(run.sent, actor, false) } {
+            provide { WholeNotes(run.notes) } {
+                provide {
+                    StageClock(StageRate { offset: 0, percent: 100 }, always, 0),
+                    ClusterRandom(setup.stage.schedule * 100 + actor),
+                } {
+                    prepare_whole(run, server, setup, actor)
+                }
+            }
+        }
+    }
+}
+
+priv fn act_in_whole(
+    run: WholeRun,
+    servers: Vec<WholeServer>,
+    setup: WholeSetup,
+    tables: Vec<catalog.BootTable>,
+    actor: u64,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let tasks = servers.len() * WHOLE_TASKS
+    if actor < tasks {
+        act_whole_task(run, servers[actor / WHOLE_TASKS], setup, tables, actor)
+    } else if actor < tasks + setup.homes.len() {
+        let session = actor - tasks
+        act_whole_session(run, servers[setup.homes[session]], setup, session)
+    } else {
+        act_whole_founder(run, servers[setup.founder], setup, actor)
+    }
+    true
+}
