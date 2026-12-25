@@ -121,6 +121,17 @@ Beside each table the simulation keeps an ordinary row that says what the last s
 
 Some tests put a mistake into the session or into the model, and require it to be found. For more seeds, use the command of the section above with `pkg/catalog/simulation/catalog_seeds_tests.blood`.
 
+### The simulation of whole servers
+
+The simulations above each hold one part of a server. The files in `pkg/server/whole/` put the parts together, because some mistakes need two of them: a server that sweeps the marker of another one's commit, or a format that is raised between a write and its commit. Each simulated server runs the background tasks of the program `tenax`, and one more that renews snapshots. Sessions change data and schemas on the catalog that their server opened, and all servers share one `SimWorld`.
+
+* **It has no model and no judge of its own.** The [history checker](#the-history-checker), the rules of the [catalog](#the-tests-of-the-catalog) and the rules of the cluster judge the same run. A few rules join them, such as: after the format is raised, no write of an old server lands.
+* **Each scene has its own goals,** and one more scene draws any faults, pauses and crashes. A scene is short, because a whole server uses much of the [interpreter's memory](#simulation-generated-input-and-model-checking).
+* **Some tests plant a mistake** through a capability or a setting, and require it to be found.
+* **What it cannot see:** the wire protocol, `Server.turn` and SQL. The [simulated server](#the-simulated-server) covers the first two.
+
+For more seeds, use the command above with `pkg/server/whole/whole_simulation_tests.blood`.
+
 ## Comparison modes
 
 Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)
