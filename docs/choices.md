@@ -125,6 +125,19 @@ already call C. Problems, workarounds and reports are listed in [blood-problems.
 Tenax supports Linux on x86-64 and arm64. No reason given. macOS may work for development. arm64 is tested before each milestone gate and not on every push, so a fault that shows only there can stay
 unnoticed until then. (0044)
 
+### A distroless image
+
+The image of Tenax that we publish is built on Google's distroless image `gcr.io/distroless/base-debian13`. It has no shell and no package manager that an attacker could use, and it already
+holds all that Tenax and FoundationDB's client library need: the C library, zlib and the system's time zone table. Tenax ships no time zone table of its own. When a country changes its rules, or for a
+security fix, we publish the image again on a newer base.
+
+* The base has an older C library than the development machine, so the program inside must be built on an older system. What CI builds on Ubuntu 24.04 runs. What the development machine builds does not
+  start.
+* There is no shell for `docker exec`. The `debug` variant of the base has one.
+* `base-nossl-debian13` is smaller, but has no zlib, so FoundationDB's client library does not load.
+
+*Turned down:* an empty image (`scratch`). It would hold the same libraries, but we would have to copy them in and follow their security fixes ourselves. Ubuntu, which is larger and has a shell.
+
 ### C code in two packages
 
 *Before:* only the parser and the FoundationDB client could call C. The prototype showed that the bridge into FoundationDB's simulator needs a package of its own, so
