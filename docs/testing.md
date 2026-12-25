@@ -18,6 +18,8 @@ Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [test fir
 
 **Test first:** Write the failing test before the code, and see it fail for the expected reason. The `tdd` skill gives the steps, and shows where to start for each kind of change.
 
+**The repository is tested too:** `testkit/architecture_tests.blood` checks how packages may use each other, what their manifests list and what only some of them may use, and `testkit/comments_tests.blood` that our own code holds no comment.
+
 ## Simulation, generated input and model checking
 
 Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [ADR-0003](decisions/0003-simulation-speed.md), [ADR-0004](decisions/0004-fdbserver-simulator-bridge.md), [ADR-0063](decisions/0063-the-tape-orders-the-simulation.md), [ADR-0070](decisions/0070-the-session-is-a-plain-function.md)

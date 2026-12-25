@@ -87,7 +87,7 @@ stop and tell the owner why. Write a new record only if the owner agrees.
 
 - **Do not write comments in code** ([no comments](docs/choices.md#no-comments-in-code)), tests included: no `//`, no `///`, no
   `/* */`. Remove any that you generated. Say it with names, types, small functions and test names. A reason that code
-  cannot show goes to `docs/`.
+  cannot show goes to `docs/`. `testkit/comments_tests.blood` checks this.
 - Two exceptions: `///` lines that a program prints, such as the help text of a `cli.Command`, and copyright headers of
   ported code.
 - Configuration files (TOML, YAML, Dockerfiles) may have comments. Leave comments that your change does not touch.

@@ -12,7 +12,9 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 
 ## Not reported
 
-Nothing at the moment. An entry has the columns *Problem*, *Found with* and *What we do instead*.
+| Problem | Found with | What we do instead |
+|---|---|---|
+| The lexer of the package `syntax` ends a string at the first quote inside `${ }`, so after `syntax.start("blood")`, `syntax.lex_line` takes `//")}"` in the line `"${f("//")}"` for a comment. Nor does it follow a plain `"` string over several lines: of the two lines `"a` and `// b"`, it takes the second for a comment | 0.0.23 | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string really ends. The test writes `_` over it and lexes the line again |
 
 ## Reported
 

@@ -19,6 +19,7 @@ You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#
 PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must prove a password with SCRAM. `scram_user` has the password
 `correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created, so after a change to it run
 `docker compose rm --stop --force --volumes oracle` first.
+The script stores a fixed verifier, so that salt and keys are the same in every copy of the oracle, and puts its lines at the top of `pg_hba.conf`, because the first line that matches a connection decides.
 
 ## Run
 
