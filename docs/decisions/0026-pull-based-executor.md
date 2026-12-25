@@ -31,8 +31,8 @@ We chose **pull-based operators in a closed set**, because this follows Blood's 
 
 * *Pull-based* means that each operator asks the one below it for the next rows. This is often called the Volcano model.
 * *Closed* means that one `enum`, a type that lists all its possible cases, names every operator.
-* The rows of a query are kept in batches in an *arena*, a memory area of that query that is freed as a whole. Pieces of rows can then be
-  referred to without copying them.
+* Rows travel in batches, and each batch owns the memory of its rows. An operator that only passes rows on or leaves some out hands over the
+  whole batch. One that makes or keeps rows, such as a join or a sort, copies them.
 * Lookups in FoundationDB are sent together and not one after another.
 
 The details are in [execution.md](../execution.md#executor).
@@ -40,12 +40,16 @@ The details are in [execution.md](../execution.md#executor).
 ### Consequences
 
 * Good, because calling an operator costs no dynamic dispatch.
-* Good, because rows can be passed on without copies.
+* Good, because operators that only pass rows on do not copy them.
+* Bad, because the others do.
 * Bad, because every new operator has to be added to the one `enum`. Code outside the executor cannot bring its own operator.
 
 ## More information
 
 Written down after the fact, in December 2026. The decision first appears in commit `f6ac45d`.
+
+Corrected with the owner's agreement on 2026-12-25. The record first said that all rows of a query are kept in one memory area, an *arena*, and are
+referred to without copies. Blood refuses to pass such references from one operator to the next.
 
 Related: [ADR-0005](0005-written-in-blood.md) on Blood, [ADR-0001](0001-fdb-callbacks.md) on starting many reads before waiting
 for them, and [ADR-0027](0027-rules-before-costs.md) on the planner.

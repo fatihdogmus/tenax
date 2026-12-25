@@ -4,11 +4,12 @@ How SQL transactions map to FoundationDB, what happens when a commit's outcome i
 
 Related: [foundationdb.md](foundationdb.md) for the limits, [storage.md](storage.md) for the key layout, [future/long-transactions.md](future/long-transactions.md) for lifting the 10 MB limit and waiting for locks.
 
-**In short:** every SQL transaction is one FoundationDB transaction at a time, and only the last one writes. It reads from one point in time and keeps its writes in memory until `COMMIT`. Nothing ever waits for a lock: when two transactions get in each other's way, the first to commit wins, and the other gets error `40001`. A *conflict range* is how FoundationDB is told about this: a commit fails if a key in one of the transaction's read-conflict ranges was written, or covered by another transaction's write-conflict range, since the transaction took its view of the data.
+**In short:** every SQL transaction is one FoundationDB transaction at a time, and only the last one writes. It reads from one point in time and keeps its writes in memory until `COMMIT`. Nothing waits for a lock, except for an [advisory lock](#advisory-locks): when two transactions get in each other's way, the first to commit wins, and the other gets error `40001`. A *conflict range* is how FoundationDB is told about this: a commit fails if a key in one of the transaction's read-conflict ranges was written, or covered by another transaction's write-conflict range, since the transaction took its view of the data.
 
 * [Isolation and the view of the data](#isolation-and-the-view-of-the-data)
 * [Renewing the snapshot](#renewing-the-snapshot)
 * [Row locks](#row-locks)
+* [Advisory locks](#advisory-locks)
 * [Foreign keys](#foreign-keys)
 * [Automatic retry](#automatic-retry)
 * [Limits and `COPY`](#limits-and-copy)
@@ -84,6 +85,22 @@ Row-locking clauses conflict instead of waiting.
 * `NOWAIT` and `SKIP LOCKED` raise `0A000`, because silently ignoring them would break job queues.
 * **`SKIP LOCKED` has an opt-in:** `SET tenax.skip_locked = for_update` treats the clause like plain `FOR UPDATE`. It does **not** skip: workers that ask for the next job at the same time get the same one, and all but one fail with `40001` at `COMMIT`. The data stays right, but more workers do not make a queue faster, and work outside the database may be done twice. The user documentation must say so. `NOWAIT` has no opt-in.
 * Rows that were only read ahead, and not returned or passed over by `OFFSET`, never cause a conflict.
+* **`LOCK TABLE` does not wait either.** If a transaction does something that another one's lock on the table forbids, the one that commits later fails with `40001`.
+
+## Advisory locks
+
+Records: [ADR-0074](decisions/0074-advisory-locks-lock.md), [ADR-0079](decisions/0079-advisory-locks-with-a-fence.md)
+
+An advisory lock (`pg_advisory_lock(42)`) is a lock on a number that only the application understands. It is the only lock in Tenax that waits. It holds for all servers of the cluster, and is kept in FoundationDB. A model in [`testkit prove`](../testkit/README.md#proofs) comes before the code.
+
+* **Each owner has a key of its own** under the lock, with the 16 random bytes of its server's [record](server.md#the-server-number) and its session. Taking and releasing a lock are small transactions of their own.
+* **The fence:** while a session holds a lock, each of its writing transactions adds a read-conflict range on the owner's key. Whoever removes that key makes all commits fail that the old owner still has under way. Transactions of sessions without such a lock do nothing extra.
+* **The lock of a dead server** is removed by the next session that wants it, once the server has no record any more. After a crash that takes 30 to 45 seconds. After an ordinary stop the lock is free at once. A server that cannot trust its number any more ends its sessions that hold advisory locks, before others may take them.
+* **Waiting:** sessions stand in line, and the first one is served first. One task per server watches for all of them, so a waiting session holds neither a thread nor a place among the running statements. A cancel request, `statement_timeout`, `lock_timeout` and a lost client end the wait.
+* **`lock_timeout`** (`55P03`) limits only this wait, because nothing else waits for a lock.
+* **A circle** of sessions that wait for each other is found after `deadlock_timeout`. Exactly one of them fails, with `40P01`.
+* **The view of the data:** taking a lock does not begin it. If the transaction has read before, its snapshot is [renewed](#renewing-the-snapshot) once it has the lock, so that it sees what the last owner has committed. It fails with `40001` if something it has read has changed.
+* **The fence protects only data in Tenax.** Work outside the database can be done twice if a server is cut off and the application does not notice.
 
 ## Foreign keys
 

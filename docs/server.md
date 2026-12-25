@@ -57,6 +57,16 @@ The server refuses to start in these cases:
 * `tenax.max_running_statements` is more than Blood can run at a time on this machine. Some tasks are kept for the server itself and for `COMMIT` and `ROLLBACK`.
 * The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check, FoundationDB and a few more.
 * The cluster file cannot be read, or the client library cannot be loaded.
+* There are no [time zones](#time-zones).
+
+### Time zones
+
+The rules of all time zones come from the folder `/usr/share/zoneinfo` of the machine on which the server runs, and Tenax [has no table of its own](choices.md#a-chiselled-image). If the folder is missing or empty, the server refuses to start and names the package that fills it, `tzdata`.
+
+* **A changed table needs a restart.** The server lists the files at its start, reads each one when a zone is first used, and then keeps it. So after an update of `tzdata`, restart all servers. Until then, two servers can know different rules.
+* **A container has its own table** and does not see the one of its host. An update of the host changes nothing in the container: it needs a newer image.
+* **A name never leads out of the folder.** The server knows only the names it has listed. A link counts only if it leads to a file inside the folder.
+* **A damaged file** counts as a zone that does not exist, as in PostgreSQL.
 
 ### The file of users
 
@@ -128,7 +138,7 @@ What a server does when it has no number that it can trust:
 
 | Situation | New clients | Open sessions | Health check |
 |---|---|---|---|
-| It is not ready yet | `57P03 the database system is starting up` | there are none | 503 |
+| It is not ready yet | `57P03 the database system is starting up` | there are none | 503, or 404 after a signal |
 | Its 20 seconds are over | `57P03 the database system is not accepting connections` | go on | 200 |
 | Its record is gone, and nobody took the number | nothing changes: it takes the number back | go on | 200 |
 | Another server has its number | get process numbers with a new number | go on with their old process numbers | 200 |
@@ -157,7 +167,7 @@ A server never reads or writes a [stored format](storage.md#changing-a-stored-fo
 
 * **At the start** a cluster without a format counts as empty. If the format is unknown, the server stays up, but is never ready, and writes nothing. The log says which version was found and which one the server knows, again about every 10 seconds. The server goes on by itself when the format becomes one that it knows.
 * **While it runs,** every transaction in which the server writes for itself also reads the format, with a conflict range. So once the format is raised, nothing that such a transaction writes can land. The first task that sees the new version tells the watching task, and the server ends:
-  * It logs both versions and then shuts down as after a [signal](#shutdown). It lets no new client in, the health check answers 503, and sessions end with `57P01`: idle ones at once, others after the answer to their current request, or when `tenax.shutdown_timeout` is over.
+  * It logs both versions and then [shuts down](#shutdown) at once, without the time to leave, also if it was leaving already. It lets no new client in, the health check answers 404, and sessions end with `57P01`: idle ones at once, others after the answer to their current request, or when `tenax.shutdown_timeout` is over.
   * It writes nothing more, not even to give up its number. Another server removes the number later.
   * The exit code is 1.
 
@@ -200,6 +210,7 @@ While a connection waits, also for its database, runs or sleeps, the server stil
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |
 | `tenax.shutdown_timeout` | 5 s | What still runs is cancelled. |
+| `tenax.leave_time` | 3 s | The [shutdown](#shutdown) begins. Until then the server is leaving. 0 means no time to leave. |
 | `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout` | 0 | 0 means the value of the operating system. |
 
 The clock of `statement_timeout` follows PostgreSQL's:
@@ -232,26 +243,37 @@ A mailbox is removed together with the record of its server. A server that takes
 
 ## Shutdown
 
-The first `SIGTERM` or `SIGINT` starts it:
+The first `SIGTERM` or `SIGINT` makes the server *leave*. The health check answers 404, and everything else goes on as before, also for new clients. So a load balancer has time to send new clients elsewhere, and no new connection fails. `tenax.leave_time` must therefore be longer than the time between two of its checks. When that time is over, the shutdown begins. A server that is not [ready](#start), or has a `tenax.leave_time` of 0, begins it at once.
 
-1. The server accepts no new clients, and the health check answers 503.
+1. The server accepts no new clients. The health check still answers 404.
 2. Idle sessions, and statements that wait outside a transaction, end with `57P01`. Connections that are not logged in yet are closed without a word, except that one which waits for its [database](#databases) gets `57P01` too.
 3. Running statements, and waiting ones inside a transaction, get `tenax.shutdown_timeout`. A session ends as soon as the answer to its current request is complete. So a `COMMIT` in the same request still runs, but one that the client sent behind it does not, and the transaction is rolled back.
 4. Then the rest is ended with `57P01`, also a statement that waits for FoundationDB. Connections get 5 more seconds to take their last bytes.
 5. The server gives up its number. If FoundationDB does not answer within 4 seconds, the program ends without that, and another server removes the number later.
 
-A second signal ends the program at once.
+A second signal ends the program at once, also while the server is leaving.
 
 ## Health check
 
-With `--health-listen`, the server answers every HTTP request on a second port: `503` until it is [ready](#start), then `200`, and `503` while it stops. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
+With `--health-listen`, the server answers every HTTP request on a second port. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user.
+
+| Answer | Meaning |
+|---|---|
+| `503` | The server is not [ready](#start) yet. |
+| `200` | It is ready. |
+| `404` | It is leaving or [shutting down](#shutdown): open sessions stay, and new ones belong elsewhere. |
+| none | It is gone, and its sessions can be cut. |
+
+A shutdown answers `404` too, because HAProxy takes `503` for gone and cuts all sessions of the server at once, also those whose statement still has `tenax.shutdown_timeout`.
+
+The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
 
 ## Log
 
 One line of JSON for each event, on standard error:
 
 * **One line for each statement when it ends**, also if it failed or was cancelled: start, time in the queue, time until its end, rows, SQLSTATE, fingerprint, server number and process number. A statement whose client went away is logged with `08006`. The fingerprint is missing if the text was never parsed, for example because the queue was full.
-* `ready` when the server is [ready](#start), `renumbered` when it had to take another number after that, the start of a shutdown, and the end. Before `ready`, the server number in a line is `null`.
+* `ready` when the server is [ready](#start), `renumbered` when it had to take another number after that, `stopping` at the first signal or, without one, when a shutdown begins, and the end. Before `ready`, the server number in a line is `null`.
 * `unknown_format` with the version `found` and the version `known`, when the [stored format](#an-unknown-stored-format) is not the one that the server knows.
 * `trouble` with FoundationDB, with the kind of work and the error: at most one line in 10 seconds for each kind, with the number of times. Conflicts are not trouble.
 * Refusals, counted: at most one line in a second for each kind. The first one is written at once. Those after it are written with the next refusal of the same kind after that second, or when the server ends.

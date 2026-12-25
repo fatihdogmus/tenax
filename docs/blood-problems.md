@@ -15,26 +15,13 @@ Problems with the Blood language, its compiler, library or tools that made us wr
 
 ## Not reported
 
-**Code outside `std` cannot run a piece of work under a `CancelSource`.** Another task can cancel a `CancelSource`, but it is the scope of nothing: `scope_cancelled()`, `sleep` and the waits of the library see only an enclosing `scope`. A `scope_token()` does not help, because it is bound to its `scope` and must not outlive it, and the task that cancels does not know when that scope ends. The library itself uses `std.rt.exchange_scope`, which only `std` may name. This program prints `false`, and there is no call that runs `work` under `source`:
-
-```blood
-fn work() -> bool { std.tasks.scope_cancelled() }
-
-pub fn main() fails { std.sys.IoError } {
-    let source = std.tasks.CancelSource.new()
-    source.cancel()
-    let is_cancelled = work()
-    source.close()
-    provide { std.sys.Host } { std.sys.Stdio.write_out("${is_cancelled}\n")? }
-}
-```
-
-What we do instead: `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to, and every wait of a store that can be interrupted ends after at most 20 ms to look into it.
+Nothing.
 
 ## Reported
 
 | Problem | Issue | What we do instead |
 |---|---|---|
+| Code outside `std` cannot run a piece of work under a `CancelSource`, so a task cannot stop the work of another one | [#6205](https://github.com/anomalyco/blood/issues/6205) | `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to. Every wait of a store that can be interrupted ends after at most 20 ms to look into it |
 | `syntax.lex_line` takes text inside a string for a comment, after a quote inside `${ }` or in a string over several lines | [#5498](https://github.com/anomalyco/blood/issues/5498) | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string ends |
 | `test_caps` does not count in a helper function of a test, so a capability that only the helper needs lands in `caps`, and in the `Dep` of every package above | [#5499](https://github.com/anomalyco/blood/issues/5499) | `.Clock` stands in the `caps` of `storage`, `txn` and `fdb-ffi`, and in the `Dep`s on them |
 | A layer of a `shareable service` cannot take a `linear struct`, even if all it holds is a `Shared` over a `Mutex`: `layer_service_mismatch`. Without the word `linear` the same struct is accepted | [#971](https://github.com/anomalyco/blood/issues/971) | `storage.Interrupts`, `catalog.Catalog`, `catalog.CatalogCache` and `server.OpenDatabases` are plain structs. They still have to be released, because `Shared` is linear itself |
@@ -59,3 +46,4 @@ What we do instead: `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is
 | A view of what is inside an `Option` cannot be returned if it comes from a called function: `view_escapes` | [#789](https://github.com/anomalyco/blood/issues/789) | A field that says whether the value counts (`LayoutEdge` in `pkg/storage/layout/layout_scan_tests.blood`) |
 | `blood build` refuses a function with `UseUninit` that starts a loop of `fork`s and then more, once all of them together capture about 64 values. The state of the layers around it counts too, so `blood check` and the tests pass and only the program fails | [#581](https://github.com/anomalyco/blood/issues/581) | `serve_live` in `pkg/server/live/live_server.blood` starts the loop of statement tasks last |
 | `blood lint` calls a `needs` row unused that `blood check` demands, in a function that provides a layer itself | [#475](https://github.com/anomalyco/blood/issues/475) | Name the service of the layer and all that the layer needs, and ignore the advice (`store_run_simulated` in `testkit/store/store_run.blood`) |
+| The package `time` has no public list of the changes of a time zone, and no public parser of POSIX strings such as `CET-1CEST,M3.5.0,M10.5.0/3` | [#6264](https://github.com/anomalyco/blood/issues/6264) | Tenax has its own reader in `pkg/types/zone/`. It stays even if Blood adds both, because PostgreSQL has rules of its own for loose zone strings, and for local times that are skipped or happen twice |
