@@ -1,0 +1,148 @@
+namespace server
+
+priv fn queue_of(requests: Vec<CancelRequest>) -> std.sync.Channel<CancelRequest> {
+    let queue = std.sync.Channel.unbounded<CancelRequest>()
+    for request in requests { let _ = queue.try_send(request.clone()) }
+    queue.close()
+    queue
+}
+
+priv fn landed_at(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>) -> Vec<u64> {
+    let landings = world.with_mutex { mut w => w.landings() }
+    let times: Vec<u64> = []
+    for landing in landings { times.push(landing.at_ns) }
+    times
+}
+
+test "requests go into the mailboxes of the servers that have a record, one entry for each server" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        assert claim_number(ClusterSizes {}, CLUSTER_OURS, 1, 1)? is .Some(_)
+        assert claim_number(ClusterSizes {}, CLUSTER_THEIRS, 3, 1)? is .Some(_)
+        let waiting = waiting_cancels([cancel_of(1, 7, 1), cancel_of(2, 7, 2), cancel_of(3, 7, 3), cancel_of(1, 8, 4)])
+        assert send_requests(ClusterSizes {}, waiting) is .Done
+        assert stored_entries(world, 1) == 1 && stored_entries(world, 2) == 0 && stored_entries(world, 3) == 1
+        assert stored_value(world, storage.mailbox_prefix(2)) is .None
+        assert landed_at(world).len() == 3
+        let wanted: Vec<u8> = b"\x01\x00\x10\x00\x07\x04\x01\x01\x01\x01\x00\x10\x00\x08\x04\x04\x04\x04\x04"
+        assert entry_for(waiting, 1) == wanted
+    }
+}
+
+test "a request for a server without a record sends nothing" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        assert send_requests(ClusterSizes {}, waiting_cancels([cancel_of(2, 7, 1)])) is .Done
+        let zero = CancelRequest { process: 7, secret: b"abcd" }
+        assert send_requests(ClusterSizes {}, waiting_cancels([zero])) is .Done
+        assert stored_rows(world).is_empty()
+    }
+}
+
+test "an entry never lands in the mailbox of a server whose record was removed meanwhile" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        assert claim_number(ClusterSizes {}, CLUSTER_OURS, 1, 1)? is .Some(_)
+        provide { storage.SimKvStore(world, 1) } {
+            let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+            let written = try write_requests(tx, waiting_cancels([cancel_of(1, 7, 1)]))
+            let given_up = provide { storage.SimKvStore(world, 0) } {
+                try give_up_number(ClusterSizes {}, CLUSTER_OURS, 1)
+            }
+            let committed = try commit_cluster(move tx)
+            assert written.is_ok() && given_up.is_ok()
+            assert committed.err() == .Some(storage.KvError { code: 1020 })
+        }
+    }
+    assert stored_rows(world).is_empty()
+}
+
+test "a refused request is sent again, a request with an unknown end is not" {
+    let cases: Vec<(storage.SimCommitFault, u64, Vec<str>)> = [
+        (.Refused(1020), 1, []),
+        (.Refused(1037), 1, ["ClusterWork.PassOn: code 1037"]),
+        (.UnknownAndLost, 0, ["ClusterWork.PassOn: code 1021"]),
+        (.UnknownButDone, 1, ["ClusterWork.PassOn: code 1021"]),
+        (.TimedOutAndLost, 0, ["ClusterWork.PassOn: code 1031"]),
+    ]
+    for (how, entries, lines) in cases {
+        let world = cluster_world([.FailedCommit { server: 0, commit: 1, how }])
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let queue = queue_of([cancel_of(1, 7, 1)])
+        defer std.sync.Channel.release(move queue)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told) } {
+            assert claim_number(ClusterSizes {}, CLUSTER_OURS, 1, 1)? is .Some(_)
+            pass_on_requests(ClusterSizes {}, queue)
+        }
+        std.test.assert_eq("entries after $how", stored_entries(world, 1), entries)
+        assert take_told(told) == lines
+    }
+}
+
+test "a request that is refused for longer than its life is dropped" {
+    let faults: Vec<storage.SimFault> = []
+    for commit in 1..100u64 { faults.push(.FailedCommit { server: 0, commit, how: .Refused(1020) }) }
+    let world = cluster_world(faults)
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let queue = queue_of([cancel_of(1, 7, 1)])
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told) } {
+        assert claim_number(ClusterSizes {}, CLUSTER_OURS, 1, 1)? is .Some(_)
+        let begun = std.sys.Clock.now()
+        pass_on_requests(ClusterSizes {}, queue)
+        let passed = std.sys.Clock.now() - begun
+        assert passed >= 2 * SECOND && passed < 2 * SECOND + 200 * MILLISECOND
+    }
+    assert stored_entries(world, 1) == 0
+}
+
+test "transactions keep their distance and take a limited number of requests" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let requests: Vec<CancelRequest> = []
+    for session in 0..25u32 { requests.push(cancel_of(1, session, 1)) }
+    let queue = queue_of(requests)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told) } {
+        let sizes = ClusterSizes { requests_waiting: 10, ..ClusterSizes {} }
+        assert claim_number(sizes, CLUSTER_OURS, 1, 1)? is .Some(_)
+        pass_on_requests(sizes, queue)
+    }
+    let times = landed_at(world)
+    assert times.len() == 4 && stored_entries(world, 1) == 3
+    for at in 2..times.len() { assert times[at] - times[at - 1] >= sizes_pause() }
+}
+
+priv fn sizes_pause() -> u64 { ClusterSizes {}.pass_on_every - MILLISECOND }
+
+test "requests that no client of Tenax could have a key for are not passed on" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let process = wire.process_number(1, 7)
+    let queue = queue_of([
+        CancelRequest { process: 0, secret: b"abcd" },
+        CancelRequest { process: -5, secret: b"abcd" },
+        CancelRequest { process, secret: Vec.filled<u8>(256, 1) },
+        CancelRequest { process, secret: b"abc" },
+        cancel_of(1, 7, 1),
+    ])
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told) } {
+        assert claim_number(ClusterSizes {}, CLUSTER_OURS, 1, 1)? is .Some(_)
+        pass_on_requests(ClusterSizes {}, queue)
+        let last_told: Vec<u8> = []
+        assert read_ours(ClusterSizes {}, mut last_told)? == .Read { has_more: false }
+    }
+    assert take_told(told) == [HEARD_FIRST]
+}

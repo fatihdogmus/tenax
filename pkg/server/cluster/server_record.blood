@@ -1,0 +1,172 @@
+namespace server
+
+priv const OPERATION_CANCELLED: i32 = 1101
+priv const NOT_COMMITTED: i32 = 1020
+priv const CLUSTER_READ_TAG: u64 = 0
+priv const SERVER_RECORD_FORMAT: u8 = 1
+
+priv struct ServerRecord {
+    number: u16
+    value: Vec<u8>
+}
+
+priv struct ClusterPage {
+    rows: storage.Rows
+    has_more: bool
+}
+
+priv fn server_record_value(start_id: [u8; 16], beat: u64) -> Vec<u8> {
+    let value: Vec<u8> = [SERVER_RECORD_FORMAT]
+    value.push_bytes(start_id)
+    value.push_u64_be(beat)
+    value
+}
+
+priv fn is_record_of(value: [u8], start_id: [u8; 16]) -> bool {
+    value.len() > 0 && value[0] == SERVER_RECORD_FORMAT && std.bytes.starts_with(value[1..], start_id)
+}
+
+priv fn tell_cluster_trouble(work: ClusterWork, error: storage.KvError) needs { ClusterTold } {
+    if error.code != NOT_COMMITTED { ClusterTold.tell(.Trouble { work, problem: "code ${error.code}" }) }
+}
+
+priv fn wait_for_answer(tx: storage.Transaction) -> storage.Answer needs { storage.KvStore } fails { storage.KvError } {
+    let .Some(answer) = storage.KvStore.wait_answer(tx) else { fail storage.KvError { code: OPERATION_CANCELLED } }
+    answer
+}
+
+priv fn value_in(move answer: storage.Answer) -> Option<Vec<u8>> fails { storage.KvError } {
+    let storage.Answer { tag: _, found } = move answer
+    match move found {
+        .Value(value) => value,
+        .Failed(error) => fail error,
+        _ => fail storage.KvError { code: OPERATION_CANCELLED },
+    }
+}
+
+priv fn ask_server_record(tx: storage.Transaction, tag: u64, number: u16) needs { storage.KvStore } {
+    storage.KvStore.start_read(tx, tag, .Get { key: storage.server_key(number), is_snapshot: false })
+}
+
+priv fn read_server_record(tx: storage.Transaction, number: u16) -> Option<Vec<u8>>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    ask_server_record(tx, CLUSTER_READ_TAG, number)
+    value_in(wait_for_answer(tx)?)?
+}
+
+priv fn read_cluster_page(tx: storage.Transaction, span: storage.Span, max_rows: u32) -> ClusterPage
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let read: storage.Read = .Range { span: span.clone(), max_rows, max_bytes: 0, is_reverse: false, is_snapshot: true }
+    storage.KvStore.start_read(tx, CLUSTER_READ_TAG, read)
+    let storage.Answer { tag: _, found } = wait_for_answer(tx)?
+    match move found {
+        .Rows { rows, has_more } => ClusterPage { rows, has_more },
+        .Failed(error) => fail error,
+        _ => fail storage.KvError { code: OPERATION_CANCELLED },
+    }
+}
+
+priv fn read_server_records(sizes: ClusterSizes) -> Vec<ServerRecord>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: sizes.store_timeout_ms })?
+    defer storage.KvStore.cancel(move tx)
+    let records: Vec<ServerRecord> = []
+    let end = storage.prefix_span(storage.server_key(sizes.numbers)).end
+    let span = storage.Span { begin: storage.server_key(1), end }
+    let is_over = false
+    while !is_over {
+        let page = read_cluster_page(tx, span, sizes.records_page)?
+        for at in 0..page.rows.len() {
+            let key = page.rows.key(at).to_vec()
+            let number = std.bytes.load_u16_be(key, key.len() - 2)
+            records.push(ServerRecord { number, value: page.rows.value(at).to_vec() })
+            key.push(0)
+            span.begin = key
+        }
+        is_over = !page.has_more
+    }
+    records
+}
+
+priv fn clear_mailbox(tx: storage.Transaction, number: u16) needs { storage.KvStore } {
+    let span = storage.prefix_span(storage.mailbox_prefix(number))
+    storage.KvStore.clear_range(tx, span.begin, span.end)
+}
+
+priv fn commit_cluster(move tx: storage.Transaction) needs { storage.KvStore } fails { storage.KvError } {
+    match (try storage.KvStore.commit(move tx)) {
+        .Ok(_) => (),
+        .Err(failed) => fail failed.error,
+    }
+}
+
+priv fn erase_server(move tx: storage.Transaction, number: u16) needs { storage.KvStore } fails { storage.KvError } {
+    storage.KvStore.clear(tx, storage.server_key(number))
+    clear_mailbox(tx, number)
+    commit_cluster(move tx)?
+}
+
+priv fn claim_number(sizes: ClusterSizes, start_id: [u8; 16], number: u16, beat: u64) -> Option<u64>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { storage.KvError }
+{
+    let begun = std.sys.Clock.now()
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: sizes.store_timeout_ms })?
+    match (try read_server_record(tx, number)) {
+        .Ok(found) => {
+            if found is .Some(value) && !is_record_of(value, start_id) {
+                storage.KvStore.cancel(move tx)
+                return .None
+            }
+            if found is .None { clear_mailbox(tx, number) }
+            storage.KvStore.set(tx, storage.server_key(number), server_record_value(start_id, beat))
+            commit_cluster(move tx)?
+            .Some(begun)
+        },
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            fail error
+        },
+    }
+}
+
+priv fn give_up_number(sizes: ClusterSizes, start_id: [u8; 16], number: u16)
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: sizes.store_timeout_ms })?
+    match (try read_server_record(tx, number)) {
+        .Ok(found) => {
+            if found is .Some(value) && !is_record_of(value, start_id) { return storage.KvStore.cancel(move tx) }
+            erase_server(move tx, number)?
+        },
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            fail error
+        },
+    }
+}
+
+priv fn remove_dead_server(sizes: ClusterSizes, number: u16, value: [u8])
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: sizes.store_timeout_ms })?
+    match (try read_server_record(tx, number)) {
+        .Ok(found) => {
+            let is_unchanged = found is .Some(held) && std.bytes.eq(held, value)
+            if !is_unchanged { return storage.KvStore.cancel(move tx) }
+            erase_server(move tx, number)?
+        },
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            fail error
+        },
+    }
+}

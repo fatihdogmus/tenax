@@ -1,10 +1,13 @@
 namespace server
 
+priv const CLUSTER_TASKS: u64 = 3
+
 pub struct LiveStart {
     pub server: ServerStart
     pub clients: std.sys.SocketAddr
     pub health: Option<std.sys.SocketAddr>
     pub keepalive: parser_ffi.Keepalive
+    pub cluster: ClusterSizes = ClusterSizes {}
     pub status_when_cut_off: u8 = 1
 }
 
@@ -13,6 +16,7 @@ pub fn serve_live(move start: LiveStart) -> Ending
         Directory,
         parser_ffi.SqlParser,
         parser_ffi.OsCalls,
+        storage.KvStore,
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
@@ -24,14 +28,16 @@ pub fn serve_live(move start: LiveStart) -> Ending
     }
     fails { std.sys.IoError }
 {
-    let LiveStart { server: server_start, clients, health, keepalive, status_when_cut_off } = move start
+    let LiveStart { server: server_start, clients, health, keepalive, cluster, status_when_cut_off } = move start
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer close_signals(move signals)
     let task_count = server_start.limits.running_statements + server_start.sizes.commit_tasks
     require_threads(task_count)?
+    let start_id = draw_start_id()?
     let opened = open_sockets(clients, health, signals)?
-    let port = opened.port
-    let health_port = opened.health_port
+    let serving = move server_start
+    serving.port = opened.port
+    serving.health_port = opened.health_port
     let waker = try { opened.waker()? } catch {
         error => {
             opened.close_doors()
@@ -43,29 +49,62 @@ pub fn serve_live(move start: LiveStart) -> Ending
     defer std.sync.Channel.release(move to_run)
     let ran = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move ran)
-    let lines = std.sync.Channel.new<QueuedLine>(server_start.sizes.waiting_log_lines)
+    let told = std.sync.Channel.unbounded<ClusterNews>()
+    defer std.sync.Channel.release(move told)
+    let requests = std.sync.Channel.new<CancelRequest>(cluster.requests_waiting)
+    defer std.sync.Channel.release(move requests)
+    let lines = std.sync.Channel.new<QueuedLine>(serving.sizes.waiting_log_lines)
     defer std.sync.Channel.release(move lines)
     let written = std.sync.WaitFlag.new()
-    let number = server_start.number
+    let stop = std.sync.WaitFlag.new()
+    let number_given_up = std.sync.WaitFlag.new()
+    let requests_passed_on = std.sync.WaitFlag.new()
+    let house_left = std.sync.WaitFlag.new()
+    let markers = txn.TxnSettings { store_timeout_ms: cluster.store_timeout_ms, ..txn.TxnSettings {} }
     scope {
-        let log_task = fork { write_log(lines, number, written) }
+        let log_task = fork { write_log(lines, written) }
         let statement_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..task_count { statement_tasks.push_linear(fork { run_jobs(to_run, ran, waker) }) }
+        let number_task = fork {
+            provide { ClusterTold.Live(told, waker) } { keep_number(cluster, start_id, stop) }
+            number_given_up.notify_all()
+        }
+        let request_task = fork {
+            provide { ClusterTold.Live(told, waker) } { pass_on_requests(cluster, requests) }
+            requests_passed_on.notify_all()
+        }
+        let house_task = fork {
+            provide { ClusterTold.Live(told, waker) } { keep_house(cluster, markers, stop) }
+            house_left.notify_all()
+        }
         let ending = provide {
             Sockets.Live(move opened, signals, keepalive),
             StatementTasks.Live(to_run, ran),
             ServerLog.Live(lines),
+            Cluster.Live(told, requests),
         } {
-            ServerLog.write(.Ready { port, health_port })
-            serve(move server_start)
+            serve(move serving)
         }
         to_run.close()
+        requests.close()
+        stop.notify_all()
+        let patience = cluster.give_up_for + cluster.store_timeout_ms.to_u64() * MILLISECOND
+        let until = std.u64.saturating_add(std.sys.Clock.now(), patience)
+        let is_cluster_left = !(ending is .Forced) && is_set_by(number_given_up, until)
+            && is_set_by(requests_passed_on, until) && is_set_by(house_left, until)
         if !(ending is .Finished) {
             lines.close()
             let _ = written.wait_timeout(SECOND)
             std.sys.Process.exit(status_when_cut_off)
+        } else if !is_cluster_left {
+            lines.close()
+            let _ = written.wait_timeout(SECOND)
+            std.sys.Process.exit(0)
         }
         Vec.drain_with(move statement_tasks) { move task => task.join_ok() }
+        number_task.join_ok()
+        request_task.join_ok()
+        house_task.join_ok()
         lines.close()
         if !written.wait_timeout(SECOND) { std.sys.Process.exit(0) }
         log_task.join_ok()
@@ -73,12 +112,25 @@ pub fn serve_live(move start: LiveStart) -> Ending
     }
 }
 
+priv fn is_set_by(flag: std.sync.WaitFlag, until: u64) -> bool needs { std.sys.Clock } {
+    flag.wait_timeout(std.u64.saturating_sub(until, std.sys.Clock.now()))
+}
+
+priv fn draw_start_id() -> [u8; 16] needs { std.sys.Random } fails { std.sys.IoError } {
+    let drawn = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail std.sys.io(.Invalid, "cannot get random bytes"),
+    }
+    let id: [u8; 16] = [0; 16]
+    for at in 0..id.len() { id[at] = drawn[at] }
+    id
+}
+
 priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
     std.sys.Signals.close(move signals) ?? ()
 }
 
 priv fn require_threads(statement_tasks: u64) needs { std.tasks.Tasks } fails { std.sys.IoError } {
-    let needed = statement_tasks + 2
+    let needed = statement_tasks + 2 + CLUSTER_TASKS
     let allowed = std.tasks.Tasks.carrier_limit()
     if needed > allowed {
         let problem = "$statement_tasks statement tasks need $needed threads, and Blood allows only $allowed"

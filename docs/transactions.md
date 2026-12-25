@@ -194,7 +194,7 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every
 | Lock | `lock`, `declare_read`, `declare_written` |
 | Savepoints | `savepoint`, `rollback_to`, `release` |
 | Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |
-| Sweep old markers | `sweep_markers`. Nothing calls it regularly yet |
+| Sweep old markers | `sweep_markers`. Every server calls it [regularly](server.md#tasks) |
 
 * **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
 * **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.

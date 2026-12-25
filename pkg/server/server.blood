@@ -2,15 +2,23 @@ namespace server
 
 priv const SECRET_SIZE: u64 = 32
 priv const NONCE_SIZE: u64 = 18
+priv const UNTAKEN_NUMBER: u16 = 1
 
 pub struct ServerStart {
-    pub number: u16
     pub version: str
     pub settings: Vec<(str, str)>
     pub salt_secret: Vec<u8>
     pub iterations: u32
     pub limits: Limits
     pub sizes: Sizes
+    pub port: u16 = 0
+    pub health_port: Option<u16> = Option.None
+}
+
+@derive(Copy)
+priv struct Lease {
+    number: u16
+    until: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -43,6 +51,9 @@ pub struct Server {
     priv admission: Admission
     priv queue: StatementQueue
     priv refusals: RefusalLog
+    priv troubles: TroubleLog
+    priv lease: Option<Lease>
+    priv passed_on: Vec<CancelRequest>
     priv health: HealthVisits
     priv received_bytes: u64
     priv unsent_bytes: u64
@@ -53,7 +64,7 @@ pub fn Server.new(move start: ServerStart) -> Server {
     let limits = start.limits
     let sizes = start.sizes
     Server {
-        sessions: wire.ServerSessions.new(start.number),
+        sessions: wire.ServerSessions.new(UNTAKEN_NUMBER),
         start,
         now: 0,
         turns: 0,
@@ -67,6 +78,9 @@ pub fn Server.new(move start: ServerStart) -> Server {
         admission: Admission.new(limits),
         queue: StatementQueue.new(limits.running_statements, limits.waiting_statements),
         refusals: RefusalLog.new(sizes.refusals_logged_every),
+        troubles: TroubleLog.new(sizes.troubles_logged_every),
+        lease: .None,
+        passed_on: [],
         health: HealthVisits.new(sizes),
         received_bytes: 0,
         unsent_bytes: 0,
@@ -75,7 +89,7 @@ pub fn Server.new(move start: ServerStart) -> Server {
 }
 
 pub fn Server.turn(mut s: Server) -> Option<Ending>
-    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
+    needs { Cluster, Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
 {
     let occurrences: Vec<Occurrence> = []
     Sockets.wait(s.next_moment(), mut occurrences)
@@ -87,6 +101,11 @@ pub fn Server.turn(mut s: Server) -> Option<Ending>
             .Arrival(door) => if !doors.contains(door) { doors.push(door) },
             .Ready { key, can_read, can_write, is_gone } => s.answer_socket(key, can_read, can_write, is_gone),
             .StatementFinished => s.take_back_jobs(),
+            .NewsFromCluster => {
+                let told: Vec<ClusterNews> = []
+                Cluster.news(mut told)
+                for news in move told { s.hear(move news) }
+            },
             .StopAsked => s.stop(),
         }
         if s.stopping is .Forced { return s.ending() }
@@ -95,11 +114,12 @@ pub fn Server.turn(mut s: Server) -> Option<Ending>
     s.pass_time()
     s.limit_send_memory()
     for process in std.mem.take(mut s.retired) { s.sessions.close(process) }
+    s.hand_over_cancels()
     s.ending()
 }
 
 pub fn serve(move start: ServerStart) -> Ending
-    needs { Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
+    needs { Cluster, Sockets, StatementTasks, ServerLog, Directory, std.sys.Clock, std.sys.Random }
 {
     let server = Server.new(start)
     while true {
@@ -111,6 +131,48 @@ pub fn serve(move start: ServerStart) -> Ending
 pub fn Server.is_stopping(s: Server) -> bool { !(s.stopping is .Serving) }
 
 pub fn Server.later(s: Server, time: u64) -> u64 { std.u64.saturating_add(s.now, time) }
+
+priv fn Server.hear(mut s: Server, move news: ClusterNews)
+    needs { Sockets, StatementTasks, ServerLog, Directory }
+{
+    match move news {
+        .Number { number, until } => s.take_number(number, until),
+        .Cancel(request) => {
+            let CancelRequest { process, secret } = move request
+            if s.sessions.route(process, secret) is .Cancel { .. } { s.cancel(process) }
+        },
+        .Trouble { work, problem } => if s.troubles.count(work, move problem, s.now) is .Some(line) {
+            ServerLog.write(move line)
+        },
+    }
+}
+
+priv fn Server.take_number(mut s: Server, number: u16, until: u64) needs { ServerLog } {
+    let before = s.lease
+    s.lease = .Some(Lease { number, until })
+    if before is .Some(lease) && lease.number == number { return }
+    s.sessions.renumber(number)
+    if before is .None {
+        ServerLog.write(.Ready { port: s.start.port, health_port: s.start.health_port, number })
+    } else {
+        ServerLog.write(.Renumbered { number })
+    }
+}
+
+priv fn Server.number_refusal(s: Server) -> Option<Refusal> {
+    let .Some(lease) = s.lease else { return .Some(.Starting) }
+    if s.now >= lease.until { .Some(.NoNumber) } else { .None }
+}
+
+priv fn Server.health_state(s: Server) -> HealthState {
+    if s.is_stopping() { return .Stopping }
+    if s.lease is .None { .Starting } else { .Ready }
+}
+
+priv fn Server.hand_over_cancels(mut s: Server) needs { Cluster } {
+    let waiting = std.mem.take(mut s.passed_on)
+    for request in move waiting { let _ = Cluster.pass_on(move request) }
+}
 
 priv fn Server.next_moment(s: Server) -> Option<u64> {
     let expiry: Option<u64> = if s.queue.first_arrival() is .Some(since) {
@@ -131,9 +193,9 @@ priv fn Server.answer_socket(mut s: Server, key: u64, can_read: bool, can_write:
     needs { Sockets, StatementTasks, ServerLog, Directory }
 {
     if is_health_key(key) {
-        let is_stopping = s.is_stopping()
+        let state = s.health_state()
         let now = s.now
-        return s.health.serve(key, is_stopping, now)
+        return s.health.serve(key, state, now)
     }
     let .Some(c) = s.take_client(key) else { return }
     if c.phase is .Leaving { .. } {
@@ -224,10 +286,14 @@ priv fn Server.welcome(mut s: Server, socket: i32)
     })
     s.accepted += 1
     let key = client_key(s.accepted, slot_of_process(process))
-    let refusal = s.admission.refusal()
+    let refusal: Option<Refusal> = if s.number_refusal() is .Some(reason) {
+        .Some(reason)
+    } else {
+        s.admission.refusal()
+    }
     let displaced: Option<u64> = .None
     if refusal is .Some(reason) {
-        connection.refuse_login(too_many_clients())
+        connection.refuse_login(refusal_report(reason))
         s.count_refusal(reason)
         displaced = s.admission.receive_visitor(key)
     } else {
@@ -360,6 +426,8 @@ priv fn Server.end(mut s: Server, ending: Ending) -> Ending needs { Sockets, Ser
     }
     s.health.close_all()
     for (refusal, times) in s.refusals.take_rest() { ServerLog.write(.Refused { refusal, times }) }
+    let troubles = s.troubles.take_rest()
+    for line in move troubles { ServerLog.write(move line) }
     ServerLog.write(.Stopped { left: s.open_clients })
     ending
 }

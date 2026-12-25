@@ -5,10 +5,12 @@ How the program `tenax` serves many clients with few tasks: who owns a connectio
 ## Start
 
 ```
-tenax serve --users FILE [--listen 127.0.0.1:5432] [--server-number 1] [--login scram|trust]
-            [--database NAME]... [--health-listen ADDRESS] [-c NAME=VALUE]...
+tenax serve --users FILE [--cluster-file FILE] [--fdb-library libfdb_c.so] [--listen 127.0.0.1:5432]
+            [--login scram|trust] [--database NAME]... [--health-listen ADDRESS] [-c NAME=VALUE]...
 tenax user NAME [--superuser] [--iterations 4096]
 ```
+
+`tenax serve` needs a FoundationDB cluster and FoundationDB's client library ([how to get it](../pkg/fdb-ffi/README.md#the-library)). It opens its sockets at once, but lets clients in only when it has its [server number](#the-server-number). If the cluster does not answer, the server waits for it and does not end.
 
 Every value is checked once at the start. A bad one ends the program with exit code 1 and one line on standard error. A command line that cannot be read ends it with exit code 2. After a [shutdown](#shutdown), the exit code is 0 if it finished in time, and 1 otherwise.
 
@@ -17,12 +19,15 @@ Every value is checked once at the start. A bad one ends the program with exit c
 | Option | Default | Meaning |
 |---|---|---|
 | `--users` | required | The file of users. |
+| `--cluster-file` | see below | FoundationDB's cluster file. |
+| `--fdb-library` | `libfdb_c.so` | FoundationDB's client library. A name without a `/` is searched for like any shared library. |
 | `--listen` | `127.0.0.1:5432` | IP address and port for clients. Port 0 takes a free port. |
-| `--server-number` | 1 | From 1 to 2047. It is part of every process number. |
 | `--login` | `scram` | What happens to a user whose line has no verifier. `trust` lets the user in. `scram` asks for a password and always refuses it. |
 | `--database` | `postgres` | A database that clients can name. It can be repeated. |
 | `--health-listen` | none | IP address and port of the [health check](#health-check). |
 | `-c` | | A setting. It can be repeated, and the last value wins. |
+
+Without `--cluster-file`, the server takes the first of these, as FoundationDB's own tools do: the file that `FDB_CLUSTER_FILE` names, `fdb.cluster` in the current directory, `/etc/foundationdb/fdb.cluster`. It reads the file once and never writes to it. So if the coordinators of the cluster change, change the file before the next start.
 
 A user with a verifier must always prove the password, also with `trust`. A user that is not in the file can never log in. With `scram`, such a user is asked for a password like everybody else, so nobody learns which names exist. With `trust` the answer is `role "..." does not exist`, as in PostgreSQL. `trust` is only for tests and closed networks.
 
@@ -41,7 +46,8 @@ The server refuses to start in these cases:
 
 * `tenax.result_buffer` is under 64 kB, or `tenax.receive_memory` is under 16 kB.
 * `tenax.max_running_statements` is more than Blood can run at a time on this machine. Some tasks are kept for the server itself and for `COMMIT` and `ROLLBACK`.
-* The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check and a few more.
+* The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check, FoundationDB and a few more.
+* The cluster file cannot be read, or the client library cannot be loaded.
 
 ### The file of users
 
@@ -74,6 +80,11 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Watching task** | 1 | Owns every socket, connection, queue and counter. Accepts, reads, sends, logs clients in, decides who may run, keeps all deadlines. It never waits for a client, never parses SQL and never runs a statement. |
 | **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, and gives it back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. |
 | **Log task** | 1 | Writes log lines to standard error. |
+| **Number task** | 1 | Takes, keeps and gives up the [server number](#the-server-number), and reads this server's [mailbox](#cancel-requests). |
+| **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
+| **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
+
+Only the last three wait for FoundationDB on behalf of the server. They tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
 One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task only remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 
@@ -84,6 +95,30 @@ A socket event names its client by a number that is never used twice. An event t
 A statement task keeps a connection as long as one answer continues, but at most about 10 milliseconds beyond the statement that is running, and only until the answer has reached `tenax.result_buffer`. Then it gives the connection back. It never goes on with the next request, and a task that ends a transaction without a place never goes on with the statement behind it.
 
 The watching task does check passwords. A SCRAM check on the server costs only three short hashes, because the slow repeated hashing happens in the client and when a verifier is made.
+
+## The server number
+
+Every server of a cluster has a number from 1 to 2047. It is part of every process number, so that a [cancel request](#cancel-requests) finds its server. Nobody configures it: the number task takes one.
+
+* **A number belongs to whoever has its record.** The [record](storage.md#key-layout) holds 16 random bytes, drawn at each start of a server, and a counter. It holds no time, so servers never compare their clocks.
+* **One transaction does everything.** It reads the record, and writes it with a higher counter if it is absent or our own. It takes a number, renews it and takes it back. At the start the server picks a free number at random.
+* **A server renews every 5 seconds, and trusts its number for 20 seconds.** The 20 seconds count on its own clock, from before the transaction began, and only after a commit that surely succeeded. So a server that was paused or cut off knows by itself that its time is over.
+* **Any server removes a dead one.** It looks at all records every 10 seconds. If a record has not changed for 30 seconds on the observer's own clock, it removes the record and the mailbox, but only if the record is still the same in that transaction. Between the 20 and the 30 seconds nobody has the number.
+* **After an outage of the cluster nobody looks dead.** An observer that could not look for more than 15 seconds forgets what it saw and starts again.
+* **If the end of a commit is unknown,** the server claims the same number again. That transaction reads the record, so an earlier one that is still on its way either is seen or can no longer commit.
+
+What a server does when it has no number that it can trust:
+
+| Situation | New clients | Open sessions | Health check |
+|---|---|---|---|
+| It has not had a number yet | `57P03 the database system is starting up` | there are none | 503 |
+| Its 20 seconds are over | `57P03 the database system is not accepting connections` | go on | 200 |
+| Its record is gone, and nobody took the number | nothing changes: it takes the number back | go on | 200 |
+| Another server has its number | get process numbers with a new number | go on with their old process numbers | 200 |
+
+In the last case a cancel for an old session still works if it arrives at the server of the session. If it arrives at another one, it reaches nobody, because the secret does not match at the new owner of the number.
+
+All these times follow a clock that stands still while the computer sleeps. A virtual machine that is suspended and wakes up can so trust its number for a few seconds although it has a new owner. Its first renewal ends that. Until then, a cancel for a session that it opens then can get lost, but never hits another session, because the secrets differ.
 
 ## Life of a connection
 
@@ -144,7 +179,13 @@ A refusal happens only after the start-up packet is read, because only then does
 
 ## Cancel requests
 
-The process number in a cancel request says which server it belongs to ([postgres-compatibility.md](postgres-compatibility.md)). A request for this server is answered here. One for another server is dropped until servers can reach each other in Milestone 2; the place for it is `Server.pass_on_cancel`. A cancel request never needs a place, a queue position or a free connection.
+The process number in a cancel request says which server it belongs to ([postgres-compatibility.md](postgres-compatibility.md)). A request for this server is answered here. One for another server goes into the mailbox of that server ([ADR-0064](decisions/0064-a-cancel-finds-its-server.md)). A cancel request never needs a place, a queue position or a free connection.
+
+**Passing on.** Requests that can be of no session, because of their process number or the length of their secret, are dropped at once. At most 64 others wait, and further ones are dropped. The passing-on task writes all that wait in one transaction, at most 20 times in a second. So a flood of invented requests costs a fixed number of commits, however large it is. The transaction reads the record of each target. A target without a record gets nothing, and because removing a record conflicts with this read, a mailbox never outlives its server. A request whose transaction surely failed is tried again for 2 seconds. One with an unknown end is not, because it could arrive twice.
+
+**Reading.** In one transaction the owner of a mailbox reads the requests, removes them, and sets a watch on a key that every new request changes. The watch belongs to the same moment as the reading, so no request gets lost between the two. The server then compares the secret in constant time, as for a request of its own client, and never passes such a request on again. It remembers the place of the last request, so a repeated reading does not cancel twice. A request older than about 5 seconds is dropped, because it could hit a later statement.
+
+A mailbox is removed together with the record of its server. A server that takes a free number empties the mailbox first.
 
 ## Shutdown
 
@@ -153,20 +194,22 @@ The first `SIGTERM` or `SIGINT` starts it:
 1. The server accepts no new clients, and the health check answers 503.
 2. Idle sessions, and statements that wait outside a transaction, end with `57P01`. Connections that are not logged in yet are closed without a word.
 3. Running statements, and waiting ones inside a transaction, get `tenax.shutdown_timeout`. A session ends as soon as the answer to its current request is complete. So a `COMMIT` in the same request still runs, but one that the client sent behind it does not, and the transaction is rolled back.
-4. Then the rest is ended with `57P01`. Connections get 5 more seconds to take their last bytes, and after that the program ends.
+4. Then the rest is ended with `57P01`. Connections get 5 more seconds to take their last bytes.
+5. The server gives up its number. If FoundationDB does not answer within 4 seconds, the program ends without that, and another server removes the number later.
 
 A second signal ends the program at once.
 
 ## Health check
 
-With `--health-listen`, the server answers every HTTP request on a second port: `200` while it serves, `503` while it stops. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The watching task itself answers, so the check also fails when that task hangs. It looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
+With `--health-listen`, the server answers every HTTP request on a second port: `503` until it has its first [number](#the-server-number), then `200`, and `503` while it stops. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
 
 ## Log
 
 One line of JSON for each event, on standard error:
 
 * **One line for each statement when it ends**, also if it failed or was cancelled: start, time in the queue, time until its end, rows, SQLSTATE, fingerprint, server number and process number. A statement whose client went away is logged with `08006`. The fingerprint is missing if the text was never parsed, for example because the queue was full.
-* The start, the start of a shutdown, and the end.
+* `ready` when the server has its first number, `renumbered` when it had to take another one, the start of a shutdown, and the end. Before the first number, the server number in a line is `null`.
+* `trouble` with FoundationDB, with the kind of work and the error: at most one line in 10 seconds for each kind, with the number of times. Conflicts are not trouble.
 * Refusals, counted: at most one line in a second for each kind. The first one is written at once. Those after it are written with the next refusal of the same kind after that second, or when the server ends.
 
 A line never holds the text of a statement, its parameters, a message, a password or a secret. The types in `pkg/server/log/server_log.blood` have no field for them, and a test in `pkg/server/live/live_secrets_tests.blood` sends a secret on every path and searches the log for it. A new path for text from a client belongs into that test. The fingerprint comes from `libpg_query` and does not contain constants.
@@ -175,4 +218,6 @@ Writing never blocks a statement. If the log task cannot keep up, lines are drop
 
 ## Simulation
 
-The server reaches the outside only through services: `Sockets`, `StatementTasks`, `ServerLog`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
+The server reaches the outside only through services: `Sockets`, `StatementTasks`, `Cluster`, `ServerLog`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
+
+The three tasks that wait for FoundationDB have a simulation of their own in `pkg/server/cluster/`. Their real code runs for two to five servers on one `SimWorld`. The servers start, stop, crash, pause and lose the network, and their clocks run at different speeds. A small table of sessions stands in for the rest of each server.

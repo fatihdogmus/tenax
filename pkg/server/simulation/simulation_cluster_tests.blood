@@ -1,0 +1,312 @@
+namespace server
+
+priv const SIM_SERVERS_STEP: u32 = 1_048_576
+priv const SIM_STRAY_SERVER: u32 = 500
+
+@derive(Copy, Eq, Show)
+priv enum SimGate {
+    Open
+    Starting
+    NoNumber
+}
+
+@derive(Copy)
+priv struct SimLease {
+    number: u16
+    until: u64
+}
+
+@derive(Copy)
+priv struct SimNumberLine {
+    is_first: bool
+    number: u16
+}
+
+@derive(Copy)
+priv struct SimPass {
+    process: i32
+    round: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum SimNewsKind {
+    Number { number: u16, until: u64 }
+    Mail { target: u64, key: SimKey }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimScheduled {
+    moment: SimMoment
+    news: SimNewsKind
+}
+
+priv fn sim_gate(w: SimWorld) -> SimGate {
+    let .Some(lease) = w.lease else { return .Starting }
+    if w.now >= lease.until { .NoNumber } else { .Open }
+}
+
+priv fn sim_number_now(w: SimWorld) -> u16 { if w.lease is .Some(lease) { lease.number } else { 1 } }
+
+priv fn sim_server_of(process: i32) -> u16 { (process.to_u32() / SIM_SERVERS_STEP).to_u16() }
+
+priv fn sim_deliver(mut w: SimWorld, at: u64) {
+    w.news[at].moment = .Never
+    let news = w.news[at].news
+    w.mail.push(news)
+}
+
+priv fn sim_read_mail(mut w: SimWorld) -> Vec<ClusterNews> {
+    let told: Vec<ClusterNews> = []
+    if !sim_call(mut w) { return told }
+    let mail = std.mem.take(mut w.mail)
+    for news in mail {
+        match news {
+            .Number { number, until } => told.push(sim_give_number(mut w, number, until)),
+            .Mail { target, key } => told.push(sim_give_mail(mut w, target, key)),
+        }
+        w.has_progress = true
+    }
+    told
+}
+
+priv fn sim_give_number(mut w: SimWorld, number: u16, lasts_until: u64) -> ClusterNews {
+    let until = if lasts_until == SIM_NEVER { SIM_NEVER } else { SIM_START + lasts_until * SIM_MILLISECOND }
+    if w.lease is .Some(lease) {
+        if lease.number != number {
+            w.lines_due.push(SimNumberLine { is_first: false, number })
+            sim_reach(mut w, .Renumbered)
+        }
+    } else {
+        w.lines_due.push(SimNumberLine { is_first: true, number })
+    }
+    w.lease = .Some(SimLease { number, until })
+    if !w.held.contains(number) { w.held.push(number) }
+    sim_note(mut w, "the cluster says that the number is ${number}")
+    .Number { number, until }
+}
+
+priv fn sim_give_mail(mut w: SimWorld, target: u64, key: SimKey) -> ClusterNews {
+    let process = w.clients[target].process.to_u32()
+    let secret = w.clients[target].secret.clone()
+    if key is .WrongSecret && !secret.is_empty() { secret[0] = secret[0] ^ 1 }
+    if key is .OtherServer { process += SIM_SERVERS_STEP }
+    sim_note_mail(mut w, target, key, process.to_i32())
+    .Cancel(CancelRequest { process: process.to_i32(), secret })
+}
+
+priv fn sim_note_mail(mut w: SimWorld, target: u64, key: SimKey, process: i32) {
+    let is_here = sim_is_open(w.clients[target]) && w.clients[target].is_welcome
+    let state = sim_state(w.clients[target])
+    sim_note(mut w, "the mailbox has a cancel for client ${target} with ${key} key, while it is ${state}")
+    let is_foreign = sim_server_of(process) != sim_number_now(w)
+    match key {
+        .OtherServer => if is_foreign { sim_reach(mut w, .MailForeign) },
+        .WrongSecret => if state is .Waiting | .Running | .Sleeping { sim_reach(mut w, .MailWrongKey) },
+        .Right => if !is_here {
+            sim_reach(mut w, .MailStale)
+        } else {
+            if is_foreign { sim_reach(mut w, .MailOldNumber) }
+            sim_record_cancel(mut w, target, key, false, true)
+        },
+    }
+}
+
+priv fn sim_expect_pass(mut w: SimWorld, process: i32, key_length: u64) {
+    if key_length != 4 && key_length != 32 { return sim_reach(mut w, .StrayOddKey) }
+    let server = sim_server_of(process)
+    if server == sim_number_now(w) { return }
+    if w.held.contains(server) {
+        w.may_pass.push(process)
+    } else {
+        w.must_pass.push(SimPass { process, round: w.round })
+    }
+}
+
+priv fn sim_pass_on(mut w: SimWorld, process: i32, key_length: u64) -> bool {
+    if !sim_call(mut w) { return true }
+    if key_length != 4 && key_length != 32 {
+        sim_fail(mut w, "the server hands over a key of ${key_length} bytes")
+    }
+    if w.must_pass.find_index({ owed => owed.process == process }) is .Some(at) {
+        let _ = w.must_pass.try_remove(at)
+    } else if w.may_pass.find_index({ expected => expected == process }) is .Some(at) {
+        let _ = w.may_pass.try_remove(at)
+    } else {
+        sim_fail(mut w, "the server hands over a request for process ${process}, which it should not")
+    }
+    let is_taken = !sim_rarely(mut w, 4)
+    let goal: SimGoal = if is_taken { .StrayPassedOn } else { .StrayDropped }
+    sim_reach(mut w, goal)
+    is_taken
+}
+
+priv fn sim_check_cluster(mut w: SimWorld) {
+    if !w.lines_due.is_empty() { return sim_fail(mut w, "the log does not tell the number that the server took") }
+    let round = w.round
+    if w.must_pass.any({ owed => round >= owed.round + 2 }) {
+        sim_fail(mut w, "a request for another server is not handed over")
+    }
+}
+
+priv fn sim_check_number_line(mut w: SimWorld, is_first: bool, number: u16) {
+    let .Some(due) = w.lines_due.try_remove(0) else {
+        return sim_fail(mut w, "the log tells of number ${number}, which is no news")
+    }
+    if due.is_first != is_first || due.number != number {
+        sim_fail(mut w, "the log tells of number ${number} in the wrong way")
+    }
+}
+
+priv fn sim_judge_number_refusal(mut w: SimWorld, i: u64, words: str) {
+    match w.clients[i].gate {
+        .Starting => {
+            if words != "FATAL 57P03 the database system is starting up" {
+                return sim_fail(mut w, "client ${i} hears ${words} from a server that starts")
+            }
+            w.told.starting += 1
+            sim_reach(mut w, .RefusedStarting)
+        },
+        .NoNumber => {
+            if words != "FATAL 57P03 the database system is not accepting connections" {
+                return sim_fail(mut w, "client ${i} hears ${words} from a server without its number")
+            }
+            w.told.unnumbered += 1
+            w.has_refused_without_number = true
+            sim_reach(mut w, .RefusedNoNumber)
+        },
+        .Open => sim_fail(mut w, "client ${i} is refused for want of a number that the server has"),
+    }
+}
+
+priv fn sim_check_welcome_number(mut w: SimWorld, i: u64) {
+    let gate = w.clients[i].gate
+    if !(gate is .Open) { return sim_fail(mut w, "client ${i} is let in although the gate is ${gate}") }
+    let number = sim_server_of(w.clients[i].process)
+    if number != w.clients[i].number {
+        return sim_fail(mut w, "client ${i} gets a process number of server ${number}")
+    }
+    if w.has_refused_without_number { sim_reach(mut w, .LetInAgain) }
+}
+
+priv fn sim_send_stray(mut w: SimWorld, i: u64, which: u64) {
+    let process = (SIM_STRAY_SERVER + which.to_u32()) * SIM_SERVERS_STEP + which.to_u32() % 3
+    let key_length: u64 = match which % 3 {
+        0 => 4,
+        1 => 5,
+        _ => 32,
+    }
+    let body: Vec<u8> = []
+    body.push_u32_be(process)
+    body.push_bytes(Vec.filled(key_length, which.to_u8()))
+    w.clients[i].cancels = .Some(i)
+    w.clients[i].is_stray = true
+    sim_queue(mut w, i, first_packet(80_877_102, body))
+}
+
+priv layer SimCluster(state: std.sync.Shared<std.sync.Mutex<SimWorld>>): Cluster {
+    fn news(mut into: Vec<ClusterNews>) {
+        let told = state.with_mutex { mut w => sim_read_mail(mut w) }
+        into.append_move(told)
+    }
+    fn pass_on(move request: CancelRequest) -> bool {
+        let process = request.process
+        let key_length = request.secret.len()
+        state.with_mutex { mut w => sim_pass_on(mut w, process, key_length) }
+    }
+}
+
+priv fn sim_numbered(milliseconds: u64, number: u16, until: u64) -> SimScheduled {
+    SimScheduled { moment: .At(milliseconds * SIM_MILLISECOND), news: .Number { number, until } }
+}
+
+priv fn sim_mail(milliseconds: u64, target: u64, key: SimKey) -> SimScheduled {
+    SimScheduled { moment: .At(milliseconds * SIM_MILLISECOND), news: .Mail { target, key } }
+}
+
+priv fn sim_draw_news(mut t: std.Tape, count: u64) -> Vec<SimScheduled> {
+    let news: Vec<SimScheduled> = []
+    if t.pick(4) != 3 { return news }
+    let keys: [SimKey; 4] = [.Right, .Right, .WrongSecret, .OtherServer]
+    for _ in 0..1 + t.pick(3) {
+        if t.bool() {
+            let at = sim_one_of(mut t, [1, 100, 500, 1_500])
+            let number = (1 + t.pick(3)).to_u16()
+            news.push(sim_numbered(at, number, sim_one_of(mut t, [200, 1_000, SIM_NEVER])))
+        } else {
+            let target = t.pick(count)
+            let state = SIM_AIMS[t.pick(4)]
+            news.push(SimScheduled {
+                moment: .When { client: target, state },
+                news: .Mail { target, key: keys[t.pick(4)] },
+            })
+        }
+    }
+    news
+}
+
+priv fn sim_visitor_at(milliseconds: u64) -> SimClient {
+    let visitor = sim_at(milliseconds, [.Visit, .Leave])
+    visitor.door = .Health
+    visitor
+}
+
+priv fn sim_draw_cluster(mut t: std.Tape, limits: Limits, sizes: Sizes) -> SimPlan {
+    let next: u16 = if t.pick(4) == 3 { 1 } else { 2 }
+    let clients: Vec<SimClient> = [
+        sim_talk(0, [.Select(1_000)]),
+        sim_visitor_at(0),
+        sim_talk(400, [.Sleep(5_000)]),
+        sim_at(400, [.Login, .Pause(1_800 * SIM_MILLISECOND), sim_say(.Select(3_000)), .Hear, .Leave]),
+        sim_talk(400, [.Select(4_000)]),
+        sim_talk(1_700, [.Select(5_000)]),
+        sim_visitor_at(1_700),
+        sim_talk(3_100, [.Select(6_000)]),
+    ]
+    let news: Vec<SimScheduled> = [
+        sim_numbered(300, 1, 1_500),
+        sim_numbered(600, 1, 1_500),
+        sim_numbered(900, 1, 1_500),
+        sim_mail(1_100, 4, .Right),
+        sim_mail(1_100, 2, .WrongSecret),
+        sim_mail(1_150, 2, .OtherServer),
+        sim_numbered(3_000, next, SIM_NEVER),
+        sim_mail(3_500, 2, .Right),
+    ]
+    let roomy = Limits {
+        max_connections: 20,
+        unfinished_logins: 20,
+        authentication_timeout: 5_000 * SIM_MILLISECOND,
+        running_statements: 4,
+        waiting_statements: 4,
+        queue_timeout: 2_000 * SIM_MILLISECOND,
+        result_buffer: 1_000_000,
+        client_write_timeout: 3_000 * SIM_MILLISECOND,
+        receive_memory: 1_000_000,
+        send_memory: 1_000_000,
+        ..limits
+    }
+    SimPlan { limits: roomy, sizes, clients, signals: [], news, is_numbered: false }
+}
+
+priv fn sim_draw_flood(mut t: std.Tape, limits: Limits, sizes: Sizes) -> SimPlan {
+    let clients: Vec<SimClient> = [
+        sim_talk(0, [.Sleep(300), .Select(1_000)]),
+        sim_talk(0, [.Select(2_000), .Select(2_001)]),
+        sim_talk(50, [.Select(3_000)]),
+    ]
+    for which in 0..12 {
+        let arrives = sim_one_of(mut t, [0, 10, 100])
+        clients.push(sim_at(arrives, [.Stray(which), .Stay]))
+    }
+    let news: Vec<SimScheduled> = [sim_mail(200, 0, .OtherServer), sim_mail(250, 0, .WrongSecret)]
+    let flooded = Limits {
+        max_connections: 20,
+        unfinished_logins: 20,
+        authentication_timeout: 5_000 * SIM_MILLISECOND,
+        running_statements: 2,
+        waiting_statements: 3,
+        queue_timeout: 2_000 * SIM_MILLISECOND,
+        ..limits
+    }
+    SimPlan { limits: flooded, sizes, clients, signals: [], news }
+}

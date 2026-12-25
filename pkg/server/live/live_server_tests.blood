@@ -25,9 +25,33 @@ priv struct Visit {
     heard: str
 }
 
+priv fn live_cluster_world() -> std.sync.Shared<std.sync.Mutex<storage.SimWorld>> {
+    storage.sim_world(storage.SimLimits {}, storage.SimPlan {})
+}
+
+priv fn health_says(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let client = dialed(port)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"))?
+        std.text.from_utf8_lossy(hear_until(client, .Closed))
+    } catch {
+        std.sys.IoError { kind, .. } => "failed: $kind",
+    }
+}
+
+priv fn becomes_ready(health_port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    while std.sys.Clock.now() < deadline {
+        if health_says(health_port).starts_with("HTTP/1.1 200 ") { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    false
+}
+
 priv fn live_start(statement_tasks: u64) -> LiveStart {
     let server = ServerStart {
-        number: 1,
         version: "18.6",
         settings: [("TimeZone", "Etc/UTC")],
         salt_secret: Vec.filled(32, 7),
@@ -61,6 +85,7 @@ priv fn visit(queries: Vec<str>, ports: std.sync.Channel<u16>, stops: std.sync.C
 {
     let port = ports.recv_timeout(SECOND).ok() ?? 0
     let health_port = ports.recv_timeout(SECOND).ok() ?? 0
+    let _ = becomes_ready(health_port)
     let heard: str = try {
         let client = dialed(port)?
         defer std.sys.Net.close_quiet(move client)
@@ -88,10 +113,12 @@ test "a client logs in, runs a statement and the asked server ends with its read
                 defer std.sync.Channel.release(move ports)
                 let stops = std.sync.Channel.unbounded<std.sys.Signal>()
                 defer std.sync.Channel.release(move stops)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
                 scope {
                     let client = fork { visit(["SELECT 1"], ports, stops) }
-                    let ending = provide { PortsTold(ports), StopsFrom(stops), WallAtZero } {
-                        try serve_live(live_start(2))
+                    let ending = provide { storage.SimKvStore(world, 0) } {
+                        provide { PortsTold(ports), StopsFrom(stops), WallAtZero } { try serve_live(live_start(2)) }
                     }
                     let visited = client.join_ok()
                     std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
@@ -115,11 +142,15 @@ test "statement_timeout ends a sleeping statement of a real client, and the next
                 defer std.sync.Channel.release(move ports)
                 let stops = std.sync.Channel.unbounded<std.sys.Signal>()
                 defer std.sync.Channel.release(move stops)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
                 scope {
                     let client = fork {
                         visit(["SET statement_timeout = 200", "SELECT pg_sleep(60)", "SELECT 1"], ports, stops)
                     }
-                    let ending = provide { PortsTold(ports), StopsFrom(stops) } { try serve_live(live_start(2)) }
+                    let ending = provide { storage.SimKvStore(world, 0) } {
+                        provide { PortsTold(ports), StopsFrom(stops) } { try serve_live(live_start(2)) }
+                    }
                     let visited = client.join_ok()
                     std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
                     let wanted = "SET | ready I / columns | ${TIMED_OUT} | ready I / ${ONE_ROW}"
@@ -163,6 +194,7 @@ priv fn stay_to_the_end(
 ) -> str needs { std.sys.Net, std.sys.Clock } {
     let port = ports.recv_timeout(SECOND).ok() ?? 0
     let health_port = ports.recv_timeout(SECOND).ok() ?? 0
+    let _ = becomes_ready(health_port)
     try {
         let client = dialed(port)?
         defer std.sys.Net.close_quiet(move client)
@@ -189,8 +221,9 @@ priv fn shut_down_with(
     over: std.sync.Channel<u8>,
 ) -> Shutdown
     needs {
-        Directory, parser_ffi.SqlParser, parser_ffi.OsCalls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process,
-        std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks,
+        Directory, parser_ffi.SqlParser, parser_ffi.OsCalls, storage.KvStore, std.sys.Clock, std.sys.Net,
+        std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+        std.tasks.Tasks,
     }
 {
     let ports = std.sync.Channel.unbounded<u16>()
@@ -216,8 +249,8 @@ priv fn assert_cut_off(shutdown: Shutdown, ending: Ending) needs { std.test.Asse
     std.test.assert_eq("ending", shutdown.ending, .Some(ending))
     std.test.assert_msg(shutdown.exits.len() == 1, "the program ends ${shutdown.exits.len()} times")
     std.test.assert_eq("exit code", shutdown.exits[0].status, 1)
-    let last_line = "\"event\":\"stopped\",\"server\":1,\"left\":1}\n"
-    std.test.assert_msg(shutdown.exits[0].written.ends_with(last_line), shutdown.exits[0].written)
+    let written = shutdown.exits[0].written
+    std.test.assert_msg(written.contains("\"event\":\"stopped\"") && written.ends_with(",\"left\":1}\n"), written)
 }
 
 test "a client that does not take its last bytes is cut off, with exit code 1 after the last log line" {
@@ -230,7 +263,11 @@ test "a client that does not take its last bytes is cut off, with exit code 1 af
                 start.server.limits.result_buffer = 65_536
                 start.server.limits.shutdown_timeout = 50 * MILLISECOND
                 start.server.sizes.time_for_last_words = 50 * MILLISECOND
-                let shutdown = shut_down_with(move start, "SELECT repeat('x', 15000000)", 1, over)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let shutdown = provide { storage.SimKvStore(world, 0) } {
+                    shut_down_with(move start, "SELECT repeat('x', 15000000)", 1, over)
+                }
                 assert_cut_off(shutdown, .TimedOut)
             }
         }
@@ -244,7 +281,11 @@ test "a second signal ends the program while a statement runs, with exit code 1 
                 let over = std.sync.Channel.unbounded<u8>()
                 defer std.sync.Channel.release(move over)
                 let query = "SELECT repeat('x', 100000); SELECT pg_sleep(60)"
-                let shutdown = shut_down_with(live_start(2), query, 2, over)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let shutdown = provide { storage.SimKvStore(world, 0) } {
+                    shut_down_with(live_start(2), query, 2, over)
+                }
                 assert_cut_off(shutdown, .Forced)
             }
         }
@@ -259,8 +300,12 @@ test "while nobody reads the log, clients are served and a shutdown in time ends
                 defer std.sync.Channel.release(move over)
                 let start = live_start(2)
                 start.server.sizes.waiting_log_lines = 1
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
                 let before = std.sys.Clock.now()
-                let shutdown = provide { HeldStderr(over) } { shut_down_with(move start, "SELECT 1", 1, over) }
+                let shutdown = provide { storage.SimKvStore(world, 0), HeldStderr(over) } {
+                    shut_down_with(move start, "SELECT 1", 1, over)
+                }
                 let took = std.sys.Clock.now() - before
                 std.test.assert_msg(shutdown.heard.contains("SELECT 1"), shutdown.heard)
                 std.test.assert_eq("ending", shutdown.ending, .Some(Ending.Finished))
@@ -282,11 +327,15 @@ test "a taken address is refused with the address in the error" {
                 let in_use = std.sys.io_of(std.os.EADDRINUSE, "").kind
                 let start = live_start(2)
                 start.clients = address
-                let refused: str = try {
-                    let ending = serve_live(move start)?
-                    "served and ended $ending"
-                } catch {
-                    std.sys.IoError { kind, path } => "$kind $path",
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let refused: str = provide { storage.SimKvStore(world, 0) } {
+                    try {
+                        let ending = serve_live(move start)?
+                        "served and ended $ending"
+                    } catch {
+                        std.sys.IoError { kind, path } => "$kind $path",
+                    }
                 }
                 std.test.assert_eq_str("refused", refused, "$in_use $named")
             }
@@ -300,7 +349,9 @@ test "more statement tasks than Blood has threads are refused before anything li
             provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
                 let ports = std.sync.Channel.unbounded<u16>()
                 defer std.sync.Channel.release(move ports)
-                let refused: str = provide { PortsTold(ports) } {
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let refused: str = provide { storage.SimKvStore(world, 0), PortsTold(ports) } {
                     try {
                         let ending = serve_live(live_start(1_000_000))?
                         "served and ended $ending"
@@ -308,8 +359,167 @@ test "more statement tasks than Blood has threads are refused before anything li
                         std.sys.IoError { path, .. } => path,
                     }
                 }
-                std.test.assert_msg(refused.starts_with("1000001 statement tasks need 1000003 threads"), refused)
+                std.test.assert_msg(refused.starts_with("1000001 statement tasks need 1000006 threads"), refused)
                 assert ports.len() == 0
+            }
+        }
+    }
+}
+
+priv fn serve_beside(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    server: u64,
+    ports: std.sync.Channel<u16>,
+    stops: std.sync.Channel<std.sys.Signal>,
+) -> Option<Ending>
+    needs {
+        parser_ffi.SqlParser, parser_ffi.OsCalls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.Signals, std.tasks.Tasks,
+    }
+{
+    provide { std.sys.Process.Test, std.sys.Stdio.Null, Directory.Listed } {
+        provide { storage.SimKvStore(world, server) } {
+            provide { PortsTold(ports), StopsFrom(stops) } { (try serve_live(live_start(2))).ok() }
+        }
+    }
+}
+
+priv fn send_cancel_to(port: u16, key: [u8]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let canceler = dialed(port)?
+    defer std.sys.Net.close_quiet(move canceler)
+    std.sys.Net.set_nonblocking(canceler, true)?
+    std.sys.Net.send(canceler, first_packet(80_877_102, key))?
+    let _ = hear_until(canceler, .Closed)
+}
+
+priv fn cancel_until_ready(client: std.os.Fd, other: u16, key: [u8]) -> str
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + 10 * SECOND
+    let heard = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline && !ends_ready(heard.view_of()) {
+        send_cancel_to(other, key)?
+        std.sys.Clock.sleep(std.time.nanos(200 * MILLISECOND))
+        let _ = std.sys.Net.recv_upto(client, mut heard, 4_096) ?? 0
+    }
+    if ends_ready(heard.view_of()) { shown_bytes(heard.view_of(), 0) } else { "no ReadyForQuery" }
+}
+
+priv fn cancel_at_the_other(port: u16, other: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let client = dialed(port)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, startup_for("postgres"))?
+        let key: Vec<u8> = []
+        for frame in frames_in(hear_until(client, .Ready), 0) { if frame.kind == 'K' { key = frame.body.clone() } }
+        std.sys.Net.send(client, query_bytes("SELECT pg_sleep(60)"))?
+        let answer = cancel_until_ready(client, other, key)?
+        std.sys.Net.send(client, command_bytes(.Terminate))?
+        answer
+    } catch {
+        std.sys.IoError { kind, .. } => "failed: $kind",
+    }
+}
+
+test "a cancel that reaches another server of the cluster ends the statement" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.PoolTasks, parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let world = live_cluster_world()
+        defer std.sync.Shared.release_mutex(move world)
+        let first_ports = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move first_ports)
+        let first_stops = std.sync.Channel.unbounded<std.sys.Signal>()
+        defer std.sync.Channel.release(move first_stops)
+        let second_ports = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move second_ports)
+        let second_stops = std.sync.Channel.unbounded<std.sys.Signal>()
+        defer std.sync.Channel.release(move second_stops)
+        scope {
+            let first = fork { serve_beside(world, 0, first_ports, first_stops) }
+            let second = fork { serve_beside(world, 1, second_ports, second_stops) }
+            let port = first_ports.recv_timeout(SECOND).ok() ?? 0
+            let health = first_ports.recv_timeout(SECOND).ok() ?? 0
+            let other = second_ports.recv_timeout(SECOND).ok() ?? 0
+            let other_health = second_ports.recv_timeout(SECOND).ok() ?? 0
+            let are_ready = becomes_ready(health) && becomes_ready(other_health)
+            let answer = cancel_at_the_other(port, other)
+            let _ = first_stops.try_send(.Term)
+            let _ = second_stops.try_send(.Term)
+            let _ = refuses(health)
+            let _ = refuses(other_health)
+            std.test.assert_eq("first", first.join_ok(), .Some(Ending.Finished))
+            std.test.assert_eq("second", second.join_ok(), .Some(Ending.Finished))
+            assert are_ready
+            std.test.assert_msg(answer.contains("57014"), answer)
+        }
+    }
+}
+
+priv fn knock_without_a_number(
+    ports: std.sync.Channel<u16>,
+    stops: std.sync.Channel<std.sys.Signal>,
+    told_at: std.sync.Channel<u64>,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let port = ports.recv_timeout(SECOND).ok() ?? 0
+    let health_port = ports.recv_timeout(SECOND).ok() ?? 0
+    let heard: str = try {
+        let client = dialed(port)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, startup_for("postgres"))?
+        shown_bytes(hear_until(client, .Closed), 0)
+    } catch {
+        std.sys.IoError { kind, .. } => "failed: $kind",
+    }
+    let health = health_says(health_port)
+    let _ = told_at.try_send(std.sys.Clock.now())
+    let _ = stops.try_send(.Term)
+    let _ = refuses(health_port)
+    "$heard / $health"
+}
+
+test "a server whose cluster never answers refuses with 57P03 and ends at the first signal" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let ports = std.sync.Channel.unbounded<u16>()
+                defer std.sync.Channel.release(move ports)
+                let stops = std.sync.Channel.unbounded<std.sys.Signal>()
+                defer std.sync.Channel.release(move stops)
+                let told_at = std.sync.Channel.unbounded<u64>()
+                defer std.sync.Channel.release(move told_at)
+                let cut: storage.SimFault = .Cut {
+                    server: 0,
+                    direction: .Requests,
+                    from_ns: 0,
+                    for_ns: 3_600 * SECOND,
+                }
+                let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [cut] })
+                defer std.sync.Shared.release_mutex(move world)
+                let start = live_start(2)
+                start.cluster.store_timeout_ms = 200
+                start.cluster.give_up_for = 200 * MILLISECOND
+                scope {
+                    let client = fork { knock_without_a_number(ports, stops, told_at) }
+                    let ending = provide { storage.SimKvStore(world, 0) } {
+                        provide { PortsTold(ports), StopsFrom(stops) } { try serve_live(move start) }
+                    }
+                    let ended_at = std.sys.Clock.now()
+                    let heard = client.join_ok()
+                    std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
+                    let refusal = "FATAL 57P03 the database system is starting up"
+                    std.test.assert_msg(heard.starts_with("$refusal / HTTP/1.1 503 "), heard)
+                    std.test.assert_msg(heard.ends_with("starting"), heard)
+                    let signalled_at = told_at.recv_timeout(SECOND).ok() ?? 0
+                    std.test.assert_msg(ended_at - signalled_at < 8 * SECOND, "the end takes too long")
+                    let written = std.sys.Stdio.Capture.stderr_text()?
+                    std.test.assert_msg(written.contains("\"server\":null,\"reason\":\"starting\""), written)
+                    assert !written.contains("\"event\":\"ready\"")
+                }
             }
         }
     }

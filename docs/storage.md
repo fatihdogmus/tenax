@@ -37,8 +37,9 @@ renewal key:       ("sys", "renewal")                                           
 format version:    ("sys", "format")                                               -> the stored-format version of the cluster
 schema job (Ph.2): (db, "j", job_id)                                               -> backfill checkpoint state
 cluster catalog:   ("sys", "c", catalog_table_oid, key_cols...)                    -> databases, roles, and the counter for new OIDs
-server:            ("sys", "n", server_no)                                         -> start id, address, heartbeat
-cancel mailbox:    ("sys", "x", server_no [, versionstamp])                        -> process number, secret
+server:            ("sys", "n", server_no)                                         -> format, 16 random bytes of this start, u64 counter
+cancel mailbox:    ("sys", "x", server_no)                                         -> versionstamp of the last request, for the watch
+                   ("sys", "x", server_no, versionstamp)                           -> format, then one or more of (process number, secret length, secret)
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
@@ -216,7 +217,7 @@ During an upgrade, old and new servers share one database. If the new one writes
 * Everything Tenax stores has a versioned format: rows, keys, markers, sequences and schema jobs. A server that meets a version it does not know stops with an error and never guesses.
 * The cluster has one format version, at `("sys", "format")`. Servers keep it with the cached catalog, and raising it bumps `\xff/metadataVersion`. Every write transaction adds a read-conflict range on it, so raising it also aborts writes of servers that have not noticed yet. Neither costs a read.
 * A new server keeps writing the old format until every server is upgraded and the version is raised.
-* The repository keeps example bytes of every format in `pkg/storage/layout/format_examples_tests.blood`, those of markers in `pkg/txn/commit/marker_tests.blood`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
+* The repository keeps example bytes of every format in `pkg/storage/layout/format_examples_tests.blood`, those of markers in `pkg/txn/commit/marker_tests.blood`, those of server records and cancel requests beside their code in `pkg/server/cluster/`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
 * Until the first release, the owner may decide to throw old data away instead.
 
 ## Index families

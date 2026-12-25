@@ -1,0 +1,395 @@
+namespace server
+
+priv const STAGE_WALL_NS: i64 = 2_000_000_000_000
+priv const STAGE_SECRETS: u64 = 5_000
+priv const STAGE_DRIVER: u64 = 3
+priv const STAGE_TASKS: u64 = 4
+priv const STAGE_FLOOD_ROUNDS: u64 = 300
+priv const STAGE_FLOOD_AT_ONCE: u64 = 5
+priv const STAGE_FLOOD_PAUSE: u64 = 10_000_000
+
+@derive(Copy, Eq, Show)
+priv struct StageRate {
+    offset: u64
+    percent: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum StageDeed {
+    Open { session: u64, is_running: bool }
+    Cancel { session: u64, is_right: bool }
+    Flood { session: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct StageCue {
+    at: u64
+    server: u64
+    deed: StageDeed
+}
+
+@derive(Eq, Show)
+priv struct StagePlan {
+    sizes: ClusterSizes
+    fates: Vec<StageFate>
+    rates: Vec<StageRate>
+    cues: Vec<StageCue>
+    faults: storage.SimPlan
+    trip_ns: u64
+    schedule: u64
+    is_calm: bool
+}
+
+priv struct StageTable {
+    sessions: Option<wire.ServerSessions> = .None
+    number: u16 = 0
+    until: u64 = 0
+}
+
+priv struct StageOpened {
+    session: StageSession
+    process: i32
+    secret: Vec<u8>
+}
+
+@derive(Copy)
+priv struct StageWrite {
+    kind: StageWriteKind
+    number: u16
+    transaction: u64
+}
+
+@derive(Copy)
+priv struct StageBegin {
+    server: u64
+    at: u64
+}
+
+priv struct StageState {
+    tables: Vec<StageTable> = []
+    opened: Vec<StageOpened> = []
+    writes: Vec<StageWrite> = []
+    begins: Vec<StageBegin> = []
+    unknown: Vec<u64> = []
+    leases: Vec<StageLease> = []
+    sent: Vec<StageSent> = []
+    heard: Vec<StageHeard> = []
+    troubles: Vec<str> = []
+}
+
+priv fn own_time(rate: StageRate, at: u64) -> u64 { rate.offset + at * rate.percent / 100 }
+
+priv fn true_time(rate: StageRate, own: u64) -> u64 { (own - rate.offset) * 100 / rate.percent + 1 }
+
+priv fn stay_paused(fate: StageFate) {
+    let now = std.tasks.fiber_now()
+    let wakes_at = fate.paused_at + fate.paused_for
+    if now >= fate.paused_at && now < wakes_at { std.tasks.fiber_sleep(wakes_at - now) }
+}
+
+priv fn is_crashed(fate: StageFate) -> bool { fate.has_crash && std.tasks.fiber_now() >= fate.ends_at }
+
+priv layer StageClock(rate: StageRate, fate: StageFate, skew: i64): std.sys.Clock {
+    fn now() -> u64 {
+        stay_paused(fate)
+        own_time(rate, std.tasks.fiber_now())
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: STAGE_WALL_NS + skew + std.tasks.fiber_now().to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 { std.tasks.fiber_sleep(d.ns.to_u64() * 100 / rate.percent + 1) }
+    }
+}
+
+priv layer StageTold(
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    server: u64,
+    rate: StageRate,
+    fate: StageFate,
+): ClusterTold {
+    fn tell(move news: ClusterNews) {
+        stay_paused(fate)
+        let at = std.tasks.fiber_now()
+        if at < fate.ends_at { stage.with_mutex { mut s => hear_stage_news(mut s, server, rate, fate, at, news) } }
+    }
+}
+
+priv layer StageStore(stage: std.sync.Shared<std.sync.Mutex<StageState>>, server: u64, fate: StageFate): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        stay_paused(fate)
+        if is_crashed(fate) { fail storage.KvError { code: OPERATION_CANCELLED } }
+        let at = std.tasks.fiber_now()
+        stage.with_mutex { mut s => s.begins.push(StageBegin { server, at }) }
+        storage.KvStore.begin(options)?
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        stay_paused(fate)
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        note_stage_write(stage, tx.id, .Claim, key)
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        if key.len() == storage.server_key(1).len() { note_stage_write(stage, tx.id, .Erase, key) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn mutate(tx: storage.Transaction, atomic: storage.Atomic, key: [u8], operand: [u8]) {
+        if atomic is .SetVersionstampedValue { note_stage_write(stage, tx.id, .Entry, key) }
+        storage.KvStore.mutate(tx, atomic, key, operand)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        stay_paused(fate)
+        let id = tx.id
+        if is_crashed(fate) {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError { error: storage.KvError { code: OPERATION_CANCELLED }, conflicts: [] }
+        }
+        match (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => commit,
+            .Err(failed) => {
+                if failed.error.commit_outcome() is .Unknown { stage.with_mutex { mut s => s.unknown.push(id) } }
+                fail failed.clone()
+            },
+        }
+    }
+    fn open_watcher() -> storage.Watcher fails { storage.KvError } {
+        stay_paused(fate)
+        if is_crashed(fate) { fail storage.KvError { code: OPERATION_CANCELLED } }
+        storage.KvStore.open_watcher()?
+    }
+    fn wait_change(watcher: storage.Watcher, timeout_ms: u32) -> Option<storage.Change> {
+        stay_paused(fate)
+        storage.KvStore.wait_change(watcher, timeout_ms)
+    }
+    ..
+}
+
+priv fn note_stage_write(
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    transaction: u64,
+    kind: StageWriteKind,
+    key: [u8],
+) {
+    let number = std.bytes.load_u16_be(key, key.len() - 2)
+    stage.with_mutex { mut s => s.writes.push(StageWrite { kind, number, transaction }) }
+}
+
+priv fn hear_stage_news(mut s: StageState, server: u64, rate: StageRate, fate: StageFate, at: u64, news: ClusterNews) {
+    match news {
+        .Number { number, until } => {
+            let table = std.mem.take(mut s.tables[server].sessions) ?? wire.ServerSessions.new(number)
+            table.renumber(number)
+            s.tables[server].sessions = .Some(table)
+            s.tables[server].number = number
+            s.tables[server].until = until
+            let to = std.num.min(true_time(rate, until), fate.ends_at)
+            if at < to { s.leases.push(StageLease { server, number, from: at, to }) }
+        },
+        .Cancel(request) => hear_stage_cancel(mut s, server, at, request),
+        .Trouble { .. } => s.troubles.push("server ${server}, ${shown_news(news)}"),
+    }
+}
+
+priv fn stage_route(s: StageState, server: u64, request: CancelRequest) -> wire.CancelRoute {
+    let .Some(table) = s.tables[server].sessions else { return .Ignore }
+    table.route(request.process, request.secret)
+}
+
+priv fn hear_stage_cancel(mut s: StageState, server: u64, at: u64, request: CancelRequest) {
+    if !(stage_route(s, server, request) is .Cancel { .. }) { return }
+    let named = s.opened.find_index({ one => one.session.server == server && one.process == request.process })
+    let .Some(place) = named else { return }
+    let session = s.opened[place].session
+    let is_right = std.bytes.eq(s.opened[place].secret, request.secret)
+    if session.is_running { s.heard.push(StageHeard { session: session.id, at, is_right }) }
+}
+
+priv fn open_stage_session(mut s: StageState, server: u64, own_now: u64, id: u64, is_running: bool) {
+    let number = s.tables[server].number
+    if own_now >= s.tables[server].until { return }
+    let .Some(table) = std.mem.take(mut s.tables[server].sessions) else { return }
+    let secret = std.rand.stream_bytes(STAGE_SECRETS + id, if id % 2 == 0 { SHORT_SECRET } else { LONG_SECRET })
+    let opened = table.open(secret.clone())
+    s.tables[server].sessions = .Some(table)
+    let .Some(process) = opened else { return }
+    s.opened.push(StageOpened { session: StageSession { id, server, number, is_running }, process, secret })
+}
+
+priv fn stage_request(s: StageState, id: u64, is_right: bool) -> Option<CancelRequest> {
+    let .Some(place) = s.opened.find_index({ one => one.session.id == id }) else { return .None }
+    let secret = s.opened[place].secret.clone()
+    if !is_right { secret[0] = secret[0] ^ 1 }
+    .Some(CancelRequest { process: s.opened[place].process, secret })
+}
+
+priv fn send_stage_cancel(
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    requests: std.sync.Channel<CancelRequest>,
+    by: u64,
+    id: u64,
+    is_right: bool,
+) {
+    let at = std.tasks.fiber_now()
+    let made = stage.with_mutex { mut s => stage_request(s, id, is_right) }
+    let .Some(request) = made else { return }
+    let is_for_others = stage.with_mutex { mut s => stage_route(s, by, request) is .PassOn { .. } }
+    let is_passed_on = is_for_others && requests.try_send(request.clone()).is_ok()
+    stage.with_mutex { mut s =>
+        s.sent.push(StageSent { session: id, by, at, is_right, is_passed_on })
+        if !is_for_others { hear_stage_cancel(mut s, by, at, request) }
+    }
+}
+
+priv fn flood_stage(
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    requests: std.sync.Channel<CancelRequest>,
+    id: u64,
+) {
+    let made = stage.with_mutex { mut s => stage_request(s, id, false) }
+    let .Some(request) = made else { return }
+    for _ in 0..STAGE_FLOOD_ROUNDS {
+        for _ in 0..STAGE_FLOOD_AT_ONCE { let _ = requests.try_send(request.clone()) }
+        std.tasks.fiber_sleep(STAGE_FLOOD_PAUSE)
+    }
+}
+
+priv fn sleep_until_stage(at: u64) { std.tasks.fiber_sleep(std.u64.saturating_sub(at, std.tasks.fiber_now())) }
+
+priv fn drive_stage(
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    stop: std.sync.WaitFlag,
+    requests: std.sync.Channel<CancelRequest>,
+    plan: StagePlan,
+    server: u64,
+) {
+    let fate = plan.fates[server]
+    for cue in plan.cues {
+        if cue.server != server || cue.at >= fate.ends_at { continue }
+        sleep_until_stage(cue.at)
+        stay_paused(fate)
+        match cue.deed {
+            .Open { session, is_running } => {
+                let own_now = own_time(plan.rates[server], std.tasks.fiber_now())
+                stage.with_mutex { mut s => open_stage_session(mut s, server, own_now, session, is_running) }
+            },
+            .Cancel { session, is_right } => send_stage_cancel(stage, requests, server, session, is_right),
+            .Flood { session } => flood_stage(stage, requests, session),
+        }
+    }
+    sleep_until_stage(fate.ends_at)
+    stop.notify_all()
+    requests.close()
+}
+
+priv fn stage_start_id(server: u64) -> [u8; 16] {
+    let start_id: [u8; 16] = b"the start of no0"
+    start_id[15] = server.to_u8()
+    start_id
+}
+
+priv fn act_on_stage(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    stops: Vec<std.sync.WaitFlag>,
+    queues: Vec<std.sync.Channel<CancelRequest>>,
+    plan: StagePlan,
+    actor: u64,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let server = actor / STAGE_TASKS
+    let task = actor % STAGE_TASKS
+    let fate = plan.fates[server]
+    let rate = plan.rates[server]
+    sleep_until_stage(fate.starts_at)
+    if task == STAGE_DRIVER {
+        drive_stage(stage, stops[server], queues[server], plan, server)
+        return true
+    }
+    provide { storage.SimKvStore(world, server) } {
+        provide {
+            StageStore(stage, server, fate), StageTold(stage, server, rate, fate),
+            StageClock(rate, fate, plan.faults.skew(server).ns), ClusterRandom(plan.schedule * 100 + actor),
+        } {
+            match task {
+                0 => keep_number(plan.sizes, stage_start_id(server), stops[server]),
+                1 => pass_on_requests(plan.sizes, queues[server]),
+                _ => keep_house(plan.sizes, txn.TxnSettings {}, stops[server]),
+            }
+        }
+    }
+    true
+}
+
+priv fn shown_key(key: [u8]) -> str {
+    let shown: Vec<str> = []
+    for byte in key { shown.push("$byte") }
+    std.text.join(shown, ".")
+}
+
+priv fn tell_stage_story(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    stage: std.sync.Shared<std.sync.Mutex<StageState>>,
+    plan: StagePlan,
+    started: u64,
+) -> StageStory {
+    let (landings, rows) = world.with_mutex { mut w => (w.landings(), w.contents()) }
+    let story = StageStory { fates: plan.fates.clone(), is_calm: plan.is_calm }
+    for at in 0..rows.len() {
+        let is_watermark = std.bytes.eq(rows.key(at), storage.marker_watermark_key())
+        if !is_watermark { story.left.push(shown_key(rows.key(at))) }
+    }
+    stage.with_mutex { mut s =>
+        for landing in landings {
+            for write in s.writes {
+                if write.transaction == landing.transaction {
+                    let landed = StageLanded {
+                        kind: write.kind, number: write.number, server: landing.server, at: started + landing.at_ns,
+                    }
+                    story.landed.push(landed)
+                }
+            }
+        }
+        for id in s.unknown {
+            if s.writes.any({ write => write.transaction == id && write.kind is .Claim }) {
+                story.unknown_claims.push(landings.any({ landing => landing.transaction == id }))
+            }
+        }
+        for one in s.opened { story.sessions.push(one.session) }
+        story.leases = s.leases.clone()
+        story.sent = s.sent.clone()
+        story.heard = s.heard.clone()
+        story.troubles = s.troubles.clone()
+        story.begins = s.begins.clone()
+    }
+    story
+}
+
+priv fn most_begins(begins: Vec<StageBegin>, server: u64) -> u64 {
+    let times: Vec<u64> = []
+    for begin in begins {
+        if begin.server == server { times.push(begin.at) }
+    }
+    most_in_a_second(times)
+}
+
+priv fn most_in_a_second(times: Vec<u64>) -> u64 {
+    let most: u64 = 0
+    let first: u64 = 0
+    for at in 0..times.len() {
+        while times[at] - times[first] >= SECOND { first += 1 }
+        most = std.num.max(most, at - first + 1)
+    }
+    most
+}
+
+test "the most in a second is counted over any second" {
+    assert most_in_a_second([]) == 0
+    assert most_in_a_second([0, 900 * MILLISECOND, 1_100 * MILLISECOND, 1_899 * MILLISECOND, 5 * SECOND]) == 3
+    assert most_in_a_second([0, SECOND]) == 1
+}

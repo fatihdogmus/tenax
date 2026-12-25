@@ -97,7 +97,8 @@ An overloaded server refuses work early instead of doing all of it slowly. This 
 | Transaction larger than Tenax's limit | `54000` |
 | `statement_timeout`, or cancelled by the client | `57014` |
 | `idle_in_transaction_session_timeout`, `transaction_timeout` | `25P03`, `25P04` |
-| Starting: catalog not loaded or format version not checked | `57P03` |
+| Starting: no server number, catalog not loaded or format version not checked | `57P03` |
+| The server number may belong to another server by now | `57P03`, only for new clients |
 | Shutting down | `57P01` |
 
 **Health checks.** A load balancer asks only about the server itself: started, catalog loaded, not shutting down. Trouble with FoundationDB is reported to monitoring and never removes or restarts a server, because it hits all servers at once.
@@ -131,7 +132,7 @@ A cancel request arrives on a new connection, and so perhaps at another server.
 * A cancel is read before login, and also when the queue or the number of connections is full. The server answers nothing and closes the connection. A wrong secret is ignored, and secrets are compared in constant time.
 * It cancels a statement that is running or waiting in the queue. An idle session is never disturbed.
 * If the server part names another live server, the request goes into that server's [mailbox](storage.md#key-layout), which its owner watches. A server passes on only a limited number at a time and drops the rest. A request is passed on once.
-* A server takes a free number in one transaction when it starts, and gives it up when it stops. A number whose heartbeat has stopped may be taken again. That is safe, because the secret of an old session does not match. In Milestone 1, without storage, the number is a setting.
+* A server takes a free number in one transaction when it starts, and gives it up when it stops. A number whose heartbeat has stopped may be taken again. That is safe, because the secret of an old session does not match. How this works, with all times, is in [server.md](server.md#the-server-number).
 * `pg_cancel_backend()` and `pg_terminate_backend()` use the same way. The server that receives the call checks the rights.
 
 ## Sources

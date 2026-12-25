@@ -21,6 +21,17 @@ PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must
 `docker compose rm --stop --force --volumes oracle` first.
 The script stores a fixed verifier, so that salt and keys are the same in every copy of the oracle, and puts its lines at the top of `pg_hba.conf`, because the first line that matches a connection decides.
 
+## A cluster for Tenax
+
+The program `tenax` needs a running FoundationDB cluster and FoundationDB's client library to start. So do the commands that start it:
+`wire --tenax`, `passwords --tenax`, `drivers --tenax` and `load`. Start the cluster:
+
+```
+docker compose up --detach --wait fdb-1 fdb-2 fdb-3
+```
+
+The commands use this cluster of `compose.yaml` and the library of step 2. No option names others.
+
 ## Run
 
 | Command | What it does |
@@ -173,7 +184,8 @@ testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax
 testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax simple copy
 ```
 
-The command starts the program on a free port of `127.0.0.1`, and stops it at the end. It needs no PostgreSQL.
+The command starts the program on a free port of `127.0.0.1`, and stops it at the end. It needs no PostgreSQL, but it needs
+[a cluster for Tenax](#a-cluster-for-tenax).
 It starts the program with `--login trust`, the databases `wire`, `postgres` and `template1`, and the version and time zone of the
 PostgreSQL that recorded the scripts. The users file has:
 
@@ -289,6 +301,8 @@ testkit/out/testkit passwords --seed 7 --passwords 500
 testkit/out/testkit passwords --every
 ```
 
+With `--tenax`, it also needs [a cluster for Tenax](#a-cluster-for-tenax).
+
 It compares NFKC of every code point, of each composite written in parts, of every combining mark next to one mark of every class, and of 5,000 drawn
 strings. Then PostgreSQL and Tenax make a verifier of 4,000 drawn passwords with the same salt. With `--every`, which takes minutes, each code point is
 also put into three passwords, which show the SASLprep tables that hold it. With `--tenax`, `tenax user` makes five users and `psql` logs in to the
@@ -320,6 +334,8 @@ docker compose build drivers
 testkit/out/testkit drivers --tenax testkit/out/tenax
 testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
 ```
+
+It needs [a cluster for Tenax](#a-cluster-for-tenax).
 
 It takes less than a minute. The programs and their drivers are in the image `tenax-drivers:1`, so nothing is installed on your computer. After a change
 in `testkit/drivers/`, build the image again.
@@ -359,7 +375,7 @@ testkit/out/testkit load --tenax testkit/out/tenax --only slow
 ```
 
 Each scenario starts its own server with fitting settings, prints what it measured next to the bounds, and stops the server. The command
-fails if a value is out of its bound.
+fails if a value is out of its bound. It needs [a cluster for Tenax](#a-cluster-for-tenax).
 
 | Scenario | What happens | What must hold |
 |---|---|---|
