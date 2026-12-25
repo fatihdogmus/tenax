@@ -7,6 +7,7 @@
 * **Several groupings at once:** `GROUPING SETS`, `CUBE` and `ROLLUP`.
 * **Functions that return sets** in the list of results, in PostgreSQL's order of evaluation.
 * Frames that keep many rows count towards the memory budget of the statement.
+* **Look at [blood_sql](https://github.com/pauldix/blood_sql) first,** a fast analytical engine in Blood under the Apache License 2.0: its [windows, groupings and sorts](https://github.com/pauldix/blood_sql/blob/adf9c34/docs/execution.md), and how it [searches for wrong results](https://github.com/pauldix/blood_sql/blob/adf9c34/docs/benchmarks.md#searching-for-wrong-results). It follows DataFusion and not PostgreSQL, so take methods from it and never behaviour. Ported code gets an entry in `NOTICE`.
 
 ## Exit criteria
 

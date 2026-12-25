@@ -8,6 +8,8 @@ Problems with the Blood language, its compiler, library or tools that made us wr
   [issues](https://github.com/anomalyco/blood/issues) first. If it is not there, put it under [Not reported](#not-reported) with the smallest program that shows
   it, and ask.
 * **A security problem never goes into this file,** because the repository is public. Tell the owner directly.
+* **Others have met many more.** If Blood surprises you and it is not below, look at the [notes of blood_sql](https://github.com/pauldix/blood_sql/blob/main/docs/blood-notes.md),
+  a large SQL engine in Blood: refused programs, slow checks and fast loops, each with a way out. They began with 0.0.21, so try a note on our version before you rely on it.
 * **Do not follow the issues here.** Whether one is open or fixed stands in the issue. Try the entries again when Blood is upgraded, and remove an entry
   together with its workaround.
 
