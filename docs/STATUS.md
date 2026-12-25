@@ -113,10 +113,13 @@ The nested statements show a gap: the memory of the parser [has no limit yet](se
 
 ## Milestone 2: BloodArch
 
-[BloodArch](../bloodarch/README.md) checks on every push which packages use each other. On 25 December 2026 it was shown once with a deliberately bad change
-that it reports a use that is not allowed (`tenax-types` of `tenax-wire`, `tenax-server` of `tenax-testkit`, and `bloodarch` of `tenax-types`), a circle, and
-a package that declares FFI but may not. The rule that shipped code never uses the simulated store is open: the smallest unit is a folder, and the
-simulated store gets its own only with the new package structure.
+[BloodArch](../bloodarch/README.md) checks on every push the list of allowed uses between packages, that each `package.blood` matches the uses of its
+package, that packages do not use each other in a circle, and that FFI is declared only in the packages of
+[ADR-0042](decisions/0042-three-ffi-packages.md). It also checks that the network services (`std.sys.Net`, `std.sys.Host`, `std.sys.Unix`,
+`std.sys.bind_udp`, `std.sys.dial_udp`) are used only in `tenax-server` and `tenax-testkit`, that `std.perf` and `storage.Transaction.open` are used
+only in `tenax-fdb-ffi`, that the simulated store (`tenax-storage/sim_*`) is used only in `tenax-testkit` and the tests, and that shipped code uses no
+`std.dbg`. On 25 December 2026 every rule was shown with a deliberately bad change, among them a use that is not allowed (`tenax-types` of
+`tenax-wire`, `tenax-server` of `tenax-testkit`, and `bloodarch` of `tenax-types`), a circle, and a package that declares FFI but may not.
 
 ## Milestone 2: values, keys, rows and layouts
 
