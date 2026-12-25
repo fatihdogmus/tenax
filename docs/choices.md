@@ -125,18 +125,18 @@ already call C. Problems, workarounds and reports are listed in [blood-problems.
 Tenax supports Linux on x86-64 and arm64. No reason given. macOS may work for development. arm64 is tested before each milestone gate and not on every push, so a fault that shows only there can stay
 unnoticed until then. (0044)
 
-### A distroless image
+### A chiselled image
 
-The image of Tenax that we publish is built on Google's distroless image `gcr.io/distroless/base-debian13`. It has no shell and no package manager that an attacker could use, and it already
-holds all that Tenax and FoundationDB's client library need: the C library, zlib and the system's time zone table. Tenax ships no time zone table of its own. When a country changes its rules, or for a
-security fix, we publish the image again on a newer base.
+The image of Tenax has no shell and no package manager that an attacker could use. It holds Tenax, FoundationDB's client library, and the few files of Ubuntu 26.04 that both need: the C library,
+zlib and the time zones. Canonical's tool `chisel` picks these files while the image is built. The tool is under the AGPL and is only run, never copied from, and it is not in the image. Tests use the same image that we publish.
 
-* The base has an older C library than the development machine, so the program inside must be built on an older system. What CI builds on Ubuntu 24.04 runs. What the development machine builds does not
-  start.
-* There is no shell for `docker exec`. The `debug` variant of the base has one.
-* `base-nossl-debian13` is smaller, but has no zlib, so FoundationDB's client library does not load.
+* **Fixes come from building again,** which takes the newest version of each file from Ubuntu. So two builds from the same commit can differ.
+* **Tenax ships no time zone table of its own,** neither in the program nor in the repository. When a country changes its rules, we publish the image again. Whoever runs Tenax without the image updates the package
+  `tzdata`.
+* There is no shell for `docker exec`.
 
-*Turned down:* an empty image (`scratch`). It would hold the same libraries, but we would have to copy them in and follow their security fixes ourselves. Ubuntu, which is larger and has a shell.
+*Turned down:* Google's distroless image (`base-debian13`). It is larger, and its C library is older than that of the development machine, so a program that is built there does not start. All of Ubuntu,
+which is about four times as large and has a shell.
 
 ### C code in two packages
 

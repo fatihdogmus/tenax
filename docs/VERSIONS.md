@@ -24,9 +24,12 @@ the same change.
 | FoundationDB's `fdbserver` and `fdbcli`, only for tests | 8.0.1, the version of the client | release files for x86-64 and arm64, one SHA-256 for each | `testkit/foundationdb.sha256`, `testkit/README.md`, `.github/actions/fdbserver/action.yaml` |
 | HAProxy, the [one address](architecture.md#how-clients-reach-a-server) | 3.4.10, the line with long-term support | image `haproxy:3.4.10@sha256:8d21e6334057c422ccebaed3d02a5c477569fa7bb2580c5d44185c07dd358bad` | `compose.servers.yaml` |
 | PgBouncer, optional | 1.26.2 | image of the CloudNativePG project, `ghcr.io/cloudnative-pg/pgbouncer:1.26.2@sha256:8de393efefa500815547af9008474a8af5ae7b1d50ef2197a027443c345d7b28` | `compose.servers.yaml` |
-| Ubuntu, the base of the image of Tenax | 26.04 | image `ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `deploy/Dockerfile` |
+| Ubuntu, where the [image of Tenax](choices.md#a-chiselled-image) is put together | 26.04 | image `ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `deploy/Dockerfile` |
+| `chisel`, which picks the files for it, not in the image | 1.5.1, AGPL 3.0 | release files for x86-64 and arm64, one SHA-256 for each | `deploy/Dockerfile` |
+| Canonical's lists of these files, for Ubuntu 26.04 | commit `479012c3b11526620f97fc0295d6a120afa69db1` | the commit | `deploy/Dockerfile` |
 
-The program in the image of Tenax is built outside of it, so the C library of the base must be at least as new as that of the machine that built it.
+The C library, zlib and the time zones in the image of Tenax are not pinned: each build takes the newest from Ubuntu 26.04. The program is built outside of the image, on a machine whose C library
+is not newer than that of Ubuntu 26.04.
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.

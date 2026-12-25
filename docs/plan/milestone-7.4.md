@@ -10,7 +10,7 @@ How somebody else installs Tenax, on one machine or in Kubernetes. The design co
   * Who may reach FoundationDB. Anybody who can has all the data, so only Tenax may.
   * How long Kubernetes waits for a server that leaves, so that it fits the [shutdown](../server.md#shutdown).
   * How machines are chosen, so that losing one never takes all servers or all HAProxy.
-* **The image to publish** is [distroless](../choices.md#a-distroless-image), for x86-64 and arm64, and CI builds it. Docker Compose and the tests use the same image from then on. A job builds it again regularly, so that security fixes and new time zone rules reach users without a new version of Tenax.
+* **Publishing [the image](../choices.md#a-chiselled-image)** for x86-64 and arm64 from CI. A job builds it again regularly, so that security fixes and new time zone rules reach users without a new version of Tenax.
 * **Helm chart:** Tenax servers and several HAProxy with [the same configuration](../architecture.md#how-clients-reach-a-server) as Docker Compose, behind one address ([ADR-0077](../decisions/0077-one-address-through-haproxy.md)). HAProxy can be switched off for users with a load balancer of their own.
 * **Docker Compose for trying it out:** one command starts everything on one machine.
 * **Guides:** a first start in a few minutes, and an installation in Kubernetes. Both say what is [not ready yet](milestone-7.md#the-first-pre-release).
