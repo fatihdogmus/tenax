@@ -8,8 +8,8 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 > and configuration are exempt.
 
 > **Read lazily.** Do not read every document up front. Open one when your task touches its topic. **If you change
-> something a document covers, you must read that document first.** Of the decision records, read the index and open only
-> the ones your task touches.
+> something a document covers, you must read that document first.** The [decision records](#decision-records) are the
+> exception: go through their list at the start of every task, and read the ones that it touches.
 
 > **Most changes touch no document.** A document changes only when a decision, a rule or something users see changes.
 > **Never write down** results, test numbers, dates, commits, progress, or what the code already says: they belong in the
@@ -22,7 +22,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 
 | Topic | Document | Read when | Contents |
 |---|---|---|---|
-| **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, questioning a major choice, meeting an old D number, and **always before adding a decision record** | Index of all decision records by topic, replaced and rejected ones included, what deserves a record, and the rules for writing one |
+| **Rules for decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Meeting an old D number or a record that is not in the [list below](#decision-records), and **always before adding a decision record** | What deserves a record, the rules for writing one, and the replaced and rejected records |
 | **Other choices** | [docs/choices.md](docs/choices.md) | Questioning a licence, a version, the order of the plan, an application, a benchmark or a way of working, and before copying anything from another project | What the owner chose outside design, architecture and verification, why, and what was turned down |
 | **Plan** | [docs/plan/README.md](docs/plan/README.md) | Starting, finishing or reviewing milestone work. Read this page and the file of your own milestone only. | Goal, all milestones and which are done, what is not built. One file per milestone, or per part of a large one, with its tasks and exit criteria, plus [phase gates](docs/plan/phase-gates.md) and [risks](docs/plan/risks.md) |
 | **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | The whole system in one page, life of a statement, packages and their jobs, FFI isolation, security and deployment |
@@ -47,8 +47,122 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
+## Decision records
+
+> **Go through this list at the start of every task,** and again when the task turns to something new. **Read every record that
+> your task touches, in full, before you design, write or review anything.** The titles say what was decided. The records say
+> why, what was turned down and what must not break. Whoever briefs a subagent names the records that it must read.
+
 **Accepted decision records are locked.** Only the owner accepts, replaces or rejects one. If one looks wrong or blocks you,
-stop and tell the owner why. Write a new record only if the owner agrees.
+stop and tell the owner why. Write a new record only if the owner agrees. All records below hold. The
+[replaced and rejected ones](docs/decisions/README.md#decisions-that-do-not-hold) are listed with the rules for writing one.
+
+**Foundations and scope**
+
+- [0005](docs/decisions/0005-written-in-blood.md) Write Tenax in Blood
+- [0006](docs/decisions/0006-all-data-in-foundationdb.md) Keep all data in FoundationDB and none in the SQL nodes
+- [0040](docs/decisions/0040-long-transactions-later.md) Add long transactions and lock waiting after v1.0
+- [0041](docs/decisions/0041-built-in-extensions.md) Offer popular extensions as built-in versions, after v1.0
+
+**Dependencies**
+
+- [0009](docs/decisions/0009-foundationdb-8.md) Use FoundationDB 8.0 although it is marked as a pre-release
+- [0075](docs/decisions/0075-postgresql-18-6.md) Follow PostgreSQL 18.6, the version whose grammar our parser has
+- [0042](docs/decisions/0042-three-ffi-packages.md) Let only three packages call C code
+
+**PostgreSQL compatibility**
+
+- [0002](docs/decisions/0002-parser-linking.md) Link `libpg_query` as an archive and convert its JSON tree by hand
+- [0007](docs/decisions/0007-postgresql-parser.md) Parse SQL with PostgreSQL's own parser
+- [0008](docs/decisions/0008-postgresql-catalog-data.md) Take types, functions and operators from PostgreSQL's catalog files
+- [0028](docs/decisions/0028-collations.md) Compare text byte by byte first, and add ICU collations in Phase 3
+- [0029](docs/decisions/0029-exact-errors.md) Report errors exactly as PostgreSQL does
+- [0034](docs/decisions/0034-postgresql-as-oracle.md) Let a real PostgreSQL server decide unclear behaviour
+
+**Storage**
+
+- [0010](docs/decisions/0010-rows-by-primary-key.md) Store rows in primary key order, or under a random number if there is no key
+- [0011](docs/decisions/0011-hash-buckets.md) Spread hot keys over hash buckets, in Phase 2
+- [0012](docs/decisions/0012-key-encoding.md) Encode keys so that their bytes sort like the SQL values
+- [0013](docs/decisions/0013-row-encoding.md) Store rows by column number, so that adding a column rewrites nothing
+- [0048](docs/decisions/0048-stored-format-versions.md) Give every stored format a version
+- [0058](docs/decisions/0058-room-in-the-stored-format.md) Index entries carry a format byte like rows, and keys and values stay below FoundationDB's limits
+- [0059](docs/decisions/0059-key-layout-from-the-catalog.md) The catalog describes how a table's keys are built
+- [0067](docs/decisions/0067-rows-hold-every-column.md) A stored row holds every column, also those of its key
+- [0069](docs/decisions/0069-one-database-can-be-restored.md) The key layout allows one database to be restored alone
+
+**Transactions and sequences**
+
+- [0014](docs/decisions/0014-one-foundationdb-transaction.md) Run each SQL transaction as exactly one FoundationDB transaction
+- [0015](docs/decisions/0015-always-strictly-serializable.md) Run every isolation level as strictly serializable
+- [0016](docs/decisions/0016-row-locks-conflict.md) Row locks conflict instead of waiting
+- [0019](docs/decisions/0019-copy-all-or-nothing.md) `COPY` loads everything or nothing, and is split only on request
+- [0020](docs/decisions/0020-write-buffer.md) Keep a transaction's writes in memory until `COMMIT`
+- [0021](docs/decisions/0021-commit-marker-and-fence.md) Settle an unknown commit with a marker and a fence
+- [0022](docs/decisions/0022-sequence-blocks.md) Hand out sequence numbers from blocks that an epoch can cancel
+- [0044](docs/decisions/0044-view-at-first-statement.md) A transaction's view of the data begins at its first statement
+- [0045](docs/decisions/0045-retry-only-whole-transactions.md) Retry by itself only a single statement of which nothing was sent
+- [0046](docs/decisions/0046-skip-locked-opt-in.md) `SKIP LOCKED` is an error unless a setting turns it into a plain lock
+- [0047](docs/decisions/0047-foreign-key-reference-key.md) Foreign key checks conflict on a reference key, not on the parent row
+- [0061](docs/decisions/0061-renew-the-snapshot.md) A transaction renews its snapshot instead of ending after five seconds
+- [0062](docs/decisions/0062-checks-see-the-latest-write.md) Queries see the writes of earlier commands, checks see the latest write
+- [0071](docs/decisions/0071-a-lost-snapshot-stays-lost.md) A transaction that lost its snapshot can never commit, whatever it rolls back
+- [0072](docs/decisions/0072-children-key.md) Deleting a parent conflicts on a children key, not on the whole child table
+- [0074](docs/decisions/0074-advisory-locks-lock.md) Advisory locks really lock
+
+**Protocol and sessions**
+
+- [0064](docs/decisions/0064-a-cancel-finds-its-server.md) The cancel key names its server, and other servers pass the request on
+- [0065](docs/decisions/0065-nothing-sent-means-no-byte-left.md) "Nothing was sent" means that no byte has left the server
+- [0066](docs/decisions/0066-slow-clients-hold-memory-not-threads.md) A slow client holds a limited amount of memory, and never a thread
+- [0070](docs/decisions/0070-the-session-is-a-plain-function.md) The session is one plain function, and PostgreSQL judges its model
+
+**Catalog and schema changes**
+
+- [0023](docs/decisions/0023-catalog-in-foundationdb.md) Keep the catalog in FoundationDB, cached on every node
+- [0024](docs/decisions/0024-schema-changes-abort-only-users.md) A schema change aborts only the transactions that used the changed object
+- [0025](docs/decisions/0025-online-schema-changes.md) Change large tables online, in four states
+- [0054](docs/decisions/0054-transaction-keeps-its-catalog.md) A transaction uses the catalog of its own view of the data until it ends
+- [0055](docs/decisions/0055-reload-only-changed-objects.md) After a schema change, a server reloads only the objects that changed
+- [0056](docs/decisions/0056-drop-reads-its-dependents.md) `DROP` checks its dependents in the database, not in its cache
+
+**Execution**
+
+- [0026](docs/decisions/0026-pull-based-executor.md) Execute queries with a closed set of pull-based operators
+- [0027](docs/decisions/0027-rules-before-costs.md) Plan by fixed rules first and by cost in Phase 3
+- [0053](docs/decisions/0053-bounded-statement-queue.md) Statements wait in one short queue before they touch the database
+- [0057](docs/decisions/0057-one-read-queue-per-statement.md) All reads of a statement go through one queue with a memory limit
+- [0073](docs/decisions/0073-the-planner-causes-no-errors.md) The planner never causes an error that the query as written does not have
+
+**FoundationDB client**
+
+- [0001](docs/decisions/0001-fdb-callbacks.md) Wait for FoundationDB through one `eventfd` per transaction
+- [0030](docs/decisions/0030-two-foundationdb-clients.md) Start with FoundationDB's C client and write one in Blood later
+
+**Security and deployment**
+
+- [0031](docs/decisions/0031-databases-by-key-prefix.md) Keep many databases in one cluster, separated by a key prefix
+- [0032](docs/decisions/0032-blood-tls.md) Use Blood's own TLS and cryptography, behind a replaceable interface
+- [0077](docs/decisions/0077-one-address-through-haproxy.md) Clients reach Tenax at one address, through an HAProxy that we ship
+- [0078](docs/decisions/0078-deployed-and-scaled-separately.md) Tenax and FoundationDB are deployed, scaled and upgraded separately
+
+**Testing**
+
+- [0003](docs/decisions/0003-simulation-speed.md) Run simulations in the interpreter, as many short seeds
+- [0004](docs/decisions/0004-fdbserver-simulator-bridge.md) Load Tenax into FoundationDB's simulator as a shared library
+- [0033](docs/decisions/0033-postgresql-test-suite.md) Measure compatibility with PostgreSQL's own tests, unchanged
+- [0035](docs/decisions/0035-two-comparison-modes.md) Compare test output twice: byte for byte, and with free row order
+- [0036](docs/decisions/0036-three-tiers.md) Sort PostgreSQL's tests into three tiers, and list every accepted difference
+- [0037](docs/decisions/0037-generated-input-and-simulation.md) Test with generated input, simulation and model checking by default
+- [0043](docs/decisions/0043-core-statements.md) Count single statements as a second gate for Phase 1
+- [0049](docs/decisions/0049-internal-settings.md) Run the same tests again with other internal settings
+- [0050](docs/decisions/0050-serial-order.md) Judge overlapping transactions by serial order, not by PostgreSQL's text
+- [0051](docs/decisions/0051-replay-commits.md) Check simulated runs by replaying the commits in FoundationDB's order
+- [0052](docs/decisions/0052-isolation-suites.md) Run PostgreSQL's isolation tests and the Hermitage scenarios in the same runner
+- [0060](docs/decisions/0060-judge-tenax-by-commit-order.md) Tenax must fit the order of its commits, and may not fail a transaction for nothing
+- [0063](docs/decisions/0063-the-tape-orders-the-simulation.md) In simulation, the tape decides in which order things happen
+- [0068](docs/decisions/0068-replay-sql-histories-on-postgresql.md) Runs with real SQL and several sessions are replayed on PostgreSQL
+- [0076](docs/decisions/0076-climbing-rules.md) Measure progress so that it cannot be faked or slide back
 
 ## Rules for every change
 
