@@ -1,0 +1,16 @@
+# Milestone 4.3: Moving Data, Large Data & the First Benchmarks
+
+[Back to Milestone 4](milestone-4.md)
+
+* **Locality report:** a command of `tenax-server` that shows how each table and index is spread over FoundationDB's shards, and which ranges are hot.
+* **Scaling FoundationDB under load:** add storage processes (scale-out), and exclude them (scale-in), while clients write all the time.
+* **Large runs without faults** on a real FoundationDB, because faults keep the data small ([why](../testing.md#simulation-generated-input-and-model-checking)).
+* **Benchmark runner ([BENCHMARKS.md](../BENCHMARKS.md)):** Pin the tools and build the `tenax-testkit` runner (start cluster, load, run, check, write one result file). First workloads: KV and YCSB. Record results; do not tune for them.
+
+## Exit criteria
+
+* [ ] Unmodified schemas (zero manual shard keys) spread across ≥3 FDB storage servers in the locality report.
+* [ ] Live storage-node addition and exclusion complete under load with only retryable client errors.
+* [ ] After each move of data, FoundationDB's own consistency check runs to the end and finds nothing.
+* [ ] [Large runs without faults](../testing.md#simulation-generated-input-and-model-checking) load several gigabytes, go just below and just above every limit, and split ranges on the way. Everything that was acknowledged is read back unchanged.
+* [ ] KV and YCSB run to completion against the 3 SQL nodes, on the RocksDB engine and on `ssd`, with result files committed.

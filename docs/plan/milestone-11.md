@@ -2,17 +2,13 @@
 
 [Back to the plan](README.md)
 
-* Complete the PostgreSQL array types begun in Milestone 5 (table columns, multi-dimensional, slicing, array operators/aggregates), `json` and `jsonb` begun in Milestone 5 (comparison, path queries, containment `@>`, existence `?`, full `jsonb_*` OID family), and add range types, domains, enums, composite types, and `inet` and `cidr`.
-* Implement **GIN inverted indexes** ([B-tree indexes first](../choices.md#b-tree-indexes-first)) on FDB for `jsonb`, arrays, and `tsvector`/`tsquery` full-text search, integrated with Milestone 8 online backfill.
-* Implement **ICU collations** ([ADR-0028](../decisions/0028-collations.md)): `CREATE COLLATION`, per-column/per-expression `COLLATE`, and ICU sort-key encoding inside the `@budget`-gated order-preserving key codec ([ADR-0012](../decisions/0012-key-encoding.md)).
+Four parts:
 
-## To decide with the owner
+| Part | What it builds | Afterwards |
+|---|---|---|
+| [11.1](milestone-11.1.md) | All of arrays, and enums, domains, composite types, ranges and network addresses | Columns can hold more than single values |
+| [11.2](milestone-11.2.md) | All of JSON | Queries can look into JSON, and two more applications run |
+| [11.3](milestone-11.3.md) | Full-text search and GIN indexes | Searches inside texts, arrays and JSON are fast |
+| [11.4](milestone-11.4.md) | ICU collations | Text sorts by the rules of a language |
 
-* Bring the extension `uuid-ossp` forward, for Fineract.
-
-## Exit criteria
-
-* [ ] Tier B test groups for arrays, `json`/`jsonb`, enums, domains, ranges, full-text search, GIN indexes, and ICU collations pass in order-aware mode.
-* [ ] Algebraic hash/equality PBT, wire text-vs-binary PBT, and ICU sort-order PBT pass against PostgreSQL 18 across Unicode, `jsonb`, and multi-dimensional array edge cases.
-* [ ] Multi-node Blood DST passes for GIN online index backfill under concurrent `jsonb`/array updates and partitions.
-* [ ] The tests of Healthchecks and Fineract give the same results as on PostgreSQL 18 ([seven more applications](../choices.md#seven-more-applications)).
+11.1 to 11.3 follow each other: JSON functions return arrays and rows, and a GIN index is an index over arrays, JSON and texts. 11.4 needs none of them and can run beside them.

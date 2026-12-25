@@ -4,6 +4,8 @@ What gets built, in which order, and what must be true before each step counts a
 
 **Working on a milestone? Read only its file.** Each one lists the tasks and the exit criteria.
 
+**Large milestones have parts,** such as 3.1 to 3.4. Each part is a milestone of its own, with its own file, exit criteria and approval. The file of the large one says in which order the parts come and why. Where another document says "Milestone 3", it means all of its parts: something is due *from* Milestone 3 as soon as the part that builds it is done, and Milestone 3 *ends* with its last part.
+
 - A box is ticked when its criterion is met, together with the change that meets it.
 - Nothing else about progress is written down here: no results, dates, commits or test numbers. CI has them.
 - Tasks and criteria change only when the owner decides something. There are no time estimates.
@@ -28,20 +30,54 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | 0 | Workspace, regression runner, audit of the tests | Done ([old text](https://github.com/fatihdogmus/tenax/blob/3289b66/docs/PLAN.md#milestone-0-workspace-oracle-harness--dependency-audit)) |
 | [1](milestone-1.md) | Wire protocol, sessions, the server | Done, except one criterion that needs Milestone 5 |
 | [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | In progress |
-| [3](milestone-3.md) | Core SQL, transactions through SQL, `COPY` | |
-| [4](milestone-4.md) | Proof under network splits, failures and moving data | |
-| [5](milestone-5.md) | Indexes, constraints, joins, sequences, what applications need | |
+| [**3**](milestone-3.md) | **Core SQL** | |
+| [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | |
+| [3.2](milestone-3.2.md) | Transactions through SQL | |
+| [3.3](milestone-3.3.md) | All types and functions of Phase 1, and the measurements | |
+| [3.4](milestone-3.4.md) | `COPY`, temporary tables, `ALTER TABLE`, `test_setup` | |
+| [**4**](milestone-4.md) | **Proof under failures** | |
+| [4.1](milestone-4.1.md) | One address for clients: the image, HAProxy, stopping and adding servers | |
+| [4.2](milestone-4.2.md) | Network splits, killed and frozen processes | |
+| [4.3](milestone-4.3.md) | Moving data, large data, the first benchmarks | |
+| [**5**](milestone-5.md) | **A relational database** | |
+| [5.1](milestone-5.1.md) | Indexes, `UNIQUE`, `ON CONFLICT` | |
+| [5.2](milestone-5.2.md) | Joins, grouping, subqueries, `WITH` | |
+| [5.3](milestone-5.3.md) | `CHECK` and foreign keys, also deferred ones | |
+| [5.4](milestone-5.4.md) | Sequences, views, prepared statements | |
+| [5.5](milestone-5.5.md) | What applications need: some of arrays, stored JSON, driver metadata, advisory locks | |
+| [5.6](milestone-5.6.md) | Recorded applications and the main benchmarks | |
 | [6](milestone-6.md) | All of Tier A | |
-| [7](milestone-7.md) | Real applications and the first benchmarks | |
+| [**7**](milestone-7.md) | **Real applications and the first published numbers** | |
+| [7.1](milestone-7.1.md) | Django, SQLAlchemy, Gitea, Keycloak | |
+| [7.2](milestone-7.2.md) | Temporal, Redmine, Nextcloud, and how long transactions last | |
+| [7.3](milestone-7.3.md) | Phase 1 benchmarks | |
 | **Phase 2: Scale** | **Removes what limits Phase 1 in large deployments** | |
 | [8](milestone-8.md) | Online schema changes | |
 | [9](milestone-9.md) | Writes that scale with the number of machines | |
-| [10](milestone-10.md) | A FoundationDB client in Blood, and Tenax inside FoundationDB's simulator. Runs beside other milestones | |
+| [**10**](milestone-10.md) | **Below the storage interface.** Runs beside other milestones | |
+| [10.1](milestone-10.1.md) | Tenax inside FoundationDB's simulator | |
+| [10.2](milestone-10.2.md) | A FoundationDB client in Blood | |
 | **Phase 3: v1.0** | **Completes Tier B and makes Tenax ready for production** | |
-| [11](milestone-11.md) | Arrays, JSON, GIN indexes, ICU collations | |
-| [12](milestone-12.md) | `PL/pgSQL`, triggers, window functions, partitioning | |
-| [13](milestone-13.md) | Planning by cost, and all of Tier B | |
-| [14](milestone-14.md) | Security, operations, certification of v1.0 | |
+| [**11**](milestone-11.md) | **Types, search and collations** | |
+| [11.1](milestone-11.1.md) | All of arrays, ranges, types made by users | |
+| [11.2](milestone-11.2.md) | All of JSON | |
+| [11.3](milestone-11.3.md) | Full-text search and GIN indexes | |
+| [11.4](milestone-11.4.md) | ICU collations | |
+| [**12**](milestone-12.md) | **Programs in the database, analytics and partitions** | |
+| [12.1](milestone-12.1.md) | SQL functions, `PL/pgSQL`, cursors | |
+| [12.2](milestone-12.2.md) | Triggers, views that can be changed, `MERGE` | |
+| [12.3](milestone-12.3.md) | Window functions and grouping sets | |
+| [12.4](milestone-12.4.md) | Inheritance and partitioning | |
+| [**13**](milestone-13.md) | **All of Tier B** | |
+| [13.1](milestone-13.1.md) | Roles, privileges, row-level security | |
+| [13.2](milestone-13.2.md) | The features of Tier B that no other milestone builds | |
+| [13.3](milestone-13.3.md) | Statistics and planning by cost | |
+| [13.4](milestone-13.4.md) | The climb to all of Tier B | |
+| [**14**](milestone-14.md) | **Ready for production** | |
+| [14.1](milestone-14.1.md) | TLS and the client's address | |
+| [14.2](milestone-14.2.md) | Kubernetes, metrics, tracing | |
+| [14.3](milestone-14.3.md) | Backup, restore, upgrades | |
+| [14.4](milestone-14.4.md) | Certification of v1.0 | |
 
 ## What is not built
 

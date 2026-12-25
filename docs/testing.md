@@ -163,7 +163,7 @@ Whole files say little about joins, constraints or sequences, because every such
 * It cannot be 100%, because some of these statements read rows that a Tier B statement wrote.
 * A statement counts as passed in order-aware mode, as on the scoreboard.
 
-Milestone 5 also builds [what real applications need](plan/milestone-5.md#what-real-applications-need), such as some of arrays, stored JSON and deferrable foreign keys. In the tiers and the audit, all of that still counts as Tier B.
+Milestone 5 also builds [what real applications need](plan/milestone-5.5.md), such as some of arrays, stored JSON and deferrable foreign keys. In the tiers and the audit, all of that still counts as Tier B.
 
 ### Isolation tests
 

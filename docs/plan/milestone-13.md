@@ -2,12 +2,13 @@
 
 [Back to the plan](README.md)
 
-* Implement `ANALYZE` writing PostgreSQL-compatible column statistics (null fraction, distinct count, MCVs, histograms) into FDB catalog tables (`pg_statistic`).
-* Upgrade `tenax-planner` to a cost-based optimizer accounting for FDB network RTT, range-scan bandwidth, batched index lookups, hash-salt fanout, and join-order selectivity.
-* Execute the parallel agent regression climb across all remaining **Tier B** test files.
+Four parts:
 
-## Exit criteria
+| Part | What it builds | Afterwards |
+|---|---|---|
+| [13.1](milestone-13.1.md) | Roles, privileges and row-level security | Users can be given exactly the rights they need |
+| [13.2](milestone-13.2.md) | The features of Tier B that no other milestone builds | Nothing in Tier B is a missing feature any more |
+| [13.3](milestone-13.3.md) | Statistics and planning by cost | Large joins are run in a good order |
+| [13.4](milestone-13.4.md) | The climb to all of Tier B | v1.0's compatibility is reached |
 
-* [ ] **100% of Tier A + Tier B** passes in order-aware mode (serially and in parallel) with frozen expected files and an empty or owner-approved ledger.
-* [ ] Metamorphic planner PBT passes verifying `CostPlan(Q) ≡ SeqScan(Q)` across complex multi-join, subquery, and partitioned workloads.
-* [ ] Cost-based planner demonstrably outperforms Phase 1 rule-based plans on the TPC-H derived workload, and is no slower on the TPC-C derived one.
+**Why roles are here and not with the other security in Milestone 14:** 13.4 needs all of Tier B, and 63 test files use roles or privileges. 13.1 to 13.3 hardly depend on each other. 13.4 comes last.

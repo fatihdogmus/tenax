@@ -1,0 +1,13 @@
+# Milestone 13.4: Tier B Regression Climb
+
+[Back to Milestone 13](milestone-13.md)
+
+* Execute the parallel agent regression climb across all remaining **Tier B** test files, with the loop of [Milestone 6](milestone-6.md).
+* Many files of Tier B were left with exceptions by earlier parts, because they mix features. Each of those lists must be empty at the end.
+* The isolation specs of [groups 2 and 3](../audit/isolation-specs.md#group-2-judged-by-serial-orders) that need Phase 3 join, under the rules that hold for Tenax.
+
+## Exit criteria
+
+* [ ] **100% of Tier A + Tier B** passes in order-aware mode (serially and in parallel) with frozen expected files and an empty or owner-approved ledger.
+* [ ] The nightly rate on newly generated queries has not fallen during the climb.
+* [ ] All isolation specs of groups 1 to 3 pass under the rules of [ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md) and the owner's rule for group 3.

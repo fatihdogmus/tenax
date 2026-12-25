@@ -11,6 +11,12 @@ Parallelizable agent loop (one failing Tier A file per agent, leveraging Blood's
 
 At the start, the owner sets the share of the [core statements](../testing.md#the-core-statements) that must pass. The loop then covers those too.
 
+Not split into parts, because it is one loop that ends when the numbers are reached. Some work in it can be seen in advance:
+
+* **Small features that only a Tier A test needs** ([list](../audit/tier-a-dependencies.md#hidden-needs-in-the-other-tier-a-tests)): conversion from `LATIN1`, `EUC_JP` and `EUC_KR`, Unicode normalization, turning a stored view back into SQL, `ORDER BY ... USING`, and a view that depends on a primary key.
+* **The first ledger entries,** for the eight statements of Tier A that print a plan ([which](../audit/tier-a-dependencies.md#hidden-needs-in-the-other-tier-a-tests)). The owner approves each.
+* **A tool that breaks the code on purpose** ([climbing with agents](../testing.md#climbing-with-agents)), for the third criterion below.
+
 ## Exit criteria
 
 * [ ] 100% of Tier A passes in order-aware mode serially and under PostgreSQL's `parallel_schedule` concurrency, with the ledger empty or owner-approved.
