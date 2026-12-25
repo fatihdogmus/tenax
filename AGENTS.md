@@ -109,6 +109,7 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
 - [0071](docs/decisions/0071-a-lost-snapshot-stays-lost.md) A transaction that lost its snapshot can never commit, whatever it rolls back
 - [0072](docs/decisions/0072-children-key.md) Deleting a parent conflicts on a children key, not on the whole child table
 - [0074](docs/decisions/0074-advisory-locks-lock.md) Advisory locks really lock
+- [0079](docs/decisions/0079-advisory-locks-with-a-fence.md) An advisory lock is a record in FoundationDB, and losing it stops its owner from committing
 
 **Protocol and sessions**
 
