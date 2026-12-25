@@ -68,7 +68,7 @@ Every run in CI attaches its scoreboard.
 | Parser (`tenax-parser`) | Done for transactions, settings, `SELECT` without `FROM` and plain `VALUES`. Everything else gets `0A000` |
 | One client's connection, and answers to statements that need no storage (`tenax-server`) | Done |
 | The program `tenax` around it: sockets, queue, limits, cancel, shutdown, health check and log ([server.md](server.md)) | Done, without TLS. A cancel request for another server is dropped until Milestone 2 |
-| Its [simulation](testing.md#the-simulated-server) | Done: 37 goals, all reached in the 400 runs of each `blood test`. With 35 of them, more than 300,000 other runs had no problem |
+| Its [simulation](testing.md#the-simulated-server) | Done: 37 goals, all reached in the 400 runs of each `blood test`. With 35 of them, more than 300,000 other runs had no problem, but many of these repeated each other, because neighbouring seeds overlapped before Blood 0.0.23 |
 | Load test | Done, numbers [below](#load-test) |
 | [Real drivers](../testkit/README.md#real-drivers) | Done: `psql`, `libpq`, `psycopg`, JDBC and `tokio-postgres` print the same with Tenax as with PostgreSQL 18.6, in 22 sections each |
 | arm64 | A workflow that is started by hand. It passed for `a91b0af` on 25 December 2026 |

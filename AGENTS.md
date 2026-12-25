@@ -116,8 +116,7 @@ stop and tell the owner why. Write a new record only if the owner agrees.
 ## Updating the skill
 
 `.agents/skills/blood/` is copied from `skills/blood/` in https://github.com/anomalyco/blood at tag
-`v0.0.22` (MIT, see its `LICENSE`), without the three compiler-repo maintenance scripts. Don't edit
-it by hand. When the Blood toolchain version changes, copy the skill again from the matching tag and
+`v0.0.23` (MIT, see its `LICENSE`, which we add). Don't edit it by hand. When the Blood toolchain version changes, copy the skill again from the matching tag and
 update the version here.
 
 ## Working in this repository

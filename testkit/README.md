@@ -7,7 +7,7 @@ against it. It also runs tests of overlapping transactions: PostgreSQL's isolati
 
 ## Set up
 
-You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer, `make`,
+You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer, `make`,
 `curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [parser-ffi/README.md](../parser-ffi/README.md) says.
