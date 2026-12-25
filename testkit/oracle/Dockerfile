@@ -1,5 +1,5 @@
-# The PostgreSQL oracle: the official PostgreSQL 18.6 image plus what its regression suite needs and
-# the image lacks. The server and psql themselves are not changed. compose.yaml builds it.
+# The PostgreSQL oracle: the official PostgreSQL 18.6 image plus what its regression suite and the wire
+# scripts need and the image lacks. The server and psql themselves are not changed. compose.yaml builds it.
 #
 # "regress" and "isolation" are further build contexts: third_party/postgres-regress and
 # third_party/postgres-isolation.
@@ -44,5 +44,6 @@ COPY --from=build /build/postgresql/src/test/regress/regress.so /regress-lib/
 COPY --from=build /build/postgresql/src/test/regress/pg_regress /regress-lib/
 COPY --from=build /build/postgresql/src/test/isolation/isolationtester /regress-lib/
 COPY --from=build /build/postgresql/src/test/isolation/pg_isolation_regress /regress-lib/
+COPY --chmod=644 scram.sh /docker-entrypoint-initdb.d/
 # Tests write files here, from the server and from psql. A new volume copies the owner.
 RUN install --directory --owner=postgres --group=postgres /regress-build

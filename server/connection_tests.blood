@@ -1,0 +1,524 @@
+namespace server
+
+priv const CANCELED: str = "ERROR 57014 canceling statement due to user request"
+priv const SHUT_DOWN: str = "FATAL 57P01 terminating connection due to administrator command"
+priv const MOST_STEPS: u64 = 10_000
+
+layer Directory.Listed: Directory {
+    fn account(user: [u8]) -> wire.Account {
+        if !std.bytes.starts_with(user, "scram_") { return wire.Account { method: .Trust, verifier: .None } }
+        if !std.bytes.eq(user, "scram_user") { return wire.Account { method: .ScramSha256, verifier: .None } }
+        wire.Account { method: .ScramSha256, verifier: (try wire.Verifier.make("right", "0123456789abcdef", 1)).ok() }
+    }
+    fn role(user: [u8]) -> Option<Role> {
+        if std.bytes.eq(user, "postgres") { return .Some(Role { superuser: true }) }
+        if std.bytes.eq(user, "scram_user") { return .Some(Role { superuser: false }) }
+        Option.None
+    }
+    fn has_database(name: [u8]) -> bool { std.bytes.eq(name, "wire") }
+}
+
+priv fn new_connection() -> Connection {
+    let secret: Vec<u8> = []
+    for value in 0..32 { secret.push((100 + value).to_u8()) }
+    Connection.new(ConnectionStart {
+        login: wire.LoginSeed { nonce: b"0123456789abcdefgh", salt_secret: secret.clone(), iterations: 1 },
+        process: 4711,
+        secret,
+        server_version: "18.6",
+        settings: [("TimeZone", "Etc/UTC")],
+    })
+}
+
+priv fn framed(kind: u8, body: [u8]) -> Vec<u8> { claimed(kind, body.len() + 4, body) }
+
+priv fn claimed(kind: u8, length: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    out.push_u32_be(length.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn first_packet(code: u32, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_u32_be(code)
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_text(mut out: Vec<u8>, text: [u8]) {
+    out.push_bytes(text)
+    out.push(0)
+}
+
+priv fn startup_bytes(minor: u32, parameters: Vec<(str, str)>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for (name, value) in parameters {
+        push_text(mut body, name)
+        push_text(mut body, value)
+    }
+    body.push(0)
+    first_packet(196_608 + minor, body)
+}
+
+priv fn startup_for(user: str) -> Vec<u8> { startup_bytes(0, [("user", user.clone()), ("database", "wire")]) }
+
+priv fn ssl_request() -> Vec<u8> { first_packet(80_877_103, []) }
+
+priv fn gss_request() -> Vec<u8> { first_packet(80_877_104, []) }
+
+priv fn push_formats(mut out: Vec<u8>, formats: Vec<i16>) {
+    out.push_u16_be(formats.len().to_u16())
+    for format in formats { out.push_u16_be(format.to_u16()) }
+}
+
+priv fn push_values(mut out: Vec<u8>, values: Vec<Option<Vec<u8>>>) {
+    out.push_u16_be(values.len().to_u16())
+    for value in values {
+        if value is .Some(bytes) {
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        } else {
+            out.push_u32_be(0xffff_ffff)
+        }
+    }
+}
+
+priv fn target_byte(target: wire.Target) -> u8 { if target is .Statement { 'S' } else { 'P' } }
+
+priv fn command_bytes(message: wire.ClientMessage) -> Vec<u8> {
+    let body: Vec<u8> = []
+    match message {
+        .Query(query) => {
+            push_text(mut body, query)
+            framed('Q', body)
+        },
+        .Parse { name, query, types } => {
+            push_text(mut body, name)
+            push_text(mut body, query)
+            body.push_u16_be(types.len().to_u16())
+            for oid in types { body.push_u32_be(oid) }
+            framed('P', body)
+        },
+        .Bind { portal, statement, parameter_formats, parameters, result_formats } => {
+            push_text(mut body, portal)
+            push_text(mut body, statement)
+            push_formats(mut body, parameter_formats)
+            push_values(mut body, parameters)
+            push_formats(mut body, result_formats)
+            framed('B', body)
+        },
+        .Execute { portal, max_rows } => {
+            push_text(mut body, portal)
+            body.push_u32_be(max_rows.to_u32())
+            framed('E', body)
+        },
+        .Describe { target, name } => {
+            body.push(target_byte(target))
+            push_text(mut body, name)
+            framed('D', body)
+        },
+        .Close { target, name } => {
+            body.push(target_byte(target))
+            push_text(mut body, name)
+            framed('C', body)
+        },
+        .FunctionCall { function, argument_formats, arguments, result_format } => {
+            body.push_u32_be(function)
+            push_formats(mut body, argument_formats)
+            push_values(mut body, arguments)
+            body.push_u16_be(result_format.to_u16())
+            framed('F', body)
+        },
+        .Sync => framed('S', []),
+        .Flush => framed('H', []),
+        _ => framed('X', []),
+    }
+}
+
+priv fn query_bytes(query: str) -> Vec<u8> { command_bytes(.Query(query.clone())) }
+
+priv struct Frame {
+    kind: u8
+    body: Vec<u8>
+}
+
+priv fn frames_in(bytes: [u8], refusals: u64) -> Vec<Frame> {
+    let frames: Vec<Frame> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if frames.len() < refusals {
+            frames.push(Frame { kind: bytes[at], body: [] })
+            at += 1
+            continue
+        }
+        let end = at + 1 + std.bytes.load_u32_be(bytes, at + 1).to_u64()
+        frames.push(Frame { kind: bytes[at], body: bytes[at + 5..end].to_vec() })
+        at = end
+    }
+    frames
+}
+
+priv fn texts_of(body: [u8]) -> Vec<str> { std.text.from_utf8_lossy(body).split("\0") }
+
+priv fn told_fields(body: [u8]) -> str {
+    let words: Vec<str> = []
+    for field in texts_of(body) {
+        if field.starts_with("S") || field.starts_with("C") || field.starts_with("M") { words.push(field[1..].clone()) }
+        if field.starts_with("D") { words.push("detail ${field[1..]}") }
+        if field.starts_with("H") { words.push("hint ${field[1..]}") }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn shown_frame(frame: Frame) -> str {
+    let texts = texts_of(frame.body)
+    match frame.kind {
+        'R' => "auth ${std.bytes.load_u32_be(frame.body, 0)}",
+        'S' => "${texts[0]}=${texts[1]}",
+        'K' => "key of ${frame.body.len() - 4}",
+        'Z' => "ready ${texts[0]}",
+        'E' | 'N' => if frame.body.is_empty() { "no encryption" } else { told_fields(frame.body) },
+        'C' => texts[0].clone(),
+        'T' => "columns",
+        'D' => "row",
+        kind => std.text.from_scalar(kind.to_u32()),
+    }
+}
+
+priv fn shown_bytes(bytes: [u8], refusals: u64) -> str {
+    std.text.join(frames_in(bytes, refusals).map({ frame => shown_frame(frame) }), " | ")
+}
+
+priv struct Caller {
+    connection: Connection
+    heard: Vec<u8>
+    steps: Vec<Step>
+}
+
+priv fn new_caller() -> Caller { Caller { connection: new_connection(), heard: [], steps: [] } }
+
+priv fn next_wait(mut c: Caller) -> Step needs { Directory, parser_ffi.SqlParser } {
+    for _ in 0..MOST_STEPS {
+        let step = c.connection.next()
+        c.steps.push(step.clone())
+        if step is .Send(bytes) { c.heard.push_bytes(bytes) } else if !(step is .Cancel { .. }) { return step }
+    }
+    Step.Cancel { process: 0, secret: [] }
+}
+
+priv fn Caller.say(mut c: Caller, bytes: [u8]) -> str needs { Directory, parser_ffi.SqlParser } {
+    c.connection.push(bytes)
+    c.answer()
+}
+
+priv fn Caller.answer(mut c: Caller) -> str needs { Directory, parser_ffi.SqlParser } {
+    c.heard = []
+    let last = next_wait(mut c)
+    let heard = shown_bytes(c.heard, 0)
+    let end: str = match last {
+        .Receive => "",
+        .Pause(time) => "pause ${time}",
+        .Close => "closed",
+        _ => "endless",
+    }
+    if heard.is_empty() { return end }
+    if end.is_empty() { heard } else { "${heard} | ${end}" }
+}
+
+priv fn logged_in() -> Caller needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    let _ = caller.say(startup_for("postgres"))
+    caller
+}
+
+priv fn login_with(parameters: Vec<(str, str)>) -> str needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    caller.say(startup_bytes(0, parameters))
+}
+
+priv fn login_of(user: str, database: str, more: Vec<(str, str)>) -> str needs { Directory, parser_ffi.SqlParser } {
+    let parameters: Vec<(str, str)> = [("user", user.clone()), ("database", database.clone())]
+    for (name, value) in more { parameters.push((name.clone(), value.clone())) }
+    login_with(parameters)
+}
+
+test "a trusted login is answered in PostgreSQL's order" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let first = "auth 0 | in_hot_standby=off | integer_datetimes=on | TimeZone=Etc/UTC | IntervalStyle=postgres"
+        let second = "search_path=\"$$user\", public | is_superuser=on | application_name=a | default_transaction_read_only=off"
+        let third = "scram_iterations=4096 | DateStyle=ISO, MDY | standard_conforming_strings=on"
+        let fourth = "session_authorization=postgres | client_encoding=UTF8 | server_version=18.6 | server_encoding=UTF8"
+        std.test.assert_eq_str(
+            "login",
+            login_of("postgres", "wire", [("application_name", "a")]),
+            "${first} | ${second} | ${third} | ${fourth} | key of 4 | ready I",
+        )
+    }
+}
+
+test "the role is checked first, then the database, then options, then the other parameters in order" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let hint = "hint Try \"postgres --help\" for more information."
+        let no_role = "FATAL 28000 role \"nobody\" does not exist"
+        let no_database = "FATAL 3D000 database \"nothing\" does not exist"
+        let no_switch = "FATAL 42601 invalid command-line argument for server process: -Z ${hint}"
+        let no_setting = "FATAL 42704 unrecognized configuration parameter \"nosuch\""
+        let no_memory = "FATAL 22023 invalid value for parameter \"work_mem\": \"x\""
+        let cases: Vec<(str, str, Vec<(str, str)>, str)> = [
+            ("nobody", "nothing", [("options", "-Z"), ("nosuch", "1")], no_role),
+            ("postgres", "nothing", [("options", "-Z"), ("nosuch", "1")], no_database),
+            ("postgres", "wire", [("nosuch", "1"), ("options", "-Z")], no_switch),
+            ("postgres", "wire", [("options", "-c work_mem=x -Z")], no_memory.clone()),
+            ("postgres", "wire", [("nosuch", "1"), ("work_mem", "x")], no_setting),
+            ("postgres", "wire", [("work_mem", "x"), ("nosuch", "1")], no_memory),
+        ]
+        for (user, database, more, wanted) in cases {
+            std.test.assert_eq_str(wanted, login_of(user, database, more), "auth 0 | ${wanted} | closed")
+        }
+    }
+}
+
+test "a parameter name that is not text is an unknown parameter, with its bytes" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = new_caller()
+        let answer = caller.say(first_packet(196_608, b"user\0postgres\0database\0wire\0a\xff\x001\0\0"))
+        assert answer.starts_with("auth 0 | FATAL 42704 unrecognized configuration parameter \"a") && answer.ends_with("closed")
+        assert std.bytes.find_byte(caller.heard, 0, caller.heard.len(), 0xff) < caller.heard.len()
+    }
+}
+
+test "the notice of a name that is cut comes between AuthenticationOk and the settings" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let long = "a".repeat(70)
+        let cut = "a".repeat(63)
+        let notice = "NOTICE 42622 identifier \"${long}\" will be truncated to \"${cut}\""
+        for more in [("application_name", long.clone()), ("options", "-c application_name=${long}")] {
+            let answer = login_of("postgres", "wire", [more.clone()])
+            std.test.assert_msg(answer.starts_with("auth 0 | ${notice} | in_hot_standby=off | "), answer)
+            std.test.assert_msg(answer.contains(" | application_name=${cut} | "), answer)
+        }
+    }
+}
+
+test "a parameter of its own wins over the options, and RESET goes back to it" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = new_caller()
+        let parameters: Vec<(str, str)> = [
+            ("user", "postgres"), ("database", "wire"), ("application_name", "b"), ("options", "-c application_name=a"),
+        ]
+        let answer = caller.say(startup_bytes(0, parameters))
+        std.test.assert_msg(answer.contains(" | application_name=b | "), answer)
+        let changed = caller.say(query_bytes("SET application_name = 'c'"))
+        std.test.assert_eq_str("SET", changed, "SET | application_name=c | ready I")
+        let reset = caller.say(query_bytes("RESET application_name"))
+        std.test.assert_eq_str("RESET", reset, "RESET | application_name=b | ready I")
+    }
+}
+
+test "the client is told as much of the secret as its protocol version takes" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cases: Vec<(u32, u64)> = [(0, 4), (2, 32)]
+        for (minor, length) in cases {
+            let caller = new_caller()
+            assert caller.connection.told_secret().is_empty()
+            let answer = caller.say(startup_bytes(minor, [("user", "postgres"), ("database", "wire")]))
+            std.test.assert_msg(answer.ends_with(" | key of ${length} | ready I"), answer)
+            let told = caller.connection.told_secret()
+            assert told.len() == length && told[0] == 100 && told[length - 1].to_u64() == 99 + length
+        }
+    }
+}
+
+test "a changed setting is reported just before ReadyForQuery and nowhere else" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = logged_in()
+        let cases: Vec<(str, str)> = [
+            ("SET application_name = 'a'; SELECT 1", "SET | columns | row | SELECT 1 | application_name=a | ready I"),
+            ("SET application_name = 'a'", "SET | ready I"),
+            ("BEGIN; SET application_name = 'b'", "BEGIN | SET | application_name=b | ready T"),
+            ("SELECT 1/0", "ERROR 22012 division by zero | application_name=a | ready E"),
+            ("ROLLBACK", "ROLLBACK | ready I"),
+        ]
+        for (query, wanted) in cases { std.test.assert_eq_str(query, caller.say(query_bytes(query)), wanted) }
+        let extended: Vec<u8> = []
+        extended.push_bytes(command_bytes(parse_as("", "SET application_name = 'c'", [])))
+        extended.push_bytes(command_bytes(bind_values([], [], [])))
+        extended.push_bytes(command_bytes(execute(0)))
+        extended.push_bytes(command_bytes(.Flush))
+        std.test.assert_eq_str("Flush", caller.say(extended), "1 | 2 | SET")
+        std.test.assert_eq_str("Sync", caller.say(command_bytes(.Sync)), "application_name=c | ready I")
+    }
+}
+
+test "pg_sleep pauses without a byte, and its answer follows when the caller resumes" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = logged_in()
+        let sleep = query_bytes("SELECT pg_sleep(2)")
+        std.test.assert_eq_str("sleep", caller.say(sleep), "pause 2000000000")
+        std.test.assert_eq_str("still asleep", caller.answer(), "pause 2000000000")
+        std.test.assert_eq_str("a message meanwhile", caller.say(query_bytes("SELECT 1")), "pause 2000000000")
+        caller.connection.resume()
+        let row = "columns | row | SELECT 1 | ready I"
+        std.test.assert_eq_str("awake", caller.answer(), "${row} | ${row}")
+        caller.connection.resume()
+        std.test.assert_eq_str("nothing to resume", caller.answer(), "")
+    }
+}
+
+test "a cancel, a shutdown and a lost client end a pause" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let sleep = query_bytes("SELECT pg_sleep(9)")
+        let canceled = logged_in()
+        let _ = canceled.say(sleep)
+        canceled.connection.cancel()
+        std.test.assert_eq_str("cancel", canceled.answer(), "columns | ${CANCELED} | ready I")
+        std.test.assert_eq_str("after it", canceled.say(query_bytes("SELECT 1")), "columns | row | SELECT 1 | ready I")
+        let shut = logged_in()
+        let _ = shut.say(sleep)
+        shut.connection.shut_down()
+        std.test.assert_eq_str("shutdown", shut.answer(), "columns | ${SHUT_DOWN} | closed")
+        let lost = logged_in()
+        let _ = lost.say(sleep)
+        lost.connection.lose_client()
+        std.test.assert_eq_str("lost client", lost.answer(), "closed")
+        let late = logged_in()
+        let _ = late.say(sleep)
+        late.connection.pass_deadline()
+        std.test.assert_eq_str("deadline of the login", late.answer(), "pause 9000000000")
+    }
+}
+
+test "a cancel between two statements stops the second one" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = logged_in()
+        caller.connection.push(query_bytes("SHOW ALL; SELECT 1"))
+        assert caller.connection.next() is .Send(_)
+        caller.connection.cancel()
+        let answer = caller.answer()
+        std.test.assert_msg(answer.ends_with("${CANCELED} | ready I") && !answer.contains("SELECT 1"), answer)
+    }
+}
+
+test "outside a statement a cancel does nothing, a shutdown says so and a lost client hears nothing" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = logged_in()
+        caller.connection.cancel()
+        std.test.assert_eq_str("cancel", caller.answer(), "")
+        caller.connection.shut_down()
+        std.test.assert_eq_str("shutdown", caller.answer(), "${SHUT_DOWN} | closed")
+        std.test.assert_eq_str("after the end", caller.say(query_bytes("SELECT 1")), "closed")
+        let lost = logged_in()
+        lost.connection.push(query_bytes("SELECT 1"))
+        lost.connection.lose_client()
+        std.test.assert_eq_str("lost client", lost.answer(), "closed")
+    }
+}
+
+test "during the login a deadline, a shutdown and a lost client close without a word" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        for stage in 0..2 {
+            for ending in 0..3 {
+                let caller = new_caller()
+                if stage == 1 { std.test.assert_eq_str("asked", caller.say(startup_for("scram_user")), "auth 10") }
+                match ending {
+                    0 => caller.connection.pass_deadline(),
+                    1 => caller.connection.shut_down(),
+                    _ => caller.connection.lose_client(),
+                }
+                std.test.assert_eq_str("stage ${stage}, ending ${ending}", caller.answer(), "closed")
+            }
+        }
+    }
+}
+
+test "a cancel request is handed to the caller, and its connection closes without a byte" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = new_caller()
+        caller.connection.push(first_packet(80_877_102, b"\x00\x00\x12\x67abcd"))
+        assert caller.connection.next() == .Cancel { process: 4711, secret: b"abcd" }
+        assert caller.connection.next() is .Close
+        assert caller.connection.next() is .Close
+    }
+}
+
+test "encryption is refused, and bytes behind the request in the same piece end the connection" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let patient = new_caller()
+        patient.connection.push(ssl_request())
+        assert next_wait(mut patient) is .Receive
+        assert std.bytes.eq(patient.heard, "N")
+        assert patient.say(startup_for("postgres")).ends_with("ready I")
+        let smuggling = new_caller()
+        let both = ssl_request()
+        both.push_bytes(startup_for("postgres"))
+        smuggling.connection.push(both)
+        assert next_wait(mut smuggling) is .Close
+        let answer = shown_bytes(smuggling.heard, 1)
+        std.test.assert_msg(answer.starts_with("no encryption | FATAL 08P01 received unencrypted data after SSL request"), answer)
+    }
+}
+
+test "a pipeline is worked off one answer at a time" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = new_caller()
+        let bytes = startup_for("postgres")
+        for _ in 0..3 { bytes.push_bytes(query_bytes("SELECT 1")) }
+        let _ = caller.say(bytes)
+        let row = "columns | row | SELECT 1 | ready I"
+        assert caller.steps.len() == 5
+        assert caller.steps[0] is .Send(login) && shown_bytes(login, 0).ends_with("server_encoding=UTF8 | key of 4 | ready I")
+        for at in 1..4 { assert caller.steps[at] is .Send(answer) && shown_bytes(answer, 0) == row }
+        assert caller.steps[4] is .Receive
+    }
+}
+
+priv fn heap_after(mut caller: Caller, pieces: Vec<Vec<u8>>) -> u64 needs { Directory, parser_ffi.SqlParser } {
+    let before = std.perf.heap_bytes()
+    for piece in pieces {
+        caller.connection.push(piece)
+        let _ = next_wait(mut caller)
+    }
+    std.perf.heap_bytes() - before
+}
+
+test "a claimed length takes no memory before, during and after the login" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let fresh = new_caller()
+        assert heap_after(mut fresh, [b"\x00\x00\x27\x14\x00\x03"]) < 4_000
+        let proving = new_caller()
+        std.test.assert_eq_str("asked", proving.say(startup_for("scram_user")), "auth 10")
+        assert heap_after(mut proving, [claimed('p', 1_024, [])]) < 4_000
+        let session = logged_in()
+        assert heap_after(mut session, [claimed('Q', 1_073_741_822, [])]) < 4_000
+        let other = logged_in()
+        assert heap_after(mut other, [claimed('Q', COMMAND_LIMIT + 4, [])]) < 4_000
+    }
+}
+
+test "before the login a length beyond the limit of that stage ends the connection at once" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let fresh = new_caller()
+        std.test.assert_eq_str("start-up", fresh.say(b"\x00\x00\x27\x15"), "closed")
+        let proving = new_caller()
+        std.test.assert_eq_str("asked", proving.say(startup_for("scram_user")), "auth 10")
+        std.test.assert_eq_str(
+            "password",
+            proving.say(claimed('p', 1_030, [])),
+            "FATAL 28P01 password authentication failed for user \"scram_user\" | closed",
+        )
+    }
+}
+
+test "a message beyond the limit is dropped as it comes, answered and forgotten" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let caller = logged_in()
+        let piece: Vec<u8> = Vec.filled(1_048_576, 'a')
+        let pieces: Vec<Vec<u8>> = [claimed('Q', COMMAND_LIMIT + 1_048_580, [])]
+        for _ in 0..64 { pieces.push(piece.clone()) }
+        assert heap_after(mut caller, pieces) < 200_000
+        std.test.assert_eq_str("the last piece", caller.say(piece), "ERROR 53200 out of memory | ready I")
+        std.test.assert_eq_str("after it", caller.say(query_bytes("SELECT 1")), "columns | row | SELECT 1 | ready I")
+    }
+}

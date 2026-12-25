@@ -1,0 +1,987 @@
+namespace server
+
+priv const NO_OPERATOR: str =
+    "hint No operator matches the given name and argument types. You might need to add explicit type casts."
+priv const NO_FUNCTION: str =
+    "hint No function matches the given name and argument types. You might need to add explicit type casts."
+priv const NOT_UNIQUE: str =
+    "hint Could not choose a best candidate operator. You might need to add explicit type casts."
+
+priv struct Client {
+    session: wire.Session
+    backend: Backend
+    said: Vec<str>
+    pauses: Vec<u64>
+    cancels: bool
+    is_broken: bool
+}
+
+priv fn new_client() -> Client fails { wire.Report } {
+    let identity = Identity {
+        user: "postgres",
+        database: "wire",
+        superuser: true,
+        process: 4711,
+        server_version: "18.6",
+    }
+    let known = settings.Settings.new([
+        ("server_version", "18.6"),
+        ("is_superuser", "on"),
+        ("session_authorization", "postgres"),
+    ])?
+    Client {
+        session: wire.Session.new(),
+        backend: Backend.new(identity, known),
+        said: [],
+        pauses: [],
+        cancels: false,
+        is_broken: false,
+    }
+}
+
+priv fn is_result(event: wire.Event) -> bool { !(event is .Columns(_) | .Row(_) | .Notice(_)) }
+
+priv fn count_results(events: Vec<wire.Event>) -> u64 { events.count({ event => is_result(event) }) }
+
+priv fn Client.feed(mut c: Client, move event: wire.Event) needs { parser_ffi.SqlParser } {
+    let before = c.session.status()
+    let actions: Vec<wire.Action> = try { c.session.handle(event)? } catch {
+        wire.OutOfTurn {} => {
+            c.is_broken = true
+            return
+        },
+    }
+    if before is .InTransaction && c.session.status() is .Failed { c.backend.fail() }
+    for action in actions { c.perform(action) }
+}
+
+priv fn Client.perform(mut c: Client, action: wire.Action) needs { parser_ffi.SqlParser } {
+    match action {
+        .Send(message) => c.said.push(shown(message)),
+        .Start(work) => c.work(work),
+        .Rollback { chain } => c.backend.roll_back(chain),
+        .ForgetStatement(number) => c.backend.forget_statement(number),
+        .ForgetPortal(number) => c.backend.forget_portal(number),
+        .Flush | .Settle | .Interrupt | .Close => (),
+    }
+}
+
+priv fn Client.work(mut c: Client, work: wire.Work) needs { parser_ffi.SqlParser } {
+    let answer = c.backend.run(work, c.session.status() is .InTransaction)
+    while answer.pause is .Some(pause) {
+        if count_results(answer.events) != 0 { c.is_broken = true }
+        c.pauses.push(pause)
+        c.hear(answer.events)
+        if c.cancels {
+            c.feed(.Cancel)
+            answer = c.backend.interrupt()
+        } else {
+            answer = c.backend.resume()
+        }
+    }
+    let count = answer.events.len()
+    if count == 0 || count_results(answer.events) != 1 || !is_result(answer.events[count - 1]) { c.is_broken = true }
+    c.hear(answer.events)
+}
+
+priv fn Client.hear(mut c: Client, events: Vec<wire.Event>) needs { parser_ffi.SqlParser } {
+    for event in events { c.feed(event.clone()) }
+}
+
+priv fn Client.talk(mut c: Client, messages: Vec<wire.ClientMessage>) -> str needs { parser_ffi.SqlParser } {
+    c.said = []
+    for message in messages { c.feed(.Message(message.clone())) }
+    if c.is_broken { return "broken" }
+    std.text.join(c.said, " | ")
+}
+
+priv fn Client.ask(mut c: Client, query: str) -> str needs { parser_ffi.SqlParser } { c.talk([.Query(query.clone())]) }
+
+priv fn shown_value(value: Option<Vec<u8>>) -> str {
+    match value {
+        .Some(bytes) => bytes.to_str() ?? "bytes",
+        .None => "NULL",
+    }
+}
+
+priv fn shown_column(column: wire.Column) -> str {
+    let text = "${column.name}:${column.type_oid}/${column.size}"
+    if column.format != 0 { text.push("b") }
+    if column.table != 0 || column.column != 0 || column.modifier != -1 { text.push(" with a table") }
+    text
+}
+
+priv fn listed(before: str, parts: Vec<str>, after: str) -> str { "${before}${std.text.join(parts, ",")}${after}" }
+
+priv fn shown(message: wire.ServerMessage) -> str {
+    match message {
+        .RowDescription(columns) => listed("(", columns.map({ column => shown_column(column) }), ")"),
+        .DataRow(values) => listed("[", values.map({ value => shown_value(value) }), "]"),
+        .CommandComplete(tag) => tag.clone(),
+        .ErrorResponse(report) | .NoticeResponse(report) => told(report),
+        .ReadyForQuery(status) => match status {
+            .Idle => "idle",
+            .InTransaction => "open",
+            .Failed => "failed",
+        },
+        .ParameterDescription(types) => listed("takes ", types.map({ oid => "${oid}" }), ""),
+        .ParseComplete => "parsed",
+        .BindComplete => "bound",
+        .CloseComplete => "closed",
+        .NoData => "no columns",
+        .PortalSuspended => "suspended",
+        .EmptyQueryResponse => "empty",
+        _ => "unexpected",
+    }
+}
+
+priv fn some_text(value: str) -> Option<Vec<u8>> { .Some(std.bytes.of_str(value)) }
+
+priv fn parse_as(name: str, query: str, types: Vec<u32>) -> wire.ClientMessage {
+    .Parse { name: name.clone(), query: query.clone(), types: types.clone() }
+}
+
+priv fn bind_values(formats: Vec<i16>, values: Vec<Option<Vec<u8>>>, results: Vec<i16>) -> wire.ClientMessage {
+    .Bind {
+        portal: "",
+        statement: "",
+        parameter_formats: formats.clone(),
+        parameters: values.clone(),
+        result_formats: results.clone(),
+    }
+}
+
+priv fn execute(max_rows: i32) -> wire.ClientMessage { .Execute { portal: "", max_rows } }
+
+priv fn describe(target: wire.Target) -> wire.ClientMessage { .Describe { target, name: "" } }
+
+priv fn expect_answers(cases: Vec<(str, str)>) needs { parser_ffi.SqlParser, std.test.Asserts } fails { wire.Report } {
+    for case in cases {
+        let client = new_client()?
+        std.test.assert_eq_str(case.0, client.ask(case.0), "${case.1} | idle")
+    }
+}
+
+priv fn expect_talk(mut c: Client, cases: Vec<(str, str)>) needs { parser_ffi.SqlParser, std.test.Asserts } {
+    for case in cases { std.test.assert_eq_str(case.0, c.ask(case.0), case.1) }
+}
+
+test "a constant and a cast have PostgreSQL's name, type and text" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        expect_answers([
+            ("SELECT 1", "(?column?:23/4) | [1] | SELECT 1"),
+            ("SELECT 'a'", "(?column?:25/-1) | [a] | SELECT 1"),
+            ("SELECT NULL", "(?column?:25/-1) | [NULL] | SELECT 1"),
+            ("SELECT true, false", "(?column?:16/1,?column?:16/1) | [t,f] | SELECT 1"),
+            ("SELECT 3000000000", "(?column?:20/8) | [3000000000] | SELECT 1"),
+            ("SELECT 0x1FFFFFFFF", "(?column?:20/8) | [8589934591] | SELECT 1"),
+            ("SELECT -9223372036854775808", "(?column?:20/8) | [-9223372036854775808] | SELECT 1"),
+            ("SELECT 0000000000000001", "(?column?:23/4) | [1] | SELECT 1"),
+            ("SELECT 1::int2", "(int2:21/2) | [1] | SELECT 1"),
+            ("SELECT CAST('5' AS integer)", "(int4:23/4) | [5] | SELECT 1"),
+            ("SELECT ' yes '::boolean", "(bool:16/1) | [t] | SELECT 1"),
+            ("SELECT 'x'::varchar", "(varchar:1043/-1) | [x] | SELECT 1"),
+            ("SELECT 'x'::name", "(name:19/64) | [x] | SELECT 1"),
+            ("SELECT true::text, true::name", "(text:25/-1,name:19/64) | [true,t] | SELECT 1"),
+            ("SELECT 1::int4::text", "(text:25/-1) | [1] | SELECT 1"),
+            ("SELECT 2::bool", "(bool:16/1) | [t] | SELECT 1"),
+            ("SELECT 1 AS one, 2 two", "(one:23/4,two:23/4) | [1,2] | SELECT 1"),
+            ("SELECT", "() | [] | SELECT 1"),
+        ])?
+    }
+}
+
+test "integers are added, subtracted, multiplied and divided in the wider type" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        expect_answers([
+            ("SELECT 1+1", "(?column?:23/4) | [2] | SELECT 1"),
+            ("SELECT 7 / 2, -7 / 2", "(?column?:23/4,?column?:23/4) | [3,-3] | SELECT 1"),
+            ("SELECT 7 % -2, -7 % 2", "(?column?:23/4,?column?:23/4) | [1,-1] | SELECT 1"),
+            ("SELECT 1::int2 + 1::int8", "(?column?:20/8) | [2] | SELECT 1"),
+            ("SELECT 1::int2 * '3'", "(?column?:21/2) | [3] | SELECT 1"),
+            ("SELECT 1 + NULL", "(?column?:23/4) | [NULL] | SELECT 1"),
+            ("SELECT 2 + 3 * 4", "(?column?:23/4) | [14] | SELECT 1"),
+            ("SELECT (-32768)::int2 / (-1)::int4", "(?column?:23/4) | [32768] | SELECT 1"),
+            ("SELECT (-2147483648) % (-1)", "(?column?:23/4) | [0] | SELECT 1"),
+        ])?
+    }
+}
+
+test "the functions and words about the connection answer" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let words = "current_user:19/64,user:19/64,session_user:19/64,current_role:19/64,current_catalog:19/64"
+        expect_answers([
+            ("SELECT version()", "(version:25/-1) | [PostgreSQL 18.6 (Tenax)] | SELECT 1"),
+            ("SELECT version()::text::varchar", "(version:1043/-1) | [PostgreSQL 18.6 (Tenax)] | SELECT 1"),
+            (
+                "SELECT current_user, user, session_user, current_role, current_catalog",
+                "(${words}) | [postgres,postgres,postgres,postgres,wire] | SELECT 1",
+            ),
+            (
+                "SELECT current_schema, pg_catalog.current_schema()",
+                "(current_schema:19/64,current_schema:19/64) | [public,public] | SELECT 1",
+            ),
+            ("SELECT current_database()", "(current_database:19/64) | [wire] | SELECT 1"),
+            ("SELECT pg_backend_pid()", "(pg_backend_pid:23/4) | [4711] | SELECT 1"),
+            ("SELECT pg_is_in_recovery()", "(pg_is_in_recovery:16/1) | [f] | SELECT 1"),
+            ("SELECT current_setting('server_version')", "(current_setting:25/-1) | [18.6] | SELECT 1"),
+            ("SELECT current_setting('nothing', true)", "(current_setting:25/-1) | [NULL] | SELECT 1"),
+            ("SELECT current_setting(NULL)", "(current_setting:25/-1) | [NULL] | SELECT 1"),
+            ("SELECT pg_sleep(0)", "(pg_sleep:2278/4) | [] | SELECT 1"),
+            ("SELECT pg_sleep(NULL)", "(pg_sleep:2278/4) | [NULL] | SELECT 1"),
+        ])?
+    }
+}
+
+test "an error has PostgreSQL's words and position, and comes before any column" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        expect_answers([
+            ("SELECT 1/0", "ERROR 22012 division by zero"),
+            ("SELECT 'x'::int4", "ERROR 22P02 invalid input syntax for type integer: \"x\" at 8"),
+            ("SELECT 'x'::text::int4", "ERROR 22P02 invalid input syntax for type integer: \"x\""),
+            ("SELECT 1 / 'x'", "ERROR 22P02 invalid input syntax for type integer: \"x\" at 12"),
+            ("SELECT 99999::int2", "ERROR 22003 smallint out of range"),
+            ("SELECT 2147483647 + 1", "ERROR 22003 integer out of range"),
+            ("SELECT 1::int8::bool", "ERROR 42846 cannot cast type bigint to boolean at 15"),
+            ("SELECT '1' + '2'", "ERROR 42725 operator is not unique: unknown + unknown at 12 ${NOT_UNIQUE}"),
+            ("SELECT 'a'::text + 1", "ERROR 42883 operator does not exist: text + integer at 18 ${NO_OPERATOR}"),
+            ("SELECT '1' - true", "ERROR 42883 operator does not exist: unknown - boolean at 12 ${NO_OPERATOR}"),
+            ("SELECT version(1)", "ERROR 42883 function version(integer) does not exist at 8 ${NO_FUNCTION}"),
+            ("SELECT pg_sleep()", "ERROR 42883 function pg_sleep() does not exist at 8 ${NO_FUNCTION}"),
+            ("SELECT pg_sleep(true)", "ERROR 42883 function pg_sleep(boolean) does not exist at 8 ${NO_FUNCTION}"),
+            (
+                "SELECT pg_catalog.current_setting('a', 1)",
+                "ERROR 42883 function pg_catalog.current_setting(unknown, integer) does not exist at 8 ${NO_FUNCTION}",
+            ),
+            ("SELECT nothing", "ERROR 42703 column \"nothing\" does not exist at 8"),
+            ("SELECT a.b", "ERROR 42P01 missing FROM-clause entry for table \"a\" at 8"),
+            ("SELECT a.b.c", "ERROR 42P01 missing FROM-clause entry for table \"b\" at 8"),
+            ("SELECT a.b.c.d", "ERROR 0A000 cross-database references are not implemented: a.b.c.d at 8"),
+            ("SELECT wire.b.c.d", "ERROR 42P01 missing FROM-clause entry for table \"c\" at 8"),
+            ("SELECT a.b.c.d.e", "ERROR 42601 improper qualified name (too many dotted names): a.b.c.d.e at 8"),
+            ("SELECT $1", "ERROR 42P02 there is no parameter $1 at 8"),
+        ])?
+    }
+}
+
+test "an error while a SELECT runs comes after its columns" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        expect_answers([
+            (
+                "SELECT current_setting('nothing')",
+                "(current_setting:25/-1) | ERROR 42704 unrecognized configuration parameter \"nothing\"",
+            ),
+            ("SELECT set_config(NULL, 'a', false)", "(set_config:25/-1) | ERROR 22004 SET requires parameter name"),
+            (
+                "SELECT version()::int4",
+                "(version:23/4) | ERROR 22P02 invalid input syntax for type integer: \"PostgreSQL 18.6 (Tenax)\"",
+            ),
+            ("SHOW nothing", "ERROR 42704 unrecognized configuration parameter \"nothing\""),
+        ])?
+    }
+}
+
+test "a target list has at most 1664 entries" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let targets: Vec<str> = Vec.filled(1665, "1")
+        let client = new_client()?
+        let refused = client.ask("SELECT ${std.text.join(targets, ",")}")
+        std.test.assert_eq_str("too many", refused, "ERROR 54011 target lists can have at most 1664 entries | idle")
+        targets.truncate(1664)
+        assert client.ask("SELECT ${std.text.join(targets, ",")}").ends_with("| SELECT 1 | idle")
+    }
+}
+
+priv const OUTSIDE: [str; 62] = [
+    "CREATE TABLE t (a int4)",
+    "DROP TABLE t",
+    "INSERT INTO t VALUES (1)",
+    "UPDATE t SET a = 1",
+    "DELETE FROM t",
+    "TRUNCATE t",
+    "CREATE INDEX i ON t (a)",
+    "GRANT SELECT ON t TO u",
+    "SELECT * FROM t",
+    "SELECT a FROM t",
+    "SELECT 1 FROM t",
+    "TABLE t",
+    "VALUES (1)",
+    "SAVEPOINT a",
+    "RELEASE SAVEPOINT a",
+    "ROLLBACK TO SAVEPOINT a",
+    "PREPARE p AS SELECT 1",
+    "EXPLAIN SELECT 1",
+    "COPY t FROM STDIN",
+    "DECLARE c CURSOR FOR SELECT 1",
+    "LISTEN a",
+    "DISCARD ALL",
+    "LOCK TABLE t",
+    "VACUUM",
+    "SELECT now()",
+    "SELECT CURRENT_DATE",
+    "SELECT CURRENT_TIMESTAMP",
+    "SELECT lower('A')",
+    "SELECT count(*)",
+    "SELECT generate_series(1, 3)",
+    "SELECT myschema.version()",
+    "SELECT 1 WHERE true",
+    "SELECT 1 WHERE false",
+    "SELECT DISTINCT 1",
+    "SELECT 1 ORDER BY 1",
+    "SELECT 1 LIMIT 1",
+    "SELECT 1 LIMIT 0",
+    "SELECT 1 OFFSET 1",
+    "SELECT 1 GROUP BY 1",
+    "SELECT 1 HAVING false",
+    "SELECT 1 UNION ALL SELECT 2",
+    "WITH q AS (SELECT 1) SELECT 1",
+    "SELECT (SELECT 1)",
+    "SELECT 'a' || 'b'",
+    "SELECT 1 = 1",
+    "SELECT 1 < 2",
+    "SELECT 2 ^ 3",
+    "SELECT -(1 + 1)",
+    "SELECT NOT true",
+    "SELECT true AND false",
+    "SELECT 1 IS NULL",
+    "SELECT 1 IN (1, 2)",
+    "SELECT 'a' LIKE 'b'",
+    "SELECT CASE WHEN true THEN 1 END",
+    "SELECT coalesce(1, 2)",
+    "SELECT ARRAY[1]",
+    "SELECT ROW(1, 2)",
+    "SELECT interval '1 day'",
+    "SELECT 1.5",
+    "SELECT 10000000000000000000",
+    "SELECT '{1}'::int4[]",
+    "SELECT 'abc'::varchar(2)",
+]
+
+test "what this step cannot do is refused, never answered" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        for query in OUTSIDE {
+            let client = new_client()?
+            let simple = client.ask(query)
+            std.test.assert_msg(simple.starts_with("ERROR 0A000 ") && simple.ends_with(" | idle"), "${query}: ${simple}")
+            std.test.assert_msg(!simple.contains("| ["), "${query} gives a row: ${simple}")
+            let extended = client.talk([parse_as("", query, []), .Sync])
+            std.test.assert_msg(extended.starts_with("ERROR 0A000 "), "${query} is prepared: ${extended}")
+        }
+    }
+}
+
+test "types, casts and arguments outside this step are refused inside a SELECT" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        for query in [
+            "SELECT 1::numeric",
+            "SELECT 1::float8",
+            "SELECT 'a'::json",
+            "SELECT 'a'::myschema.text",
+            "SELECT 1 + 1.5",
+            "SELECT '{}' - 'a'::text",
+            "SELECT pg_sleep('1')",
+        ] {
+            let client = new_client()?
+            let answer = client.ask(query)
+            std.test.assert_msg(answer.contains("ERROR 0A000 ") && !answer.contains("| ["), "${query}: ${answer}")
+        }
+    }
+}
+
+priv fn preparing(query: str, types: Vec<u32>) -> str needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    client.talk([parse_as("", query, types), describe(.Statement), .Sync])
+}
+
+test "a parameter has the type that was given or the first one that is asked of it" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cases: Vec<(str, Vec<u32>, str)> = [
+            ("SELECT $1", [], "parsed | takes 25 | (?column?:25/-1) | idle"),
+            ("SELECT $1", [0], "parsed | takes 25 | (?column?:25/-1) | idle"),
+            ("SELECT $1", [705], "parsed | takes 25 | (?column?:25/-1) | idle"),
+            ("SELECT $1", [20], "parsed | takes 20 | (?column?:20/8) | idle"),
+            ("SELECT $1::int8", [23], "parsed | takes 23 | (int8:20/8) | idle"),
+            ("SELECT $1::int4, $1", [], "parsed | takes 23 | (int4:23/4,?column?:23/4) | idle"),
+            ("SELECT $1::int4, $1::int8", [], "parsed | takes 23 | (int4:23/4,int8:20/8) | idle"),
+            ("SELECT $1 + 1, $1 + 1::int8", [], "parsed | takes 23 | (?column?:23/4,?column?:20/8) | idle"),
+            ("SELECT $2::bool, $1", [], "parsed | takes 25,16 | (bool:16/1,?column?:25/-1) | idle"),
+            ("SELECT current_setting($1, $2)", [], "parsed | takes 25,16 | (current_setting:25/-1) | idle"),
+            ("SELECT 1", [23, 1043], "parsed | takes 23,1043 | (?column?:23/4) | idle"),
+            ("", [21], "parsed | takes 21 | no columns | idle"),
+            ("SET work_mem = '1MB'", [], "parsed | takes  | no columns | idle"),
+            ("SHOW timezone", [], "parsed | takes  | (TimeZone:25/-1) | idle"),
+            ("SHOW ALL", [], "parsed | takes  | (name:25/-1,setting:25/-1,description:25/-1) | idle"),
+            (
+                "SELECT $1, $1::int4",
+                [],
+                "ERROR 42P08 inconsistent types deduced for parameter $1 at 8 detail integer versus text | idle",
+            ),
+            ("SELECT $2::int4", [], "ERROR 42P18 could not determine data type of parameter $1 | idle"),
+            ("SELECT $1::int4 + $3::int4", [], "ERROR 42P18 could not determine data type of parameter $2 | idle"),
+            ("SELECT 1", [0], "ERROR 42P18 could not determine data type of parameter $1 | idle"),
+            ("SET work_mem = '1MB'", [0], "ERROR 42P18 could not determine data type of parameter $1 | idle"),
+            ("SELECT $1 + $2", [], "ERROR 42725 operator is not unique: unknown + unknown at 11 ${NOT_UNIQUE} | idle"),
+            ("SELECT $0", [], "ERROR 42P02 there is no parameter $0 at 8 | idle"),
+            ("SHOW nothing", [], "ERROR 42704 unrecognized configuration parameter \"nothing\" | idle"),
+        ]
+        for case in cases { std.test.assert_eq_str(case.0, preparing(case.0, case.1)?, case.2) }
+        assert preparing("SELECT $1", [1700])?.starts_with("ERROR 0A000 ")
+        assert preparing("SELECT $1", [19])?.starts_with("ERROR 0A000 ")
+        assert preparing("SELECT $1::name", [])?.starts_with("ERROR 0A000 ")
+        assert preparing("", [0])?.starts_with("ERROR 0A000 ")
+    }
+}
+
+test "a huge parameter number costs no memory" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let _ = preparing("SELECT $1", [])?
+        let before = std.perf.heap_bytes()
+        let refused = preparing("SELECT $268435455::int4", [])?
+        assert std.perf.heap_bytes() - before < 10_000_000
+        std.test.assert_eq_str("gap", refused, "ERROR 42P18 could not determine data type of parameter $1 | idle")
+        std.test.assert_eq_str(
+            "too large",
+            preparing("SELECT $268435456::int4", [])?,
+            "ERROR 42P02 there is no parameter $268435456 at 8 | idle",
+        )
+    }
+}
+
+priv fn bound(
+    query: str,
+    formats: Vec<i16>,
+    values: Vec<Option<Vec<u8>>>,
+    results: Vec<i16>,
+) -> str needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    client.talk([parse_as("", query, []), bind_values(formats, values, results), describe(.Portal), execute(0), .Sync])
+}
+
+test "a value that a parameter refuses is reported with its place, but not shown" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let query = "SELECT $1::int4"
+        let place = "context unnamed portal parameter $1"
+        let short = "ERROR 08P01 insufficient data left in message"
+        let long = "ERROR 22P03 incorrect binary data format in bind parameter 1"
+        let format = "ERROR 22023 unsupported format code: 2"
+        let input = "ERROR 22P02 invalid input syntax for type integer:"
+        std.test.assert_eq_str(
+            "text",
+            bound(query, [], [some_text("x")], [])?,
+            "parsed | ${input} \"x\" ${place} = '...' | idle",
+        )
+        std.test.assert_eq_str(
+            "empty text",
+            bound(query, [], [some_text("")], [])?,
+            "parsed | ${input} \"\" ${place} = '' | idle",
+        )
+        std.test.assert_eq_str("short", bound(query, [1], [.Some([0, 1])], [])?, "parsed | ${short} ${place} | idle")
+        std.test.assert_eq_str("long", bound(query, [1], [.Some([0, 0, 0, 0, 1])], [])?, "parsed | ${long} ${place} | idle")
+        std.test.assert_eq_str("format", bound(query, [2], [some_text("1")], [])?, "parsed | ${format} ${place} | idle")
+        std.test.assert_eq_str("format of NULL", bound(query, [2], [.None], [])?, "parsed | ${format} ${place} | idle")
+        std.test.assert_eq_str(
+            "encoding",
+            bound("SELECT $1", [], [.Some([0xff])], [])?,
+            "parsed | ERROR 22021 invalid byte sequence for encoding \"UTF8\": 0xff ${place} | idle",
+        )
+        let client = new_client()?
+        let named: wire.ClientMessage = .Bind {
+            portal: "p",
+            statement: "",
+            parameter_formats: [],
+            parameters: [some_text("1"), some_text("maybe")],
+            result_formats: [],
+        }
+        std.test.assert_eq_str(
+            "second parameter of a named portal",
+            client.talk([parse_as("", "SELECT $1::int4, $2::bool", []), named, .Sync]),
+            "parsed | ERROR 22P02 invalid input syntax for type boolean: \"maybe\" context portal \"p\" parameter $2 = '...' | idle",
+        )
+    }
+}
+
+test "what does not change is computed when the portal is bound" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let binding = bind_values([], [some_text("0")], [])
+        std.test.assert_eq_str(
+            "division by a parameter",
+            client.talk([parse_as("", "SELECT 1 / $1", []), binding, .Sync]),
+            "parsed | ERROR 22012 division by zero | idle",
+        )
+        std.test.assert_eq_str(
+            "a setting",
+            client.talk([parse_as("", "SELECT current_setting('nothing')", []), bind_values([], [], []), execute(0), .Sync]),
+            "parsed | bound | ERROR 42704 unrecognized configuration parameter \"nothing\" | idle",
+        )
+        std.test.assert_eq_str(
+            "a constant",
+            client.talk([parse_as("", "SELECT 1/0", []), bind_values([], [], []), .Sync]),
+            "parsed | ERROR 22012 division by zero | idle",
+        )
+    }
+}
+
+test "result formats apply to all columns, to each one, or to none" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let query = "SELECT 'a', 'b'"
+        let row = "[a,b] | SELECT 1 | idle"
+        std.test.assert_eq_str("none", bound(query, [], [], [])?, "parsed | bound | (?column?:25/-1,?column?:25/-1) | ${row}")
+        std.test.assert_eq_str("all", bound(query, [], [], [1])?, "parsed | bound | (?column?:25/-1b,?column?:25/-1b) | ${row}")
+        std.test.assert_eq_str("each", bound(query, [], [], [0, 1])?, "parsed | bound | (?column?:25/-1,?column?:25/-1b) | ${row}")
+        std.test.assert_eq_str(
+            "too many",
+            bound(query, [], [], [0, 0, 0])?,
+            "parsed | ERROR 08P01 bind message has 3 result formats but query has 2 columns | idle",
+        )
+        std.test.assert_eq_str(
+            "unknown",
+            bound("SELECT 1", [], [], [7])?,
+            "parsed | bound | (?column?:23/4b) | ERROR 22023 unsupported format code: 7 | idle",
+        )
+        std.test.assert_eq_str(
+            "no rows",
+            bound("SET work_mem = '1MB'", [], [], [7, 7])?,
+            "parsed | bound | no columns | SET | idle",
+        )
+    }
+}
+
+test "a portal goes on where it stopped and then has nothing left" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        std.test.assert_eq_str(
+            "one by one",
+            client.talk([parse_as("", "SELECT 1", []), bind_values([], [], []), execute(1), execute(1), execute(0), .Sync]),
+            "parsed | bound | [1] | suspended | SELECT 0 | SELECT 0 | idle",
+        )
+        std.test.assert_eq_str(
+            "more than there is",
+            client.talk([bind_values([], [], []), execute(2), execute(-1), .Sync]),
+            "bound | [1] | SELECT 1 | SELECT 0 | idle",
+        )
+        std.test.assert_eq_str(
+            "SHOW",
+            client.talk([parse_as("", "SHOW server_version", []), bind_values([], [], []), execute(1), execute(0), .Sync]),
+            "parsed | bound | [18.6] | suspended | SHOW | idle",
+        )
+    }
+}
+
+test "SHOW ALL gives one row for each setting and can be read in parts" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let wanted = client.backend.settings.show_all()
+        let whole = client.talk([parse_as("", "SHOW ALL", []), bind_values([], [], []), execute(2), execute(0), .Sync])
+        assert wanted.len() > 2
+        assert client.said.len() == wanted.len() + 5
+        std.test.assert_eq_str("first", client.said[2], "[${wanted[0].name},${wanted[0].value},${wanted[0].description}]")
+        assert client.said[4] == "suspended"
+        assert whole.ends_with(" | SHOW | idle")
+    }
+}
+
+test "SET lasts as long as its transaction says" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let shown_a = "(application_name:25/-1) | [a] | SHOW"
+        let shown_b = "(application_name:25/-1) | [b] | SHOW"
+        let shown_nothing = "(application_name:25/-1) | [] | SHOW"
+        expect_talk(mut client, [
+            ("SET application_name = 'a'", "SET | idle"),
+            ("SHOW application_name", "${shown_a} | idle"),
+            ("BEGIN", "BEGIN | open"),
+            ("SET application_name = 'b'", "SET | open"),
+            ("SHOW application_name", "${shown_b} | open"),
+            ("ROLLBACK", "ROLLBACK | idle"),
+            ("SHOW application_name", "${shown_a} | idle"),
+            ("BEGIN; SET LOCAL application_name = 'b'", "BEGIN | SET | open"),
+            ("SHOW application_name", "${shown_b} | open"),
+            ("COMMIT", "COMMIT | idle"),
+            ("SHOW application_name", "${shown_a} | idle"),
+            ("SET application_name = 'b'; SELECT 1/0", "SET | ERROR 22012 division by zero | idle"),
+            ("SHOW application_name", "${shown_a} | idle"),
+            ("RESET application_name", "RESET | idle"),
+            ("SHOW application_name", "${shown_nothing} | idle"),
+            ("SET application_name = 'a'", "SET | idle"),
+            ("SET application_name TO DEFAULT", "SET | idle"),
+            ("SHOW application_name", "${shown_nothing} | idle"),
+            ("SET application_name = 'a'", "SET | idle"),
+            ("RESET ALL", "RESET | idle"),
+            ("SHOW application_name", "${shown_nothing} | idle"),
+        ])
+    }
+}
+
+test "several statements of one string, or behind one another before a Sync, share a block" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let warning = "WARNING 25P01 SET LOCAL can only be used in transaction blocks"
+        let shown_a = "(application_name:25/-1) | [a] | SHOW"
+        let shown_nothing = "(application_name:25/-1) | [] | SHOW"
+        let client = new_client()?
+        expect_talk(mut client, [
+            ("SET LOCAL application_name = 'a'", "${warning} | SET | idle"),
+            ("SET LOCAL application_name = 'a'; SHOW application_name", "SET | ${shown_a} | idle"),
+            ("SHOW application_name", "${shown_nothing} | idle"),
+        ])
+        let set = parse_as("", "SET LOCAL application_name = 'a'", [])
+        let show = parse_as("", "SHOW application_name", [])
+        let bind = bind_values([], [], [])
+        let step = "parsed | bound"
+        std.test.assert_eq_str(
+            "pipeline",
+            client.talk([
+                set.clone(), bind.clone(), execute(0),
+                set.clone(), bind.clone(), execute(0),
+                show, bind.clone(), execute(0), .Sync,
+            ]),
+            "${step} | ${warning} | SET | ${step} | SET | ${step} | [a] | SHOW | idle",
+        )
+        std.test.assert_eq_str("after it", client.ask("SHOW application_name"), "${shown_nothing} | idle")
+        std.test.assert_eq_str(
+            "a new pipeline",
+            client.talk([set, bind, execute(0), .Sync]),
+            "${step} | ${warning} | SET | idle",
+        )
+    }
+}
+
+test "an expression nested as deep as the parser takes is answered" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        for depth in [50u64, 200, 400, 1000, 20000] {
+            let client = new_client()?
+            let right = client.ask("SELECT ${std.text.repeat("1+(", depth)}1${std.text.repeat(")", depth)}")
+            let left = client.ask("SELECT 1${std.text.repeat("+1", depth)}")
+            for answer in [right, left] {
+                let sum = "(?column?:23/4) | [${depth + 1}] | SELECT 1 | idle"
+                let is_too_deep = answer.starts_with("ERROR 54001 ") || answer.starts_with("ERROR 42601 memory exhausted ")
+                let is_refused = is_too_deep && answer.ends_with(" | idle")
+                std.test.assert_msg(answer == sum || (depth > 200 && is_refused), "${depth}: ${answer}")
+            }
+        }
+    }
+}
+
+test "a changed setting is reported once" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let _ = client.backend.report_changes()
+        let _ = client.ask("SET application_name = 'a'")
+        let changes = client.backend.report_changes()
+        assert changes.len() == 1 && changes[0].0 == "application_name" && changes[0].1 == "a"
+        assert client.backend.report_changes().is_empty()
+    }
+}
+
+test "set_config sets like SET, once for each portal" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let column = "(set_config:25/-1)"
+        let bad_list = "ERROR 22023 invalid value for parameter \"search_path\": \",\" detail List syntax is invalid."
+        let shown_a = "(application_name:25/-1) | [a] | SHOW | idle"
+        expect_talk(mut client, [
+            ("SELECT set_config('application_name', 'a', false)", "${column} | [a] | SELECT 1 | idle"),
+            ("SHOW application_name", shown_a.clone()),
+            ("SELECT set_config('application_name', 'b', true)", "${column} | [b] | SELECT 1 | idle"),
+            ("SHOW application_name", shown_a),
+            ("SELECT set_config('application_name', NULL, NULL)", "${column} | [] | SELECT 1 | idle"),
+            (
+                "SELECT set_config('application_name', 'c', false), current_setting('application_name')",
+                "(set_config:25/-1,current_setting:25/-1) | [c,c] | SELECT 1 | idle",
+            ),
+            ("SELECT current_setting(set_config('application_name', 'd', false), NULL)", "(current_setting:25/-1) | [NULL] | SELECT 1 | idle"),
+            ("SHOW application_name", "(application_name:25/-1) | [c] | SHOW | idle"),
+            ("SELECT set_config('search_path', '', false)", "${column} | [] | SELECT 1 | idle"),
+            ("SELECT set_config('Search_Path', 'public, \"A b\"', false)", "${column} | [public, \"A b\"] | SELECT 1 | idle"),
+            ("SELECT set_config('search_path', ',', false)", "${column} | ${bad_list} | idle"),
+        ])
+    }
+}
+
+test "current_schema is the first schema of search_path that exists" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let cases: Vec<(str, str)> = [
+            ("SET search_path = public, pg_catalog", "public"),
+            ("SET search_path = \"$$user\", pg_catalog", "pg_catalog"),
+            ("SET search_path = information_schema", "information_schema"),
+            ("SET search_path = ''", "NULL"),
+            ("SET search_path TO DEFAULT", "public"),
+        ]
+        for case in cases {
+            assert client.ask(case.0) == "SET | idle"
+            let wanted = "(current_schema:19/64) | [${case.1}] | SELECT 1 | idle"
+            std.test.assert_eq_str(case.0, client.ask("SELECT current_schema()"), wanted)
+        }
+        for path in ["mine, public", "pg_temp, public", "\"Public\""] {
+            assert client.ask("SET search_path = ${path}") == "SET | idle"
+            std.test.assert_msg(client.ask("SELECT current_schema()").contains("ERROR 0A000 "), path)
+        }
+    }
+}
+
+test "transaction options must come before the first query" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let late = "ERROR 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query"
+        let level = "(transaction_isolation:25/-1)"
+        let open_warning = "WARNING 25001 there is already a transaction in progress"
+        let client = new_client()?
+        expect_talk(mut client, [
+            ("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN | open"),
+            ("SHOW transaction_isolation", "${level} | [serializable] | SHOW | open"),
+            ("START TRANSACTION ISOLATION LEVEL REPEATABLE READ", "${open_warning} | START TRANSACTION | open"),
+            ("SHOW transaction_isolation", "${level} | [repeatable read] | SHOW | open"),
+            ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET | open"),
+            ("SELECT 1", "(?column?:23/4) | [1] | SELECT 1 | open"),
+            ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "${late} | failed"),
+            ("ROLLBACK", "ROLLBACK | idle"),
+            ("BEGIN; SELECT 1", "BEGIN | (?column?:23/4) | [1] | SELECT 1 | open"),
+            ("COMMIT AND CHAIN", "COMMIT | open"),
+            ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET | open"),
+            ("ROLLBACK", "ROLLBACK | idle"),
+            ("BEGIN", "BEGIN | open"),
+        ])
+        let prepared = client.talk([parse_as("", "SELECT 1", []), .Sync])
+        assert prepared == "parsed | open"
+        std.test.assert_eq_str(
+            "a statement was prepared",
+            client.ask("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+            "${late} | failed",
+        )
+    }
+}
+
+test "a statement and a portal can be used again and be replaced" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let bind = bind_values([], [], [])
+        assert client.talk([parse_as("", "SELECT 1", []), bind.clone(), execute(0), bind.clone(), execute(0), .Sync])
+            == "parsed | bound | [1] | SELECT 1 | bound | [1] | SELECT 1 | idle"
+        assert client.talk([parse_as("", "SELECT 2", []), bind.clone(), execute(0), .Sync])
+            == "parsed | bound | [2] | SELECT 1 | idle"
+        assert client.talk([parse_as("a", "SELECT 3", []), .Close { target: .Statement, name: "a" }, .Sync])
+            == "parsed | closed | idle"
+        assert client.talk([bind, execute(0), .Sync]) == "bound | [2] | SELECT 1 | idle"
+    }
+}
+
+test "an empty statement and the end of a transaction can be prepared" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let commit = "WARNING 25P01 there is no transaction in progress | COMMIT"
+        assert bound("", [], [], [])? == "parsed | bound | no columns | empty | idle"
+        std.test.assert_eq_str("COMMIT", bound("COMMIT", [], [], [])?, "parsed | bound | no columns | ${commit} | idle")
+        assert client.ask("BEGIN") == "BEGIN | open"
+        assert client.ask("SELECT 1/0") == "ERROR 22012 division by zero | failed"
+        std.test.assert_eq_str(
+            "ROLLBACK",
+            client.talk([parse_as("", "ROLLBACK", []), bind_values([], [], []), execute(0), .Sync]),
+            "parsed | bound | ROLLBACK | idle",
+        )
+    }
+}
+
+test "pg_sleep pauses the work, and the row follows" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cases: Vec<(str, u64)> = [
+            ("SELECT pg_sleep(2)", 2_000_000_000),
+            ("SELECT pg_sleep(0.25)", 250_000_000),
+            ("SELECT pg_sleep(1e-3)", 1_000_000),
+            ("SELECT pg_sleep(1), pg_sleep(2::int8)", 3_000_000_000),
+        ]
+        for case in cases {
+            let client = new_client()?
+            let answer = client.ask(case.0)
+            std.test.assert_msg(answer.ends_with("] | SELECT 1 | idle"), "${case.0}: ${answer}")
+            assert client.pauses.len() == 1 && client.pauses[0] == case.1
+        }
+        for query in ["SELECT pg_sleep(0)", "SELECT pg_sleep(-1)", "SELECT pg_sleep(-0.5)", "SELECT pg_sleep(NULL)"] {
+            let client = new_client()?
+            assert client.ask(query).ends_with("] | SELECT 1 | idle")
+            assert client.pauses.is_empty()
+        }
+    }
+}
+
+test "an error behind a pg_sleep comes after the pause" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        std.test.assert_eq_str(
+            "error",
+            client.ask("SELECT pg_sleep(1), current_setting('nothing')"),
+            "(pg_sleep:2278/4,current_setting:25/-1) | ERROR 42704 unrecognized configuration parameter \"nothing\" | idle",
+        )
+        assert client.pauses.len() == 1
+    }
+}
+
+test "a cancel ends a pg_sleep in both protocols" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let canceled = "ERROR 57014 canceling statement due to user request"
+        let client = new_client()?
+        client.cancels = true
+        std.test.assert_eq_str("simple", client.ask("SELECT pg_sleep(9)"), "(pg_sleep:2278/4) | ${canceled} | idle")
+        std.test.assert_eq_str(
+            "extended",
+            client.talk([parse_as("", "SELECT pg_sleep(9)", []), bind_values([], [], []), execute(0), .Sync]),
+            "parsed | bound | ${canceled} | idle",
+        )
+        assert client.pauses.len() == 2
+        assert client.ask("SELECT 1") == "(?column?:23/4) | [1] | SELECT 1 | idle"
+    }
+}
+
+test "a function call is refused, and function 0 does not exist" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let none: wire.ClientMessage = .FunctionCall { function: 0, argument_formats: [], arguments: [], result_format: 0 }
+        let some: wire.ClientMessage = .FunctionCall { function: 177, argument_formats: [], arguments: [], result_format: 0 }
+        std.test.assert_eq_str("none", client.talk([none]), "ERROR 42883 function with OID 0 does not exist | idle")
+        assert client.talk([some]).starts_with("ERROR 0A000 ")
+    }
+}
+
+priv struct Sample {
+    type_name: str
+    text: Vec<u8>
+    binary: Vec<u8>
+}
+
+priv fn draw_sample(mut t: std.Tape) -> Sample {
+    let choice = t.pick(6)
+    if choice < 3 {
+        let kind = INTEGER_TYPES[choice]
+        let names: [str; 3] = ["int2", "int4", "int8"]
+        let number = draw_integer(mut t, kind)
+        let binary = big_endian(number, integer_size(kind))
+        return Sample { type_name: names[choice].clone(), text: std.bytes.of_str("${number}"), binary }
+    }
+    if choice == 3 {
+        let truth = t.bool()
+        let text = std.bytes.of_str(if truth { "t" } else { "f" })
+        return Sample { type_name: "bool", text, binary: [if truth { 1 } else { 0 }] }
+    }
+    let bytes = std.bytes.of_str(draw_words(mut t))
+    Sample { type_name: if choice == 4 { "text" } else { "varchar" }, text: bytes.clone(), binary: bytes }
+}
+
+priv fn parameter_comes_back(sample: Sample, format: i16) -> bool needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    let given = if format == 1 { sample.binary.clone() } else { sample.text.clone() }
+    let binding: wire.Work = .Bind {
+        name: [],
+        portal: 0,
+        statement: 0,
+        parameter_formats: [format],
+        parameters: [.Some(given)],
+        result_formats: [0, 1],
+    }
+    let _ = client.backend.run(.Parse { query: "SELECT $1::${sample.type_name}, $1" }, false)
+    let _ = client.backend.run(.Prepare { statement: 0, types: [] }, false)
+    let _ = client.backend.run(binding, false)
+    let answer = client.backend.run(.RunPortal { portal: 0, max_rows: 0 }, false)
+    answer.events[0] == .Row([.Some(sample.text.clone()), .Some(sample.binary.clone())])
+}
+
+test "a parameter in either format comes out the same in both" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "parameters come back", seed: 311, trials: 500) { mut t =>
+            let sample = draw_sample(mut t)
+            let format: i16 = if t.bool() { 1 } else { 0 }
+            parameter_comes_back(sample, format) ?? false
+        }
+    }
+}
+
+priv const QUERIES: [str; 30] = [
+    "",
+    "SELECT 1",
+    "SELECT 1, 'a', true",
+    "SELECT $1::int4",
+    "SELECT $1, $2::bool",
+    "SELECT 1 / $1",
+    "SELECT 1/0",
+    "SELECT",
+    "SELECT nothing",
+    "SELECT now()",
+    "SELECT version(), current_schema",
+    "SELECT current_setting('nothing')",
+    "SELECT set_config('application_name', 'b', true)",
+    "SELECT pg_sleep(0.001), 1",
+    "SELECT pg_sleep(1), current_setting('nothing')",
+    "BEGIN",
+    "BEGIN ISOLATION LEVEL SERIALIZABLE",
+    "COMMIT",
+    "ROLLBACK",
+    "COMMIT AND CHAIN",
+    "SET application_name = 'a'",
+    "SET work_mem = 'nonsense'",
+    "SET TRANSACTION READ ONLY",
+    "RESET ALL",
+    "SHOW work_mem",
+    "SHOW nothing",
+    "SAVEPOINT a",
+    "nonsense",
+    "SELECT 1; SELECT 2",
+    "SELECT 1; BEGIN; SELECT 1/0",
+]
+
+priv fn draw_given(mut t: std.Tape) -> Option<Vec<u8>> {
+    match t.pick(5) {
+        0 => .None,
+        1 => some_text("1"),
+        2 => some_text("0"),
+        3 => .Some([0, 0, 0, 1]),
+        _ => .Some([0xff]),
+    }
+}
+
+priv fn draw_client_message(mut t: std.Tape) -> wire.ClientMessage {
+    let names: [str; 3] = ["", "", "a"]
+    let name = names[t.pick(3)].clone()
+    let formats: [i16; 4] = [0, 0, 1, 2]
+    match t.pick(12) {
+        0 | 1 | 2 => .Query(QUERIES[t.pick(30)].clone()),
+        3 | 4 => .Parse { name, query: QUERIES[t.pick(30)].clone(), types: if t.pick(5) == 4 { [23] } else { [] } },
+        5 | 6 => {
+            let parameters: Vec<Option<Vec<u8>>> = []
+            for _ in 0..t.pick(3) { parameters.push(draw_given(mut t)) }
+            let parameter_formats: Vec<i16> = [formats[t.pick(4)]]
+            let result_formats: Vec<i16> = if t.pick(4) == 3 { [0, 1] } else { [formats[t.pick(4)]] }
+            wire.ClientMessage.Bind { portal: name.clone(), statement: name, parameter_formats, parameters, result_formats }
+        },
+        7 | 8 => .Execute { portal: name, max_rows: t.pick(3).to_i32() },
+        9 => .Describe { target: if t.bool() { .Portal } else { .Statement }, name },
+        10 => if t.bool() {
+            .Close { target: .Statement, name }
+        } else {
+            .FunctionCall { function: 0, argument_formats: [], arguments: [], result_format: 0 }
+        },
+        _ => .Sync,
+    }
+}
+
+priv fn answers_everything(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    for _ in 0..1 + t.pick(25) {
+        client.cancels = t.pick(3) == 2
+        let _ = client.talk([draw_client_message(mut t)])
+        if client.is_broken { return false }
+        let _ = reached.sometimes("a pause", !client.pauses.is_empty())
+        let _ = reached.sometimes("a failed block", client.session.status() is .Failed)
+        let _ = reached.sometimes("a row", client.said.any({ said => said.starts_with("[") }))
+    }
+    let last = client.talk([.Sync])
+    !client.is_broken && client.session.wants_message() && (last.ends_with("idle") || last.ends_with("open") || last.ends_with("failed"))
+}
+
+test "whatever a client sends, the session accepts every event and each work has one result" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["a pause", "a failed block", "a row"] { reached.expect(.Sometimes, goal) }
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "backend and session", seed: 312, trials: 1000) { mut t =>
+            answers_everything(mut t, mut reached) ?? false
+        }
+    }
+    reached.assert_all()
+}

@@ -7,7 +7,7 @@ Milestone 3. There is no engine yet.
 
 ## Regression tests
 
-There is no Tenax server to test, so these are the numbers of the measuring tool itself, against vanilla PostgreSQL 18.6.
+There is no Tenax server to run them against, so these are the numbers of the measuring tool itself, against vanilla PostgreSQL 18.6.
 Anything below 100% would be a fault of the tool.
 
 | Tier | Files | Statements |
@@ -36,9 +36,12 @@ The [wire scripts](../testkit/README.md#wire-scripts) have one too, also against
 
 | Scripts | Files | Steps |
 |---|---|---|
-| CockroachDB's, recorded anew, and our own | 52 of 52 (39 and 13) | 3055 of 3055 |
+| CockroachDB's, recorded anew, and our own | 63 of 63 (39 and 24) | 3783 of 3783 |
 
-`testkit self-test` runs 12 small regression tests, 10 small isolation tests and 12 small wire scripts, most of them wrong on purpose, with and
+Tenax itself, [in memory and without a socket](../testkit/README.md#scripts-against-tenax), passes 19 of the 63 scripts and 930 of the 3783 steps. The other
+44 need something that does not exist yet, mostly tables. `testkit/tenax_wire.toml` gives the reason for each.
+
+`testkit self-test` runs 12 small regression tests, 10 small isolation tests and 13 small wire scripts, most of them wrong on purpose, with and
 without a server: 0 surprises.
 
 Every run in CI attaches its scoreboard.
@@ -58,8 +61,12 @@ Every run in CI attaches its scoreboard.
 |---|---|
 | Reading and writing the protocol's messages (`tenax-wire`) | Done |
 | Runner for wire scripts, and CockroachDB's scripts | Done. Four scripts are left out, because they test only what CockroachDB or PostGIS has |
-| The session, the buffer that holds an answer back, and cancel keys (`tenax-wire`) | Done as plain functions, but nothing uses them yet: there is no server and no login |
+| The session, the buffer that holds an answer back, and cancel keys (`tenax-wire`) | Done as plain functions |
 | The model of the session, and PostgreSQL's verdict on it | Done |
+| Login with `trust` and SCRAM-SHA-256 (`tenax-wire`) | Done as a plain function |
+| PostgreSQL's 405 settings (`tenax-settings`) | Done, without savepoints. Settings that mean nothing to Tenax are checked and kept |
+| Parser (`tenax-parser`) | Done for transactions, settings and `SELECT` without `FROM`. Everything else gets `0A000` |
+| One client's connection, and answers to statements that need no storage (`tenax-server`) | Done without a socket. There is no program to start yet |
 
 What the model covers:
 

@@ -1,0 +1,392 @@
+namespace server
+
+priv const COMMAND_KINDS: [u8; 14] = ['Q', 'P', 'B', 'D', 'E', 'C', 'H', 'S', 'X', 'F', 'd', 'c', 'f', 'p']
+
+priv struct Script {
+    refusals: u64
+    flights: Vec<Vec<u8>>
+}
+
+priv struct Outcome {
+    heard: Vec<u8>
+    pauses: u64
+    is_closed: bool
+}
+
+priv fn draw_noise(mut t: std.Tape) -> Vec<u8> {
+    let kind = COMMAND_KINDS[t.pick(14)]
+    let body = t.bytes(12)
+    match t.pick(4) {
+        0 => t.bytes(30),
+        1 => claimed(kind, t.pick(40), body),
+        2 => claimed(kind, 1_073_741_900, body),
+        _ => framed(kind, body),
+    }
+}
+
+priv fn draw_commands(mut t: std.Tape) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..1 + t.pick(8) {
+        match t.pick(20) {
+            16 => bytes.push_bytes(command_bytes(.Flush)),
+            17 => bytes.push_bytes(draw_noise(mut t)),
+            18 => bytes.push_bytes(query_bytes("SHOW ALL; SELECT pg_sleep(1); SELECT 1")),
+            19 => if t.pick(4) == 3 { bytes.push_bytes(command_bytes(.Terminate)) },
+            _ => bytes.push_bytes(command_bytes(draw_client_message(mut t))),
+        }
+    }
+    bytes
+}
+
+priv fn draw_parameter(mut t: std.Tape) -> (str, str) {
+    match t.pick(8) {
+        0 => ("options", "-c application_name=o"),
+        1 => ("options", "-e -c wire.a=1"),
+        2 => ("options", "-Z"),
+        3 => ("application_name", "a".repeat(70)),
+        4 => ("application_name", "a"),
+        5 => ("work_mem", "2MB"),
+        6 => ("nosuch", "1"),
+        _ => ("DateStyle", "German"),
+    }
+}
+
+priv fn draw_startup(mut t: std.Tape, user: str) -> Vec<u8> {
+    let parameters: Vec<(str, str)> = [("user", user.clone())]
+    parameters.push(("database", if t.pick(10) == 9 { "nothing" } else { "wire" }))
+    if t.bool() { parameters.push(draw_parameter(mut t)) }
+    let minors: [u32; 4] = [0, 0, 2, 3]
+    startup_bytes(minors[t.pick(4)], parameters)
+}
+
+priv fn draw_user(mut t: std.Tape) -> str {
+    let users: [str; 6] = ["postgres", "postgres", "postgres", "scram_user", "scram_user", "nobody"]
+    users[t.pick(6)].clone()
+}
+
+priv fn sasl_start() -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_text(mut body, "SCRAM-SHA-256")
+    let first: str = "n,,n=,r=client"
+    body.push_u32_be(first.len().to_u32())
+    body.push_str(first)
+    framed('p', body)
+}
+
+priv fn proof_for(password: str, server_first: [u8]) -> str fails { pg.Error, std.Malformed } {
+    let (client, _): (pg.ScramClient, str) = pg.ScramClient.client_first("client")?
+    client.handle_server_first(password, std.bytes.to_str(server_first)?)?
+}
+
+priv fn sasl_proof(password: str, challenge: [u8]) -> Vec<u8> {
+    let proof = proof_for(password, challenge) ?? "c=biws"
+    framed('p', proof)
+}
+
+priv fn play_on(mut c: Caller) -> bool needs { Directory, parser_ffi.SqlParser } {
+    for _ in 0..100 {
+        if !(next_wait(mut c) is .Pause(_)) { return true }
+        c.connection.resume()
+    }
+    false
+}
+
+priv fn last_body(bytes: [u8], refusals: u64) -> Vec<u8> {
+    let frames = frames_in(bytes, refusals)
+    if frames.is_empty() || frames[frames.len() - 1].body.len() < 4 { return [] }
+    frames[frames.len() - 1].body[4..].to_vec()
+}
+
+priv fn draw_script(mut t: std.Tape) -> Script needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    let script = Script { refusals: 0, flights: [] }
+    for request in [ssl_request(), gss_request()] {
+        if t.pick(4) == 3 {
+            script.refusals += 1
+            script.flights.push(request.clone())
+        }
+    }
+    let user = draw_user(mut t)
+    let startup = if t.pick(12) == 11 { draw_noise(mut t) } else { draw_startup(mut t, user) }
+    if t.bool() && user != "scram_user" { startup.push_bytes(draw_commands(mut t)) }
+    script.flights.push(startup)
+    for flight in script.flights {
+        caller.connection.push(flight)
+        let _ = play_on(mut caller)
+    }
+    if user == "scram_user" {
+        let start = if t.pick(12) == 11 { draw_noise(mut t) } else { sasl_start() }
+        caller.connection.push(start)
+        let _ = play_on(mut caller)
+        let password = if t.pick(4) == 3 { "wrong" } else { "right" }
+        let proof = sasl_proof(password, last_body(caller.heard, script.refusals))
+        if t.pick(4) > 0 { proof.push_bytes(draw_commands(mut t)) }
+        script.flights.push(start)
+        script.flights.push(proof)
+    }
+    for _ in 0..t.pick(4) { script.flights.push(draw_commands(mut t)) }
+    script
+}
+
+priv fn cut_into_pieces(mut t: std.Tape, bytes: [u8]) -> Vec<Vec<u8>> {
+    let pieces: Vec<Vec<u8>> = []
+    let is_byte_by_byte = t.pick(4) == 1
+    let at: u64 = 0
+    while at < bytes.len() {
+        let rest = bytes.len() - at
+        let size: u64 = if is_byte_by_byte { 1 } else { rest - t.pick(rest) }
+        pieces.push(bytes[at..at + size].to_vec())
+        at += size
+    }
+    pieces
+}
+
+priv fn play_pieces(pieces: Vec<Vec<u8>>) -> Option<Outcome> needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    for piece in pieces {
+        caller.connection.push(piece)
+        if !play_on(mut caller) { return .None }
+    }
+    let is_closed = next_wait(mut caller) is .Close
+    let pauses = caller.steps.count({ step => step is .Pause(_) })
+    Option.Some(Outcome { heard: caller.heard, pauses, is_closed })
+}
+
+priv fn belongs_to_login(kind: u8) -> bool {
+    kind == 'R' || kind == 'S' || kind == 'K' || kind == 'N' || kind == 'E' || kind == 'v'
+}
+
+priv fn answers_wait_for_the_login(frames: Vec<Frame>) -> bool {
+    for frame in frames {
+        if frame.kind == 'Z' { return true }
+        if !belongs_to_login(frame.kind) { return false }
+    }
+    true
+}
+
+priv const SCRIPT_GOALS: [str; 9] = [
+    "a trusted login",
+    "a password login",
+    "a wrong password",
+    "a refused start",
+    "encryption refused before a login",
+    "a row",
+    "a failed block",
+    "a pause",
+    "a connection that the server closes after its login",
+]
+
+priv fn note_script_goals(mut reached: verify.ReachTracker, refusals: u64, whole: Outcome) {
+    let shown = " | ${shown_bytes(whole.heard, refusals)} | "
+    let is_welcome = shown.contains(" | key of ")
+    let has_password = shown.contains(" | auth 12 | ")
+    let _ = reached.sometimes(SCRIPT_GOALS[0], is_welcome && !has_password)
+    let _ = reached.sometimes(SCRIPT_GOALS[1], is_welcome && has_password)
+    let _ = reached.sometimes(SCRIPT_GOALS[2], shown.contains("FATAL 28P01"))
+    let _ = reached.sometimes(SCRIPT_GOALS[3], shown.contains(" | auth 0 | FATAL "))
+    let _ = reached.sometimes(SCRIPT_GOALS[4], is_welcome && refusals > 0)
+    let _ = reached.sometimes(SCRIPT_GOALS[5], shown.contains(" | row | "))
+    let _ = reached.sometimes(SCRIPT_GOALS[6], shown.contains(" | ready E | "))
+    let _ = reached.sometimes(SCRIPT_GOALS[7], whole.pauses > 0)
+    let _ = reached.sometimes(SCRIPT_GOALS[8], is_welcome && whole.is_closed)
+}
+
+priv fn pieces_do_not_matter(
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+) -> bool needs { Directory, parser_ffi.SqlParser } {
+    let script = draw_script(mut t)
+    let pieces: Vec<Vec<u8>> = []
+    for flight in script.flights { pieces.append_move(cut_into_pieces(mut t, flight)) }
+    let .Some(whole) = play_pieces(script.flights) else { return false }
+    let .Some(cut) = play_pieces(pieces) else { return false }
+    note_script_goals(mut reached, script.refusals, whole)
+    whole.heard == cut.heard
+        && whole.pauses == cut.pauses
+        && whole.is_closed == cut.is_closed
+        && answers_wait_for_the_login(frames_in(whole.heard, script.refusals))
+}
+
+test "the same bytes get the same answer however they are cut, and none to a statement before the login" {
+    let reached = verify.ReachTracker.new()
+    for goal in SCRIPT_GOALS { reached.expect(.Sometimes, goal) }
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "pieces of a connection", seed: 331, trials: 400) { mut t =>
+            pieces_do_not_matter(mut t, mut reached)
+        }
+    }
+    reached.assert_all()
+}
+
+@derive(Copy, Eq)
+priv enum Disruption {
+    Cancel
+    Shutdown
+    Deadline
+    Loss
+    Resume
+}
+
+priv const DISRUPTIONS: [Disruption; 5] = [
+    Disruption.Cancel,
+    Disruption.Shutdown,
+    Disruption.Deadline,
+    Disruption.Loss,
+    Disruption.Resume,
+]
+
+priv fn Connection.disrupt(mut c: Connection, by: Disruption) {
+    match by {
+        .Cancel => c.cancel(),
+        .Shutdown => c.shut_down(),
+        .Deadline => c.pass_deadline(),
+        .Loss => c.lose_client(),
+        .Resume => c.resume(),
+    }
+}
+
+priv struct Watched {
+    connection: Connection
+    waiting: Step
+    is_lost: bool
+    is_broken: bool
+    has_passed_on: bool
+}
+
+priv fn Watched.step(mut w: Watched) -> bool needs { Directory, parser_ffi.SqlParser } {
+    let step = w.connection.next()
+    let is_closed = w.waiting is .Close
+    match step {
+        .Send(bytes) => {
+            if bytes.is_empty() || w.is_lost || is_closed { w.is_broken = true }
+            return true
+        },
+        .Cancel { .. } => {
+            if is_closed || w.has_passed_on { w.is_broken = true }
+            w.has_passed_on = true
+            return true
+        },
+        .Receive | .Pause(_) => if is_closed || w.is_lost { w.is_broken = true },
+        .Close => (),
+    }
+    w.waiting = step
+    false
+}
+
+priv fn Watched.go_on(mut w: Watched) needs { Directory, parser_ffi.SqlParser } {
+    for _ in 0..MOST_STEPS {
+        if !w.step() || w.is_broken { return }
+    }
+    w.is_broken = true
+}
+
+priv const DISRUPTION_GOALS: [str; 9] = [
+    "a cancel in a pause",
+    "a shutdown in a pause",
+    "a client lost in a pause",
+    "a resumed pause",
+    "a deadline in the login",
+    "a shutdown between two sends",
+    "a client lost between two sends",
+    "a disruption after the end",
+    "a cancel request",
+]
+
+priv fn note_disruption(
+    mut reached: verify.ReachTracker,
+    by: Disruption,
+    is_sending: bool,
+    waiting: Step,
+    is_welcome: bool,
+) {
+    let is_paused = !is_sending && waiting is .Pause(_)
+    let _ = reached.sometimes(DISRUPTION_GOALS[0], is_paused && by is .Cancel)
+    let _ = reached.sometimes(DISRUPTION_GOALS[1], is_paused && by is .Shutdown)
+    let _ = reached.sometimes(DISRUPTION_GOALS[2], is_paused && by is .Loss)
+    let _ = reached.sometimes(DISRUPTION_GOALS[3], is_paused && by is .Resume)
+    let _ = reached.sometimes(DISRUPTION_GOALS[4], !is_welcome && !(waiting is .Close) && by is .Deadline)
+    let _ = reached.sometimes(DISRUPTION_GOALS[5], is_sending && by is .Shutdown)
+    let _ = reached.sometimes(DISRUPTION_GOALS[6], is_sending && by is .Loss)
+    let _ = reached.sometimes(DISRUPTION_GOALS[7], waiting is .Close)
+}
+
+priv fn ends_well(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool needs { Directory, parser_ffi.SqlParser } {
+    let watched = Watched {
+        connection: new_connection(),
+        waiting: .Receive,
+        is_lost: false,
+        is_broken: false,
+        has_passed_on: false,
+    }
+    let script = draw_script(mut t)
+    if t.pick(10) == 9 { script.flights = [first_packet(80_877_102, b"\x00\x00\x12\x67abcd")] }
+    for flight in script.flights {
+        for piece in cut_into_pieces(mut t, flight) {
+            watched.connection.push(piece)
+            let is_sending = false
+            if t.pick(3) == 0 { is_sending = watched.step() } else { watched.go_on() }
+            if t.pick(6) == 5 || (watched.waiting is .Pause(_) && t.bool()) {
+                let by = DISRUPTIONS[t.pick(5)]
+                let is_welcome = !watched.connection.told_secret().is_empty()
+                note_disruption(mut reached, by, is_sending, watched.waiting, is_welcome)
+                watched.connection.disrupt(by)
+                if by is .Loss { watched.is_lost = true }
+            }
+        }
+    }
+    let _ = reached.sometimes(DISRUPTION_GOALS[8], watched.has_passed_on)
+    watched.go_on()
+    let last = watched.waiting.clone()
+    watched.go_on()
+    if watched.waiting != last { return false }
+    watched.connection.shut_down()
+    watched.go_on()
+    watched.waiting is .Close && !watched.is_broken
+}
+
+test "any bytes in any pieces, whatever happens between them, end in a wait or a close" {
+    let reached = verify.ReachTracker.new()
+    for goal in DISRUPTION_GOALS { reached.expect(.Sometimes, goal) }
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "disrupted connections", seed: 332, trials: 800) { mut t => ends_well(mut t, mut reached) }
+    }
+    reached.assert_all()
+}
+
+priv fn draw_claims(mut t: std.Tape) -> Vec<Vec<u8>> {
+    let pieces: Vec<Vec<u8>> = []
+    for _ in 0..1 + t.pick(8) {
+        let kind = COMMAND_KINDS[t.pick(14)]
+        let claims: [u64; 6] = [5, 1_024, 10_000, COMMAND_LIMIT + 4, COMMAND_LIMIT + 5, 1_073_741_822]
+        pieces.push(claimed(kind, claims[t.pick(6)], t.bytes(20)))
+    }
+    pieces
+}
+
+priv fn memory_follows_the_bytes(mut t: std.Tape) -> bool needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    match t.pick(3) {
+        0 => (),
+        1 => {
+            caller.connection.push(startup_for("scram_user"))
+            let _ = next_wait(mut caller)
+        },
+        _ => {
+            caller.connection.push(startup_for("postgres"))
+            let _ = next_wait(mut caller)
+        },
+    }
+    let pieces = draw_claims(mut t)
+    let given: u64 = 0
+    for piece in pieces { given += piece.len() }
+    let used = heap_after(mut caller, pieces)
+    t.show("bytes", given)
+    t.show("used", used)
+    used <= 200 * given + 100_000
+}
+
+test "a connection takes memory for the bytes that came, whatever lengths they claim" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "memory of a connection", seed: 333, trials: 500) { mut t => memory_follows_the_bytes(mut t) }
+    }
+}

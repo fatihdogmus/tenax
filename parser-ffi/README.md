@@ -3,10 +3,15 @@
 PostgreSQL 18's own parser, through [libpg_query](https://github.com/pganalyze/libpg_query) 18.1.0.
 SQL text goes in, the parse tree comes out as JSON. The only C code is `shim.c`.
 
-- `shim.c` keeps libpg_query's struct of pointers on the C side and copies its bytes into buffers that Blood owns. No C memory
+- `shim.c` keeps its struct of pointers on the C side and copies its bytes into buffers that Blood owns. No C memory
   or pointer leaves this package.
+- `shim.c` does not call `pg_query_parse`, because that drops the SQLSTATE, `DETAIL` and `HINT` of an error. It does the
+  same work with the library's own functions and keeps PostgreSQL's `ErrorData`, so it includes the library's internal
+  headers.
 - The JSON follows the messages in libpg_query's `protobuf/pg_query.proto` and leaves out default values.
 - The `Libpg` service is shareable, because libpg_query keeps its state per thread.
+- `SqlParser` is what the rest of Tenax asks for. A test can replace it, because Blood's interpreter cannot call C. It is
+  here and not in `tenax-parser`, because Blood lets a package without `ffi` provide such a layer only from a dependency.
 - A query with a NUL byte is refused, because C would silently stop there.
 - `tenax_pg_parse` returns `NULL` only when out of memory.
 - An error's `cursor` counts characters from 1, as PostgreSQL does. It is 0 if there is no position.

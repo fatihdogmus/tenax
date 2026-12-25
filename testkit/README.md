@@ -14,6 +14,10 @@ You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Cl
 3. Build the runner: `blood build testkit.main -o testkit/out/testkit`
 4. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
 
+PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must prove a password with SCRAM. `scram_user` has the password
+`correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created, so after a change to it run
+`docker compose rm --stop --force --volumes oracle` first.
+
 ## Run
 
 | Command | What it does |
@@ -28,6 +32,7 @@ You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Cl
 | `testkit/out/testkit audit` | Lists the features each test needs, in `docs/audit/regression-features.md` |
 | `testkit/out/testkit audit join` | Shows them for one test, with line numbers |
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
+| `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `settings/table.blood` |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -136,11 +141,23 @@ The scripts are in two places:
 
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
-- `testkit/wire/`: our own, for the start of a connection, hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names,
-  the order of errors, and the [session model](#scripts-from-the-session-model).
+- `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants, what real drivers send
+  (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
 commit it. Never write or change a reply by hand.
+
+### Scripts against Tenax
+
+`blood test` plays every script through Tenax's own `Connection`, in memory and without a socket (`tenax_wire_tests.blood`). `silence` and `pg_sleep` take no
+time there. `tenax_wire.toml` lists the scripts that do not pass completely yet, each with the number of steps that pass and the reason. The test fails if
+
+- a script that is not listed fails,
+- a listed script passes more or fewer steps than the list says, or passes completely,
+- a listed script does not exist, or has no reason.
+
+So after a change that makes more steps pass, take the new number from the failure and write it into the list, or remove the entry.
 
 ### Scripts from the session model
 
@@ -165,6 +182,7 @@ server skips after an error. Replaying them takes a few seconds.
 | `connect NAME` | Opens a connection and sends nothing, for scripts that test the login itself |
 | `on NAME` | The next lines belong to this connection, which is already open |
 | `> Message field=value ...` | A message to send |
+| `> ScramProof password="..."` | The last message of a SCRAM login: a `SASLResponse` that proves this password |
 | `< Message field=value ...` | A reply |
 | `< silence` | The server sent nothing for half a second |
 | `< closed` | The server closed the connection |
@@ -178,11 +196,19 @@ Values are numbers, `null`, bytes in quotes, lists like `[1, 2]`, and records li
 `> Raw bytes="..."` sends exactly these bytes, for messages that are wrong on purpose. The names of messages are those of
 [PostgreSQL's manual](https://www.postgresql.org/docs/18/protocol-message-formats.html), and `wire_message.blood` lists them with their fields.
 
+A field that holds any bytes, such as `bytes`, `data` or `response`, may be written in parts: a list of quoted bytes and names, which are sent one after
+the other. So a script can send what only the server knows, also in a wrong message: `> SASLResponse data=["c=biws,r=", $a.nonce_32_bytes, ",p=AAAA"]`.
+
+`ScramProof` needs the two messages before it on the same connection: a first client message of the form `n,,n=,r=abcdefgh`, and the server's first
+message. Each is a step of its own, because the proof cannot be computed before the server has answered.
+
 ### What is not compared
 
 | Not compared | Instead |
 |---|---|
 | Process numbers and secret keys | They get a name after their connection, such as `$a.pid` and `$a.secret_4_bytes`. The length of a key is compared. A script can send the names in a `CancelRequest` |
+| The nonce and salt in the server's first SCRAM message | Shown as `AuthenticationSASLContinue nonce=$a.nonce_32_bytes salt=$a.salt_24_bytes iterations=4096`. Their lengths and the iteration count are compared, and the nonce must begin with the client's. A message of any other form is shown as `data` |
+| The server's signature at the end of a SCRAM login | Shown as `signature=$a.signature_44_bytes`, but only if it is right for the password that `ScramProof` proved. Otherwise it is shown as `data` |
 | Object numbers from 16384 on, in `RowDescription` and `ParameterDescription` | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
 | The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
 | The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
@@ -192,7 +218,7 @@ Everything else is compared, byte for byte.
 
 ## Why it works this way
 
-**Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_run.blood`, `wire_net.blood`)
+**Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_scram.blood`, `wire_run.blood`, `wire_net.blood`)
 
 - The runner has its own code for messages and does not use `tenax-wire`, because that is what it judges. The same mistake in both would otherwise go
   unnoticed. Only a test uses both: `tenax-wire` must write every recorded reply with the same bytes, read every sent message, and refuse the broken
@@ -206,6 +232,9 @@ Everything else is compared, byte for byte.
 - At the end of a script each connection is closed from our side, and the server must then close it without another word. This finds
   replies that come too late or too often.
 - The recorder runs a script again at once, and fails if the replies are not the same.
+- The proof and the server's signature are computed with the SCRAM client of Blood's `pg` package.
+- No script sends `GSSENCRequest`. The oracle is built with GSSAPI, so it answers `G` and then expects GSSAPI data, and a server that answers
+  `N` cannot be compared with it.
 
 **Scripts from the session model** (`session_scripts.blood`)
 
@@ -278,7 +307,8 @@ Everything else is compared, byte for byte.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
 - `hermitage/`: the Hermitage scenarios.
 - `wire/`: our own wire scripts.
-- `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`.
+- `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, and why.
+- `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`. `oracle/scram.sh` adds the logins with a password.
 
 To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
 checksums in `oracle/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in

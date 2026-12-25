@@ -1,0 +1,209 @@
+namespace server
+
+priv const NANOSECONDS: i64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum Function {
+    Version
+    CurrentUser
+    CurrentDatabase
+    CurrentSchema
+    CurrentSetting
+    SetConfig
+    ProcessNumber
+    IsInRecovery
+    SleepSeconds
+    SleepNanoseconds
+}
+
+priv struct Progress {
+    is_running: bool
+    notices: Vec<wire.Report>
+    pause: i64
+}
+
+priv fn new_progress(is_running: bool) -> Progress { Progress { is_running, notices: [], pause: 0 } }
+
+priv fn function_named(name: str) -> Option<Function> {
+    match name {
+        "version" => .Some(.Version),
+        "current_database" => .Some(.CurrentDatabase),
+        "current_schema" => .Some(.CurrentSchema),
+        "current_setting" => .Some(.CurrentSetting),
+        "set_config" => .Some(.SetConfig),
+        "pg_backend_pid" => .Some(.ProcessNumber),
+        "pg_is_in_recovery" => .Some(.IsInRecovery),
+        "pg_sleep" => .Some(.SleepSeconds),
+        _ => .None,
+    }
+}
+
+priv fn keyword_function(name: str) -> Option<Function> {
+    match name {
+        "current_user" | "user" | "session_user" | "current_role" => .Some(.CurrentUser),
+        "current_catalog" => .Some(.CurrentDatabase),
+        "current_schema" => .Some(.CurrentSchema),
+        _ => .None,
+    }
+}
+
+priv fn argument_kinds(function: Function, given: u64) -> Vec<ValueType> {
+    match function {
+        .CurrentSetting => if given == 2 { [.Text, .Bool] } else { [.Text] },
+        .SetConfig => [.Text, .Text, .Bool],
+        .SleepSeconds | .SleepNanoseconds => [.Int8],
+        _ => [],
+    }
+}
+
+priv fn result_kind(function: Function) -> ValueType {
+    match function {
+        .Version | .CurrentSetting | .SetConfig => .Text,
+        .CurrentUser | .CurrentDatabase | .CurrentSchema => .Name,
+        .ProcessNumber => .Int4,
+        .IsInRecovery => .Bool,
+        .SleepSeconds | .SleepNanoseconds => .Void,
+    }
+}
+
+priv fn computed(value: Value, kind: ValueType) -> Typed { .Constant { value: value.clone(), kind, at: 0 } }
+
+priv fn value_in(typed: Typed) -> Option<Value> {
+    if typed is .Constant { value, .. } { .Some(value.clone()) } else { .None }
+}
+
+priv fn is_null(typed: Typed) -> bool { typed is .Constant { value: .Null, .. } }
+
+priv fn compute(
+    typed: Typed,
+    parameters: Vec<Value>,
+    identity: Identity,
+    mut known: settings.Settings,
+    mut progress: Progress,
+) -> Typed fails { wire.Report } {
+    match typed {
+        .Constant { .. } => typed.clone(),
+        .Parameter { number, kind, .. } => computed(parameters[number.to_u64() - 1], kind),
+        .Cast { value, kind } => {
+            let inner = compute(value, parameters, identity, mut known, mut progress)?
+            if value_in(inner) is .Some(found) { return computed(cast_value(found, kind, .None)?, kind) }
+            Typed.Cast { value: inner, kind }
+        },
+        .Arithmetic { operation, left, right, kind } => {
+            let first = compute(left, parameters, identity, mut known, mut progress)?
+            let second = compute(right, parameters, identity, mut known, mut progress)?
+            if is_null(first) || is_null(second) { return computed(.Null, kind) }
+            if first is .Constant { value: .Integer(one), .. } {
+                if second is .Constant { value: .Integer(other), .. } {
+                    return computed(calculate(operation, one, other, kind)?, kind)
+                }
+            }
+            Typed.Arithmetic { operation, left: first, right: second, kind }
+        },
+        .Call { function, arguments } => {
+            let inner: Vec<Typed> = []
+            for argument in arguments {
+                inner.push(compute(argument, parameters, identity, mut known, mut progress)?)
+            }
+            let is_strict = !(function is .SetConfig)
+            if is_strict && inner.any({ argument => is_null(argument) }) { return computed(.Null, result_kind(function)) }
+            if !progress.is_running { return Typed.Call { function, arguments: inner } }
+            let values: Vec<Value> = []
+            for argument in inner { values.push(value_in(argument).unwrap_or(Value.Null)) }
+            computed(call_function(function, values, identity, mut known, mut progress)?, result_kind(function))
+        },
+    }
+}
+
+priv fn call_function(
+    function: Function,
+    arguments: Vec<Value>,
+    identity: Identity,
+    mut known: settings.Settings,
+    mut progress: Progress,
+) -> Value fails { wire.Report } {
+    match function {
+        .Version => Value.Text("PostgreSQL ${identity.server_version} (Tenax)"),
+        .CurrentUser => Value.Text(identity.user.clone()),
+        .CurrentDatabase => Value.Text(identity.database.clone()),
+        .CurrentSchema => current_schema(known.show("search_path")?.value, identity.user)?,
+        .CurrentSetting => current_setting(known, arguments)?,
+        .SetConfig => set_config(mut known, arguments, mut progress)?,
+        .ProcessNumber => Value.Integer(identity.process.to_i64()),
+        .IsInRecovery => Value.Bool(false),
+        .SleepSeconds => sleep(arguments, NANOSECONDS, mut progress),
+        .SleepNanoseconds => sleep(arguments, 1, mut progress),
+    }
+}
+
+priv fn sleep(arguments: Vec<Value>, unit: i64, mut progress: Progress) -> Value {
+    if arguments[0] is .Integer(amount) {
+        progress.pause = progress.pause.saturating_add(std.num.max(amount, 0).saturating_mul(unit))
+    }
+    Value.Void
+}
+
+priv fn text_in(value: Value) -> Option<str> { if value is .Text(text) { .Some(text.clone()) } else { .None } }
+
+priv fn current_setting(known: settings.Settings, arguments: Vec<Value>) -> Value fails { wire.Report } {
+    let name = text_in(arguments[0]).unwrap_or("")
+    let may_miss = arguments.len() == 2 && arguments[1] == .Bool(true)
+    let shown = try { known.show(name)? } catch {
+        report => {
+            if may_miss && report.sqlstate == "42704" { return .Null }
+            fail report
+        },
+    }
+    Value.Text(shown.value)
+}
+
+priv fn set_config(
+    mut known: settings.Settings,
+    arguments: Vec<Value>,
+    mut progress: Progress,
+) -> Value fails { wire.Report } {
+    let .Some(name) = text_in(arguments[0]) else { fail missing_setting_name() }
+    let scope = if arguments[2] == .Bool(true) { settings.Scope.Local } else { settings.Scope.Session }
+    let moment = settings.Moment { in_block: true, has_queried: true }
+    let notices: Vec<wire.Report> = match text_in(arguments[1]) {
+        .Some(value) => known.set_text(name, value, scope, moment)?,
+        .None => known.set_default(name, scope, moment)?,
+    }
+    progress.notices.append_move(notices)
+    let shown = known.show(name)?
+    Value.Text(shown.value)
+}
+
+priv fn current_schema(search_path: str, user: str) -> Value fails { wire.Report } {
+    for written in schema_names(search_path) {
+        let name = if written == "$$user" { user.clone() } else { written.clone() }
+        if name == "public" || name == "pg_catalog" || name == "information_schema" { return .Text(name) }
+        if written != "$$user" && !written.is_empty() {
+            fail unsupported("current_schema with \"${written}\" in search_path")
+        }
+    }
+    Value.Null
+}
+
+priv fn schema_names(search_path: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let name: Vec<u8> = []
+    let is_quoted = false
+    let bytes = std.bytes.of_str(search_path)
+    for at in 0..bytes.len() {
+        let byte = bytes[at]
+        if byte == '"' {
+            is_quoted = !is_quoted
+            if is_quoted && at > 0 && bytes[at - 1] == '"' { name.push('"') }
+        } else if is_quoted {
+            name.push(byte)
+        } else if byte == ',' {
+            names.push(name.to_str() ?? "")
+            name.clear()
+        } else if !std.bytes.is_space(byte) {
+            name.push(std.text.ascii_lower(byte))
+        }
+    }
+    names.push(name.to_str() ?? "")
+    names
+}

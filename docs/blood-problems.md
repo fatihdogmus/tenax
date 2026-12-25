@@ -15,6 +15,7 @@ workarounds can go after an [upgrade](choices.md#weekly-blood-upgrade).
 | Problem | Found with | What we do instead |
 |---|---|---|
 | `std.sys.IoKind` has no variant for a connection that was reset, so a program has to compare the code of the operating system | 0.0.22 | `is_reset` in `testkit/wire_net.blood` compares `.Other { code }` with `std.os.ECONNRESET` |
+| `blood test` remembers no result for a package that links a C library of more than 16 MiB, so its tests run every time. It says `test verdict cache disabled ... file exceeds 16777216 byte limit`. Any package shows it whose `Ffi` links such an archive and that has one test | 0.0.22, with the 33 MB of `libpg_query.a` | Nothing. It costs some seconds in each run of the tests of `tenax-server` and `tenax-testkit` |
 
 ## Reported
 

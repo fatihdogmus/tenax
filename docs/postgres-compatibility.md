@@ -39,7 +39,30 @@ Record: [ADR-0029](decisions/0029-exact-errors.md)
 
 Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact message templates, `DETAIL`, `HINT`, cursor positions, and 5-character SQLSTATE codes from the pinned PostgreSQL 18 source.
 
-`libpg_query` returns only the message and cursor position of a parse error; it drops the SQLSTATE, `DETAIL`, `HINT` and notices. `tenax-parser-ffi` must recover them with a small patch or C code that calls the parser's internals.
+`libpg_query` returns only the message and cursor position of a parse error; it drops the SQLSTATE, `DETAIL`, `HINT` and notices. The C code of `tenax-parser-ffi` calls the parser's internals and keeps all but the notices.
+
+## The connection
+
+`Connection` in `tenax-server` joins the login, the session, the settings and the answers. It has no socket, clock or random numbers: whoever holds the socket gives it bytes and does what `next()` says.
+
+* **The loop.** Call `next()` until it returns `Receive`, `Pause` or `Close`. `Send` and `Cancel` are done at once and followed by another `next()`. Call `push` only after `Receive`, or memory is no longer bounded.
+* **`Pause`** means that a statement sleeps. Call `resume()` when the time is over. `next()` repeats the same `Pause` until then, so keep the moment at which it ends.
+* **At any time** a cancel, a shutdown, the end of `authentication_timeout` or a lost client may come: `cancel()`, `shut_down()`, `pass_deadline()`, `lose_client()`.
+* **The secret for cancel requests** is 32 random bytes. A client of protocol 3.0 is told only the first four, so after the login give `told_secret()` to `ServerSessions.replace_secret`.
+* **Users and databases** come from the service `Directory`. None of the calls above computes a password hash. Only `Verifier.make` is slow, and it is needed only when a password is set.
+* **`LoginSeed`** needs 18 fresh random bytes for each connection, and one `salt_secret` that stays the same for the whole cluster. Its `iterations` must be those of the real verifiers, and their salts must have 16 bytes. Otherwise a client can tell which users exist.
+
+## The login
+
+* An unknown user, a user without a password and a wrong password look the same at every step: the unknown user gets a made-up salt that never changes.
+* `Login.handle` accepts the answer to a look-up also after the login has ended, because the client may have gone meanwhile.
+* A passed deadline closes the connection without a message, as in PostgreSQL.
+
+## Settings
+
+* `settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand.
+* A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
+* Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).
 
 ## The session
 
@@ -56,6 +79,18 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 
 * **`Sync` always commits.** After `Execute` and then `Query` or `FunctionCall` without a `Sync` between them, PostgreSQL answers `Sync` with `ReadyForQuery` "I" but does not commit. The next command fails with `XX000 StartTransactionCommand: unexpected state STARTED`, and a write that was reported as done is lost. Its [manual](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY) says that `Sync` closes the transaction, "meaning to commit if no error". Tenax does that.
 * **A `Bind` that is broken and also names a missing statement** gets the error about its layout. PostgreSQL looks for the statement first.
+* **A start-up message with a broken layout and a wrong value for `replication`** gets the error about its layout. PostgreSQL looks at the value first.
+* **Replication connections** are refused with `0A000`.
+* **`GSSENCRequest`** is always answered with `N`.
+* **Passwords are taken as they are.** PostgreSQL first normalizes characters outside ASCII (SASLprep) when it stores a password. A client does so too, so such a password may not work in Tenax.
+* **`version()`** returns `PostgreSQL 18.6 (Tenax)`.
+
+Not supported yet, and refused with `0A000`:
+
+* `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
+* Client encodings other than `UTF8` and `SQL_ASCII`.
+
+Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 
 ## Sources
 

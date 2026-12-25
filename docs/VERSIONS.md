@@ -8,7 +8,7 @@ the same change.
 | What | Version | Pinned by | Where |
 |---|---|---|---|
 | Blood | 0.0.22 | release archive, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` | `workspace.blood`, `.github/workflows/ci.yaml`, `AGENTS.md` (skill) |
-| Blood packages `toml`, `verify` | tag `v0.0.22` | commit `0d07ddcf89721ce27cff19f8a346029fc0f28937` | `package.lock` |
+| Blood packages `pg` (with `tls`), `toml`, `verify` | tag `v0.0.22` | commit `0d07ddcf89721ce27cff19f8a346029fc0f28937` | `package.lock` |
 | PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/psql.blood` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |

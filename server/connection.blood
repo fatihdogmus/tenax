@@ -1,0 +1,333 @@
+namespace server
+
+priv const COMMAND_LIMIT: u64 = 67_108_864
+priv const OUTBOX_LIMIT: u64 = 65_536
+
+@derive(Copy)
+pub struct Role { pub superuser: bool }
+
+pub shareable service Directory {
+    fn account(user: [u8]) -> wire.Account;
+    fn role(user: [u8]) -> Option<Role>;
+    fn has_database(name: [u8]) -> bool;
+}
+
+pub struct ConnectionStart {
+    pub login: wire.LoginSeed
+    pub process: i32
+    pub secret: Vec<u8>
+    pub server_version: str
+    pub settings: Vec<(str, str)>
+}
+
+@derive(Eq)
+pub enum Step {
+    Send(Vec<u8>)
+    Receive
+    Pause(u64)
+    Cancel { process: i32, secret: Vec<u8> }
+    Close
+}
+
+priv enum Question {
+    Account(Vec<u8>)
+    Open(wire.StartupRequest)
+}
+
+priv struct Served {
+    session: wire.Session
+    backend: Backend
+    work: Option<wire.Work>
+    pause: Option<u64>
+    is_closed: bool
+}
+
+pub struct Connection {
+    priv process: i32
+    priv secret: Vec<u8>
+    priv server_version: str
+    priv own_settings: Vec<(str, str)>
+    priv reader: wire.Reader
+    priv outbox: wire.Outbox
+    priv login: wire.Login
+    priv question: Option<Question>
+    priv cancel_request: Option<Step>
+    priv served: Option<Served>
+    priv is_lost: bool
+    priv is_closed: bool
+}
+
+pub fn Connection.new(move start: ConnectionStart) -> Connection {
+    let ConnectionStart { login, process, secret, server_version, settings: own_settings } = move start
+    Connection {
+        process,
+        secret,
+        server_version,
+        own_settings,
+        reader: wire.Reader.new(),
+        outbox: wire.Outbox.new(OUTBOX_LIMIT),
+        login: wire.Login.new(login),
+        question: .None,
+        cancel_request: .None,
+        served: .None,
+        is_lost: false,
+        is_closed: false,
+    }
+}
+
+pub fn Connection.push(mut c: Connection, bytes: [u8]) {
+    if !c.is_closed { c.reader.push(bytes) }
+}
+
+pub fn Connection.next(mut c: Connection) -> Step needs { Directory, parser_ffi.SqlParser } {
+    while true {
+        if !c.is_lost && c.outbox.ready().len() > 0 { return .Send(c.take_ready()) }
+        if c.is_closed { return std.mem.take(mut c.cancel_request) ?? Step.Close }
+        let waiting = c.advance()
+        match move waiting {
+            .Some(step) => return step,
+            .None => (),
+        }
+    }
+    Step.Close
+}
+
+pub fn Connection.told_secret(c: Connection) -> Vec<u8> {
+    if c.served is .Some(_) { c.secret.clone() } else { [] }
+}
+
+pub fn Connection.resume(mut c: Connection) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.pause is .Some(_) {
+        let answer = served.backend.resume()
+        served.take_answer(answer, mut c.outbox)
+    }
+    c.keep(served)
+}
+
+pub fn Connection.cancel(mut c: Connection) { let _ = c.tell_session(.Cancel) }
+
+pub fn Connection.shut_down(mut c: Connection) {
+    if !c.tell_session(.Shutdown) { c.tell_login(.Shutdown, 0) }
+}
+
+pub fn Connection.pass_deadline(mut c: Connection) {
+    if c.served is .None { c.tell_login(.DeadlinePassed, 0) }
+}
+
+pub fn Connection.lose_client(mut c: Connection) {
+    c.is_lost = true
+    if !c.tell_session(.ConnectionLost) { c.tell_login(.ConnectionLost, 0) }
+}
+
+priv fn Connection.take_ready(mut c: Connection) -> Vec<u8> {
+    let bytes: Vec<u8> = c.outbox.ready().to_vec()
+    c.outbox.sent(bytes.len())
+    bytes
+}
+
+priv fn Connection.keep(mut c: Connection, move served: Served) {
+    if served.is_closed { c.is_closed = true } else { c.served = .Some(served) }
+}
+
+priv fn Connection.tell_session(mut c: Connection, move event: wire.Event) -> bool {
+    let .Some(served) = std.mem.take(mut c.served) else { return false }
+    let _ = served.feed(event, mut c.outbox)
+    c.keep(served)
+    true
+}
+
+priv fn Connection.tell_login(mut c: Connection, move event: wire.LoginEvent, unread: u64) {
+    if c.is_closed { return }
+    let actions: Vec<wire.LoginAction> = try { c.login.handle(event, unread)? } catch {
+        wire.OutOfTurn {} => {
+            c.is_closed = true
+            return
+        },
+    }
+    for action in move actions {
+        match move action {
+            .Send(message) => if !say(mut c.outbox, message) { c.is_closed = true },
+            .Flush => c.outbox.flush(),
+            .LookUp { user } => { c.question = .Some(.Account(user)) },
+            .Open(request) => { c.question = .Some(.Open(request)) },
+            .Cancel { process, secret } => { c.cancel_request = .Some(.Cancel { process, secret }) },
+            .LoggedIn => (),
+            .Close => { c.is_closed = true },
+        }
+    }
+}
+
+priv fn say(mut outbox: wire.Outbox, message: wire.ServerMessage) -> bool { (try outbox.send(message)).is_ok() }
+
+priv fn read_message(
+    mut reader: wire.Reader,
+    expected: wire.Expected,
+    limit: u64,
+) -> Result<Option<wire.ClientMessage>, wire.BadMessage> {
+    try { .Ok(reader.next(expected, limit)?) } catch { error => .Err(error) }
+}
+
+priv fn Connection.advance(mut c: Connection) -> Option<Step> needs { Directory, parser_ffi.SqlParser } {
+    let .Some(served) = std.mem.take(mut c.served) else { return c.advance_login() }
+    let waiting = served.advance(mut c.reader, mut c.outbox)
+    c.keep(served)
+    waiting
+}
+
+priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Directory } {
+    let question = std.mem.take(mut c.question)
+    match move question {
+        .Some(.Account(user)) => {
+            c.tell_login(.Account(Directory.account(user)), 0)
+            return .None
+        },
+        .Some(.Open(request)) => {
+            let answer: wire.LoginEvent = try { c.open(request)? } catch { report => .Refused(fatal(report)) }
+            c.tell_login(answer, 0)
+            return .None
+        },
+        .None => (),
+    }
+    let received = read_message(mut c.reader, c.login.expected(), c.login.limit())
+    let event: wire.LoginEvent = match move received {
+        .Ok(.Some(message)) => .Message(message),
+        .Err(error) => .BadMessage(error),
+        .Ok(.None) => return .Some(.Receive),
+    }
+    let unread = c.reader.unread()
+    c.tell_login(event, unread)
+    Option.None
+}
+
+priv fn Connection.open(
+    mut c: Connection,
+    request: wire.StartupRequest,
+) -> wire.LoginEvent needs { Directory } fails { wire.Report } {
+    let role = Directory.role(request.user) ?? fail missing_role(request.user)
+    if !Directory.has_database(request.database) { fail missing_database(request.database) }
+    let known = c.start_settings(request, role.superuser)?
+    let parameters = known.report_all()
+    let identity = Identity {
+        user: std.text.from_utf8_lossy(request.user),
+        database: std.text.from_utf8_lossy(request.database),
+        superuser: role.superuser,
+        process: c.process,
+        server_version: c.server_version.clone(),
+    }
+    c.secret.truncate(request.secret_length)
+    c.served = .Some(Served {
+        session: wire.Session.new(),
+        backend: Backend.new(identity, known),
+        work: .None,
+        pause: .None,
+        is_closed: false,
+    })
+    wire.LoginEvent.Opened { parameters, process: c.process, secret: c.secret.clone() }
+}
+
+priv fn Connection.start_settings(
+    mut c: Connection,
+    request: wire.StartupRequest,
+    superuser: bool,
+) -> settings.Settings fails { wire.Report } {
+    let own = c.own_settings.clone()
+    own.push(("server_version", c.server_version.clone()))
+    own.push(("is_superuser", if superuser { "on" } else { "off" }))
+    own.push(("session_authorization", std.text.from_utf8_lossy(request.user)))
+    let known = settings.Settings.new(own)?
+    if request.options is .Some(text) {
+        let options = read_options(text)
+        for given in options.settings { c.start_setting(mut known, given)? }
+        if options.problem is .Some(report) { fail report.clone() }
+    }
+    for given in request.settings { c.start_setting(mut known, given)? }
+    known
+}
+
+priv fn Connection.start_setting(
+    mut c: Connection,
+    mut known: settings.Settings,
+    given: wire.Parameter,
+) fails { wire.Report } {
+    let name: str = try { std.bytes.to_str(given.name)? } catch {
+        std.Malformed { .. } => fail unknown_parameter(given.name),
+    }
+    for notice in known.start(name, given.value)? {
+        let is_told = known.lets_through(notice)
+        if is_told && !say(mut c.outbox, .NoticeResponse(notice.clone())) { c.is_closed = true }
+    }
+}
+
+priv fn Served.advance(
+    mut s: Served,
+    mut reader: wire.Reader,
+    mut outbox: wire.Outbox,
+) -> Option<Step> needs { parser_ffi.SqlParser } {
+    if s.pause is .Some(pause) { return .Some(.Pause(pause)) }
+    if std.mem.take(mut s.work) is .Some(work) {
+        let answer = s.backend.run(work, s.session.status() is .InTransaction)
+        s.take_answer(answer, mut outbox)
+        return .None
+    }
+    let received = read_message(mut reader, .Command, COMMAND_LIMIT)
+    let event: wire.Event = match move received {
+        .Ok(.Some(message)) => .Message(message),
+        .Err(error) => .BadMessage(error),
+        .Ok(.None) => return .Some(.Receive),
+    }
+    let _ = s.feed(event, mut outbox)
+    Option.None
+}
+
+priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.Outbox) {
+    let Answer { events, pause } = move answer
+    s.pause = pause
+    for event in move events {
+        if !s.feed(event, mut outbox) {
+            let _ = s.feed(.Failed(row_too_long()), mut outbox)
+            return
+        }
+    }
+}
+
+priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outbox) -> bool {
+    let is_in_block = s.session.status() is .InTransaction
+    let actions: Vec<wire.Action> = try { s.session.handle(event)? } catch {
+        wire.OutOfTurn {} => {
+            s.is_closed = true
+            return true
+        },
+    }
+    if is_in_block && s.session.status() is .Failed { s.backend.fail() }
+    let is_said = true
+    for action in move actions {
+        match move action {
+            .Send(message) => {
+                if message is .NoticeResponse(notice) && !s.backend.lets_through(notice) { continue }
+                if message is .ReadyForQuery(_) { s.report_changes(mut outbox) }
+                if !say(mut outbox, message) { is_said = false }
+            },
+            .Flush => outbox.flush(),
+            .Settle => outbox.settle(),
+            .Start(work) => { s.work = .Some(work) },
+            .Interrupt => s.interrupt(mut outbox),
+            .Rollback { chain } => s.backend.roll_back(chain),
+            .ForgetStatement(number) => s.backend.forget_statement(number),
+            .ForgetPortal(number) => s.backend.forget_portal(number),
+            .Close => { s.is_closed = true },
+        }
+    }
+    is_said
+}
+
+priv fn Served.report_changes(mut s: Served, mut outbox: wire.Outbox) {
+    for (name, value) in s.backend.report_changes() {
+        if !say(mut outbox, .ParameterStatus { name: name.clone(), value: value.clone() }) { s.is_closed = true }
+    }
+}
+
+priv fn Served.interrupt(mut s: Served, mut outbox: wire.Outbox) {
+    let answer = if std.mem.take(mut s.work) is .Some(_) { only(.Failed(canceled_by_user())) } else { s.backend.interrupt() }
+    s.take_answer(answer, mut outbox)
+}

@@ -1,0 +1,496 @@
+namespace server
+
+pub struct Identity {
+    pub user: str
+    pub database: str
+    pub superuser: bool
+    pub process: i32
+    pub server_version: str
+}
+
+pub struct Answer {
+    pub events: Vec<wire.Event>
+    pub pause: Option<u64>
+}
+
+priv enum Plan {
+    Empty
+    Command(parser.StatementBody)
+    Select { columns: Vec<OutputColumn>, values: Vec<Typed> }
+}
+
+priv struct Prepared {
+    plan: Plan
+    parameters: Vec<ValueType>
+    columns: Option<Vec<OutputColumn>>
+}
+
+priv struct Portal {
+    plan: Plan
+    columns: Option<Vec<OutputColumn>>
+    formats: Vec<i16>
+    rows: Vec<Vec<Value>>
+    has_run: bool
+    sent: u64
+}
+
+@derive(Copy)
+priv enum Protocol {
+    Simple
+    Extended
+}
+
+priv struct Waiting {
+    rest: Vec<wire.Event>
+    canceled: Vec<wire.Event>
+}
+
+pub struct Backend {
+    priv identity: Identity
+    priv settings: settings.Settings
+    priv has_queried: bool
+    priv parsed: Vec<parser.Statement>
+    priv statements: Vec<Prepared>
+    priv portals: Vec<Portal>
+    priv waiting: Waiting
+}
+
+pub fn Backend.new(move identity: Identity, move settings: settings.Settings) -> Backend {
+    Backend {
+        identity,
+        settings,
+        has_queried: false,
+        parsed: [],
+        statements: [],
+        portals: [],
+        waiting: nothing_waiting(),
+    }
+}
+
+pub fn Backend.run(mut b: Backend, work: wire.Work, in_block: bool) -> Answer needs { parser_ffi.SqlParser } {
+    if !(work is .Parse { .. }) { b.settings.begin() }
+    match work {
+        .Parse { query } => b.parse(query),
+        .Prepare { statement, types } => b.prepare(statement, types),
+        .Bind { name, portal, statement, parameter_formats, parameters, result_formats } => {
+            b.bind(name, portal, statement, parameter_formats, parameters, result_formats)
+        },
+        .DescribeStatement { statement } => b.describe_statement(statement),
+        .DescribePortal { portal } => b.describe_portal(portal),
+        .RunParsed { index } => b.run_parsed(index, in_block),
+        .RunPortal { portal, max_rows } => b.run_portal(portal, max_rows, in_block),
+        .CallFunction { function, .. } => {
+            let report = if function == 0 { missing_function_number(function) } else { unsupported("a function call message") }
+            only(.Failed(report))
+        },
+        .Commit { chain } => {
+            b.settings.commit(chain)
+            b.has_queried = false
+            only(.Committed)
+        },
+    }
+}
+
+pub fn Backend.resume(mut b: Backend) -> Answer {
+    let waiting = std.mem.replace(mut b.waiting, nothing_waiting())
+    Answer { events: waiting.rest, pause: .None }
+}
+
+pub fn Backend.interrupt(mut b: Backend) -> Answer {
+    let waiting = std.mem.replace(mut b.waiting, nothing_waiting())
+    Answer { events: waiting.canceled, pause: .None }
+}
+
+pub fn Backend.forget_statement(mut b: Backend, number: u64) {
+    if number < b.statements.len() { let _ = std.mem.replace(mut b.statements[number], no_statement()) }
+}
+
+pub fn Backend.forget_portal(mut b: Backend, number: u64) {
+    if number < b.portals.len() { let _ = std.mem.replace(mut b.portals[number], no_portal()) }
+}
+
+pub fn Backend.fail(mut b: Backend) { b.settings.fail() }
+
+pub fn Backend.roll_back(mut b: Backend, chain: bool) {
+    b.settings.roll_back(chain)
+    b.has_queried = false
+}
+
+pub fn Backend.lets_through(b: Backend, notice: wire.Report) -> bool { b.settings.lets_through(notice) }
+
+pub fn Backend.report_changes(mut b: Backend) -> Vec<(str, str)> { b.settings.report_changes() }
+
+priv fn nothing_waiting() -> Waiting { Waiting { rest: [], canceled: [] } }
+
+priv fn no_statement() -> Prepared { Prepared { plan: .Empty, parameters: [], columns: .None } }
+
+priv fn no_portal() -> Portal { new_portal(.Empty, .None, []) }
+
+priv fn new_portal(move plan: Plan, move columns: Option<Vec<OutputColumn>>, formats: Vec<i16>) -> Portal {
+    Portal { plan, columns, formats: formats.clone(), rows: [], has_run: false, sent: 0 }
+}
+
+priv fn only(move event: wire.Event) -> Answer { Answer { events: [event], pause: .None } }
+
+priv fn Backend.parse(mut b: Backend, query: str) -> Answer needs { parser_ffi.SqlParser } {
+    let statements = try { parser.statements(query)? } catch { report => return only(.Failed(report)) }
+    let kinds: Vec<wire.StatementKind> = []
+    for statement in statements { kinds.push(kind_of_statement(statement.body)) }
+    b.parsed = statements
+    only(.Parsed(kinds))
+}
+
+priv fn kind_of_statement(body: parser.StatementBody) -> wire.StatementKind {
+    match body {
+        .Begin { .. } => .Begin,
+        .Commit { chain } => .Commit { chain },
+        .Rollback { chain } => .Rollback { chain },
+        _ => .Other,
+    }
+}
+
+priv fn plan_of(statement: parser.Statement, mut analysis: Analysis) -> Plan fails { wire.Report } {
+    match statement.body {
+        .Select(targets) => analyze_targets(mut analysis, targets)?,
+        .Unsupported(report) => fail report.clone(),
+        _ => Plan.Command(statement.body.clone()),
+    }
+}
+
+priv fn text_columns(names: Vec<str>) -> Option<Vec<OutputColumn>> {
+    .Some(names.map({ name => OutputColumn { name: name.clone(), kind: .Text } }))
+}
+
+priv fn columns_of(plan: Plan, known: settings.Settings) -> Option<Vec<OutputColumn>> fails { wire.Report } {
+    match plan {
+        .Select { columns, .. } => .Some(columns.clone()),
+        .Command(.Show(name)) => text_columns([known.show(name)?.name]),
+        .Command(.ShowAll) => text_columns(["name", "setting", "description"]),
+        _ => .None,
+    }
+}
+
+priv fn format_at(formats: Vec<i16>, at: u64) -> i16 {
+    match formats.len() {
+        0 => 0,
+        1 => formats[0],
+        _ => formats[at],
+    }
+}
+
+priv fn described(columns: Option<Vec<OutputColumn>>, formats: Vec<i16>) -> Option<Vec<wire.Column>> {
+    match columns {
+        .Some(shown) => .Some(wire_columns(shown, formats)),
+        .None => .None,
+    }
+}
+
+priv fn wire_columns(columns: Vec<OutputColumn>, formats: Vec<i16>) -> Vec<wire.Column> {
+    let out: Vec<wire.Column> = []
+    for column in columns {
+        let facts = facts_of(column.kind)
+        let format = format_at(formats, out.len())
+        out.push(wire.Column {
+            name: column.name.clone(),
+            table: 0,
+            column: 0,
+            type_oid: facts.oid,
+            size: facts.size,
+            modifier: -1,
+            format,
+        })
+    }
+    out
+}
+
+priv fn Backend.prepare(mut b: Backend, number: u64, types: Vec<u32>) -> Answer {
+    let prepared = try { b.prepared(types)? } catch { report => return only(.Failed(report)) }
+    if prepared.plan is .Select { .. } { b.has_queried = true }
+    let parameters = prepared.parameters.len()
+    let returns_rows = prepared.columns is .Some(_)
+    while b.statements.len() <= number { b.statements.push(no_statement()) }
+    let _ = std.mem.replace(mut b.statements[number], prepared)
+    only(.Prepared { parameters, returns_rows })
+}
+
+priv fn Backend.prepared(b: Backend, types: Vec<u32>) -> Prepared fails { wire.Report } {
+    let analysis = extended_analysis(types, b.identity.database)?
+    if b.parsed.is_empty() && types.any({ oid => is_undecided(oid) }) {
+        fail unsupported("a parameter without a type in an empty statement")
+    }
+    let plan = if b.parsed.is_empty() { Plan.Empty } else { plan_of(b.parsed[0], mut analysis)? }
+    let parameters = parameter_kinds(analysis)?
+    let columns = columns_of(plan, b.settings)?
+    Prepared { plan, parameters, columns }
+}
+
+priv fn Backend.with_constants(mut b: Backend, plan: Plan, parameters: Vec<Value>) -> Plan fails { wire.Report } {
+    match plan {
+        .Select { columns, values } => {
+            let progress = new_progress(false)
+            let folded: Vec<Typed> = []
+            for value in values {
+                folded.push(compute(value, parameters, b.identity, mut b.settings, mut progress)?)
+            }
+            Plan.Select { columns: columns.clone(), values: folded }
+        },
+        .Empty | .Command(_) => plan.clone(),
+    }
+}
+
+priv fn Backend.bind(
+    mut b: Backend,
+    name: Vec<u8>,
+    number: u64,
+    statement: u64,
+    parameter_formats: Vec<i16>,
+    given: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+) -> Answer {
+    let prepared = b.statements[statement].clone()
+    let plan = try {
+        let parameters = read_parameters(prepared.parameters, parameter_formats, given, name)?
+        b.with_constants(prepared.plan, parameters)?
+    } catch { report => return only(.Failed(report)) }
+    let columns = try { columns_of(plan, b.settings)? } catch {
+        report => return only(.FailedAfterPlanning { report, returns_rows: false }),
+    }
+    if columns is .Some(shown) && result_formats.len() > 1 && result_formats.len() != shown.len() {
+        let report = wrong_result_formats(result_formats.len(), shown.len())
+        return only(.FailedAfterPlanning { report, returns_rows: true })
+    }
+    if plan is .Select { .. } || !given.is_empty() { b.has_queried = true }
+    while b.portals.len() <= number { b.portals.push(no_portal()) }
+    let _ = std.mem.replace(mut b.portals[number], new_portal(plan, columns, result_formats))
+    only(.Bound)
+}
+
+priv fn read_parameters(
+    kinds: Vec<ValueType>,
+    formats: Vec<i16>,
+    given: Vec<Option<Vec<u8>>>,
+    portal: Vec<u8>,
+) -> Vec<Value> fails { wire.Report } {
+    let values: Vec<Value> = []
+    let place = if portal.is_empty() { "unnamed portal" } else { "portal \"${std.text.from_utf8_lossy(portal)}\"" }
+    for at in 0..kinds.len() {
+        let context = "${place} parameter $$${at + 1}"
+        values.push(read_parameter(kinds[at], format_at(formats, at), given[at], at + 1, context)?)
+    }
+    values
+}
+
+priv fn read_parameter(
+    kind: ValueType,
+    format: i16,
+    given: Option<Vec<u8>>,
+    number: u64,
+    context: str,
+) -> Value fails { wire.Report } {
+    if format != 0 && format != 1 { fail in_context(unsupported_format(format), context.clone()) }
+    match given {
+        .None => Value.Null,
+        .Some(bytes) => if format == 1 {
+            try { read_binary_value(bytes, kind, number)? } catch { report => fail in_context(report, context.clone()) }
+        } else {
+            read_text_parameter(bytes, kind, context)?
+        },
+    }
+}
+
+priv fn read_text_parameter(bytes: Vec<u8>, kind: ValueType, context: str) -> Value fails { wire.Report } {
+    let text = try { decode_text(bytes)? } catch { report => fail in_context(report, context.clone()) }
+    let hidden = if text.is_empty() { "''" } else { "'...'" }
+    try { read_text_value(text, kind, .None)? } catch { report => fail in_context(report, "${context} = ${hidden}") }
+}
+
+priv fn Backend.describe_statement(b: Backend, number: u64) -> Answer {
+    let parameters: Vec<u32> = b.statements[number].parameters.map({ kind => facts_of(kind).oid })
+    only(.Described { parameters, columns: described(b.statements[number].columns, []) })
+}
+
+priv fn Backend.describe_portal(b: Backend, number: u64) -> Answer {
+    only(.Described { parameters: [], columns: described(b.portals[number].columns, b.portals[number].formats) })
+}
+
+priv fn Backend.run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer {
+    let statement = b.parsed[index].clone()
+    let plan = try {
+        let analysis = simple_analysis(b.identity.database)
+        let undecided = plan_of(statement, mut analysis)?
+        b.with_constants(undecided, [])?
+    } catch { report => return only(.Failed(report)) }
+    let columns = try { columns_of(plan, b.settings)? } catch {
+        report => return only(.FailedAfterPlanning { report, returns_rows: false }),
+    }
+    let first: Vec<wire.Event> = []
+    if columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
+    let portal = new_portal(plan, columns, [])
+    b.advance(mut portal, 0, in_block, .Simple, first)
+}
+
+priv fn Backend.run_portal(mut b: Backend, number: u64, max_rows: i32, in_block: bool) -> Answer {
+    let portal = std.mem.replace(mut b.portals[number], no_portal())
+    let answer = b.advance(mut portal, max_rows, in_block, .Extended, [])
+    let _ = std.mem.replace(mut b.portals[number], portal)
+    answer
+}
+
+priv fn failure(protocol: Protocol, move report: wire.Report, returns_rows: bool) -> wire.Event {
+    match protocol {
+        .Simple => .FailedAfterPlanning { report, returns_rows },
+        .Extended => .Failed(report),
+    }
+}
+
+priv fn Backend.advance(
+    mut b: Backend,
+    mut portal: Portal,
+    max_rows: i32,
+    in_block: bool,
+    protocol: Protocol,
+    move first: Vec<wire.Event>,
+) -> Answer {
+    let progress = new_progress(true)
+    let returns_rows = portal.columns is .Some(_)
+    let result: Vec<wire.Event> = try {
+        if !portal.has_run {
+            portal.rows = b.rows_of(portal.plan, in_block, mut progress)?
+            portal.has_run = true
+        }
+        send_rows(mut portal, max_rows)?
+    } catch { report => [failure(protocol, report, returns_rows)] }
+    let rest: Vec<wire.Event> = []
+    for notice in progress.notices { rest.push(.Notice(notice.clone())) }
+    rest.append_move(result)
+    if progress.pause > 0 {
+        b.waiting = Waiting { rest, canceled: [failure(protocol, canceled_by_user(), returns_rows)] }
+        return Answer { events: first, pause: .Some(progress.pause.to_u64()) }
+    }
+    first.append_move(rest)
+    Answer { events: first, pause: .None }
+}
+
+priv fn Backend.rows_of(
+    mut b: Backend,
+    plan: Plan,
+    in_block: bool,
+    mut progress: Progress,
+) -> Vec<Vec<Value>> fails { wire.Report } {
+    match plan {
+        .Empty => [],
+        .Command(command) => b.run_command(command, in_block, mut progress)?,
+        .Select { values, .. } => {
+            b.has_queried = true
+            let row: Vec<Value> = []
+            for value in values {
+                let result = compute(value, [], b.identity, mut b.settings, mut progress)?
+                row.push(value_in(result).unwrap_or(Value.Null))
+            }
+            [row]
+        },
+    }
+}
+
+priv fn send_rows(mut portal: Portal, max_rows: i32) -> Vec<wire.Event> fails { wire.Report } {
+    let events: Vec<wire.Event> = []
+    let left = portal.rows.len() - portal.sent
+    let is_cut = max_rows > 0 && max_rows.to_u64() <= left
+    let count = if is_cut { max_rows.to_u64() } else { left }
+    if portal.columns is .Some(columns) && count > 0 {
+        for at in 0..columns.len() {
+            let format = format_at(portal.formats, at)
+            if format != 0 && format != 1 { fail unsupported_format(format) }
+        }
+        for at in portal.sent..portal.sent + count {
+            let row: Vec<Option<Vec<u8>>> = []
+            for i in 0..columns.len() {
+                row.push(write_value(portal.rows[at][i], columns[i].kind, format_at(portal.formats, i)))
+            }
+            events.push(.Row(row))
+        }
+    }
+    portal.sent += count
+    if is_cut { events.push(.Suspended) } else { events.push(.Finished { tag: tag_of(portal.plan, count) }) }
+    events
+}
+
+priv fn tag_of(plan: Plan, rows: u64) -> str {
+    match plan {
+        .Select { .. } => "SELECT ${rows}",
+        .Command(.Begin { tag, .. }) => tag.clone(),
+        .Command(.Show(_)) | .Command(.ShowAll) => "SHOW",
+        .Command(.Reset(_)) | .Command(.ResetAll) => "RESET",
+        .Command(_) | .Empty => "SET",
+    }
+}
+
+priv fn Backend.run_command(
+    mut b: Backend,
+    command: parser.StatementBody,
+    in_block: bool,
+    mut progress: Progress,
+) -> Vec<Vec<Value>> fails { wire.Report } {
+    if command is .Show(name) {
+        let shown = b.settings.show(name)?
+        return [[Value.Text(shown.value)]]
+    }
+    if command is .ShowAll {
+        let rows: Vec<Vec<Value>> = []
+        for listed in b.settings.show_all() {
+            rows.push([.Text(listed.name.clone()), .Text(listed.value.clone()), .Text(listed.description.clone())])
+        }
+        return rows
+    }
+    if command is .ResetAll {
+        b.settings.reset_all()
+        return []
+    }
+    progress.notices = b.change_settings(command, in_block)?
+    Vec.new()
+}
+
+priv fn Backend.change_settings(
+    mut b: Backend,
+    command: parser.StatementBody,
+    in_block: bool,
+) -> Vec<wire.Report> fails { wire.Report } {
+    let moment = settings.Moment { in_block, has_queried: b.has_queried }
+    match command {
+        .Begin { options, .. } => {
+            let inside = settings.Moment { in_block: true, has_queried: b.has_queried }
+            b.settings.set_transaction(settings_options(options), inside)?
+        },
+        .Set { name, values, local } => b.settings.set(name, settings_values(values), scope_of(local), moment)?,
+        .SetDefault { name, local } => b.settings.set_default(name, scope_of(local), moment)?,
+        .SetTransaction(options) => b.settings.set_transaction(settings_options(options), moment)?,
+        .SetCharacteristics(options) => b.settings.set_characteristics(settings_options(options), moment)?,
+        .Reset(name) => b.settings.reset(name, moment)?,
+        _ => [],
+    }
+}
+
+priv fn scope_of(is_local: bool) -> settings.Scope { if is_local { .Local } else { .Session } }
+
+priv fn settings_values(values: Vec<parser.SettingValue>) -> Vec<settings.SettingValue> {
+    let out: Vec<settings.SettingValue> = []
+    for value in values {
+        match value {
+            .Text(text) => out.push(.Text(text.clone())),
+            .Number(text) => out.push(.Number(text.clone())),
+        }
+    }
+    out
+}
+
+priv fn settings_options(options: Vec<parser.TransactionOption>) -> Vec<settings.TransactionOption> {
+    let out: Vec<settings.TransactionOption> = []
+    for option in options {
+        match option {
+            .Isolation(level) => out.push(.Isolation(level.clone())),
+            .ReadOnly(is_on) => out.push(.ReadOnly(is_on)),
+            .Deferrable(is_on) => out.push(.Deferrable(is_on)),
+        }
+    }
+    out
+}

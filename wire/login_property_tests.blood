@@ -1,0 +1,637 @@
+namespace wire
+
+priv const BASE64_LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn prove(password: str, nonce: str, server_first: [u8]) -> (pg.ScramClient, str) fails { pg.Error, std.Malformed } {
+    let (client, _): (pg.ScramClient, str) = pg.ScramClient.client_first(nonce)?
+    let last = client.handle_server_first(password, std.bytes.to_str(server_first)?)?
+    (client, last)
+}
+
+priv fn client_last(password: str, nonce: str, server_first: [u8]) -> Option<str> {
+    let proved: Option<(pg.ScramClient, str)> = try prove(password, nonce, server_first)
+    let .Some((_, last)) = move proved else { return .None }
+    .Some(last)
+}
+
+priv fn client_accepts(password: str, nonce: str, server_first: [u8], server_final: [u8]) -> bool {
+    let proved: Option<(pg.ScramClient, str)> = try prove(password, nonce, server_first)
+    let .Some((client, _)) = move proved else { return false }
+    let .Ok(message) = try std.bytes.to_str(server_final) else { return false }
+    (try client.verify_server_final(message)).is_ok()
+}
+
+priv fn draw_some_bytes(mut t: std.Tape, most: u64) -> Vec<u8> {
+    let bytes = t.bytes(most - 1)
+    bytes.push(t.pick(256).to_u8())
+    bytes
+}
+
+priv fn draw_nonce(mut t: std.Tape) -> str { std.enc.base64_str(draw_some_bytes(mut t, 18), .Standard) }
+
+priv struct ScramTalk {
+    password: str
+    nonce: str
+    challenge: ScramChallenge
+}
+
+priv fn draw_talk(mut t: std.Tape) -> Option<ScramTalk> {
+    let password = draw_text(mut t)
+    let salt = draw_some_bytes(mut t, 24)
+    let iterations = (1 + t.pick(64)).to_u32()
+    let nonce = draw_nonce(mut t)
+    let server_nonce = draw_nonce(mut t)
+    let .Ok(made) = try Verifier.make(password, salt, iterations) else { return .None }
+    let .Ok(verifier) = try Verifier.parse(made.text()) else { return .None }
+    let .Ok(challenge) = try scram_challenge(verifier, true, "n,,n=,r=${nonce}", server_nonce) else { return .None }
+    .Some(ScramTalk { password, nonce, challenge })
+}
+
+priv fn only_the_password_opens(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let .Some(talk) = draw_talk(mut t) else { return false }
+    let attempt = if t.bool() { talk.password.clone() } else { draw_text(mut t) }
+    let is_right = attempt == talk.password
+    let _ = reached.sometimes("the right password", is_right)
+    let _ = reached.sometimes("a wrong password", !is_right)
+    let .Some(last) = client_last(attempt, talk.nonce, talk.challenge.server_first) else { return false }
+    match scram_answer(talk.challenge, last) {
+        .Ok(.Some(message)) => {
+            is_right && client_accepts(attempt, talk.nonce, talk.challenge.server_first, message)
+        },
+        .Ok(.None) => !is_right,
+        .Err(_) => false,
+    }
+}
+
+test "the right password always opens and a wrong one never does" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["the right password", "a wrong password"] { reached.expect(.Sometimes, goal) }
+    verify.property(name: "scram passwords", seed: 41, trials: 1000) { mut t =>
+        only_the_password_opens(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv fn letter_place(byte: u8) -> u64 { std.bytes.find_byte(BASE64_LETTERS, 0, 64, byte) }
+
+priv fn differs_only_in_unused_bits(before: u8, after: u8) -> bool {
+    letter_place(before) < 64 && letter_place(after) < 64 && letter_place(before) / 4 == letter_place(after) / 4
+}
+
+priv fn refuses_a_changed_byte(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let .Some(talk) = draw_talk(mut t) else { return false }
+    let .Some(last) = client_last(talk.password, talk.nonce, talk.challenge.server_first) else { return false }
+    let changed = std.bytes.of_str(last)
+    let at = if t.pick(8) == 7 { changed.len() - 2 } else { t.pick(changed.len()) }
+    let before = changed[at]
+    let after = ((before.to_u64() + 1 + t.pick(255)) % 256).to_u8()
+    changed[at] = after
+    let is_same_proof = at == changed.len() - 2 && differs_only_in_unused_bits(before, after)
+    let answer = scram_answer(talk.challenge, changed)
+    let _ = reached.sometimes("a wrong proof", answer is .Ok(.None))
+    let _ = reached.sometimes("a broken message", answer is .Err(_))
+    let _ = reached.sometimes("the same proof", is_same_proof)
+    (answer is .Ok(.Some(_))) == is_same_proof
+}
+
+test "one changed byte anywhere in the last message is refused, except for bits that no proof uses" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["a wrong proof", "a broken message", "the same proof"] { reached.expect(.Sometimes, goal) }
+    verify.property(name: "scram changed byte", seed: 42, trials: 3000) { mut t =>
+        refuses_a_changed_byte(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv struct LoginAttempt {
+    password: str
+    opening: Vec<LoginEvent>
+    last: Option<LoginEvent>
+}
+
+priv struct RefusedLogin {
+    started: Vec<LoginAction>
+    challenge: Vec<u8>
+    ended: Vec<LoginAction>
+}
+
+priv fn last_message(password: str, server_first: [u8]) -> LoginEvent {
+    sasl_next(client_last(password, "client", server_first) ?? "c=biws")
+}
+
+priv fn take_challenge(mut actions: Vec<LoginAction>) -> Vec<u8> {
+    let at = actions.len() - 2
+    let challenge: Vec<u8> = match actions[at] {
+        .Send(.AuthenticationSaslContinue(message)) => message.clone(),
+        _ => [],
+    }
+    if actions[at + 1] is .Flush { actions.truncate(at) }
+    challenge
+}
+
+priv fn refuse_login(
+    user: [u8],
+    move seed: LoginSeed,
+    move verifier: Option<Verifier>,
+    attempt: LoginAttempt,
+) -> Option<RefusedLogin> {
+    let l = Login.new(seed)
+    let name = Parameter { name: b"user", value: user.to_vec() }
+    let events: Vec<LoginEvent> = [startup_with(0, [name]), needs_password(verifier)]
+    events.append_move(attempt.opening.clone())
+    let .Some(started) = login_actions(mut l, events) else { return .None }
+    if !l.wants_message() { return .Some(RefusedLogin { started, challenge: [], ended: [] }) }
+    let challenge = take_challenge(mut started)
+    let last = attempt.last.clone() ?? last_message(attempt.password, challenge)
+    let .Some(ended) = login_actions(mut l, [last]) else { return .None }
+    if l.wants_message() { return .None }
+    Option.Some(RefusedLogin { started, challenge, ended })
+}
+
+priv fn salt_start(challenge: [u8]) -> u64 { std.bytes.find(challenge, 0, challenge.len(), ",s=") + 3 }
+
+priv fn salt_end(challenge: [u8]) -> u64 { std.bytes.find(challenge, 0, challenge.len(), ",i=") }
+
+priv fn salt_in(challenge: [u8]) -> Vec<u8> { challenge[salt_start(challenge)..salt_end(challenge)].to_vec() }
+
+priv fn around_salt(challenge: [u8]) -> Vec<u8> {
+    let rest: Vec<u8> = challenge[..salt_start(challenge)].to_vec()
+    rest.push_bytes(challenge[salt_end(challenge)..])
+    rest
+}
+
+priv fn differ_only_in_salt(known: [u8], unknown: [u8]) -> bool {
+    if known.len() == 0 || unknown.len() == 0 { return known.len() == unknown.len() }
+    around_salt(known) == around_salt(unknown) && salt_in(known).len() == salt_in(unknown).len()
+}
+
+priv fn draw_user(mut t: std.Tape) -> Vec<u8> {
+    let user = std.bytes.of_str(draw_text(mut t))
+    user.push(if t.pick(4) == 3 { 0xff } else { 'u' })
+    user
+}
+
+priv fn refusal_of(user: [u8]) -> Vec<LoginAction> {
+    let message: Vec<u8> = b"password authentication failed for user \""
+    message.push_bytes(user[..std.num.min(user.len(), 63)])
+    message.push('"')
+    last_words(Report { severity: "FATAL", sqlstate: "28P01", message })
+}
+
+priv fn draw_exact(mut t: std.Tape, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..count { bytes.push(t.pick(256).to_u8()) }
+    bytes
+}
+
+priv fn draw_opening(mut t: std.Tape) -> Vec<LoginEvent> {
+    let first: str = if t.pick(4) == 3 { draw_odd_first(mut t) } else { LOGIN_CLIENT_FIRST.clone() }
+    match t.pick(8) {
+        6 => [chosen_mechanism("SCRAM-SHA-256", .None), sasl_next(first)],
+        7 => [draw_broken_login(mut t)],
+        _ => [sasl_first(first)],
+    }
+}
+
+priv fn draw_wrong_nonce(mut t: std.Tape, server_nonce: str) -> str {
+    let nonces: Vec<str> = ["client${server_nonce}x", "Client${server_nonce}", "client", server_nonce.clone(), ""]
+    nonces[t.pick(5)].clone()
+}
+
+priv fn draw_last_event(mut t: std.Tape, server_nonce: str) -> Option<LoginEvent> {
+    let nonce = "client${server_nonce}"
+    let proof = std.enc.base64_str(draw_exact(mut t, 32), .Standard)
+    match t.pick(8) {
+        0 | 1 => .None,
+        2 => .Some(sasl_next("c=biws,r=${nonce},p=${proof}")),
+        3 | 4 => {
+            let wrong = draw_wrong_nonce(mut t, server_nonce)
+            Option.Some(sasl_next("c=biws,r=${wrong},p=${proof}"))
+        },
+        5 => .Some(sasl_next("c=biws,r=${nonce},p=${proof}AAAA")),
+        6 => .Some(sasl_next(draw_odd_final(mut t, nonce))),
+        _ => .Some(draw_broken_login(mut t)),
+    }
+}
+
+priv fn wrong_nonce_end() -> Vec<LoginAction> {
+    let report = report_with("FATAL", "08P01", "invalid SCRAM response")
+    last_words(Report { detail: .Some("Nonce does not match."), ..report })
+}
+
+priv const REFUSAL_GOALS: [str; 5] = [
+    "a refused first message",
+    "a wrong nonce",
+    "a broken proof",
+    "a wrong proof",
+    "another broken last message",
+]
+
+priv fn note_refusal(mut reached: verify.ReachTracker, user: [u8], attempt: LoginAttempt, refused_login: RefusedLogin) {
+    let has_challenge = !refused_login.challenge.is_empty()
+    let is_readable = !(attempt.last is .Some(.BadMessage(_)))
+    let is_wrong_nonce = refused_login.ended == wrong_nonce_end()
+    let broken_proof = last_words(malformed_scram_report("Malformed proof in client-final-message."))
+    let is_broken_proof = refused_login.ended == broken_proof
+    let is_wrong_proof = is_readable && refused_login.ended == refusal_of(user)
+    let is_other = has_challenge && !is_wrong_nonce && !is_broken_proof && !is_wrong_proof
+    let _ = reached.sometimes("a refused first message", !has_challenge)
+    let _ = reached.sometimes("a wrong nonce", is_wrong_nonce)
+    let _ = reached.sometimes("a broken proof", is_broken_proof)
+    let _ = reached.sometimes("a wrong proof", is_wrong_proof)
+    let _ = reached.sometimes("another broken last message", is_other)
+}
+
+priv fn hides_who_exists(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let user = draw_user(mut t)
+    let password = draw_text(mut t)
+    let iterations = (1 + t.pick(64)).to_u32()
+    let seed = LoginSeed { nonce: draw_exact(mut t, 18), salt_secret: draw_exact(mut t, 32), iterations }
+    let later_seed = LoginSeed { nonce: draw_exact(mut t, 18), ..seed.clone() }
+    let opening = draw_opening(mut t)
+    let last = draw_last_event(mut t, std.enc.base64_str(seed.nonce, .Standard))
+    let attempt = LoginAttempt { password: "${password}x", opening, last }
+    let usual_opening: Vec<LoginEvent> = [sasl_first(LOGIN_CLIENT_FIRST)]
+    let later_attempt = LoginAttempt { password: password.clone(), opening: usual_opening, last: .None }
+    let .Ok(verifier) = try Verifier.make(password, draw_exact(mut t, 16), iterations) else { return false }
+    let .Some(known) = refuse_login(user, seed.clone(), .Some(verifier), attempt) else { return false }
+    let .Some(unknown) = refuse_login(user, seed, .None, attempt) else { return false }
+    let .Some(later) = refuse_login(user, later_seed, .None, later_attempt) else { return false }
+    note_refusal(mut reached, user, attempt, known)
+    let looks_alike = known.started == unknown.started
+        && differ_only_in_salt(known.challenge, unknown.challenge)
+        && known.ended == unknown.ended
+    let has_same_salt = unknown.challenge.is_empty() || salt_in(unknown.challenge) == salt_in(later.challenge)
+    looks_alike && has_same_salt && later.ended == refusal_of(user)
+}
+
+test "an unknown user looks like a known one whatever the client sends, and its salt stays the same" {
+    let reached = verify.ReachTracker.new()
+    for goal in REFUSAL_GOALS { reached.expect(.Sometimes, goal) }
+    verify.property(name: "login hides who exists", seed: 43, trials: 1000) { mut t =>
+        hides_who_exists(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv const SCRAM_PIECES: [str; 24] = [
+    ",",
+    "=",
+    "n",
+    "y",
+    "p",
+    "a",
+    "m",
+    "r",
+    "c",
+    "n=",
+    "r=",
+    "c=",
+    "p=",
+    "n,,",
+    "biws",
+    "eSws",
+    "client",
+    "AAAA",
+    "x=1",
+    " ",
+    "\0",
+    "é",
+    "$$",
+    ":",
+]
+
+priv fn draw_scram_text(mut t: std.Tape) -> str {
+    let text: str = ""
+    for _ in 0..t.pick(12) { text.push(SCRAM_PIECES[t.pick(24)]) }
+    text
+}
+
+priv fn draw_odd_first(mut t: std.Tape) -> str {
+    let text: str = if t.bool() { "n,,n=,r=client" } else { "" }
+    text.push(draw_scram_text(mut t))
+    text
+}
+
+priv fn draw_odd_final(mut t: std.Tape, nonce: str) -> str {
+    let text: str = if t.bool() { "c=biws,r=${nonce}," } else { "" }
+    text.push(draw_scram_text(mut t))
+    text
+}
+
+priv const ODD_COUNTS: [str; 10] = [
+    "",
+    " 7",
+    "\t+7",
+    "-7",
+    "007",
+    "4294967299",
+    "9223372036854775807",
+    "9223372036854775808",
+    "7 ",
+    "+",
+]
+
+priv const ODD_SALTS: [str; 9] = ["", "AB==", "AAB=", "AA==AA==", "AA=A", "AAAA=", "A", "AA AA", "é"]
+
+priv const ODD_KEY_ENDS: [str; 7] = ["Z=", "a=", "b=", "c=", "Y", "Y==", "=="]
+
+priv fn draw_odd_key(mut t: std.Tape) -> str {
+    let key: str = SOME_KEY[0..42].clone()
+    key.push(ODD_KEY_ENDS[t.pick(7)])
+    key
+}
+
+priv fn draw_odd_verifier(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => with_iterations(ODD_COUNTS[t.pick(10)]),
+        1 => with_salt(ODD_SALTS[t.pick(9)]),
+        2 => with_keys(draw_odd_key(mut t), SOME_KEY),
+        3 => with_keys(SOME_KEY, draw_odd_key(mut t)),
+        _ => {
+            let valid = with_salt("AAAA")
+            let at = t.pick(valid.len() + 1)
+            let odd: str = valid[0..at].clone()
+            odd.push(SCRAM_PIECES[t.pick(24)])
+            odd.push(valid[at..valid.len()])
+            odd
+        },
+    }
+}
+
+priv fn reads_odd_verifier(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let given = draw_odd_verifier(mut t)
+    let read = try Verifier.parse(given)
+    let _ = reached.sometimes("an odd verifier is refused", read is .Err(_))
+    let .Ok(verifier) = move read else { return true }
+    let _ = reached.sometimes("an odd verifier is read", verifier.text() != given)
+    let .Ok(same) = try Verifier.parse(verifier.text()) else { return false }
+    same.text() == verifier.text() && same.iterations() == verifier.iterations()
+}
+
+test "a verifier with one odd piece is refused, or read and then written in one form" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["an odd verifier is refused", "an odd verifier is read"] { reached.expect(.Sometimes, goal) }
+    verify.property(name: "odd verifiers", seed: 46, trials: 2000) { mut t =>
+        reads_odd_verifier(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv fn survives_odd_scram(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let .Ok(verifier) = try Verifier.make("right", "salt", 1) else { return false }
+    let first = draw_odd_first(mut t)
+    let started = try scram_challenge(verifier, true, first, "server")
+    let challenge = match started {
+        .Ok(challenge) => challenge.clone(),
+        .Err(report) => return report.severity == "FATAL",
+    }
+    let _ = reached.sometimes("an odd first message is accepted", first != "n,,n=,r=client")
+    let last = draw_odd_final(mut t, "clientserver")
+    match scram_answer(challenge, last) {
+        .Ok(answer) => answer is .None,
+        .Err(report) => report.severity == "FATAL",
+    }
+}
+
+test "odd SCRAM messages are refused without harm" {
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, "an odd first message is accepted")
+    verify.property(name: "odd scram", seed: 44, trials: 4000) { mut t => survives_odd_scram(mut t, mut reached) }
+    reached.assert_all()
+}
+
+priv struct WatchedLogin {
+    login: Login
+    stage: LoginStage
+    has_password: bool
+    server_first: Vec<u8>
+}
+
+priv fn known_user() -> LoginEvent { needs_password((try Verifier.make("right", "0123456789abcdef", 1)).ok()) }
+
+priv fn waits_for_message(stage: LoginStage) -> bool {
+    stage is .StartingUp | .ChoosingMechanism | .ExpectingFirst | .ExpectingFinal
+}
+
+priv fn is_over(stage: LoginStage) -> bool { stage is .LoggedIn | .Closed }
+
+priv fn stage_fits(stage: LoginStage, event: LoginEvent) -> bool {
+    match event {
+        .DeadlinePassed | .Shutdown | .ConnectionLost => true,
+        .BadMessage(_) => waits_for_message(stage),
+        .Account(_) => stage is .LookingUp || is_over(stage),
+        .Opened { .. } => stage is .Opening || is_over(stage),
+        .Refused(_) => stage is .LookingUp | .Opening || is_over(stage),
+        .Message(message) => match stage {
+            .StartingUp => client_expected(message) is .Startup,
+            .ChoosingMechanism => client_expected(message) is .SaslInitialResponse,
+            .ExpectingFirst | .ExpectingFinal => client_expected(message) is .SaslResponse,
+            .LookingUp | .Opening | .LoggedIn | .Closed => false,
+        },
+    }
+}
+
+priv fn draw_broken_login(mut t: std.Tape) -> LoginEvent {
+    let reactions: [Reaction; 3] = [Reaction.AnswerAndClose, Reaction.Close, Reaction.Answer]
+    LoginEvent.BadMessage(BadMessage { reaction: reactions[t.pick(3)], sqlstate: "08P01", message: "broken" })
+}
+
+priv fn draw_account(mut t: std.Tape) -> LoginEvent {
+    match t.pick(4) {
+        0 | 1 => known_user(),
+        2 => trusted(),
+        _ => needs_password(.None),
+    }
+}
+
+priv fn draw_any_login_event(mut t: std.Tape) -> LoginEvent {
+    match t.pick(8) {
+        0 => .Message(draw_startup(mut t)),
+        1 => .Message(draw_login(mut t)),
+        2 => .Message(draw_command(mut t)),
+        3 => .Message(.Skipped { kind: 'p', length: 2_000 }),
+        4 => draw_account(mut t),
+        5 => opened(),
+        6 => .Refused(report_with("FATAL", "53300", "sorry, too many clients already")),
+        _ => draw_broken_login(mut t),
+    }
+}
+
+priv fn draw_start(mut t: std.Tape) -> LoginEvent {
+    match t.pick(8) {
+        6 => .Message(draw_startup(mut t)),
+        7 => draw_broken_login(mut t),
+        _ => startup_as("user"),
+    }
+}
+
+priv fn draw_choice(mut t: std.Tape) -> LoginEvent {
+    match t.pick(8) {
+        0 | 1 | 2 | 3 => sasl_first(LOGIN_CLIENT_FIRST),
+        4 | 5 => chosen_mechanism("SCRAM-SHA-256", .None),
+        6 => .Message(.SaslInitialResponse { mechanism: draw_bytes(mut t), response: draw_value(mut t) }),
+        _ => draw_broken_login(mut t),
+    }
+}
+
+priv fn draw_first(mut t: std.Tape) -> LoginEvent {
+    match t.pick(6) {
+        0 | 1 | 2 | 3 => sasl_next(LOGIN_CLIENT_FIRST),
+        4 => .Message(.SaslResponse(draw_bytes(mut t))),
+        _ => draw_broken_login(mut t),
+    }
+}
+
+priv fn WatchedLogin.draw_last(w: WatchedLogin, mut t: std.Tape) -> LoginEvent {
+    match t.pick(8) {
+        0 | 1 | 2 | 3 => last_message("right", w.server_first),
+        4 | 5 => last_message("wrong", w.server_first),
+        6 => .Message(.SaslResponse(draw_bytes(mut t))),
+        _ => draw_broken_login(mut t),
+    }
+}
+
+priv fn WatchedLogin.draw_event(w: WatchedLogin, mut t: std.Tape) -> LoginEvent {
+    let choice = t.pick(40)
+    if choice == 39 { return .DeadlinePassed }
+    if choice == 38 { return .Shutdown }
+    if choice == 37 { return .ConnectionLost }
+    if choice >= 33 { return draw_any_login_event(mut t) }
+    match w.stage {
+        .StartingUp => draw_start(mut t),
+        .LookingUp => if t.pick(8) == 7 { .Refused(report_with("FATAL", "57P03", "no")) } else { draw_account(mut t) },
+        .ChoosingMechanism => draw_choice(mut t),
+        .ExpectingFirst => draw_first(mut t),
+        .ExpectingFinal => w.draw_last(mut t),
+        .Opening => if t.pick(4) == 3 { .Refused(report_with("FATAL", "28000", "no")) } else { opened() },
+        .LoggedIn | .Closed => draw_any_login_event(mut t),
+    }
+}
+
+priv fn WatchedLogin.is_proof(w: WatchedLogin, event: LoginEvent) -> bool {
+    let .Some(right) = client_last("right", "client", w.server_first) else { return false }
+    match event {
+        .Message(.SaslResponse(bytes)) => bytes == std.bytes.of_str(right),
+        _ => false,
+    }
+}
+
+priv fn WatchedLogin.may_open(w: WatchedLogin, event: LoginEvent) -> bool {
+    match w.stage {
+        .LookingUp => event is .Account(account) && account.method is .Trust,
+        .ExpectingFinal => w.has_password && w.is_proof(event),
+        _ => false,
+    }
+}
+
+priv fn stage_after(event: LoginEvent, actions: Vec<LoginAction>) -> LoginStage {
+    match actions[actions.len() - 1] {
+        .LookUp { .. } => .LookingUp,
+        .Open(_) => .Opening,
+        .LoggedIn => .LoggedIn,
+        .Flush => match actions[0] {
+            .Send(.AuthenticationSasl { .. }) => .ChoosingMechanism,
+            .Send(.AuthenticationSaslContinue(_)) => {
+                if event is .Message(.SaslInitialResponse { response: .None, .. }) { .ExpectingFirst } else { .ExpectingFinal }
+            },
+            _ => .StartingUp,
+        },
+        _ => .Closed,
+    }
+}
+
+priv fn has_order(actions: Vec<LoginAction>, may_open: bool) -> bool {
+    let last = actions.len() - 1
+    for at in 0..actions.len() {
+        let is_right = match actions[at] {
+            .LookUp { .. } | .LoggedIn | .Close => at == last,
+            .Open(_) => at == last && may_open && at > 0 && actions[at - 1] is .Send(.AuthenticationOk),
+            .Cancel { .. } => at + 1 == last && actions[last] is .Close,
+            .Send(.AuthenticationOk) => at + 1 == last && actions[last] is .Open(_),
+            .Send(.ErrorResponse(report)) => {
+                report.severity == "FATAL" && at + 2 == last && actions[at + 1] is .Flush && actions[last] is .Close
+            },
+            .Send(_) | .Flush => at < last || actions[at] is .Flush,
+        }
+        if !is_right { return false }
+    }
+    !may_open || actions[last] is .Open(_)
+}
+
+priv fn WatchedLogin.note_message(mut w: WatchedLogin, actions: Vec<LoginAction>) {
+    if actions[0] is .Send(.AuthenticationSaslContinue(message)) { w.server_first = message.clone() }
+}
+
+priv fn WatchedLogin.passes(mut w: WatchedLogin, event: LoginEvent, unread: u64) -> bool {
+    let is_due = stage_fits(w.stage, event)
+    let may_open = w.may_open(event)
+    let expected = w.login.expected()
+    let limit = w.login.limit()
+    let .Ok(actions) = try w.login.handle(event.clone(), unread) else {
+        let is_unchanged = w.login.expected() == expected && w.login.limit() == limit
+        return !is_due && is_unchanged && w.login.wants_message() == waits_for_message(w.stage)
+    }
+    if !is_due { return false }
+    if is_over(w.stage) { return actions.is_empty() && !w.login.wants_message() }
+    if actions.is_empty() || !has_order(actions, may_open) { return false }
+    if event is .Account(account) { w.has_password = account.verifier is .Some(_) }
+    w.note_message(actions)
+    w.stage = stage_after(event, actions)
+    w.login.wants_message() == waits_for_message(w.stage)
+}
+
+priv const LOGIN_GOALS: [str; 11] = [
+    "a trusted user is let in",
+    "a password lets in",
+    "a login that may not be opened reaches its last message",
+    "a user is welcomed",
+    "a client leaves out its first response",
+    "a deadline passes after the first message",
+    "a shutdown while a login is opened",
+    "an event out of turn",
+    "an event after the end",
+    "a look-up is refused",
+    "an answer after the end",
+]
+
+priv fn note_login_goals(mut reached: verify.ReachTracker, w: WatchedLogin, event: LoginEvent) {
+    let may_open = w.may_open(event)
+    let is_last_message = w.stage is .ExpectingFinal && event is .Message(.SaslResponse(_))
+    let is_started = !(w.stage is .StartingUp) && !is_over(w.stage)
+    let is_answer = event is .Account(_) | .Opened { .. } | .Refused(_)
+    let _ = reached.sometimes("a trusted user is let in", may_open && w.stage is .LookingUp)
+    let _ = reached.sometimes("a password lets in", may_open && w.stage is .ExpectingFinal)
+    let _ = reached.sometimes("a login that may not be opened reaches its last message", is_last_message && !may_open)
+    let _ = reached.sometimes("a user is welcomed", w.stage is .Opening && event is .Opened { .. })
+    let _ = reached.sometimes("a client leaves out its first response", w.stage is .ExpectingFirst)
+    let _ = reached.sometimes("a deadline passes after the first message", is_started && event is .DeadlinePassed)
+    let _ = reached.sometimes("a shutdown while a login is opened", w.stage is .Opening && event is .Shutdown)
+    let _ = reached.sometimes("an event out of turn", !stage_fits(w.stage, event))
+    let _ = reached.sometimes("an event after the end", is_over(w.stage))
+    let _ = reached.sometimes("a look-up is refused", w.stage is .LookingUp && event is .Refused(_))
+    let _ = reached.sometimes("an answer after the end", is_over(w.stage) && is_answer)
+}
+
+priv fn login_keeps_its_rules(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let watched = WatchedLogin {
+        login: new_login(),
+        stage: .StartingUp,
+        has_password: false,
+        server_first: [],
+    }
+    for _ in 0..1 + t.pick(12) {
+        let event = watched.draw_event(mut t)
+        let unread: u64 = if t.pick(4) == 3 { 1 } else { 0 }
+        note_login_goals(mut reached, watched, event)
+        if !watched.passes(event, unread) { return false }
+    }
+    true
+}
+
+test "whatever happens during a login, only a trusted user or a right proof opens it, and nothing follows its end" {
+    let reached = verify.ReachTracker.new()
+    for goal in LOGIN_GOALS { reached.expect(.Sometimes, goal) }
+    verify.property(name: "login rules", seed: 45, trials: 2000) { mut t => login_keeps_its_rules(mut t, mut reached) }
+    reached.assert_all()
+}

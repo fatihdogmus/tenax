@@ -1,7 +1,41 @@
 namespace testkit
 
+priv fn scram_name_size(name: str) -> Option<u64> {
+    if !name.contains(".nonce_") && !name.contains(".salt_") && !name.contains(".signature_") { return .None }
+    let parts = (name.strip_suffix("_bytes") ?? "").split("_")
+    (try std.num.parse_u64(parts[parts.len() - 1])).ok()
+}
+
+priv fn add_scram_name(mut names: WireNames, value: WireValue) {
+    match value {
+        .Name(name) => {
+            if scram_name_size(name) is .Some(size) {
+                let bytes: Vec<u8> = Vec.filled(size, 'a')
+                names.values.insert(name.clone(), .Bytes(bytes))
+            }
+        },
+        .List(items) => {
+            for item in items { add_scram_name(mut names, item) }
+        },
+        _ => {},
+    }
+}
+
+priv fn add_scram_names(mut names: WireNames, script: WireScript) {
+    for step in script.steps() {
+        let messages: Vec<WireMessage> = step.messages.clone()
+        for reply in step.replies {
+            if (try parse_message(reply)).ok() is .Some(message) { messages.push(message.clone()) }
+        }
+        for message in messages {
+            for field in message.fields { add_scram_name(mut names, field.value) }
+        }
+    }
+}
+
 priv fn known_names(script: WireScript) -> WireNames {
     let names = no_names()
+    add_scram_names(mut names, script)
     for i in 1..30 { names.values.insert("oid$i", .Number(16383 + i.to_i64())) }
     for action in script.actions {
         let connection = match action {
@@ -123,12 +157,35 @@ priv fn status_of(fields: Vec<WireField>) -> wire.TransactionStatus fails { BadS
     }
 }
 
+priv fn texts_field(fields: Vec<WireField>, name: str) -> Vec<str> fails { BadSuite } {
+    let texts: Vec<str> = []
+    for item in list_field(fields, name)? {
+        if item is .Bytes(bytes) { texts.push(std.text.from_utf8_slice(bytes) ?? "") }
+    }
+    texts
+}
+
+priv fn plain_sasl(message: WireMessage) -> WireMessage fails { BadSuite } {
+    let fields = message.fields.clone()
+    let data: str = if message.name == "AuthenticationSASLContinue" && field_of(fields, "nonce").is_some() {
+        server_first_data(text_field_of(fields, "nonce")?, text_field_of(fields, "salt")?, number_field(fields, "iterations")?)
+    } else if message.name == "AuthenticationSASLFinal" && field_of(fields, "signature").is_some() {
+        "v=${text_field_of(fields, "signature")?}"
+    } else {
+        return message.clone()
+    }
+    WireMessage { name: message.name.clone(), fields: [text_value("data", data)] }
+}
+
 priv fn server_message(message: WireMessage) -> wire.ServerMessage fails { BadSuite } {
     let fields = message.fields.clone()
     match message.name {
         "EncryptionResponse" => .EncryptionRefused,
         "Raw" => protocol_two_error(bytes_field(fields, "bytes")?)?,
         "AuthenticationOk" => .AuthenticationOk,
+        "AuthenticationSASL" => .AuthenticationSasl { mechanisms: texts_field(fields, "mechanisms")? },
+        "AuthenticationSASLContinue" => .AuthenticationSaslContinue(bytes_field(fields, "data")?),
+        "AuthenticationSASLFinal" => .AuthenticationSaslFinal(bytes_field(fields, "data")?),
         "NegotiateProtocolVersion" => {
             let options: Vec<Vec<u8>> = []
             for value in list_field(fields, "options")? {
@@ -174,7 +231,7 @@ test "tenax-wire writes every recorded reply with the bytes of PostgreSQL" {
             for step in script.steps() {
                 for reply in step.replies {
                     if reply == "silence" || reply == "closed" { continue }
-                    let message = resolve_message(names, parse_message(reply)?)?
+                    let message = plain_sasl(resolve_message(names, parse_message(reply)?)?)?
                     let out = std.bytes.Bytes.new()
                     wire.write(mut out, server_message(message)?)?
                     assert out.into_vec() == encode_message(message, false)?
@@ -221,6 +278,12 @@ priv fn as_sent(message: wire.ClientMessage) -> WireMessage fails { BadSuite } {
         .CancelRequest { process, secret } => sent_message("CancelRequest", [
             named_value("pid", .Number(process.to_i64())), named_value("secret", .Bytes(secret.clone())),
         ]),
+        .Password(password) => sent_message("PasswordMessage", [named_value("password", .Bytes(password.clone()))]),
+        .SaslInitialResponse { mechanism, response } => sent_message("SASLInitialResponse", [
+            named_value("mechanism", .Bytes(mechanism.clone())),
+            named_value("response", if response is .Some(bytes) { .Bytes(bytes.clone()) } else { .Null }),
+        ]),
+        .SaslResponse(data) => sent_message("SASLResponse", [named_value("data", .Bytes(data.clone()))]),
         .Query(query) => sent_message("Query", [text_value("query", query)]),
         .Parse { name, query, types } => sent_message("Parse", [
             text_value("name", name), text_value("query", query), named_value("types", .List([.Number(it.to_i64()) for it in types])),
@@ -285,15 +348,38 @@ priv fn error_text(error: wire.BadMessage) -> str {
     "$severity ${error.sqlstate} ${error.message} ${error.context ?? ""}"
 }
 
+priv fn proves_a_password(parameters: Vec<wire.Parameter>) -> bool {
+    let user: Vec<u8> = []
+    for parameter in parameters {
+        if parameter.name == std.bytes.of_str("user") { user = parameter.value.clone() }
+    }
+    user == std.bytes.of_str("scram_user") || user == std.bytes.of_str("scram_nobody")
+}
+
+priv fn limit_for(expected: wire.Expected) -> u64 {
+    match expected {
+        .Startup => wire.STARTUP_LIMIT,
+        .SaslInitialResponse | .SaslResponse => wire.SASL_LIMIT,
+        _ => 1_073_741_818,
+    }
+}
+
+priv fn sendable(message: WireMessage) -> WireMessage {
+    if message.name != "ScramProof" { return message.clone() }
+    sent_message("SASLResponse", [text_value("data", "c=biws")])
+}
+
 priv fn listen(mut listener: Listener, step: WireStep, names: WireNames) -> Vec<str> needs { std.test.Asserts } fails { BadSuite } {
     let errors: Vec<str> = []
     for sent in step.messages {
-        let bytes = encode_message(resolve_message(names, sent)?, true)?
+        let bytes = encode_message(sendable(resolve_message(names, sent)?), true)?
         listener.reader.push(bytes)
-        let limit = if listener.expected is .Startup { wire.STARTUP_LIMIT } else { 1_073_741_818 }
-        match try listener.reader.next(listener.expected, limit) {
+        match try listener.reader.next(listener.expected, limit_for(listener.expected)) {
             .Ok(.Some(message)) => {
-                if message is .Startup { .. } { listener.expected = .Command }
+                if message is .Startup { parameters, .. } {
+                    listener.expected = if proves_a_password(parameters) { .SaslInitialResponse } else { .Command }
+                }
+                if message is .SaslInitialResponse { .. } { listener.expected = .SaslResponse }
                 let has_unread_parameters = message is .Startup { major, .. } && major != 3
                 if sent.name == "Raw" || has_unread_parameters { continue }
                 let read = as_sent(message)?
@@ -310,6 +396,7 @@ priv fn listen(mut listener: Listener, step: WireStep, names: WireNames) -> Vec<
             },
         }
     }
+    if step.replies.contains("AuthenticationOk") { listener.expected = .Command }
     errors
 }
 

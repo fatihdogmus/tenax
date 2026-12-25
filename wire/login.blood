@@ -1,0 +1,386 @@
+namespace wire
+
+priv const PROTOCOL_MAJOR: u16 = 3
+priv const NEWEST_MINOR: u16 = 2
+priv const SHORT_SECRET: u64 = 4
+priv const LONG_SECRET: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum LoginMethod {
+    Trust
+    ScramSha256
+}
+
+pub struct Account {
+    pub method: LoginMethod
+    pub verifier: Option<Verifier>
+}
+
+pub struct LoginSeed {
+    pub nonce: Vec<u8>
+    pub salt_secret: Vec<u8>
+    pub iterations: u32
+}
+
+@derive(Eq)
+pub struct StartupRequest {
+    pub user: Vec<u8>
+    pub database: Vec<u8>
+    pub options: Option<Vec<u8>>
+    pub settings: Vec<Parameter>
+    pub secret_length: u64
+}
+
+pub enum LoginEvent {
+    Message(ClientMessage)
+    BadMessage(BadMessage)
+    Account(Account)
+    Opened { parameters: Vec<(str, str)>, process: i32, secret: Vec<u8> }
+    Refused(Report)
+    DeadlinePassed
+    Shutdown
+    ConnectionLost
+}
+
+@derive(Eq)
+pub enum LoginAction {
+    Send(ServerMessage)
+    Flush
+    LookUp { user: Vec<u8> }
+    Open(StartupRequest)
+    Cancel { process: i32, secret: Vec<u8> }
+    LoggedIn
+    Close
+}
+
+priv struct ScannedStartup {
+    user: Vec<u8>
+    database: Vec<u8>
+    options: Option<Vec<u8>>
+    settings: Vec<Parameter>
+    replicates: bool
+    unknown_options: Vec<Vec<u8>>
+}
+
+priv struct Candidate {
+    request: StartupRequest
+    verifier: Verifier
+    is_known: bool
+}
+
+priv enum LoginPhase {
+    StartingUp
+    LookingUp(StartupRequest)
+    ChoosingMechanism(Candidate)
+    ExpectingFirst(Candidate)
+    ExpectingFinal { request: StartupRequest, challenge: ScramChallenge }
+    Opening
+    Over
+}
+
+pub struct Login {
+    priv seed: LoginSeed
+    priv phase: LoginPhase
+    priv has_refused_ssl: bool
+    priv has_refused_gss: bool
+}
+
+pub fn Login.new(move seed: LoginSeed) -> Login {
+    Login { seed, phase: .StartingUp, has_refused_ssl: false, has_refused_gss: false }
+}
+
+pub fn Login.wants_message(l: Login) -> bool {
+    l.phase is .StartingUp | .ChoosingMechanism(_) | .ExpectingFirst(_) | .ExpectingFinal { .. }
+}
+
+pub fn Login.expected(l: Login) -> Expected {
+    match l.phase {
+        .StartingUp => .Startup,
+        .ExpectingFirst(_) | .ExpectingFinal { .. } => .SaslResponse,
+        .LookingUp(_) | .ChoosingMechanism(_) | .Opening | .Over => .SaslInitialResponse,
+    }
+}
+
+pub fn Login.limit(l: Login) -> u64 { if l.phase is .StartingUp { STARTUP_LIMIT } else { SASL_LIMIT } }
+
+pub fn Login.handle(mut l: Login, move event: LoginEvent, unread: u64) -> Vec<LoginAction> fails { OutOfTurn } {
+    if !l.expects(event) { fail OutOfTurn {} }
+    if l.phase is .Over { return [] }
+    let out: Vec<LoginAction> = []
+    match move event {
+        .Message(message) => l.receive(message, unread, mut out),
+        .BadMessage(error) => l.receive_bad(error, mut out),
+        .Account(account) => l.authenticate(account, mut out),
+        .Opened { parameters, process, secret } => l.welcome_user(parameters, process, secret, mut out),
+        .Refused(report) => l.end(.Some(report), mut out),
+        .Shutdown => l.shut_down(mut out),
+        .DeadlinePassed | .ConnectionLost => l.end(.None, mut out),
+    }
+    out
+}
+
+priv fn Login.expects(l: Login, event: LoginEvent) -> bool {
+    match event {
+        .Message(message) => l.accepts(message),
+        .BadMessage(_) => l.wants_message(),
+        .Account(_) => l.phase is .LookingUp(_) | .Over,
+        .Opened { .. } => l.phase is .Opening | .Over,
+        .Refused(_) => l.phase is .LookingUp(_) | .Opening | .Over,
+        .DeadlinePassed | .Shutdown | .ConnectionLost => true,
+    }
+}
+
+priv fn Login.accepts(l: Login, message: ClientMessage) -> bool {
+    match l.phase {
+        .StartingUp => message is .Startup { .. } | .SslRequest | .GssEncRequest | .CancelRequest { .. },
+        .ChoosingMechanism(_) => message is .SaslInitialResponse { .. },
+        .ExpectingFirst(_) | .ExpectingFinal { .. } => message is .SaslResponse(_),
+        .LookingUp(_) | .Opening | .Over => false,
+    }
+}
+
+priv fn Login.receive(mut l: Login, move message: ClientMessage, unread: u64, mut out: Vec<LoginAction>) {
+    match move message {
+        .Startup { major, minor, parameters } => l.start_up(major, minor, parameters, mut out),
+        .SslRequest => l.refuse_ssl(unread, mut out),
+        .GssEncRequest => l.refuse_gss(unread, mut out),
+        .CancelRequest { process, secret } => {
+            out.push(.Cancel { process, secret })
+            l.end(.None, mut out)
+        },
+        .SaslInitialResponse { mechanism, response } => l.choose_mechanism(mechanism, response, mut out),
+        .SaslResponse(response) => l.continue_scram(response, mut out),
+        _ => (),
+    }
+}
+
+priv fn Login.receive_bad(mut l: Login, move error: BadMessage, mut out: Vec<LoginAction>) {
+    if !(error.reaction is .Close) { return l.end(.Some(report_of("FATAL", error)), mut out) }
+    let last_words: Option<Report> = match l.phase {
+        .ChoosingMechanism(candidate) | .ExpectingFirst(candidate) => .Some(failed_password(candidate.request.user)),
+        .ExpectingFinal { request, .. } => .Some(failed_password(request.user)),
+        .StartingUp | .LookingUp(_) | .Opening | .Over => .None,
+    }
+    l.end(last_words, mut out)
+}
+
+priv fn Login.shut_down(mut l: Login, mut out: Vec<LoginAction>) {
+    let last_words: Option<Report> = if l.phase is .Opening { .Some(shutting_down()) } else { .None }
+    l.end(last_words, mut out)
+}
+
+priv fn Login.end(mut l: Login, move last_words: Option<Report>, mut out: Vec<LoginAction>) {
+    match move last_words {
+        .Some(report) => {
+            out.push(.Send(.ErrorResponse(report)))
+            out.push(.Flush)
+        },
+        .None => (),
+    }
+    out.push(.Close)
+    l.phase = .Over
+}
+
+priv fn Login.refuse_ssl(mut l: Login, unread: u64, mut out: Vec<LoginAction>) {
+    if l.has_refused_ssl { return l.end(.Some(unsupported_protocol(1234, 5679)), mut out) }
+    l.has_refused_ssl = true
+    l.refuse_encryption("SSL request", unread, mut out)
+}
+
+priv fn Login.refuse_gss(mut l: Login, unread: u64, mut out: Vec<LoginAction>) {
+    if l.has_refused_gss { return l.end(.Some(unsupported_protocol(1234, 5680)), mut out) }
+    l.has_refused_gss = true
+    l.refuse_encryption("GSSAPI encryption request", unread, mut out)
+}
+
+priv fn Login.refuse_encryption(mut l: Login, request: str, unread: u64, mut out: Vec<LoginAction>) {
+    out.push(.Send(.EncryptionRefused))
+    out.push(.Flush)
+    if unread > 0 { l.end(.Some(unencrypted_data(request)), mut out) }
+}
+
+priv fn Login.start_up(
+    mut l: Login,
+    major: u16,
+    minor: u16,
+    move parameters: Vec<Parameter>,
+    mut out: Vec<LoginAction>,
+) {
+    if major != PROTOCOL_MAJOR { return l.refuse_major(major, minor, mut out) }
+    let scanned: ScannedStartup = try { scan_startup(parameters)? } catch {
+        report => {
+            l.end(.Some(report), mut out)
+            return
+        },
+    }
+    let ScannedStartup { user, database, options, settings, replicates, unknown_options } = move scanned
+    if minor > NEWEST_MINOR || !unknown_options.is_empty() {
+        let version = PROTOCOL_MAJOR.to_u32() * 65_536 + std.num.min(minor, NEWEST_MINOR).to_u32()
+        out.push(.Send(.NegotiateProtocolVersion { version, options: unknown_options }))
+    }
+    if user.is_empty() { return l.end(.Some(missing_user_name()), mut out) }
+    if replicates { return l.end(.Some(unsupported_replication()), mut out) }
+    let request = StartupRequest {
+        user: stored_name(user),
+        database: if database.is_empty() { stored_name(user) } else { stored_name(database) },
+        options,
+        settings,
+        secret_length: if minor >= NEWEST_MINOR { LONG_SECRET } else { SHORT_SECRET },
+    }
+    out.push(.LookUp { user: request.user.clone() })
+    l.phase = .LookingUp(request)
+}
+
+priv fn Login.refuse_major(mut l: Login, major: u16, minor: u16, mut out: Vec<LoginAction>) {
+    let reads_reports = major > PROTOCOL_MAJOR || (major == 0 && minor == 0)
+    if reads_reports { return l.end(.Some(unsupported_protocol(major, minor)), mut out) }
+    out.push(.Send(.ProtocolTwoError { severity: "FATAL", message: unsupported_protocol_text(major, minor) }))
+    out.push(.Flush)
+    l.end(.None, mut out)
+}
+
+priv fn scan_startup(move parameters: Vec<Parameter>) -> ScannedStartup fails { Report } {
+    let scanned = ScannedStartup {
+        user: [],
+        database: [],
+        options: .None,
+        settings: [],
+        replicates: false,
+        unknown_options: [],
+    }
+    for parameter in move parameters {
+        let Parameter { name, value } = move parameter
+        if std.bytes.eq(name, "user") {
+            scanned.user = value
+        } else if std.bytes.eq(name, "database") {
+            scanned.database = value
+        } else if std.bytes.eq(name, "options") {
+            scanned.options = .Some(value)
+        } else if std.bytes.eq(name, "replication") {
+            scanned.replicates = asks_for_replication(value) ?? fail invalid_replication(value)
+        } else if std.bytes.starts_with(name, "_pq_.") {
+            scanned.unknown_options.push(name)
+        } else {
+            scanned.settings.push(Parameter { name, value })
+        }
+    }
+    scanned
+}
+
+priv fn asks_for_replication(value: [u8]) -> Option<bool> {
+    if std.bytes.eq(value, "database") || std.bytes.eq(value, "1") { return .Some(true) }
+    if abbreviates(value, "true", 1) || abbreviates(value, "yes", 1) || abbreviates(value, "on", 2) {
+        return .Some(true)
+    }
+    if std.bytes.eq(value, "0") { return .Some(false) }
+    if abbreviates(value, "false", 1) || abbreviates(value, "no", 1) || abbreviates(value, "off", 2) {
+        return .Some(false)
+    }
+    Option.None
+}
+
+priv fn abbreviates(value: [u8], word: str, shortest: u64) -> bool {
+    let length = value.len()
+    length >= shortest
+        && length <= word.len()
+        && std.bytes.eq_ignore_ascii_case(value, 0, length, word[0..length])
+}
+
+priv fn Login.authenticate(mut l: Login, move account: Account, mut out: Vec<LoginAction>) {
+    let .LookingUp(request) = std.mem.replace(mut l.phase, .Over) else { return }
+    let Account { method, verifier } = move account
+    if method is .Trust { return l.open(request, mut out) }
+    let made_up = made_up_verifier(l.seed.salt_secret, request.user, l.seed.iterations)
+    let is_known = verifier is .Some(_)
+    let shown: Verifier = match move verifier {
+        .Some(known) => known,
+        .None => made_up,
+    }
+    out.push(.Send(.AuthenticationSasl { mechanisms: [SCRAM_MECHANISM.clone()] }))
+    out.push(.Flush)
+    l.phase = .ChoosingMechanism(Candidate { request, verifier: shown, is_known })
+}
+
+priv fn Login.choose_mechanism(
+    mut l: Login,
+    mechanism: [u8],
+    move response: Option<Vec<u8>>,
+    mut out: Vec<LoginAction>,
+) {
+    let .ChoosingMechanism(candidate) = std.mem.replace(mut l.phase, .Over) else { return }
+    if !std.bytes.eq(mechanism, SCRAM_MECHANISM) { return l.end(.Some(invalid_mechanism()), mut out) }
+    match move response {
+        .Some(message) => l.send_challenge(candidate, message, mut out),
+        .None => {
+            out.push(.Send(.AuthenticationSaslContinue([])))
+            out.push(.Flush)
+            l.phase = .ExpectingFirst(candidate)
+        },
+    }
+}
+
+priv fn Login.continue_scram(mut l: Login, message: [u8], mut out: Vec<LoginAction>) {
+    let phase = std.mem.replace(mut l.phase, .Over)
+    match move phase {
+        .ExpectingFirst(candidate) => l.send_challenge(candidate, message, mut out),
+        .ExpectingFinal { request, challenge } => l.check_proof(request, challenge, message, mut out),
+        _ => (),
+    }
+}
+
+priv fn Login.send_challenge(mut l: Login, move candidate: Candidate, message: [u8], mut out: Vec<LoginAction>) {
+    let Candidate { request, verifier, is_known } = move candidate
+    let server_nonce = std.enc.base64_str(l.seed.nonce, .Standard)
+    let challenge: ScramChallenge = try { scram_challenge(verifier, is_known, message, server_nonce)? } catch {
+        report => {
+            l.end(.Some(report), mut out)
+            return
+        },
+    }
+    out.push(.Send(.AuthenticationSaslContinue(challenge.server_first.clone())))
+    out.push(.Flush)
+    l.phase = .ExpectingFinal { request, challenge }
+}
+
+priv fn Login.check_proof(
+    mut l: Login,
+    move request: StartupRequest,
+    challenge: ScramChallenge,
+    message: [u8],
+    mut out: Vec<LoginAction>,
+) {
+    let answer: Option<Vec<u8>> = try { scram_final(challenge, message)? } catch {
+        report => {
+            l.end(.Some(report), mut out)
+            return
+        },
+    }
+    match move answer {
+        .Some(signature) => {
+            out.push(.Send(.AuthenticationSaslFinal(signature)))
+            l.open(request, mut out)
+        },
+        .None => l.end(.Some(failed_password(request.user)), mut out),
+    }
+}
+
+priv fn Login.open(mut l: Login, move request: StartupRequest, mut out: Vec<LoginAction>) {
+    out.push(.Send(.AuthenticationOk))
+    out.push(.Open(request))
+    l.phase = .Opening
+}
+
+priv fn Login.welcome_user(
+    mut l: Login,
+    move parameters: Vec<(str, str)>,
+    process: i32,
+    move secret: Vec<u8>,
+    mut out: Vec<LoginAction>,
+) {
+    for (name, value) in move parameters { out.push(.Send(.ParameterStatus { name, value })) }
+    out.push(.Send(.BackendKeyData { process, secret }))
+    out.push(.Send(.ReadyForQuery(.Idle)))
+    out.push(.Flush)
+    out.push(.LoggedIn)
+    l.phase = .Over
+}

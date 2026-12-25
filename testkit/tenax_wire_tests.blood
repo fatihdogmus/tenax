@@ -1,0 +1,258 @@
+namespace testkit
+
+const TENAX_WIRE: str = "testkit/tenax_wire.toml"
+const ORACLE_VERSION: str = "18.6 (Debian 18.6-1.pgdg13+2)"
+const SCRAM_USER_VERIFIER: str = "SCRAM-SHA-256$$4096:dGVuYXgtc2NyYW0tc2FsdA==$$cc+s5iDgqMyACPsuVcqLbVz4sDrW2ZCDVg68aouGwRI=:L2LCys0u+VDdDnDPaAfrKlbMc7GW0XJQ8XnioJ6po0k="
+
+layer OracleUsers: server.Directory {
+    fn account(user: [u8]) -> wire.Account {
+        if std.bytes.eq(user, "scram_user") {
+            return wire.Account { method: .ScramSha256, verifier: (try wire.Verifier.parse(SCRAM_USER_VERIFIER)).ok() }
+        }
+        if std.bytes.eq(user, "scram_nobody") { return wire.Account { method: .ScramSha256, verifier: .None } }
+        wire.Account { method: .Trust, verifier: .None }
+    }
+    fn role(user: [u8]) -> Option<server.Role> {
+        if std.bytes.eq(user, "postgres") { return .Some(server.Role { superuser: true }) }
+        if std.bytes.eq(user, "scram_user") { return .Some(server.Role { superuser: false }) }
+        Option.None
+    }
+    fn has_database(name: [u8]) -> bool {
+        std.bytes.eq(name, "wire") || std.bytes.eq(name, "postgres") || std.bytes.eq(name, "template1")
+    }
+}
+
+priv struct MemoryClient {
+    connection: server.Connection
+    process: i32
+    is_registered: bool
+    heard: Vec<u8>
+    wakes_at: Option<u64>
+    is_closed: bool
+}
+
+priv struct MemoryServer {
+    clients: Vec<MemoryClient>
+    sessions: wire.ServerSessions
+}
+
+priv fn new_memory_server() -> MemoryServer { MemoryServer { clients: [], sessions: wire.ServerSessions.new(1) } }
+
+priv fn made_up_bytes(what: str, number: u64, count: u64) -> Vec<u8> {
+    let bytes: [u8; 32] = std.crypto.sha256("${what} ${number}")
+    bytes[0..count].to_vec()
+}
+
+priv fn MemoryServer.open(mut memory: MemoryServer) -> i32 {
+    let number = memory.clients.len()
+    let secret = made_up_bytes("secret", number, 32)
+    let process = memory.sessions.open(secret.clone()) ?? 0
+    let connection = server.Connection.new(server.ConnectionStart {
+        login: wire.LoginSeed {
+            nonce: made_up_bytes("nonce", number, 18),
+            salt_secret: made_up_bytes("salts", 0, 32),
+            iterations: 4096,
+        },
+        process,
+        secret,
+        server_version: ORACLE_VERSION.clone(),
+        settings: [("TimeZone", "Etc/UTC")],
+    })
+    memory.clients.push(MemoryClient { connection, process, is_registered: false, heard: [], wakes_at: .None, is_closed: false })
+    number.to_i32()
+}
+
+priv fn MemoryServer.register(mut memory: MemoryServer, at: u64) {
+    let told = memory.clients[at].connection.told_secret()
+    if memory.clients[at].is_registered || told.is_empty() { return }
+    memory.sessions.replace_secret(memory.clients[at].process, told)
+    memory.clients[at].is_registered = true
+}
+
+priv fn MemoryServer.cancel(mut memory: MemoryServer, process: i32, secret: Vec<u8>) {
+    if !(memory.sessions.route(process, secret) is .Cancel { .. }) { return }
+    let .Some(at) = memory.clients.find_index({ client => client.process == process }) else { return }
+    memory.clients[at].wakes_at = .None
+    memory.clients[at].connection.cancel()
+}
+
+priv fn MemoryServer.run(mut memory: MemoryServer, at: u64)
+    needs { server.Directory, parser_ffi.SqlParser, std.sys.Clock.TestControl }
+{
+    while true {
+        let step = memory.clients[at].connection.next()
+        match move step {
+            .Send(bytes) => memory.clients[at].heard.push_bytes(bytes),
+            .Cancel { process, secret } => memory.cancel(process, secret),
+            .Pause(time) => {
+                if memory.clients[at].wakes_at is .None {
+                    memory.clients[at].wakes_at = .Some(std.sys.Clock.Test.reading() + time)
+                }
+                break
+            },
+            .Receive => break,
+            .Close => {
+                memory.clients[at].is_closed = true
+                break
+            },
+        }
+    }
+    memory.register(at)
+}
+
+priv fn move_clock_to(moment: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(moment.saturating_sub(std.sys.Clock.Test.reading())))
+}
+
+priv fn MemoryServer.receive(mut memory: MemoryServer, at: u64, wait_ms: u64) -> WireReceived
+    needs { server.Directory, parser_ffi.SqlParser, std.sys.Clock.TestControl }
+{
+    let deadline = std.sys.Clock.Test.reading() + wait_ms * NS_PER_MS
+    memory.run(at)
+    while memory.clients[at].heard.is_empty() && !memory.clients[at].is_closed {
+        let wakes_at = memory.clients[at].wakes_at ?? std.u64.MAX
+        move_clock_to(std.num.min(wakes_at, deadline))
+        if wakes_at > deadline { return .Nothing }
+        memory.clients[at].wakes_at = .None
+        memory.clients[at].connection.resume()
+        memory.run(at)
+    }
+    let heard = std.mem.take(mut memory.clients[at].heard)
+    if heard.is_empty() { .Closed } else { .Bytes(heard) }
+}
+
+layer WireNet.InMemory: WireNet needs { server.Directory, parser_ffi.SqlParser, std.sys.Clock.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryServer>> = std.sync.Shared.new_mutex<MemoryServer>(new_memory_server())
+    fn open() -> i32 { state.with_mutex { mut memory => memory.open() } }
+    fn send(connection: i32, bytes: Vec<u8>) {
+        state.with_mutex { mut memory =>
+            memory.clients[connection.to_u64()].connection.push(bytes)
+            memory.run(connection.to_u64())
+        }
+    }
+    fn receive(connection: i32, wait_ms: u64) -> WireReceived {
+        state.with_mutex { mut memory => memory.receive(connection.to_u64(), wait_ms) }
+    }
+    fn finish(connection: i32) {
+        state.with_mutex { mut memory =>
+            memory.clients[connection.to_u64()].connection.lose_client()
+            memory.run(connection.to_u64())
+        }
+    }
+    fn close(_connection: i32) {}
+}
+
+priv fn play_in_memory(script: WireScript) -> FileScore needs { parser_ffi.SqlParser } {
+    provide { OracleUsers, std.sys.Clock.Test, WireNet.InMemory } { replay(script, WireSettings {}).score }
+}
+
+priv struct ListedScript {
+    name: str
+    passes: i64
+    reason: str
+}
+
+priv fn load_listed(path: str) -> Vec<ListedScript> needs { std.sys.Fs } fails { BadSuite } {
+    let .Table(entries) = read_toml(path)? else { fail BadSuite { reason: "$path is not a table" } }
+    let listed: Vec<ListedScript> = []
+    for entry in entries {
+        let passes = entry.value.get_int("passes") ?? fail BadSuite { reason: "$path: ${entry.key} has no number `passes`" }
+        listed.push(ListedScript { name: entry.key.clone(), passes, reason: entry.value.get_str("reason") ?? "" })
+    }
+    listed
+}
+
+priv fn check_listed_script(entry: ListedScript, score: FileScore) -> Option<str> {
+    if score.strict { return .Some("${score.name} passes completely, but is still listed") }
+    if score.strict_statements.to_i64() == entry.passes { return .None }
+    let passed = "${score.name} passes ${score.strict_statements} of ${score.statements} steps"
+    .Some("${passed}, but the list says ${entry.passes}: ${score.problem}")
+}
+
+priv fn check_progress(listed: Vec<ListedScript>, scores: Vec<FileScore>) -> Vec<str> {
+    let problems: Vec<str> = []
+    for entry in listed {
+        if !scores.any({ score => score.name == entry.name }) { problems.push("${entry.name} is listed, but there is no such script") }
+        if entry.reason.trim().is_empty() { problems.push("${entry.name} is listed without a reason") }
+    }
+    for score in scores {
+        if listed.find_index({ entry => entry.name == score.name }) is .Some(at) {
+            if check_listed_script(listed[at], score) is .Some(problem) { problems.push(problem.clone()) }
+        } else if !score.strict {
+            let passed = "${score.name} passes ${score.strict_statements} of ${score.statements} steps"
+            problems.push("${passed}, but is not listed: ${score.problem}")
+        }
+    }
+    problems
+}
+
+priv fn progress_line(scores: Vec<FileScore>) -> str {
+    let scripts: u64 = 0
+    let steps: u64 = 0
+    let all_steps: u64 = 0
+    for score in scores {
+        if score.strict { scripts += 1 }
+        steps += score.strict_statements
+        all_steps += score.statements
+    }
+    "${scripts} of ${scores.len()} wire scripts and ${steps} of ${all_steps} steps pass"
+}
+
+priv fn played(name: str, passed: u64, steps: u64) -> FileScore {
+    let is_complete = passed == steps
+    let score = scored("", is_complete, is_complete)
+    score.name = name.clone()
+    score.problem = if is_complete { "" } else { "line 7: expected NoData; got closed" }
+    score.statements = steps
+    score.strict_statements = passed
+    score
+}
+
+priv fn listed_as(name: str, passes: i64, reason: str) -> ListedScript {
+    ListedScript { name: name.clone(), passes, reason: reason.clone() }
+}
+
+test "the list and the scripts must agree in both directions" {
+    let why = "line 7: expected NoData; got closed"
+    let cases: Vec<(Vec<ListedScript>, Vec<FileScore>, Vec<str>)> = [
+        ([], [played("a", 3, 3)], []),
+        ([listed_as("a", 2, "Step 2.")], [played("a", 2, 3)], []),
+        ([listed_as("a", 0, "Step 0.")], [played("a", 0, 1), played("b", 1, 1)], []),
+        ([], [played("a", 2, 3)], ["a passes 2 of 3 steps, but is not listed: ${why}"]),
+        ([listed_as("a", 1, "Step 1.")], [played("a", 2, 3)], ["a passes 2 of 3 steps, but the list says 1: ${why}"]),
+        ([listed_as("a", 2, "Step 2.")], [played("a", 1, 3)], ["a passes 1 of 3 steps, but the list says 2: ${why}"]),
+        ([listed_as("a", 2, "Step 2.")], [played("a", 3, 3)], ["a passes completely, but is still listed"]),
+        ([listed_as("a", 3, "Step 3.")], [played("a", 3, 3)], ["a passes completely, but is still listed"]),
+        ([listed_as("b", 0, "Step 0.")], [played("a", 3, 3)], ["b is listed, but there is no such script"]),
+        ([listed_as("a", 2, " ")], [played("a", 2, 3)], ["a is listed without a reason"]),
+    ]
+    for (listed, scores, problems) in cases {
+        std.test.assert_eq_str("problems", std.text.join(check_progress(listed, scores), "\n"), std.text.join(problems, "\n"))
+    }
+}
+
+test "the totals count whole scripts and single steps" {
+    let scores: Vec<FileScore> = [played("a", 3, 3), played("b", 2, 5), played("c", 0, 1)]
+    std.test.assert_eq_str("totals", progress_line(scores), "1 of 3 wire scripts and 5 of 9 steps pass")
+}
+
+test "the list of scripts needs a number, and a missing reason is found" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("list.toml", "[a]\npasses = 2\n")?
+        let listed = load_listed("list.toml")?
+        assert listed.len() == 1 && listed[0].name == "a" && listed[0].passes == 2 && listed[0].reason.is_empty()
+        std.sys.write_text("list.toml", "[a]\nreason = \"Step 0.\"\n")?
+        assert (try load_listed("list.toml")).is_err()
+    }
+}
+
+test "every wire script passes in memory as far as the list says" {
+    provide { std.sys.Host, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let scores: Vec<FileScore> = []
+        for script in load_scripts([COCKROACH_WIRE, WIRE], [])? { scores.push(play_in_memory(script)) }
+        let totals = progress_line(scores)
+        std.sys.Stdio.eprintln(totals)
+        let problems = check_progress(load_listed(TENAX_WIRE)?, scores)
+        std.test.assert_msg(problems.is_empty(), "${totals}\n${std.text.join(problems, "\n")}")
+    }
+}
