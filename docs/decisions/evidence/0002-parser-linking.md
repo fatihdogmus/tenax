@@ -92,51 +92,10 @@ run and pass.
 - The first `blood test --release` using it took 26 min wall and 4.4 GB. With cached objects, about
   35 s.
 - It decodes a real tree correctly when the tree is very small.
-- **It overflows the stack on nesting that ordinary SQL has.** With an 8 MiB stack, a dev build
-  decodes the tree of `SELECT 1+1` and crashes on `SELECT 1+1+1`; a release build decodes
-  `SELECT 1+1+1+1` and crashes with one addition more. The crash is
-  `SIGSEGV ... possible stack overflow` in the generated `merge_reader` functions. The decoder's own
-  limit (`max_depth`, 100) is never reached.
+- **It crashes on the trees of ordinary SQL,** in dev and in release builds. The details and the
+  program that shows it are left out here until this is fixed in Blood.
 - Decoding the 103-byte tree of `SELECT name FROM users WHERE id = 1` takes about 92 µs in release
   and 170 µs in dev, several times the whole JSON parse and conversion.
-
-Reproducer for the crash, with no C involved. In a copy of the Blood repository at tag `v0.0.22`,
-generate the code (`<proto-dir>` is libpg_query's `protobuf/`):
-
-```sh
-blood run bproto.main -- generate --proto-path <proto-dir> --out <out-dir> pg_query.proto
-```
-
-Then make a workspace with a copy of the repository's `pkg/proto` and a package `pg_query`
-(`deps: [Dep { name: "proto" }]`) holding the generated file and this test file. In a dev build
-`nested 03` passes and the others crash. With `--release`, 03 to 05 pass and 06 crashes. In a dev
-build, `prlimit --stack=unlimited blood test pg_query -k nested` passes all of them.
-
-```blood
-/// `payload` as the message field `number`.
-fn wrap(number: proto.FieldNumber, payload: [u8]) -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.message(number, payload)
-    w.finish()
-}
-
-/// Decodes a `ParseResult` holding `levels` `A_Expr` nodes, each the left side of the next.
-fn decoded(levels: u64) -> u64 fails { proto.Error } {
-    let node: Vec<u8> = []
-    for _ in 0..levels {
-        let expr = wrap(3, node.view_of())
-        node = wrap(69, expr.view_of())
-    }
-    let statement = wrap(1, node.view_of())
-    let tree = wrap(2, statement.view_of())
-    pg_query.ParseResult.decode(tree.view_of(), proto.Options {})?.stmts.len()
-}
-
-test "nested 03" { assert decoded(3)? == 1 }
-test "nested 04" { assert decoded(4)? == 1 }
-test "nested 05" { assert decoded(5)? == 1 }
-test "nested 06" { assert decoded(6)? == 1 }
-```
 
 ### Read in source
 
@@ -166,7 +125,6 @@ Blood v0.0.22:
 
 ### Not known
 
-- Why the generated decoder's stack frames are so large. Frame sizes were not measured.
 - What stack a hand-written recursive converter for the full grammar uses.
 - Conversion time for large statements.
 - Which optimisation level Blood gives `c_sources`.
@@ -182,7 +140,7 @@ Blood v0.0.22:
    prototype does: each node lists the fields it accepts, so a clause is never dropped silently. A
    converter for expressions will recurse, so give it a depth limit of its own and report
    PostgreSQL's `stack depth limit exceeded`.
-3. Do not use the generated Protobuf decoder until the reproducer above passes. Try it again on each
+3. Do not use the generated Protobuf decoder until it no longer crashes. Try it again on each
    toolchain upgrade; typed, generated messages would be the better fit if it did.
 4. In Milestone 0, put a Blood service between the server and `parser_ffi`, so that code under test
    does not name the C service.

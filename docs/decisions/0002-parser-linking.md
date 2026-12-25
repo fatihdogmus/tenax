@@ -61,12 +61,12 @@ Tests in `parser-ffi` parse correct and wrong statements. Every Blood upgrade tr
 ### The generated Protobuf reader
 
 * Good, because typed, generated messages would fit better than JSON.
-* Bad, because it overflows the stack on ordinary statements: `SELECT 1+1+1` crashed a development build.
+* Bad, because it crashes on ordinary statements.
 * Bad, because it was several times slower on a small statement.
 
 ## More information
 
-All measurements, a small program that shows the crash, and how to repeat them: [evidence/0002](evidence/0002-parser-linking.md). Its text
+All measurements, and how to repeat them: [evidence/0002](evidence/0002-parser-linking.md). Its text
 first appeared in commit `2c4d284`. It was put into this form in December 2026, and the decision did not change.
 
 Look at this record again when the crash is fixed in Blood.

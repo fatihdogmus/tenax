@@ -39,7 +39,7 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 
 ### Checking a change before it is on `main`
 
-**Suites that need containers run in CI, not on the development machine.** Only `blood check`, `blood lint` and `blood test` run locally.
+**Normal tests run on the development machine, heavy ones in CI.** `blood check`, `blood lint` and `blood test` with the seeds in the test files run locally before a push. Suites that need containers, and long runs with random input, such as many seeds or everything the nightly run does, run only in CI.
 
 1. The main session pushes the change to a branch `check/<topic>`. That runs everything a push to `main` runs.
 2. If the change touches the store, transactions or a comparison with a real server, it also starts the large sizes: `gh workflow run nightly.yaml --ref check/<topic>`.
