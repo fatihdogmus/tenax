@@ -93,9 +93,9 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 | Phase | What it brings | Status |
 |---|---|---|
 | **0. Prototype** | `psql` to FoundationDB and back, to test the riskiest assumptions | [Done](docs/decisions/evidence) |
-| **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications | In progress |
+| **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications; a first Helm chart and pre-release | In progress |
 | **2. Scale** | Schema changes without downtime, spreading out write hotspots, a FoundationDB client in pure Blood | Planned |
-| **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
+| **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes for production | Planned |
 | **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |
 
 Each phase has concrete [pass or fail gates](docs/plan/phase-gates.md).

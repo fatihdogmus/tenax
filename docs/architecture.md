@@ -109,7 +109,7 @@ Records: [ADR-0031](decisions/0031-databases-by-key-prefix.md), [ADR-0032](decis
 * **Security:** Phase 1 ships SCRAM-SHA-256 and trust auth without TLS; Phase 3 adds TLS, roles/privileges (`GRANT`/`REVOKE`), and row-level security (RLS).
 * **TLS and cryptography:** Use Blood's own `pkg/tls` (server side, TLS 1.3 only) and `std.crypto`, behind a service interface so an audited library can replace them. Both are unaudited; say so in the README, the documentation, and a startup log line when TLS is on.
 * **Platforms:** Linux x86-64 and arm64. macOS may work for development but is not supported.
-* **Deployment:** Phase 1 targets Docker Compose; Phase 3 adds Kubernetes deployment manifests/operator integration and FDB 8.0 backup/restore tooling. Tenax and FoundationDB are deployed, scaled and upgraded separately ([ADR-0078](decisions/0078-deployed-and-scaled-separately.md)). The image of Tenax holds FoundationDB's client library, never its server.
+* **Deployment:** Phase 1 targets Docker Compose and brings a first [Helm chart](plan/milestone-7.4.md) for Kubernetes; Phase 3 makes it ready for production and adds FDB 8.0 backup/restore tooling. Tenax and FoundationDB are deployed, scaled and upgraded separately ([ADR-0078](decisions/0078-deployed-and-scaled-separately.md)). The image of Tenax holds FoundationDB's client library, never its server.
 
 ### How clients reach a server
 
