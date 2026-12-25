@@ -1,0 +1,163 @@
+namespace testkit
+
+const FAULT_MISTAKE_AFTER_COMMITS: u64 = 8
+const FAULT_REPEAT_TIMEOUT_MS: u32 = 5_000
+const FAULT_REPEAT_TRIES: u64 = 20
+
+priv enum FaultChange {
+    Set { key: Vec<u8>, value: Vec<u8> }
+    Clear(Vec<u8>)
+    Mutate { atomic: storage.Atomic, key: Vec<u8>, operand: Vec<u8> }
+}
+
+priv struct FaultKept {
+    transaction: u64
+    change: FaultChange
+}
+
+pub struct FaultMade {
+    priv commits: u64 = 0
+    priv has_happened: bool = false
+    priv losing: Option<u64> = .None
+    priv kept: Vec<FaultKept> = []
+}
+
+pub fn fault_made_new() -> std.sync.Shared<std.sync.Mutex<FaultMade>> {
+    std.sync.Shared.new_mutex<FaultMade>(FaultMade {})
+}
+
+priv fn fault_keep(
+    made: std.sync.Shared<std.sync.Mutex<FaultMade>>,
+    transaction: u64,
+    move change: FaultChange,
+) {
+    made.with_mutex { mut held => held.kept.push(FaultKept { transaction, change: move change }) }
+}
+
+priv fn fault_kept_for(kept: Vec<FaultKept>, transaction: u64) -> Vec<FaultChange> {
+    let changes: Vec<FaultChange> = []
+    for item in kept {
+        if item.transaction == transaction { changes.push(item.change.clone()) }
+    }
+    changes
+}
+
+priv fn fault_take_kept(made: std.sync.Shared<std.sync.Mutex<FaultMade>>, transaction: u64) -> Vec<FaultChange> {
+    made.with_mutex { mut held =>
+        let changes = fault_kept_for(held.kept, transaction)
+        held.kept.retain({ kept => kept.transaction != transaction })
+        changes
+    }
+}
+
+priv fn fault_drop_kept(made: std.sync.Shared<std.sync.Mutex<FaultMade>>, transaction: u64) {
+    made.with_mutex { mut held => held.kept.retain({ kept => kept.transaction != transaction }) }
+}
+
+priv fn fault_lose_once(made: std.sync.Shared<std.sync.Mutex<FaultMade>>, transaction: u64) -> bool {
+    made.with_mutex { mut held =>
+        let is_due = held.commits >= FAULT_MISTAKE_AFTER_COMMITS && !held.has_happened && held.losing is .None
+        if is_due { held.losing = .Some(transaction) }
+        is_due
+    }
+}
+
+priv fn fault_settle_loss(made: std.sync.Shared<std.sync.Mutex<FaultMade>>, transaction: u64, is_committed: bool) {
+    made.with_mutex { mut held =>
+        if held.losing == .Some(transaction) {
+            held.losing = .None
+            if is_committed { held.has_happened = true }
+        }
+    }
+}
+
+priv fn fault_count_commit(made: std.sync.Shared<std.sync.Mutex<FaultMade>>, has_data: bool) -> bool {
+    made.with_mutex { mut held =>
+        let prior = held.commits
+        held.commits += 1
+        let fire = has_data && prior >= FAULT_MISTAKE_AFTER_COMMITS && !held.has_happened
+        if fire { held.has_happened = true }
+        fire
+    }
+}
+
+priv fn fault_has_data_set(prefix: [u8], changes: Vec<FaultChange>) -> bool {
+    for change in changes {
+        match change {
+            .Set { key, .. } => if fault_is_data_key(prefix, key) { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub layer FaultMistaken(
+    made: std.sync.Shared<std.sync.Mutex<FaultMade>>,
+    mistake: FaultMistake,
+    prefix: Vec<u8>,
+): storage.KvStore needs { storage.KvStore } {
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        if mistake is .Lost && fault_is_data_key(prefix, key) && fault_lose_once(made, tx.id) { return }
+        if mistake is .Twice {
+            fault_keep(made, tx.id, FaultChange.Set { key: key.to_vec(), value: value.to_vec() })
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        if mistake is .Twice { fault_keep(made, tx.id, FaultChange.Clear(key.to_vec())) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn mutate(tx: storage.Transaction, atomic: storage.Atomic, key: [u8], operand: [u8]) {
+        if mistake is .Twice {
+            fault_keep(made, tx.id, FaultChange.Mutate { atomic, key: key.to_vec(), operand: operand.to_vec() })
+        }
+        storage.KvStore.mutate(tx, atomic, key, operand)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let changes: Vec<FaultChange> = if mistake is .Twice { fault_take_kept(made, id) } else { [] }
+        let result = try storage.KvStore.commit(move tx)
+        fault_settle_loss(made, id, result is .Ok(_))
+        match result {
+            .Ok(commit) => {
+                if mistake is .Lost | .Twice {
+                    let fire = if mistake is .Twice {
+                        fault_count_commit(made, fault_has_data_set(prefix, changes))
+                    } else {
+                        fault_count_commit(made, false)
+                    }
+                    if fire {
+                        for _ in 0..FAULT_REPEAT_TRIES {
+                            let repeated = try {
+                                let again = storage.KvStore.begin(storage.Begin {
+                                    timeout_ms: FAULT_REPEAT_TIMEOUT_MS,
+                                })?
+                                for change in changes {
+                                    match change {
+                                        .Set { key, value } => storage.KvStore.set(again, key, value),
+                                        .Clear(key) => storage.KvStore.clear(again, key),
+                                        .Mutate { atomic, key, operand } => storage.KvStore.mutate(again, atomic, key, operand),
+                                    }
+                                }
+                                let _ = storage.KvStore.commit(move again)?
+                                true
+                            } catch {
+                                storage.KvError { .. } => false,
+                                storage.CommitError { .. } => false,
+                            }
+                            if repeated { break }
+                        }
+                    }
+                }
+                commit
+            },
+            .Err(failed) => fail failed.clone(),
+        }
+    }
+    fn cancel(move tx: storage.Transaction) {
+        fault_settle_loss(made, tx.id, false)
+        if mistake is .Twice { fault_drop_kept(made, tx.id) }
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}

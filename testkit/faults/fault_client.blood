@@ -1,0 +1,357 @@
+namespace testkit
+
+const FAULT_LOAD_TRIES: u64 = 100
+const FAULT_READ_TRIES: u64 = 50
+const FAULT_PAUSE_MS: i64 = 200
+const FAULT_TRIES: u64 = 3
+const FAULT_CALM_TRIES: u64 = 50
+const FAULT_RENEW_LOOK_MS: i64 = 100
+const FAULT_SLEEP_LEAST_MS: u64 = 50
+const FAULT_SLEEP_MOST_MS: u64 = 250
+const FAULT_NS_PER_MS: u64 = 1_000_000
+const FAULT_TAPE_LIFE_STEP: u64 = 64
+const FAULT_TAPE_WRITER_STEP: u64 = 8
+
+pub fn run_fault_client(options: FaultClientOptions) -> u8
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let life = std.sys.Clock.now()
+    match options.work {
+        .Load => fault_load_client(options.schedule),
+        .Read => fault_read_client(options.schedule)?,
+        .Write => fault_write_client(options, life)?,
+    }
+}
+
+priv fn fault_load_client(schedule: u64) -> u8
+    needs { storage.KvStore, std.sys.Clock, std.sys.Stdio }
+{
+    if fault_load(fault_prefix(schedule)) { return 0 }
+    std.sys.Stdio.eprintln("fault client: the prefix could not be loaded")
+    1
+}
+
+priv fn fault_load(prefix: [u8]) -> bool needs { storage.KvStore, std.sys.Clock } {
+    for attempt in 0..FAULT_LOAD_TRIES {
+        let done = try {
+            let tx = storage.KvStore.begin(storage.Begin { timeout_ms: FAULT_TIMEOUT_MS })?
+            let span = fault_prefix_span(prefix)
+            storage.KvStore.clear_range(tx, span.begin, span.end)
+            storage.KvStore.set(tx, storage.format_version_key(), storage.format_version_value())
+            for row in fault_opening() {
+                storage.KvStore.set(tx, fault_data_key(prefix, std.bytes.of_str(row.key)), std.bytes.of_str(row.value))
+            }
+            let _ = storage.KvStore.commit(move tx)?
+            true
+        } catch {
+            storage.KvError { .. } => false,
+            storage.CommitError { .. } => false,
+        }
+        if done { return true }
+        if attempt + 1 < FAULT_LOAD_TRIES { std.sys.Clock.sleep(std.time.millis(FAULT_PAUSE_MS)) }
+    }
+    false
+}
+
+priv fn fault_read_client(schedule: u64) -> u8
+    needs { storage.KvStore, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let prefix = fault_prefix(schedule)
+    for attempt in 0..FAULT_READ_TRIES {
+        match fault_read_once(prefix) {
+            .Some(result) => {
+                let FaultReadResult { rows, landings } = move result
+                let row_count = rows.len()
+                let landing_count = landings.len()
+                for row in move rows { fault_emit(FaultFound.Row(row))? }
+                for landing in move landings {
+                    fault_emit(FaultFound.Landing { stamp: fault_stamp_hex(landing.stamp), id: landing.id })?
+                }
+                fault_emit(FaultFound.End { rows: row_count, landings: landing_count })?
+                return 0
+            },
+            .None => if attempt + 1 < FAULT_READ_TRIES {
+                std.sys.Clock.sleep(std.time.millis(FAULT_PAUSE_MS))
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("fault client: the prefix could not be read")
+    1
+}
+
+priv fn fault_emit(found: FaultFound) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(found)}\n")?
+}
+
+priv fn fault_stamp_hex(stamp: [u8; 10]) -> str {
+    let out: Vec<u8> = []
+    for at in 0..10 { out.push_hex(stamp[at].to_u64(), 2, .Lower) }
+    std.bytes.to_str(out) ?? ""
+}
+
+priv fn fault_write_client(options: FaultClientOptions, life: u64) -> u8
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let writer = options.writer
+    let schedule = options.schedule
+    let seed = options.seed
+    let mistake = options.mistake
+    let prefix = fault_prefix(schedule)
+    let log = std.sync.Shared.new_mutex<FaultLog>(fault_log_new(writer, life))
+    defer std.sync.Shared.release_mutex(move log)
+    let made = fault_made_new()
+    defer std.sync.Shared.release_mutex(move made)
+    let done = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move done)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    std.sys.Stdio.write_out("\n")?
+    fault_say(log, .Began)?
+    let actors = FAULT_SESSIONS + 1
+    let parts = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> Result<(), std.sys.IoError> {
+        try fault_run_actor(writer, seed, mistake, schedule, log, made, done, renewals, prefix, actor, life)
+    })
+    for part in move parts {
+        match move part {
+            .Ok(_) => (),
+            .Err(error) => fail error,
+        }
+    }
+    if log.with_mutex({ mut held => held.has_gaps }) {
+        std.sys.Stdio.eprintln("fault client: a line of the record could not be written")
+        return 1
+    }
+    fault_say(log, .Left)?
+    0
+}
+
+priv fn fault_run_actor(
+    writer: u64, seed: u64, mistake: FaultMistake, schedule: u64, log: std.sync.Shared<std.sync.Mutex<FaultLog>>,
+    made: std.sync.Shared<std.sync.Mutex<FaultMade>>, done: std.sync.Shared<std.sync.Mutex<u64>>,
+    renewals: txn.Renewals, prefix: Vec<u8>, actor: u64, life: u64,
+) -> () needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let is_renewer = actor >= FAULT_SESSIONS
+    let actor_mistake = if !is_renewer && writer == 1 { mistake } else { FaultMistake.None }
+    provide { FaultMistaken(made, actor_mistake, prefix.clone()) } {
+        provide { FaultWitness(log, actor, prefix.clone()) } {
+            if is_renewer {
+                fault_renewer(done, renewals)
+            } else {
+                fault_session(writer, seed, schedule, log, done, renewals, prefix, actor, life)?
+            }
+        }
+    }
+}
+
+priv fn fault_session(
+    writer: u64, seed: u64, schedule: u64, log: std.sync.Shared<std.sync.Mutex<FaultLog>>,
+    done: std.sync.Shared<std.sync.Mutex<u64>>, renewals: txn.Renewals, prefix: Vec<u8>, actor: u64, life: u64,
+) -> () needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    defer fault_done(done)
+    let tape = std.tape.fresh(fault_tape_seed(seed, writer, actor, life))
+    let calm_path = "/data/calm/${schedule}"
+    while !(std.sys.Fs.exists(calm_path)?) {
+        let errand = draw_errand(mut tape)
+        for _ in 0..FAULT_TRIES {
+            let told = fault_try(log, renewals, prefix, actor, errand)?
+            if !(told is .Conflict) { break }
+        }
+        let pause = tape.uint_span(FAULT_SLEEP_LEAST_MS, FAULT_SLEEP_MOST_MS)
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+    }
+    let signing = FaultErrand.Sign { writer, session: actor }
+    for attempt in 0..FAULT_CALM_TRIES {
+        let told = fault_try(log, renewals, prefix, actor, signing)?
+        if told is .Committed { break }
+        if attempt + 1 < FAULT_CALM_TRIES { std.sys.Clock.sleep(std.time.millis(FAULT_PAUSE_MS)) }
+    }
+}
+
+priv fn fault_renewer(done: std.sync.Shared<std.sync.Mutex<u64>>, renewals: txn.Renewals)
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks } {
+    let settings = txn.TxnSettings {}
+    while fault_done_count(done) < FAULT_SESSIONS {
+        let _ = renewals.renew_due(settings)
+        std.sys.Clock.sleep(std.time.millis(FAULT_RENEW_LOOK_MS))
+    }
+}
+
+priv fn fault_done_count(done: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { done.with_mutex { mut held => held } }
+
+priv fn fault_done(done: std.sync.Shared<std.sync.Mutex<u64>>) { done.with_mutex { mut held => held += 1 } }
+
+priv fn fault_tape_seed(seed: u64, writer: u64, session: u64, life: u64) -> u64 {
+    let part = life.wrapping_mul(FAULT_TAPE_LIFE_STEP)
+        .wrapping_add(writer.wrapping_mul(FAULT_TAPE_WRITER_STEP)).wrapping_add(session)
+    order_seed(seed, part)
+}
+
+priv fn fault_try(
+    log: std.sync.Shared<std.sync.Mutex<FaultLog>>, renewals: txn.Renewals, prefix: [u8], actor: u64, errand: FaultErrand,
+) -> history.Told needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let settings = txn.TxnSettings {}
+    let began = std.sys.Clock.now()
+    let noted = log.with_mutex { mut held =>
+        held.versions[actor] = .None
+        held.sent[actor] = []
+        held.notes.len()
+    }
+    let job = FaultJob { errand, name: "${fault_take_id(log)}" }
+    let t = txn.ActiveTxn.begin(renewals, settings)
+    let steps: Vec<history.Step> = []
+    let ran = try {
+        loop {
+            match fault_next(job, steps) {
+                .None => break,
+                .Some(act) => fault_act(mut t, prefix, act, mut steps)?,
+            }
+        }
+    }
+    match ran {
+        .Err(error) => {
+            t.roll_back()
+            let told = if error is .Serialization { history.Told.Conflict } else { history.Told.Failed }
+            let ended = std.sys.Clock.now()
+            let (version, sent) = fault_state(log, actor)
+            let met = fault_met(log, actor, noted, began, ended)
+            let record = history.Transaction {
+                session: actor, began, ended, version, steps: steps.clone(), sent, told,
+                is_renewal_refused: false, met,
+            }
+            fault_say(log, .Ended(record))?
+            told
+        },
+        .Ok(_) => {
+            let version = fault_version(log, actor)
+            let met = fault_met(log, actor, noted, began, began)
+            let tried = history.Transaction {
+                session: actor, began, ended: began, version, steps: steps.clone(), sent: [],
+                told: history.Told.Unknown, is_renewal_refused: false, met,
+            }
+            let said = try fault_say(log, .Tried(tried))
+            if said is .Err(error) {
+                t.roll_back()
+                fail error.clone()
+            }
+            let end = t.commit()
+            let (version, sent) = fault_state(log, actor)
+            let told = match move end {
+                .Committed(_) => history.Told.Committed,
+                .Refused(error) => if error is .Serialization { history.Told.Conflict } else { history.Told.Failed },
+                .Unknown(token) => {
+                    let settling = try fault_say(log, .Settling { session: actor })
+                    let until = std.sys.Clock.now() + settings.patience_ms * FAULT_NS_PER_MS
+                    let resolved = try token.resolve(settings, until)
+                    settling?
+                    match move resolved {
+                        .Ok(resolution) => if resolution is .Committed { history.Told.Committed } else { history.Told.NotCommitted },
+                        .Err(error) => if error is .CommitUnknown { history.Told.Unknown } else { history.Told.Failed },
+                    }
+                },
+            }
+            let ended = std.sys.Clock.now()
+            let met = fault_met(log, actor, noted, began, ended)
+            let record = history.Transaction {
+                session: actor, began, ended, version, steps: steps.clone(), sent: sent.clone(), told,
+                is_renewal_refused: false, met,
+            }
+            fault_say(log, .Ended(record))?
+            told
+        },
+    }
+}
+
+priv fn fault_state(log: std.sync.Shared<std.sync.Mutex<FaultLog>>, actor: u64) -> (Option<i64>, Vec<u64>) {
+    log.with_mutex { mut held => (held.versions[actor], held.sent[actor].clone()) }
+}
+
+priv fn fault_version(log: std.sync.Shared<std.sync.Mutex<FaultLog>>, actor: u64) -> Option<i64> {
+    log.with_mutex { mut held => held.versions[actor] }
+}
+
+priv fn fault_met(
+    log: std.sync.Shared<std.sync.Mutex<FaultLog>>, actor: u64, noted: u64, began: u64, ended: u64,
+) -> Vec<history.Trouble> {
+    log.with_mutex { mut held =>
+        let met: Vec<history.Trouble> = []
+        if noted <= held.notes.len() {
+            for at in noted..held.notes.len() {
+                if held.notes[at].actor == actor { met.push(held.notes[at].trouble) }
+            }
+        }
+        for note in held.notes {
+            if note.actor == FAULT_SESSIONS && note.trouble is .SnapshotExpired && note.at >= began && note.at <= ended {
+                met.push(note.trouble)
+            }
+        }
+        met
+    }
+}
+
+priv fn fault_act(
+    mut t: txn.ActiveTxn, prefix: [u8], act: FaultAct, mut steps: Vec<history.Step>,
+) -> () needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    match act {
+        .Read(key) => {
+            let read = t.start_get(fault_data_key(prefix, std.bytes.of_str(key)), .Latest)?
+            let value = fault_option_text(t.take_value(read)?)
+            steps.push(.Read { key: key.clone(), value })
+        },
+        .Write { key, value } => {
+            let command = t.begin_command()
+            t.write(command, fault_data_key(prefix, std.bytes.of_str(key)), .Set(std.bytes.of_str(value)))?
+            t.end_command(command)
+            steps.push(.Write { key: key.clone(), value: .Some(value.clone()) })
+        },
+        .Scan { low, high, is_reverse, most } => {
+            fault_do_scan(mut t, prefix, low, high, is_reverse, most, mut steps)?
+        },
+    }
+}
+
+priv fn fault_do_scan(
+    mut t: txn.ActiveTxn, prefix: [u8], low: str, high: str, is_reverse: bool, most: u64,
+    mut steps: Vec<history.Step>,
+) -> () needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    let low_bytes = fault_data_key(prefix, std.bytes.of_str(low))
+    let high_bytes = fault_data_key(prefix, std.bytes.of_str(high))
+    let scan = t.start_scan(storage.Span { begin: low_bytes, end: high_bytes }, is_reverse, .Latest)?
+    let rows: Vec<history.Row> = []
+    let is_over = fault_scan_rows(mut t, prefix, scan, most, mut rows)?
+    t.stop_read(scan)
+    let step_low = if !is_over && is_reverse && !rows.is_empty() { rows[rows.len() - 1].key.clone() } else { low.clone() }
+    let step_high = if !is_over && !is_reverse && !rows.is_empty() { fault_after_text(rows[rows.len() - 1].key.clone()) } else { high.clone() }
+    steps.push(.Scan { low: step_low, high: step_high, is_reverse, rows })
+}
+
+priv fn fault_scan_rows(
+    mut t: txn.ActiveTxn, prefix: [u8], scan: u64, most: u64, mut rows: Vec<history.Row>,
+) -> bool needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    let is_over = false
+    while !is_over && rows.len() < most {
+        let portion = t.next_rows(scan, most - rows.len())?
+        for at in 0..portion.rows.len() {
+            let key = fault_data_key_text(prefix, portion.rows.key(at)) ?? ""
+            let value = fault_bytes_text(portion.rows.value(at))
+            rows.push(history.Row { key, value })
+        }
+        is_over = portion.is_over
+    }
+    is_over
+}
+
+priv fn fault_after_text(key: str) -> str {
+    let after = key.clone()
+    after.push("\0")
+    after
+}
+
+priv fn fault_bytes_text(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+priv fn fault_option_text(bytes: Option<Vec<u8>>) -> Option<str> {
+    if bytes is .Some(raw) { fault_text(raw) } else { .None }
+}

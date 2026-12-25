@@ -71,12 +71,14 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit zone-abbreviations` | Writes PostgreSQL 18.6's abbreviations of time zones into `pkg/types/zone/zone_abbreviations.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
+| `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
 | `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
+| `testkit/out/testkit faults` | Kills, freezes and cuts off processes of a [replicated cluster](#faults-on-a-real-cluster) while clients write, and judges what they were told |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -422,6 +424,45 @@ It creates the database `tenax_types` (or `--database`) as `order` creates its o
 It cannot see a modifier on binary input, which PostgreSQL applies only in `COPY` and in rows, nor the errors of a function called through the
 protocol, nor the warning about a precision above 6. The tests in `pkg/types/io` cover the first and the last.
 
+## COPY
+
+`copy` checks that Tenax reads and writes `COPY` data as PostgreSQL 18.6 does.
+
+```
+blood build testkit.main -o testkit/out/testkit
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit copy
+testkit/out/testkit copy --seed 7 --cases 500
+```
+
+It draws tables, column lists, options, input bytes, splits, values and binary streams with `pkg/copy/draw.blood`, and
+gives each case to PostgreSQL and to `pkg/copy`:
+
+- **Options:** every option name and argument, alone or combined, for `COPY ... FROM STDIN`, `COPY ... TO STDOUT`
+  and `COPY (SELECT ...) TO STDOUT`.
+- **Text in, CSV in, binary in:** rows after copy, or the error, with notices before it, including `ON_ERROR ignore`
+  and `REJECT_LIMIT`.
+- **Text out, CSV out, binary out:** the concatenated bytes that `COPY ... TO STDOUT` sends.
+- **PostgreSQL's own tests:** `COPY ... FROM STDIN` blocks and `COPY ... TO STDOUT` statements from `copy.sql`,
+  `copy2.sql`, `copyselect.sql` and `copyencoding.sql`, run on fresh tables with the column names from those files.
+  Statements that need more than the formats, such as `WHERE`, psql variables, programs, other encodings or tables not
+  created there, are counted as left out.
+
+Both must give the same error code, message, `DETAIL`, `HINT`, position and context, or none; the same notices with
+their context; the same rows or output bytes. The command prints the first ten differences, one line for each part,
+the number of PostgreSQL tests left out, and a total. It succeeds only if there is no difference, every part accepted
+some input and refused some where it can, and the named goals occurred: cuts inside a character, an escape and a line
+end, `ON_ERROR` notices, a missing column after a wrong value, and a header mismatch. To see a difference again, use
+the same `--seed` and `--cases`.
+
+It creates the database `tenax_copy` (or `--database`) and drops it at the end.
+
+It cannot see table, trigger or transaction state around `COPY`, nor encodings other than UTF-8, which Tenax refuses with
+an error of its own. After a row was
+skipped with `ON_ERROR ignore`, PostgreSQL may show a stale column in the context of a later error. The comparison
+ignores the context only when Tenax skipped a row, both contexts begin with the same `COPY t, line N`, and
+PostgreSQL's goes on with `, column ` where Tenax's does not.
+
 ## Passwords
 
 `passwords` checks that Tenax prepares a password with SASLprep and hashes it as PostgreSQL 18.6 does.
@@ -643,6 +684,52 @@ HAProxy's logs, without the servers' lines about single statements.
 | `pool` | The clients use PgBouncer. Statements are cancelled, then one server is stopped and started again | PgBouncer needs fewer connections than it has clients. At most 1 in 100 statements is lost during the stop, and only together with its server connection |
 
 `--seed` changes the choices: what the visits do, how long statements sleep, and which server is hit.
+
+## Faults on a real cluster
+
+`faults` starts the containers of `compose.faults.yaml`: a FoundationDB of 14 processes that keeps two copies of everything, three servers behind
+HAProxy, and three writers. It then disturbs them while the writers and SQL clients work, and judges the record afterwards.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit faults
+testkit/out/testkit faults --seed 7 --only 3
+testkit/out/testkit faults --rounds 5
+```
+
+It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`. Its containers are removed at the
+end, and the next run removes what a killed one left. It opens many files, so raise the limit first if it is lower (`ulimit -n 4096`).
+
+A round has 24 faults in 6 schedules, in an order that `--seed` draws. Each schedule has data of its own and is judged alone. `--only` runs one schedule of the
+round, and `--rounds` makes the run longer.
+
+| Fault | What it does | Who is hit |
+|---|---|---|
+| `kill` | `SIGKILL`, and a new start some seconds later | A FoundationDB process of each role, also the elected ones, a server of Tenax and a writer |
+| `freeze` | The process stands still and then goes on | A log server, a storage server, a server of Tenax, and an elected process or a coordinator |
+| `stutter` | Many short freezes, one after another. It is not a slow network | A storage server or a commit proxy |
+| `silence` | Packets vanish in both directions, without an answer | One process, or one of each kind at once: a minority with one of the three coordinators |
+| `mute` | What the node sends vanishes. It still hears the others | A log server and a writer |
+| `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
+| `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
+
+The writers use `tenax-txn` directly, since SQL cannot write yet. They move money between accounts and append to lists. The SQL clients only ask for values.
+
+| What is checked | What must hold |
+|---|---|
+| Each fault | It took effect, in the chosen direction only, and was over afterwards. A fault without effect fails the run |
+| The record | The [history checker](../docs/testing.md#the-history-checker) finds nothing, with the place of each commit in FoundationDB's order |
+| The money | The sum never changes, neither at the end nor in any audit |
+| The lists | Every acknowledged append is there, once, and nothing is there that nobody sent |
+| A minority | Its writer commits nothing while it is cut off, and the others go on |
+| The SQL clients | Nobody gets a wrong answer, and nobody is troubled while there is no fault |
+| FoundationDB | Its own `consistencycheck` comes to its end after each schedule and finds nothing |
+
+At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated.
+
+`--mistake` builds in a mistake, and the run must fail: `lost` drops one acknowledged write, `twice` applies one transaction a second time, and `idle` leaves
+out every fault.
 
 ## The simulated store against FoundationDB
 
@@ -885,6 +972,24 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - PgBouncer closes a client's connection if it loses the server connection that runs the client's statement. So in `pool` a lost statement ends its visit
   too, and the bound counts both as one. The client gets the server's `57P01`, or PgBouncer's own `08P01`.
 
+**Faults on a real cluster** (`faults/`)
+
+- Each node is two containers. One runs the process. The other owns the network and stays, so that a killed process comes back with its address, its data
+  and the network it had. A node is cut off by wrong entries in the `arp` table, or refusing ones in the `route` table, of these networks. Nothing on this
+  computer is changed, and no program is needed that the image of FoundationDB does not have.
+- `beacon.py` shows that a cut works. It holds open TCP connections between the node and every other one, and writes down when each line was sent and
+  heard. New connections would prove less: a cut may stop them and leave the open ones alone.
+- If only one direction is cut, the other one goes quiet too after about one line for each connection, because TCP gets no more receipts. So the open
+  direction is judged by the first line after the cut.
+- TCP repeats lost packets at growing intervals. The lengths of the cuts are chosen so that connections carry again soon after healing.
+- A killed process must be gone, and a frozen one must not run a single time. The kernel counts how often each thread of it ran.
+- Between two faults it is enough that FoundationDB serves, has all its processes and can lose one. Before and after a schedule its data must also be whole,
+  which it reports much later.
+- A writer writes down what it is about to commit before it does. So the record still says what a killed writer had sent, and the checker takes such a
+  transaction for one whose outcome nobody knows.
+- Each commit also writes a key with its versionstamp. That is how the checker knows the order of the commits, and whether a transaction landed twice.
+- The data is in memory. FoundationDB stops itself if a disk is slow, and the run would show that instead of the faults.
+
 **The simulated store against FoundationDB** (`store_*.blood`)
 
 - Every script has keys of its own, below a prefix of fixed length, so that many can run at once and sizes are the same on both stores.
@@ -969,7 +1074,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `queries/`, `cluster/`, `one_address/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `queries/`, `cluster/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
