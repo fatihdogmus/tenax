@@ -421,7 +421,8 @@ What is not compared, or never tried, is one list in `store_compare.blood`, whic
 
 - Versions and stamps differ. A version is shown as the number of commits it includes, a stamp as the place of its commit. A
   conflicting range beside a stamped key can end at the lowest stamp its transaction could get, which is shown as the stamp after the last commit.
-- Only snapshot reads are stopped, because it is not defined whether a stopped read counts for conflicts.
+- Only snapshot reads are stopped, because a stopped read goes on, and an ordinary one then adds to the size of its
+  transaction at a moment that depends on time.
 - A read with a byte limit runs alone in its transaction. With others beside it, where its portion ends depends on time.
 - The size of a transaction is asked for when none of its reads is open, because a read counts only once it has ended.
 - `Add` never changes the bytes of a stamp, because it would calculate with the clock of the store.
