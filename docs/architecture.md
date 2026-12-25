@@ -79,7 +79,7 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 
 | Package | FFI? | Responsibility |
 |---|---|---|
-| `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). Also the few operating system calls that Blood's library lacks: TCP keepalive, and the limit of open files. |
+| `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). Also the few operating system calls that Blood's library lacks, declared directly in Blood: TCP keepalive, and the limit of open files. |
 | `tenax-fdb-ffi` | Declares `ffi` | Scope 1: Thin (~1k–2k LOC) C FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800), bridging FDB future callbacks into Blood's structured task runtime. Kept permanently as a config fallback and differential oracle. |
 | `tenax-fdb-sim` | Declares `ffi` | Phase 2 (Milestone 10): C shim and `KvStore`, clock and random layers that run Tenax inside FDB's own simulator. Built only as a shared library that `fdbserver` loads; nothing depends on it. |
 | `tenax-fdb-wire` | Pure Blood | Scope 2 (Phase 2): Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) over `needs { Net, Clock, Tasks }`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x. |

@@ -2,7 +2,8 @@
 
 PostgreSQL 18's own parser, through [libpg_query](https://github.com/pganalyze/libpg_query) 18.1.0.
 SQL text goes in, the parse tree comes out as JSON, with one fingerprint for each statement. A few operating system
-calls live here too. The only C code is `shim.c`.
+calls live here too, declared in `os_calls.blood` with no C code of ours. The only C code is `shim.c`, around
+libpg_query.
 
 - `shim.c` keeps its struct of pointers on the C side and copies its bytes into buffers that Blood owns. No C memory
   or pointer leaves this package.
@@ -22,9 +23,13 @@ calls live here too. The only C code is `shim.c`.
   `select 1` have the same one. It groups statements and must not be used to tell two statements apart.
 - The fingerprint code does not call `check_stack_depth()`. It stops at 100 nodes deep, which bounds the stack it
   needs. Two statements that differ only below that have the same fingerprint.
-- The operating system calls (`tenax_os_*`) are here because Blood gives raw system calls only to a package that
-  declares `ffi`, and [ADR-0042](../docs/decisions/0042-three-ffi-packages.md) allows no further one.
+- The operating system calls (`setsockopt`, `getrlimit`, `setrlimit`, and `getsockopt` for the tests) are here because
+  Blood gives raw system calls only to a package that declares `ffi`, and
+  [ADR-0042](../docs/decisions/0042-three-ffi-packages.md) allows no further one.
 - The calls are written for Linux. `TCP_KEEPIDLE` and `TCP_USER_TIMEOUT` do not exist on every system.
+- The constants in `os_calls.blood` come from the kernel's headers, which x86_64 and arm64 share: `SO_KEEPALIVE` and
+  `RLIMIT_NOFILE` from `asm-generic`, the `TCP_*` numbers from `linux/tcp.h`. `struct rlimit` holds two 64-bit numbers
+  on both.
 
 Build the library once before you build or test anything. Run this in `parser-ffi/`. It needs
 `curl`, `make` and Clang.

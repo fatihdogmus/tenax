@@ -1,10 +1,6 @@
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
 
 #include "pg_query.h"
 #include "pg_query_internal.h"
@@ -155,60 +151,4 @@ uint64_t tenax_pg_cursor(const void *handle)
 	int cursor = ((const struct tenax_pg_result *) handle)->cursor;
 
 	return cursor > 0 ? cursor : 0;
-}
-
-static int set_option(int fd, int level, int option, uint32_t value)
-{
-	int wanted = value;
-
-	return setsockopt(fd, level, option, &wanted, sizeof wanted) == 0;
-}
-
-static int set_tcp_option_unless_zero(int fd, int option, uint32_t value)
-{
-	return value == 0 || set_option(fd, IPPROTO_TCP, option, value);
-}
-
-int32_t tenax_os_keep_alive(int32_t fd, uint32_t idle_seconds, uint32_t interval_seconds, uint32_t count,
-			    uint32_t user_timeout_ms)
-{
-	int kept = set_option(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
-
-	kept &= set_tcp_option_unless_zero(fd, TCP_KEEPIDLE, idle_seconds);
-	kept &= set_tcp_option_unless_zero(fd, TCP_KEEPINTVL, interval_seconds);
-	kept &= set_tcp_option_unless_zero(fd, TCP_KEEPCNT, count);
-	kept &= set_tcp_option_unless_zero(fd, TCP_USER_TIMEOUT, user_timeout_ms);
-	return kept;
-}
-
-int32_t tenax_os_socket_option(int32_t fd, int32_t which)
-{
-	static const struct {
-		int level;
-		int option;
-	} known[] = {
-		{SOL_SOCKET, SO_KEEPALIVE},	{IPPROTO_TCP, TCP_KEEPIDLE},	  {IPPROTO_TCP, TCP_KEEPINTVL},
-		{IPPROTO_TCP, TCP_KEEPCNT},	{IPPROTO_TCP, TCP_USER_TIMEOUT},
-	};
-	int value = 0;
-	socklen_t size = sizeof value;
-
-	if (getsockopt(fd, known[which].level, known[which].option, &value, &size) != 0)
-		return -1;
-	return value;
-}
-
-uint64_t tenax_os_raise_open_files(uint64_t wanted)
-{
-	struct rlimit limit = {0};
-
-	getrlimit(RLIMIT_NOFILE, &limit);
-	if (wanted > limit.rlim_max)
-		wanted = limit.rlim_max;
-	if (wanted > limit.rlim_cur) {
-		limit.rlim_cur = wanted;
-		setrlimit(RLIMIT_NOFILE, &limit);
-		getrlimit(RLIMIT_NOFILE, &limit);
-	}
-	return limit.rlim_cur;
 }
