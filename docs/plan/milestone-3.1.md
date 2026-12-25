@@ -13,7 +13,7 @@ The thinnest complete path through all packages: a statement is bound, planned, 
 For the batch of rows, look at the [fast loops](https://github.com/pauldix/blood_sql/blob/adf9c34/docs/blood-notes.md#speed) of [blood_sql](https://github.com/pauldix/blood_sql), an analytical SQL engine in Blood: filling a list of known size was about six times as fast as adding values one by one.
 
 * **Binder (`tenax-binder`):** names of schemas, tables and columns, `search_path`, and the choice of operators, functions and casts by the rows of PostgreSQL's catalog. It records [every object and name a statement used](../catalog.md#which-transactions-a-schema-change-aborts), also names that were not found.
-* **Planner and executor:** point lookups by primary key, ranges of the primary key, and full scans, as a closed enum of pull-based operators over `std.mem.Arena` ([execution.md](../execution.md)). A `WHERE` on the first key columns becomes a range, and `ORDER BY` on the key needs no sort.
+* **Planner and executor:** point lookups by primary key, ranges of the primary key, and full scans, as a closed enum of pull-based operators over batches that own their memory ([execution.md](../execution.md)). A `WHERE` on the first key columns becomes a range, and `ORDER BY` on the key needs no sort.
 * **The [read queue](../execution.md#the-read-queue)** for all reads of a statement ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
 * **Memory** is reserved from the server's [budget](../foundationdb.md#overload), also by sorts. The budget covers the parser too, whose memory [has no limit](../server.md#limits) before.
 * **Types:** `bool`, `int2`, `int4`, `int8`, `text`, `varchar`, `char(n)`, `name` and `oid`. Any other type is a clear `0A000`.

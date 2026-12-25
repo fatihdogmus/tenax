@@ -1,16 +1,49 @@
 # Execution
 
-How queries are planned and run. This covers `tenax-planner` and `tenax-executor`.
+How queries are planned and run. This covers `tenax-plan`, `tenax-builtins`, `tenax-planner` and `tenax-executor`.
 
 Related: [foundationdb.md](foundationdb.md#the-client) for the thread rule that parallel reads must follow, [testing.md](testing.md) for the planner property tests.
+
+## From the statement to its rows
+
+The binder makes a *bound statement*, the planner turns it into a *plan*, and the executor runs the plan. All three are data of `tenax-plan`.
+
+* **Every column has one number in the whole statement:** a column of a table, a computed target, the output of an aggregate. Expressions name columns only by this number, before and after planning. Each operator lists the numbers that it puts out. Only the executor turns them into places in a row, once, when it opens the plan.
+* **A call names its function by OID,** together with what the row in `pg_proc` says about strictness, volatility and `proleakproof`. The binder copies this from the catalog of the transaction ([ADR-0054](decisions/0054-transaction-keeps-its-catalog.md)). `tenax-builtins` finds the code for the OID once, when the expression is made ready.
+* **Expressions are evaluated in `tenax-builtins`,** because both the executor and the planner need it: the planner computes [constants](#expressions-that-can-fail).
+* `VALUES` is a source of a query, like a table.
+
+| To add | Write | And add it to |
+|---|---|---|
+| An operator | One file in `pkg/plan/operators/` with its data, one in `pkg/executor/operators/` with its code | The two files named `operator.blood` in these folders, with their enums and matches, and the planner, which chooses it |
+| A kind of statement | One file in each of `pkg/plan/statements/`, `pkg/binder/statements/` and `pkg/planner/` | `plan.StatementBody`, and `bind` in `pkg/binder/bind.blood` |
+| A function | Its code and its OID in the file of its group in `pkg/builtins/functions/` | Nothing. A new group also goes into `builtins.Body` |
 
 ## Executor
 
 Record: [ADR-0026](decisions/0026-pull-based-executor.md)
 
-The executor is a pull-based Volcano executor: each operator asks the one below it for the next rows. The operators are closed tagged enums (`enum Executor { SeqScan(...), IndexScan(...), HashJoin(...), ... }`), which respects Blood's second-class closure rules and avoids dynamic dispatch overhead. Row batches live in an `std.mem.Arena` that lasts for one batch. An operator that keeps a row longer, such as a sort or a hash table, copies it into its own memory. All reads of a statement go through one [read queue](#the-read-queue).
+The executor is a pull-based Volcano executor: each operator asks the one below it for the next rows. The operators are closed tagged enums (`enum Executor { SeqScan(...), IndexScan(...), HashJoin(...), ... }`), which respects Blood's second-class closure rules and avoids dynamic dispatch overhead. All reads of a statement go through one [read queue](#the-read-queue).
+
+**A batch owns its memory** and is moved from operator to operator. Its values are reached only through its functions, as views.
+
+* An operator that lets rows through, such as a filter or a limit, marks them in the batch and passes it on. Only one that makes new rows, or keeps rows, copies.
+* A batch ends at a number of rows or of bytes, whichever comes first. A single row that is larger still fits.
+* **An error ends the batch.** It holds the good rows before the error, and then the error. A limit that has enough rows drops it, so the answer is the same as row by row.
+* **A batch without rows is not the end.** The end is said separately. So an operator that finds nothing, or first reads everything, hands on empty batches, and the statement can pause or be cancelled in between.
+* Whoever asks for rows says how many it can use at most. Nothing is computed for rows beyond that.
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
+
+### Statements that write
+
+Records: [ADR-0020](decisions/0020-write-buffer.md), [ADR-0062](decisions/0062-checks-see-the-latest-write.md)
+
+* **A writing operator passes on the rows it has written.** How many come out is the number in the command tag, and `RETURNING` is an ordinary projection above it.
+* **The plan is always read to its end** before the transaction commits. So nothing that could stop early, such as a limit, may stand above a writing operator.
+* **The number of the command belongs to the execution.** It takes the number when it opens the plan. Every scan of the plan reads what earlier commands wrote, so `INSERT INTO t SELECT ... FROM t` never sees its own rows.
+* **The operator checks each row itself,** in PostgreSQL's order: `NOT NULL`, then the keys, then it writes. The key checks see the latest write, also of the same statement.
+* **If the statement fails or is given up,** closing the execution takes back everything it has written.
 
 `tenax-executor` never calls FDB directly. It goes through the `TxnContext` methods of `tenax-txn`, so that [future/long-transactions.md](future/long-transactions.md) can be added underneath it ([ADR-0040](decisions/0040-long-transactions-later.md)).
 

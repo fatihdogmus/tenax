@@ -1,0 +1,204 @@
+namespace executor
+
+priv const SHOWN_VALUE_BYTES: u64 = 64
+
+priv struct OpenedInsert {
+    below: Opened
+    insert: plan.InsertRows
+    places: Vec<u64>
+    key_order: Vec<u64>
+}
+
+priv struct RowCheck {
+    key: Vec<u8>
+    read: Option<u64>
+}
+
+priv fn open_insert(insert: plan.InsertRows, parameters: plan.ValueList, mut run: Run) -> OpenedInsert
+    fails { wire.Report }
+{
+    let below = open_operator(insert.below, parameters, mut run)?
+    let input = insert.below.output()
+    let places: Vec<u64> = []
+    for written in insert.columns {
+        let number = written.column.number
+        places.push(input.find_index({ other => other == number }) ?? input.len())
+    }
+    let key_order: Vec<u64> = []
+    for part in insert.layout.parts {
+        if part.source is .Column(column) {
+            key_order.push(insert.columns.find_index({ written => written.column.column == column }) ?? insert.columns.len())
+        }
+    }
+    OpenedInsert { below, insert: insert.clone(), places, key_order }
+}
+
+priv fn step_insert(
+    opened: OpenedInsert,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(batch) = next_batch(opened.below, mut run, mut t, mut context, most)? else { return .None }
+    let checks: Vec<RowCheck> = []
+    defer stop_checks(mut t, checks)
+    let refused: Option<wire.Report> = .None
+    for row in 0..batch.count() {
+        let key = checked_key(opened, batch, row, context, run.sizes.row_limits) catch {
+            report => {
+                refused = .Some(report)
+                break
+            },
+        }
+        let read: Option<u64> = if opened.key_order.is_empty() { .None } else { .Some(start_key(mut t, key)?) }
+        checks.push(RowCheck { key, read })
+    }
+    let written: u64 = 0
+    while written < checks.len() {
+        let refusal = write_checked_row(
+            opened, batch, written, checks[written], run.command, run.sizes.row_limits, mut t, context,
+        )?
+        if refusal is .Some(_) {
+            refused = refusal
+            break
+        }
+        written += 1
+    }
+    if move refused is .Some(report) {
+        batch.keep([row for row in 0..written])
+        batch.stop(report)
+    }
+    .Some(batch)
+}
+
+priv fn stop_checks(mut t: txn.ActiveTxn, checks: Vec<RowCheck>) needs { storage.KvStore } {
+    for check in checks {
+        if check.read is .Some(read) { stop_key(mut t, read) }
+    }
+}
+
+priv fn checked_key(
+    opened: OpenedInsert,
+    batch: plan.Batch,
+    row: u64,
+    context: builtins.Context,
+    limits: storage.FormatLimits,
+) -> Vec<u8>
+    needs { std.sys.Random }
+    fails { wire.Report }
+{
+    for at in 0..opened.insert.columns.len() {
+        if opened.insert.columns[at].is_not_null && batch.value(row, opened.places[at]) is .Null {
+            let every: Vec<u64> = [column for column in 0..opened.insert.columns.len()]
+            let shown = listed_values(opened, batch, row, every, SHOWN_VALUE_BYTES, context)?
+            fail not_null_violation(opened.insert, opened.insert.columns[at].name, shown)
+        }
+    }
+    let key: Vec<u8> = []
+    if opened.key_order.is_empty() {
+        let id = storage.new_row_id() catch { std.os.Errno { .. } => fail no_row_id() }
+        let values: Vec<types.Value> = [types.Value.Uuid(id.view_of())]
+        storage.push_row_key(mut key, opened.insert.place, opened.insert.layout, values, limits) catch {
+            storage.TooLarge { size, limit, .. } => fail key_too_large(opened.insert, size, limit),
+        }
+    } else {
+        let values: Vec<types.Value> = []
+        for column in opened.key_order { values.push(batch.value(row, opened.places[column])) }
+        storage.push_row_key(mut key, opened.insert.place, opened.insert.layout, values, limits) catch {
+            storage.TooLarge { size, limit, .. } => fail key_too_large(opened.insert, size, limit),
+        }
+    }
+    key
+}
+
+priv fn write_checked_row(
+    opened: OpenedInsert,
+    batch: plan.Batch,
+    row: u64,
+    check: RowCheck,
+    command: u32,
+    limits: storage.FormatLimits,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+) -> Option<wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if check.read is .Some(read) && take_key(mut t, read)? is .Some(_) {
+        return .Some(duplicate_key(opened, batch, row, context))
+    }
+    let values: Vec<types.Value> = []
+    for place in opened.places { values.push(batch.value(row, place)) }
+    let bytes: Vec<u8> = []
+    storage.push_row(mut bytes, values)
+    t.write_row(command, check.key, 0, bytes, limits) catch {
+        storage.TooLarge { size, limit, .. } => return .Some(row_too_big(size, limit)),
+        _ => ?,
+    }
+    .None
+}
+
+priv fn duplicate_key(opened: OpenedInsert, batch: plan.Batch, row: u64, context: builtins.Context) -> wire.Report {
+    let shown = listed_values(opened, batch, row, opened.key_order, std.u64.MAX, context) catch {
+        report => return report,
+    }
+    let names: Vec<str> = [quoted_name(opened.insert.columns[column].name) for column in opened.key_order]
+    unique_violation(opened.insert, std.text.join(names, ", "), shown)
+}
+
+priv fn listed_values(
+    opened: OpenedInsert,
+    batch: plan.Batch,
+    row: u64,
+    columns: Vec<u64>,
+    most_bytes: u64,
+    context: builtins.Context,
+) -> str
+    fails { wire.Report }
+{
+    let output = builtins.output_settings(context.settings)
+    let line: Vec<u8> = []
+    for at in 0..columns.len() {
+        if at > 0 { line.push_bytes(b", ") }
+        let column = columns[at]
+        let value = batch.value(row, opened.places[column])
+        if value is .Null {
+            line.push_bytes(b"null")
+            continue
+        }
+        let text: Vec<u8> = []
+        builtins.write_value(opened.insert.columns[column].column.type, value, 0, output, mut text)?
+        push_cut(mut line, text, most_bytes)
+    }
+    std.text.from_utf8_lossy(line)
+}
+
+priv fn push_cut(mut out: Vec<u8>, text: Vec<u8>, most_bytes: u64) {
+    if text.len() <= most_bytes {
+        out.push_bytes(text)
+        return
+    }
+    let end = most_bytes
+    while end > 0 && (text[end] & 0xc0u8) == 0x80u8 { end -= 1 }
+    out.push_bytes(text.view_of()[0..end])
+    out.push_bytes(b"...")
+}
+
+priv fn quoted_name(name: str) -> str {
+    if is_plain_name(name) { return name.clone() }
+    let doubled = name.replace("\"", "\"\"")
+    "\"$doubled\""
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    for at in 0..name.len() {
+        let byte = name.byte(at)
+        let is_letter = byte == '_' || (byte >= 'a' && byte <= 'z')
+        if !is_letter && (at == 0 || byte < '0' || byte > '9') { return false }
+    }
+    !name.is_empty()
+}

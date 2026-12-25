@@ -15,7 +15,9 @@ Problems with the Blood language, its compiler, library or tools that made us wr
 
 ## Not reported
 
-Nothing.
+**A test can provide a layer that calls C only if its package comes from `deps`.** In `test_deps`, also with `allow_ffi: true`, it is refused with `service_wiring`: `package does not declare capability .Ffi`. The hint of the error says so, so it is a rule and not a mistake. But a package whose tests alone need the layer then depends on C code for everybody. To see it, move `tenax-parser-ffi` from `deps` to `test_deps` in `pkg/binder/package.blood` and run `blood test pkg/binder`.
+
+What we do instead: it stands in the `deps` of `tenax-binder`, and `testkit/architecture_tests.blood` accepts this one entry by name.
 
 ## Reported
 
@@ -33,6 +35,7 @@ Nothing.
 | In the interpreter, `std.tasks.scope_cancelled()` is always `false`, as its documentation says | None needed | The test of `SimKvStore` in a cancelled scope runs only natively (`pkg/storage/sim/sim_store_tests.blood`) |
 | `--emit staticlib` is refused for a package that links C libraries | [#4051](https://github.com/anomalyco/blood/issues/4051) | Load Tenax into the simulator as a shared library ([ADR-0004](decisions/0004-fdbserver-simulator-bridge.md)) |
 | Blood refuses the C compiler flag `-fwrapv`, which `libpg_query` relies on | [#4633](https://github.com/anomalyco/blood/issues/4633) | Build the library with its own Makefile and link the archive ([parser-ffi](../pkg/parser-ffi/README.md)) |
+| All memory of a `std.mem.Arena` counts as one place. A `Vec` cannot take a second value that lies in it (`aliased_call_arguments`), a list in it cannot take values of another list that the same function made (`live_view`), and a function cannot return a list with values of its input (`view_escapes`) | [#3912](https://github.com/anomalyco/blood/issues/3912) for the `Vec`, [#3567](https://github.com/anomalyco/blood/issues/3567) for some of the later refusals | A batch of rows owns its memory and gives out values as views (`pkg/plan/batch/`) |
 | `for slot in slots` is refused with `LenderKilled` if the loop passes a field of `slot` to a function together with a `mut` value that holds a view | [#3567](https://github.com/anomalyco/blood/issues/3567), probably | Loop over an index |
 | A program cannot link a shared library by a path relative to the package | [#2149](https://github.com/anomalyco/blood/issues/2149) | `pkg/fdb-ffi/shim.c` opens `libfdb_c.so` with `dlopen`, and the caller gives the path |
 | `blood test` runs for minutes and prints nothing if many tests reach a broken function or `const` | [#4711](https://github.com/anomalyco/blood/issues/4711) | Run `blood check` first, and give long test runs a time limit |

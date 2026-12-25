@@ -1,0 +1,190 @@
+namespace builtins
+
+priv const ARRAY_QUOTED: [u8; 11] = ['"', '\\', '{', '}', ',', ' ', '\t', '\n', '\r', 11, 12]
+
+@derive(Copy)
+priv enum OutputForm {
+    Single(types.SqlType)
+    Void
+    Xid
+    Vector(types.SqlType)
+    Array(types.SqlType)
+}
+
+@derive(Copy)
+priv struct ElementSpan {
+    from: u64
+    to: u64
+}
+
+priv fn output_form(oid: u32) -> Option<OutputForm> {
+    if usable_type(oid) is .Some(sql_type) { return .Some(.Single(sql_type)) }
+    match oid {
+        22 => .Some(.Vector(.Int2)),
+        28 => .Some(.Xid),
+        30 => .Some(.Vector(.Oid)),
+        1002 => .Some(.Array(.QuotedChar)),
+        1009 => .Some(.Array(.Text)),
+        1028 => .Some(.Array(.Oid)),
+        2278 => .Some(.Void),
+        _ => .None,
+    }
+}
+
+pub fn has_output(oid: u32) -> bool { output_form(oid).is_some() }
+
+pub fn output_settings(known: settings.Settings) -> types.OutputSettings {
+    let is_escape = match try known.show("bytea_output") {
+        .Ok(shown) => shown.value == "escape",
+        .Err(_) => false,
+    }
+    let bytea_output: types.ByteaOutput = if is_escape { .Escape } else { .Hex }
+    types.OutputSettings { extra_float_digits: known.integer("extra_float_digits").to_i32(), bytea_output }
+}
+
+pub fn write_value(
+    type: plan.ColumnType,
+    value: types.Value,
+    format: i16,
+    settings: types.OutputSettings,
+    mut out: Vec<u8>,
+) fails { wire.Report } {
+    if format != 0 && format != 1 { fail unsupported_format(format) }
+    let .Some(form) = output_form(type.oid) else { fail unsupported_output(type.oid) }
+    match form {
+        .Single(sql_type) => write_single(type.oid, sql_type, value, format, settings, mut out)?,
+        .Void => (),
+        .Xid => write_xid(type.oid, value, format, settings, mut out)?,
+        .Vector(element) => write_list(type.oid, element, false, value, format, settings, mut out)?,
+        .Array(element) => write_list(type.oid, element, true, value, format, settings, mut out)?,
+    }
+}
+
+priv fn write_single(
+    oid: u32,
+    sql_type: types.SqlType,
+    value: types.Value,
+    format: i16,
+    settings: types.OutputSettings,
+    mut out: Vec<u8>,
+) fails { wire.Report } {
+    if sql_type is .QuotedChar && value is .Text(bytes) && bytes.len() != 1 { fail damaged_output(oid, "wrong length") }
+    if format == 1 { value.write(mut out) } else { types.write_text(sql_type, value, settings, mut out) }
+}
+
+priv fn write_xid(
+    oid: u32,
+    value: types.Value,
+    format: i16,
+    settings: types.OutputSettings,
+    mut out: Vec<u8>,
+) fails { wire.Report } {
+    let .Bytea(stored) = value else { fail damaged_output(oid, "wrong form") }
+    if stored.len() != 4 { fail damaged_output(oid, "wrong length") }
+    if format == 1 {
+        out.push_bytes(stored)
+    } else {
+        types.write_text(.Oid, .Oid(std.bytes.load_u32_be(stored, 0)), settings, mut out)
+    }
+}
+
+priv fn write_list(
+    oid: u32,
+    element: types.SqlType,
+    is_array: bool,
+    value: types.Value,
+    format: i16,
+    settings: types.OutputSettings,
+    mut out: Vec<u8>,
+) fails { wire.Report } {
+    let .Bytea(stored) = value else { fail damaged_output(oid, "wrong form") }
+    let .Some(spans) = element_spans(stored, element, is_array) else { fail damaged_output(oid, "wrong form") }
+    if format == 1 {
+        out.push_bytes(stored)
+        return
+    }
+    if is_array { out.push('{') }
+    let text: Vec<u8> = []
+    for at in 0..spans.len() {
+        if at > 0 { out.push(if is_array { ',' } else { ' ' }) }
+        match spans[at] {
+            .None => out.push_str("NULL"),
+            .Some(span) => {
+                text.clear()
+                write_element(oid, element, stored[span.from..span.to], settings, mut text)?
+                if is_array { push_array_element(mut out, text) } else { out.push_bytes(text) }
+            },
+        }
+    }
+    if is_array { out.push('}') }
+}
+
+priv fn write_element(
+    oid: u32,
+    element: types.SqlType,
+    stored: [u8],
+    settings: types.OutputSettings,
+    mut out: Vec<u8>,
+) fails { wire.Report } {
+    let value = types.Value.read(element.kind(types.NO_MODIFIER), stored) catch {
+        types.Damaged { reason } => fail damaged_output(oid, reason)
+    }
+    types.write_text(element, value, settings, mut out)
+}
+
+priv fn element_spans(stored: [u8], element: types.SqlType, may_hold_null: bool) -> Option<Vec<Option<ElementSpan>>> {
+    if stored.len() < 12 { return .None }
+    let dimensions = std.bytes.load_u32_be(stored, 0)
+    let spans: Vec<Option<ElementSpan>> = []
+    if dimensions == 0 && stored.len() == 12 { return .Some(spans) }
+    if dimensions != 1 || stored.len() < 20 { return .None }
+    let count = std.bytes.load_u32_be(stored, 12).to_u64()
+    let at: u64 = 20
+    for _ in 0..count {
+        if stored.len() - at < 4 { return .None }
+        let length = std.bytes.load_u32_be(stored, at)
+        at += 4
+        if length == std.u32.MAX {
+            if !may_hold_null { return .None }
+            spans.push(.None)
+            continue
+        }
+        let size = length.to_u64()
+        if stored.len() - at < size || !fits_element(element, size) { return .None }
+        spans.push(.Some(ElementSpan { from: at, to: at + size }))
+        at += size
+    }
+    if at != stored.len() { return .None }
+    Option.Some(spans)
+}
+
+priv fn fits_element(element: types.SqlType, size: u64) -> bool {
+    match element {
+        .Int2 => size == 2,
+        .Oid => size == 4,
+        .QuotedChar => size == 1,
+        _ => true,
+    }
+}
+
+priv fn push_array_element(mut out: Vec<u8>, text: [u8]) {
+    if !needs_quotes(text) {
+        out.push_bytes(text)
+        return
+    }
+    out.push('"')
+    for at in 0..text.len() {
+        if text[at] == '"' || text[at] == '\\' { out.push('\\') }
+        out.push(text[at])
+    }
+    out.push('"')
+}
+
+priv fn needs_quotes(text: [u8]) -> bool {
+    if text.is_empty() { return true }
+    if text.len() == 4 && std.bytes.eq_ignore_ascii_case(text, 0, 4, "null") { return true }
+    for at in 0..text.len() {
+        if ARRAY_QUOTED.any({ quoted => quoted == text[at] }) { return true }
+    }
+    false
+}

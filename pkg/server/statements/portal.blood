@@ -1,0 +1,151 @@
+namespace server
+
+priv enum PortalBody {
+    Empty
+    Command(parser.StatementBody)
+    Query(plan.Operator)
+}
+
+priv struct TableBinding {
+    table_use: TableUse
+    parameters: Vec<plan.ColumnType>
+    values: plan.ValueList
+}
+
+priv struct Portal {
+    fingerprint: Option<u64>
+    body: PortalBody
+    columns: Option<Vec<plan.OutputColumn>>
+    formats: Vec<i16> = []
+    table_binding: Option<TableBinding> = .None
+    rows: Option<PortalRows> = .None
+}
+
+priv fn no_portal() -> Portal { Portal { fingerprint: .None, body: .Empty, columns: .None } }
+
+priv fn bind_portal(
+    mut b: Backend,
+    name: Vec<u8>,
+    number: u64,
+    statement: u64,
+    parameter_formats: Vec<i16>,
+    given: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+) -> Answer {
+    let prepared = b.statements[statement].clone()
+    let input = b.context.input_settings()
+    let values = try { read_parameters(prepared.parameters, parameter_formats, given, name, input)? } catch {
+        report => return only(.Failed(report)),
+    }
+    let body = try { portal_body(mut b, prepared.meaning, values)? } catch { report => return only(.Failed(report)) }
+    let columns = try { portal_columns(prepared, b.context.settings)? } catch {
+        report => return only(.FailedAfterPlanning { report, returns_rows: false }),
+    }
+    if columns is .Some(shown) && result_formats.len() > 1 && result_formats.len() != shown.len() {
+        let report = wrong_result_formats(result_formats.len(), shown.len())
+        return only(.FailedAfterPlanning { report, returns_rows: true })
+    }
+    if body is .Query(_) || !given.is_empty() { b.has_queried = true }
+    let portal = Portal { fingerprint: prepared.fingerprint, body, columns, formats: result_formats.clone() }
+    if prepared.table_use is .Some(known) {
+        let parameters = prepared.parameters.clone()
+        portal.table_binding = .Some(TableBinding { table_use: known.clone(), parameters, values })
+    }
+    while b.portals.len() <= number { b.portals.push(no_portal()) }
+    let _ = std.mem.replace(mut b.portals[number], portal)
+    only(.Bound)
+}
+
+priv fn portal_body(
+    mut b: Backend,
+    meaning: Meaning,
+    values: plan.ValueList,
+) -> PortalBody fails { wire.Report } {
+    match meaning {
+        .Empty => .Empty,
+        .Command(command) => .Command(command.clone()),
+        .Bound(statement) => .Query(plan_statement(mut b, statement, values)?),
+    }
+}
+
+priv fn portal_columns(
+    prepared: Prepared,
+    known: settings.Settings,
+) -> Option<Vec<plan.OutputColumn>> fails { wire.Report } {
+    if prepared.meaning is .Command(command) { return command_columns(command, known)? }
+    prepared.columns.clone()
+}
+
+priv fn describe_portal(portal: Portal) -> Answer needs { Databases } {
+    only(.Described { parameters: [], columns: described(portal.columns, portal.formats) })
+}
+
+priv fn run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let statement = b.parsed[index].clone()
+    if !binder.tables_in(statement.body).is_empty() { return query_tables(mut b, statement, in_block) }
+    let prepared = try { simple_statement(b, statement)? } catch { report => return only(.Failed(report)) }
+    let body = try { portal_body(mut b, prepared.meaning, plan.ValueList.new())? } catch {
+        report => return only(.Failed(report)),
+    }
+    let columns = try { portal_columns(prepared, b.context.settings)? } catch {
+        report => return only(.FailedAfterPlanning { report, returns_rows: false }),
+    }
+    let first: Vec<wire.Event> = []
+    if columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
+    let portal = Portal { fingerprint: prepared.fingerprint, body, columns }
+    refresh_context(mut b.context)
+    advance_portal(mut b, mut portal, 0, in_block, .Simple, first)
+}
+
+priv fn simple_statement(b: Backend, move statement: parser.Statement) -> Prepared
+    needs { Databases }
+    fails { wire.Report }
+{
+    let parser.Statement { body, fingerprint, .. } = move statement
+    if body is .Unsupported(report) { fail report.clone() }
+    if !is_query(body) { return Prepared { fingerprint: .Some(fingerprint), meaning: .Command(body), ..no_statement() } }
+    let bound_now = bind_statement(body, binder.Tables.none(), surroundings(b)?, .NotAllowed)?
+    prepared_from(.Some(fingerprint), bound_now, .None)
+}
+
+priv fn query_tables(mut b: Backend, statement: parser.Statement, in_block: bool) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let portal = try { read_at_once(mut b, statement)? } catch { report => return only(.Failed(report)) }
+    b.has_queried = true
+    let first: Vec<wire.Event> = []
+    if portal.columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
+    advance_portal(mut b, mut portal, 0, in_block, .Simple, first)
+}
+
+priv fn read_at_once(mut b: Backend, statement: parser.Statement) -> Portal
+    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let reading = open_reading(b)?
+    defer close_reading(move reading)
+    let tables = look_up_tables(mut reading, statement.body, around)?
+    let bound_now = bind_statement(statement.body, tables, around, .NotAllowed)?
+    let operator = plan_statement(mut b, bound_now.body, plan.ValueList.new())?
+    refresh_context(mut b.context)
+    let rows = PortalRows { kept: kept_batches(operator, mut b.context, mut reading.t) }
+    Portal {
+        fingerprint: .Some(statement.fingerprint),
+        body: .Query(operator),
+        columns: bound_now.output.clone(),
+        rows: .Some(rows),
+    }
+}
+
+priv fn run_portal(mut b: Backend, number: u64, max_rows: i32, in_block: bool) -> Answer
+    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let portal = std.mem.replace(mut b.portals[number], no_portal())
+    refresh_context(mut b.context)
+    let answer = advance_portal(mut b, mut portal, max_rows, in_block, .Extended, [])
+    let _ = std.mem.replace(mut b.portals[number], portal)
+    answer
+}

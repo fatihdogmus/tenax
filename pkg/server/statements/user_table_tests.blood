@@ -1,0 +1,178 @@
+namespace server
+
+priv const ROWS_ASKED_FOR: u64 = 1_000
+
+priv struct Animal {
+    id: Option<i32>
+    name: Option<str>
+    legs: Option<i32>
+}
+
+priv fn make_animals(mut c: catalog.TxnCatalog, mut t: txn.ActiveTxn, oids: catalog.OidSource)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    let command = t.begin_command()
+    let columns: Vec<catalog.NewColumn> = [
+        catalog.NewColumn { name: "id", type_oid: 23 },
+        catalog.NewColumn { name: "name", type_oid: 25 },
+        catalog.NewColumn { name: "legs", type_oid: 23, is_not_null: true },
+    ]
+    let wanted = catalog.NewTable { schema: catalog.PUBLIC_SCHEMA, name: "animals", columns, key: [1] }
+    let _ = c.create_table(mut t, oids, command, wanted)?
+    t.end_command(command)
+}
+
+priv fn animals_found(b: Backend) -> binder.FoundTable
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let statements = parser.statements("SELECT * FROM animals")?
+    let reading = open_reading(b)?
+    defer close_reading(move reading)
+    let tables = look_up_tables(mut reading, statements[0].body, surroundings(b)?)?
+    let .Some(found) = tables.wanted[0].clone() else { fail server_error("42P01", "the new table was not found") }
+    found
+}
+
+priv fn columns_of(found: binder.FoundTable) -> Vec<plan.TableColumn> {
+    found.relation.columns.map({ column =>
+        plan.TableColumn {
+            number: column.number.to_u32(),
+            column: column.number,
+            type: plan.ColumnType { oid: column.type_oid, modifier: column.modifier },
+        }
+    })
+}
+
+priv fn layout_of(found: binder.FoundTable) -> storage.RowLayout {
+    if found.relation.body is .Table { layout, .. } { layout.clone() } else { storage.RowLayout { parts: [] } }
+}
+
+priv fn number_constant(number: Option<i32>) -> plan.Expression {
+    let stored: Option<Vec<u8>> = if number is .Some(known) { .Some(big_endian(known.to_i64(), 4)) } else { .None }
+    plan.Expression.Constant { stored, type: plan.ColumnType { oid: 23 }, at: .None }
+}
+
+priv fn name_constant(name: Option<str>) -> plan.Expression {
+    let stored: Option<Vec<u8>> = if name is .Some(known) { .Some(std.bytes.of_str(known)) } else { .None }
+    plan.Expression.Constant { stored, type: TEXT_TYPE, at: .None }
+}
+
+priv fn inserted_animals(database: u32, found: binder.FoundTable, animals: Vec<Animal>) -> plan.Operator {
+    let rows: Vec<Vec<plan.Expression>> = []
+    for animal in animals {
+        rows.push([number_constant(animal.id), name_constant(animal.name), number_constant(animal.legs)])
+    }
+    let places = columns_of(found)
+    let columns: Vec<plan.WrittenColumn> = []
+    for at in 0..places.len() {
+        let known = found.relation.columns[at].clone()
+        columns.push(plan.WrittenColumn { column: places[at], name: known.name, is_not_null: known.is_not_null })
+    }
+    plan.Operator.InsertRows(plan.InsertRows {
+        below: plan.Operator.Rows(plan.Rows { numbers: [1, 2, 3], rows }),
+        place: catalog.row_place(database, found.oid, false),
+        layout: layout_of(found),
+        columns,
+        schema: found.schema.clone(),
+        table: found.relation.name.clone(),
+        key_name: "animals_pkey",
+    })
+}
+
+priv fn every_animal(database: u32, found: binder.FoundTable) -> plan.Operator {
+    let place = catalog.row_place(database, found.oid, false)
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, place)
+    let ranges: Vec<storage.Span> = [storage.prefix_span(prefix)]
+    plan.Operator.Scan(plan.Scan { place, layout: layout_of(found), ranges, columns: columns_of(found) })
+}
+
+priv fn cell_shown(value: types.Value) -> str {
+    match value {
+        .Null => "null",
+        .Int4(number) => "$number",
+        .Text(bytes) => std.text.from_utf8_lossy(bytes),
+        _ => "unexpected",
+    }
+}
+
+priv fn told_by_plan(operator: plan.Operator, mut t: txn.ActiveTxn) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let client = new_client()?
+    let execution = executor.Execution.open(operator, plan.ValueList.new(), executor.Sizes {}, mut t)?
+    let lines: Vec<str> = []
+    loop {
+        let .Some(batch) = execution.next(mut t, mut client.backend.context, ROWS_ASKED_FOR)? else { break }
+        for row in 0..batch.count() {
+            let cells: Vec<str> = [cell_shown(batch.value(row, column)) for column in 0..batch.width()]
+            lines.push(std.text.join(cells, ","))
+        }
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) { lines.push(told(report)) }
+    }
+    std.text.join(lines, " | ")
+}
+
+priv fn told_and_committed(operator: plan.Operator) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    errdefer txn.ActiveTxn.roll_back(move t)
+    let said = told_by_plan(operator, mut t)?
+    if committed(move t) { said } else { "not committed" }
+}
+
+test "the catalog describes a new table well enough to insert rows into it and to read them back" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let oids = catalog.OidSource.new()
+        defer catalog.OidSource.release(move oids)
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = catalog.TxnCatalog.open(cache)
+        let made = try make_animals(mut c, mut t, oids)
+        c.close()
+        assert committed(move t)
+        assert made is .Ok(_)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let found = animals_found(client.backend)?
+            let every = every_animal(cache.database, found)
+            std.test.assert_eq_str("a new table", told_and_committed(every)?, "")
+            let cat = Animal { id: .Some(2), name: .Some("cat"), legs: .Some(4) }
+            let nameless = Animal { id: .Some(-1), name: .None, legs: .Some(0) }
+            let first = inserted_animals(cache.database, found, [cat, nameless])
+            std.test.assert_eq_str("inserted", told_and_committed(first)?, "2,cat,4 | -1,null,0")
+            let stored = "-1,null,0 | 2,cat,4"
+            std.test.assert_eq_str("read back", told_and_committed(every)?, stored)
+            let dog = Animal { id: .Some(3), name: .Some("dog"), legs: .Some(4) }
+            let cow = Animal { id: .Some(2), name: .Some("cow"), legs: .Some(4) }
+            let taken = "duplicate key value violates unique constraint \"animals_pkey\""
+            std.test.assert_eq_str(
+                "the same key",
+                told_and_committed(inserted_animals(cache.database, found, [dog, cow]))?,
+                "3,dog,4 | ERROR 23505 $taken detail Key (id)=(2) already exists.",
+            )
+            std.test.assert_eq_str("nothing left behind", told_and_committed(every)?, stored)
+            let legless = Animal { id: .Some(5), name: .Some("eel"), legs: .None }
+            let missing = "null value in column \"legs\" of relation \"animals\" violates not-null constraint"
+            std.test.assert_eq_str(
+                "a missing value",
+                told_and_committed(inserted_animals(cache.database, found, [legless]))?,
+                "ERROR 23502 $missing detail Failing row contains (5, eel, null).",
+            )
+            std.test.assert_eq_str("still the same", told_and_committed(every)?, stored)
+        }
+    }
+}

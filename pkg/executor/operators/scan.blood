@@ -1,0 +1,158 @@
+namespace executor
+
+priv struct OpenedScan {
+    scan: plan.Scan
+    prefix: Vec<u8>
+    state: u64
+}
+
+priv struct ScanState {
+    begun_ranges: u64 = 0
+    read: Option<u64> = .None
+    entries: storage.Rows = storage.Rows {}
+    passed: u64 = 0
+}
+
+priv fn open_scan(scan: plan.Scan, mut run: Run) -> OpenedScan {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, scan.place)
+    run.scans.push(ScanState {})
+    OpenedScan { scan: scan.clone(), prefix, state: run.scans.len() - 1 }
+}
+
+priv fn step_scan(opened: OpenedScan, mut run: Run, mut t: txn.ActiveTxn, most: u64) -> Option<plan.Batch>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    let sight = txn.Sight.Before(run.command)
+    let batch = plan.Batch.new(opened.scan.columns.len())
+    let is_over = false
+    while !is_over && takes_more(batch, most, sizes) {
+        let wanted = entries_to_take(batch, most, sizes)
+        let has_row = push_next_row(opened, mut run.scans[opened.state], mut t, sight, wanted, mut batch) catch {
+            types.Damaged { reason } => {
+                stop_in_row(mut batch, damaged_data(reason))
+                true
+            },
+            storage.UnknownFormat { place, version } => {
+                stop_in_row(mut batch, unknown_format(place, version))
+                true
+            },
+            _ => ?,
+        }
+        is_over = !has_row
+    }
+    if is_over && batch.count() == 0 { return .None }
+    .Some(batch)
+}
+
+priv fn entries_to_take(batch: plan.Batch, most: u64, sizes: Sizes) -> u64 {
+    let limits = storage.FormatLimits {}
+    let fitting = (sizes.batch_bytes - batch.held_bytes()) / (limits.key_bytes + limits.value_bytes)
+    std.num.clamp(fitting, 1, std.num.min(most, sizes.batch_rows) - batch.count())
+}
+
+priv fn push_next_row(
+    opened: OpenedScan,
+    mut state: ScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    wanted: u64,
+    mut batch: plan.Batch,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    while !has_entry(mut state, mut t, wanted)? {
+        if state.begun_ranges == opened.scan.ranges.len() { return false }
+        let read = start_range(mut t, opened.scan.ranges[state.begun_ranges], sight)?
+        state.read = .Some(read)
+        state.begun_ranges += 1
+    }
+    let pieces = pieces_of_row(opened, state)?
+    if pieces == 1 {
+        push_columns(state.entries.value(state.passed), opened.scan.columns, mut batch)?
+        state.passed += 1
+        return true
+    }
+    let row = join_row(opened, mut state, mut t, pieces)?
+    push_columns(row, opened.scan.columns, mut batch)?
+    true
+}
+
+priv fn has_entry(mut state: ScanState, mut t: txn.ActiveTxn, wanted: u64) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    while state.passed == state.entries.len() {
+        let .Some(read) = state.read else { return false }
+        let portion = take_from_range(mut t, read, wanted)?
+        let txn.Portion { rows, is_over } = move portion
+        state.entries = rows
+        state.passed = 0
+        if is_over {
+            stop_range(mut t, read)
+            state.read = .None
+        }
+    }
+    true
+}
+
+priv fn pieces_of_row(opened: OpenedScan, state: ScanState) -> u64 fails { types.Damaged, storage.UnknownFormat } {
+    let first = storage.read_row_key(state.entries.key(state.passed), opened.prefix, opened.scan.layout)?
+    if first.piece != 0 { fail types.Damaged { reason: "row piece 0 is missing" } }
+    storage.count_pieces(state.entries.value(state.passed))?.to_u64()
+}
+
+priv fn join_row(opened: OpenedScan, mut state: ScanState, mut t: txn.ActiveTxn, pieces: u64) -> Vec<u8>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let columns = key_columns(opened, state.entries.key(state.passed))?
+    let found = storage.Rows {}
+    while found.len() < pieces && has_entry(mut state, mut t, pieces - found.len())? {
+        if key_columns(opened, state.entries.key(state.passed))? != columns { break }
+        found.push(state.entries.key(state.passed), state.entries.value(state.passed))
+        state.passed += 1
+    }
+    let parts: Vec<storage.Piece> = []
+    for at in 0..found.len() {
+        let named = storage.read_row_key(found.key(at), opened.prefix, opened.scan.layout)?
+        parts.push(storage.Piece { number: named.piece, value: found.value(at) })
+    }
+    storage.join_pieces(parts)?
+}
+
+priv fn key_columns(opened: OpenedScan, key: [u8]) -> Vec<u8> fails { types.Damaged } {
+    storage.read_row_key(key, opened.prefix, opened.scan.layout)?.columns.to_vec()
+}
+
+priv fn push_columns(row: [u8], columns: Vec<plan.TableColumn>, mut batch: plan.Batch)
+    fails { types.Damaged, storage.UnknownFormat }
+{
+    let starts = column_starts(row)?
+    for column in columns {
+        let number = column.column.to_u64()
+        if number > starts.len() {
+            batch.values.push(.Null)
+            continue
+        }
+        let unread = starts[number - 1]
+        match unread.next()? {
+            .Some(.Stored(stored)) => batch.values.push(plan.stored_value(column.type, stored)?),
+            .Some(.Null) | .None => batch.values.push(.Null),
+        }
+    }
+    batch.end_row()
+}
+
+priv fn column_starts(row: [u8]) -> Vec<storage.Cells> from row fails { types.Damaged, storage.UnknownFormat } {
+    let unread = storage.read_row(row)?
+    let starts: Vec<storage.Cells> = []
+    loop {
+        let start = unread
+        if unread.next()? is .None { return starts }
+        starts.push(start)
+    }
+}
