@@ -1,0 +1,662 @@
+namespace txn
+
+priv const SIMULATED_REQUEST_NS: u64 = 1_000_000
+priv const SIMULATED_QUICK_REQUEST_NS: u64 = 500_000
+priv const SIMULATED_MOST_OFFERS: u64 = 100
+priv const SIMULATED_MOST_PORTIONS: u64 = 20
+priv const SIMULATED_MOST_RENEWER_LOOKS: u64 = 5_000
+priv const SIMULATED_MOST_CUE_LOOKS: u64 = 10_000
+priv const SIMULATED_CUE_LOOK_NS: i64 = 100_000
+priv const SIMULATED_MOST_LOADS: u64 = 100
+priv const SIMULATED_LOAD_PAUSE_MS: i64 = 10
+priv const SIMULATED_LOAD_TIMEOUT_MS: u32 = 5_000
+
+priv const SIMULATED_TRIES: u64 = 3
+priv const SIMULATED_LAST_TRIES: u64 = 10
+priv const SIMULATED_PAUSE_MS: i64 = 3
+priv const SIMULATED_RENEWER_LOOK_MS: i64 = 2
+priv const SIMULATED_SWEEPER_LOOK_MS: i64 = 5
+priv const SIMULATED_RESOLVE_MS: u64 = 150
+priv const SIMULATED_FAULTS_END_NS: u64 = 30_000_000_000
+priv const SIMULATED_LANDED_MS: i64 = 15_000
+priv const SIMULATED_WALL_NS: i64 = 100_000_000_000
+
+priv struct SimulatedLog {
+    sent: Vec<Vec<u64>>
+    notes: Vec<SimulatedNote> = []
+    transactions: Vec<history.Transaction> = []
+    upkeep: Vec<u64> = []
+    cues: Vec<SimulatedCue> = []
+    done: u64 = 0
+    moved: u64 = 0
+    waits: u64 = 0
+    thrown: u64 = 0
+    changed_values: u64 = 0
+    changed_rows: u64 = 0
+    damaged: u64 = 0
+}
+
+priv struct SimulatedStory {
+    record: history.History
+    homes: Vec<u64>
+    helpers: Vec<u64>
+    moved: u64 = 0
+    waits: u64 = 0
+    thrown: u64 = 0
+    changed_values: u64 = 0
+    changed_rows: u64 = 0
+    damaged: u64 = 0
+    events: str = ""
+}
+
+priv struct SimulatedMemory {
+    look_ns: u64
+    is_rows_only: bool
+    steps: Vec<history.Step> = []
+    savepoints: Vec<u32> = []
+    thrown: u64 = 0
+    changed_values: u64 = 0
+    changed_rows: u64 = 0
+}
+
+priv struct SimulatedOffers {
+    count: u64 = 0
+    shown: str = ""
+    has_moved: bool = false
+    has_changed: bool = false
+}
+
+priv struct SimulatedEnding {
+    told: history.Told
+    version: Option<i64>
+    is_refused: bool
+    sent: Vec<u64>
+}
+
+priv fn simulated_has_fibers() -> bool {
+    std.tasks.fiber_sleep(1)
+    std.tasks.fiber_now() > 0
+}
+
+priv fn simulated_wall_shift(setup: SimulatedSetup, start: u64, server: u64) -> std.time.Duration {
+    std.time.Duration { ns: SIMULATED_WALL_NS - start.to_i64() + setup.plan.skew(server).ns }
+}
+
+priv fn simulated_refuses(plan: storage.SimPlan, server: u64) -> bool {
+    plan.faults.any({ fault =>
+        fault is .FailedCommit { server: failing, how, .. } && failing == server && how == .Refused(SNAPSHOT_CONFLICT)
+    })
+}
+
+priv fn simulated_value(found: Option<Vec<u8>>) -> Option<str> {
+    if found is .Some(held) { .Some(live_text(held)) } else { .None }
+}
+
+priv fn simulated_look_at(
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    mut offers: SimulatedOffers,
+    look_ns: u64,
+    shown: str,
+) {
+    assert offers.count < SIMULATED_MOST_OFFERS
+    if offers.has_moved && offers.shown != shown { offers.has_changed = true }
+    let before = cell.with_mutex { mut held => held.snapshot.version }
+    if offers.count == 0 && look_ns > 0 { std.tasks.fiber_sleep(look_ns) }
+    offers.has_moved = cell.with_mutex { mut held => !held.snapshot.is_renewing && held.snapshot.version != before }
+    offers.shown = shown.clone()
+    offers.count += 1
+}
+
+priv fn simulated_rows_text(rows: storage.Rows) -> str {
+    let shown: Vec<str> = []
+    for at in 0..rows.len() { shown.push(live_text(rows.value(at))) }
+    std.text.join(shown, " ")
+}
+
+priv fn simulated_key_spans(rows: storage.Rows) -> Vec<storage.Span> {
+    let spans: Vec<storage.Span> = []
+    for at in 0..rows.len() { spans.push(key_span(rows.key(at))) }
+    spans
+}
+
+priv fn simulated_read(mut t: ActiveTxn, mut memory: SimulatedMemory, key: u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let bytes = simulated_key(key)
+    let look_ns = memory.look_ns
+    let cell = t.cell.share()
+    defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+    let read = t.start_get(bytes, .Latest)?
+    let before = current_version(t)
+    let offers = SimulatedOffers {}
+    let value = t.take_value_declaring(read, { found =>
+        simulated_look_at(cell, mut offers, look_ns, if found is .Some(held) { live_text(held) } else { "" })
+        [key_span(bytes)]
+    })?
+    if offers.count > 1 && current_version(t) != before { memory.thrown += 1 }
+    if offers.has_changed { memory.changed_values += 1 }
+    memory.steps.push(.Read { key: simulated_key_text(key), value: simulated_value(value) })
+}
+
+priv fn simulated_covered(t: ActiveTxn, scan: u64, span: storage.Span, is_reverse: bool) -> storage.Span {
+    let at = read_place(t, scan)
+    if t.reads[at].is_over { return span.clone() }
+    if is_reverse {
+        storage.Span { begin: t.reads[at].rest.end.clone(), end: span.end.clone() }
+    } else {
+        storage.Span { begin: span.begin.clone(), end: t.reads[at].rest.begin.clone() }
+    }
+}
+
+priv fn simulated_portions(
+    mut t: ActiveTxn,
+    mut memory: SimulatedMemory,
+    scan: u64,
+    portions: Option<u64>,
+    mut rows_found: Vec<history.Row>,
+)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let look_ns = memory.look_ns
+    let is_rows_only = memory.is_rows_only
+    let cell = t.cell.share()
+    defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+    let is_over = false
+    let count: u64 = 0
+    while !is_over {
+        assert count < SIMULATED_MOST_PORTIONS
+        if portions == .Some(count) { break }
+        count += 1
+        let offers = SimulatedOffers {}
+        let portion = t.next_rows_declaring(scan, 2, { rows, covered =>
+            simulated_look_at(cell, mut offers, look_ns, simulated_rows_text(rows))
+            if is_rows_only { simulated_key_spans(rows) } else { [covered.clone()] }
+        })?
+        if offers.has_changed { memory.changed_rows += 1 }
+        for at in 0..portion.rows.len() {
+            rows_found.push(history.Row { key: live_text(portion.rows.key(at)), value: live_text(portion.rows.value(at)) })
+        }
+        is_over = portion.is_over
+    }
+}
+
+priv fn simulated_scan(
+    mut t: ActiveTxn,
+    mut memory: SimulatedMemory,
+    low: u64,
+    high: u64,
+    is_reverse: bool,
+    portions: Option<u64>,
+)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let span = storage.Span { begin: simulated_key(low), end: simulated_key(high) }
+    let scan = t.start_scan(span, is_reverse, .Latest)?
+    let rows_found: Vec<history.Row> = []
+    let ran = try { simulated_portions(mut t, mut memory, scan, portions, mut rows_found)? }
+    let covered = simulated_covered(t, scan, span, is_reverse)
+    t.stop_read(scan)
+    if covered.begin < covered.end {
+        memory.steps.push(.Scan {
+            low: live_text(covered.begin),
+            high: live_text(covered.end),
+            is_reverse,
+            rows: rows_found.clone(),
+        })
+    }
+    if ran is .Err(error) { fail error.clone() }
+}
+
+priv fn simulated_write(mut t: ActiveTxn, mut memory: SimulatedMemory, key: u64, value: str)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    live_write(mut t, simulated_key(key), value)?
+    memory.steps.push(.Write { key: simulated_key_text(key), value: .Some(value.clone()) })
+}
+
+priv fn simulated_delete(mut t: ActiveTxn, mut memory: SimulatedMemory, key: u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    t.write(command, simulated_key(key), .Clear)?
+    t.end_command(command)
+    memory.steps.push(.Write { key: simulated_key_text(key), value: .None })
+}
+
+priv fn simulated_savepoint(mut t: ActiveTxn, mut memory: SimulatedMemory) {
+    let savepoint = t.savepoint()
+    memory.savepoints.push(savepoint)
+    memory.steps.push(.Savepoint(savepoint))
+}
+
+priv fn simulated_roll_back_to(mut t: ActiveTxn, mut memory: SimulatedMemory) {
+    if memory.savepoints.is_empty() { return }
+    let latest = memory.savepoints[memory.savepoints.len() - 1]
+    t.rollback_to(latest)
+    memory.steps.push(.RollBackTo(latest))
+}
+
+priv fn simulated_release_latest(mut t: ActiveTxn, mut memory: SimulatedMemory) {
+    if memory.savepoints.is_empty() { return }
+    let latest = memory.savepoints[memory.savepoints.len() - 1]
+    let _ = memory.savepoints.try_remove(memory.savepoints.len() - 1)
+    t.release(latest)
+    memory.steps.push(.Release(latest))
+}
+
+priv fn simulated_give(log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>, cue: SimulatedCue) {
+    log.with_mutex { mut held => held.cues.push(cue) }
+}
+
+priv fn simulated_await(log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>, cue: SimulatedCue)
+    needs { std.sys.Clock }
+{
+    for _ in 0..SIMULATED_MOST_CUE_LOOKS {
+        if log.with_mutex({ mut held => held.cues.contains(cue) }) { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: SIMULATED_CUE_LOOK_NS })
+    }
+}
+
+priv fn simulated_do(
+    mut t: ActiveTxn,
+    mut memory: SimulatedMemory,
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    deed: SimulatedDeed,
+    value: str,
+)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    match deed {
+        .Read(key) => simulated_read(mut t, mut memory, key)?,
+        .Scan { low, high, is_reverse, portions } => {
+            simulated_scan(mut t, mut memory, low, high, is_reverse, portions)?
+        },
+        .Write(key) => simulated_write(mut t, mut memory, key, value)?,
+        .Delete(key) => simulated_delete(mut t, mut memory, key)?,
+        .Savepoint => simulated_savepoint(mut t, mut memory),
+        .RollBack => simulated_roll_back_to(mut t, mut memory),
+        .Release => simulated_release_latest(mut t, mut memory),
+        .Pause(units) => live_sleep(units.to_i64() * SIMULATED_PAUSE_MS),
+        .Give(cue) => simulated_give(log, cue),
+        .Await(cue) => simulated_await(log, cue),
+    }
+}
+
+priv fn simulated_settle(
+    move end: CommitEnd,
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    settings: TxnSettings,
+    is_giving_up: bool,
+) -> history.Told
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match move end {
+        .Committed(_) => .Committed,
+        .Refused(error) => if error is .Serialization { .Conflict } else { .Failed },
+        .Unknown(token) => {
+            if is_giving_up {
+                let CommitUnknownToken { marker: _, bucket: _ } = move token
+                return .Unknown
+            }
+            let until = std.sys.Clock.now() + SIMULATED_RESOLVE_MS * TXN_MILLISECOND
+            match (try token.resolve(settings, until)) {
+                .Ok(resolution) => if resolution is .Committed { .Committed } else { .NotCommitted },
+                .Err(error) => {
+                    if error is .Damaged(_) { log.with_mutex { mut held => held.damaged += 1 } }
+                    if error is .CommitUnknown { .Unknown } else { .Failed }
+                },
+            }
+        },
+    }
+}
+
+priv fn simulated_ending(
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    told: history.Told,
+    move sent: Vec<u64>,
+) -> SimulatedEnding {
+    let (version, is_refused) = cell.with_mutex { mut held =>
+        let version: Option<i64> = if held.seen_at is .Some(_) { .Some(held.snapshot.version) } else { .None }
+        (version, held.snapshot.is_stuck)
+    }
+    SimulatedEnding { told, version, is_refused, sent }
+}
+
+priv fn simulated_abandon(
+    move t: ActiveTxn,
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    told: history.Told,
+) -> SimulatedEnding
+    needs { storage.KvStore }
+{
+    t.roll_back()
+    simulated_ending(cell, told, [])
+}
+
+priv fn simulated_commit(
+    move t: ActiveTxn,
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    setup: SimulatedSetup,
+    calm: u64,
+    session: u64,
+) -> SimulatedEnding
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let end = t.commit()
+    let sent = log.with_mutex { mut held =>
+        let sent = held.sent[session].clone()
+        held.sent[session] = []
+        sent
+    }
+    let ending = simulated_ending(cell, .Committed, move sent)
+    let is_giving_up = setup.mistake is .GivesUp && std.sys.Clock.now() < calm
+    ending.told = simulated_settle(move end, log, setup.settings, is_giving_up)
+    ending
+}
+
+priv fn simulated_try(
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    renewals: Renewals,
+    setup: SimulatedSetup,
+    calm: u64,
+    session: u64,
+    script: SimulatedScript,
+    label: str,
+) -> history.Told
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let noted = log.with_mutex { mut held =>
+        held.sent[session] = []
+        held.notes.len()
+    }
+    let began = std.sys.Clock.now()
+    let memory = SimulatedMemory { look_ns: setup.look_ns, is_rows_only: setup.mistake is .RowsOnly && began < calm }
+    let t = ActiveTxn.begin(renewals, setup.settings)
+    let cell = t.cell.share()
+    defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+    let ran = try {
+        for at in 0..script.deeds.len() { simulated_do(mut t, mut memory, log, script.deeds[at], "${label}.${at}")? }
+    }
+    let ending: SimulatedEnding = match ran {
+        .Ok(_) => if script.is_rolled_back {
+            simulated_abandon(move t, cell, .RolledBack)
+        } else {
+            simulated_commit(move t, log, cell, setup, calm, session)
+        },
+        .Err(error) => simulated_abandon(move t, cell, if error is .Serialization { .Conflict } else { .Failed }),
+    }
+    let ended = std.sys.Clock.now()
+    log.with_mutex { mut held =>
+        let resolving = held.sent[session].clone()
+        for id in resolving { held.upkeep.push(id) }
+        let met: Vec<history.Trouble> = []
+        for at in noted..held.notes.len() {
+            if held.notes[at].actor == session { met.push(held.notes[at].trouble) }
+        }
+        held.thrown += memory.thrown
+        held.changed_values += memory.changed_values
+        held.changed_rows += memory.changed_rows
+        held.transactions.push(history.Transaction {
+            session,
+            began,
+            ended,
+            version: ending.version,
+            steps: memory.steps.clone(),
+            sent: ending.sent.clone(),
+            told: ending.told,
+            is_renewal_refused: ending.is_refused,
+            met: move met,
+        })
+    }
+    ending.told
+}
+
+priv fn simulated_session(
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    renewals: Renewals,
+    setup: SimulatedSetup,
+    calm: u64,
+    session: u64,
+)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    for number in 0..setup.scripts[session].len() {
+        let script = setup.scripts[session][number].clone()
+        if script.after is .Some(cue) { simulated_await(log, cue) }
+        for attempt in 0..SIMULATED_TRIES {
+            let label = "${session}.${number}.${attempt}"
+            let told = simulated_try(log, renewals, setup, calm, session, script, label)
+            if !(told is .Conflict) { break }
+        }
+        simulated_give(log, SimulatedCue.Over { session, script: number })
+    }
+    log.with_mutex { mut held => held.done += 1 }
+    let now = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.Duration { ns: std.u64.saturating_sub(calm, now).to_i64() })
+    let last = SimulatedScript { deeds: [.Read(session % SIMULATED_KEYS), .Write(simulated_own_key(session))] }
+    for attempt in 0..SIMULATED_LAST_TRIES {
+        let told = simulated_try(log, renewals, setup, calm, session, last, "${session}.last.${attempt}")
+        if told is .Committed { break }
+    }
+}
+
+priv fn simulated_is_over(log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>, setup: SimulatedSetup) -> bool {
+    log.with_mutex { mut held => held.done == setup.homes.len() }
+}
+
+priv fn simulated_renewer(
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    renewals: Renewals,
+    setup: SimulatedSetup,
+)
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    for _ in 0..SIMULATED_MOST_RENEWER_LOOKS {
+        if simulated_is_over(log, setup) { break }
+        if !(setup.mistake is .NoRenewer) {
+            let moved = renewals.renew_due(setup.settings)
+            log.with_mutex { mut held => held.moved += moved }
+        }
+        live_sleep(SIMULATED_RENEWER_LOOK_MS)
+    }
+}
+
+priv fn simulated_sweeper(setup: SimulatedSetup)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    for _ in 0..setup.sweeps {
+        live_sleep(SIMULATED_SWEEPER_LOOK_MS)
+        let _ = try sweep_markers(setup.settings)
+    }
+}
+
+priv fn simulated_put(rows: Vec<history.Row>) -> bool needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: SIMULATED_LOAD_TIMEOUT_MS })) {
+        .Ok(tx) => {
+            for row in rows { storage.KvStore.set(tx, std.bytes.of_str(row.key), std.bytes.of_str(row.value)) }
+            match (try storage.KvStore.commit(move tx)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn simulated_load(rows: Vec<history.Row>) needs { storage.KvStore, std.sys.Clock } {
+    for _ in 0..SIMULATED_MOST_LOADS {
+        if simulated_put(rows) { return }
+        live_sleep(SIMULATED_LOAD_PAUSE_MS)
+    }
+    assert false
+}
+
+priv fn simulated_act(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    renewals: Vec<Renewals>,
+    setup: SimulatedSetup,
+    start: u64,
+    actor: u64,
+) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let sessions = setup.homes.len()
+    let is_renewer = actor >= sessions && actor < sessions + setup.servers
+    let server = if actor < sessions {
+        setup.homes[actor]
+    } else if is_renewer {
+        actor - sessions
+    } else {
+        setup.servers
+    }
+    let calm = start + SIMULATED_FAULTS_END_NS
+    let place = SimulatedPlace { mistake: setup.mistake, server, is_renewer, calm }
+    provide { storage.SimKvStore(world, server) } {
+        provide { SimulatedRecorder(log, actor, simulated_refuses(setup.plan, server)) } {
+            provide { SimulatedMistaken(made, place) } {
+                if actor < sessions {
+                    provide {
+                        SimulatedRandom(1_000 * (actor + 1)),
+                        storage.SimWallClock(simulated_wall_shift(setup, start, server)), SimulatedWaits(log),
+                    } {
+                        simulated_session(log, renewals[server], setup, calm, actor)
+                    }
+                } else if is_renewer {
+                    simulated_renewer(log, renewals[server], setup)
+                } else {
+                    provide { storage.SimWallClock(simulated_wall_shift(setup, start, server)) } {
+                        simulated_sweeper(setup)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn simulated_look() needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+        .Ok(tx) => storage.KvStore.cancel(move tx),
+        .Err(_) => (),
+    }
+}
+
+priv fn simulated_story(
+    held: SimulatedLog,
+    setup: SimulatedSetup,
+    start: u64,
+    landings: Vec<storage.SimLanding>,
+    rows: storage.Rows,
+    events: str,
+) -> SimulatedStory {
+    let sessions = setup.homes.len()
+    let sweeper = sessions + setup.servers
+    let loader = sweeper + 1
+    let data: Vec<history.Row> = []
+    for at in 0..rows.len() {
+        if !simulated_is_system(rows.key(at)) {
+            data.push(history.Row { key: live_text(rows.key(at)), value: live_text(rows.value(at)) })
+        }
+    }
+    let landed: Vec<history.Landing> = []
+    for landing in landings {
+        landed.push(history.Landing {
+            transaction: landing.transaction,
+            stamp: landing.commit.stamp,
+            at: landing.at_ns,
+        })
+    }
+    let helpers: Vec<u64> = []
+    for actor in sessions..sweeper {
+        for id in held.sent[actor] { helpers.push(id) }
+    }
+    let upkeep = held.upkeep.clone()
+    for id in helpers { upkeep.push(id) }
+    for id in held.sent[loader] { upkeep.push(id) }
+    let transactions = held.transactions.clone()
+    for at in 0..transactions.len() {
+        let renewer = sessions + setup.homes[transactions[at].session]
+        for note in held.notes {
+            let is_shared = note.actor == renewer && (note.trouble is .SnapshotExpired | .FalseConflict)
+            if is_shared && note.at >= transactions[at].began && note.at <= transactions[at].ended {
+                transactions[at].met.push(note.trouble)
+            }
+        }
+        transactions[at].began -= start
+        transactions[at].ended -= start
+    }
+    let survivors: Vec<u64> = []
+    for session in 0..sessions { survivors.push(session) }
+    SimulatedStory {
+        record: history.History {
+            start: setup.first.clone(),
+            transactions,
+            landings: landed,
+            upkeep,
+            sweeps: held.sent[sweeper].clone(),
+            data,
+            calm: SIMULATED_FAULTS_END_NS,
+            survivors,
+        },
+        homes: setup.homes.clone(),
+        helpers,
+        moved: held.moved,
+        waits: held.waits,
+        thrown: held.thrown,
+        changed_values: held.changed_values,
+        changed_rows: held.changed_rows,
+        damaged: held.damaged,
+        events: events.clone(),
+    }
+}
+
+priv fn simulated_tell(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<SimulatedLog>>,
+    setup: SimulatedSetup,
+    start: u64,
+) -> SimulatedStory {
+    let (landings, rows, events) = world.with_mutex { mut w => (w.landings(), w.contents(), w.events()) }
+    log.with_mutex { mut held => simulated_story(held, setup, start, landings, rows, events) }
+}
+
+priv fn simulated_run(setup: SimulatedSetup) -> SimulatedStory
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    std.tasks.fiber_seed(setup.schedule)
+    let request_ns = if setup.theme is .OneVersion { SIMULATED_QUICK_REQUEST_NS } else { SIMULATED_REQUEST_NS }
+    let limits = storage.SimLimits { request_ns, answer_ns: 1_000_000, idle_batch_ns: 1_000_000 }
+    let world = storage.sim_world(limits, setup.plan)
+    defer std.sync.Shared.release_mutex(move world)
+    let actors = setup.homes.len() + setup.servers + 1
+    let nothing_sent: Vec<u64> = []
+    let sent: Vec<Vec<u64>> = Vec.filled(actors + 1, nothing_sent)
+    let log = std.sync.Shared.new_mutex<SimulatedLog>(SimulatedLog { sent })
+    defer std.sync.Shared.release_mutex(move log)
+    let made = std.sync.Shared.new_mutex<SimulatedMade>(SimulatedMade {})
+    defer std.sync.Shared.release_mutex(move made)
+    let renewals = Vec.new_linear<Renewals>()
+    for _ in 0..setup.servers { renewals.push_linear(Renewals.new()) }
+    let start = std.sys.Clock.now()
+    provide { storage.SimKvStore(world, setup.servers + 2) } {
+        provide { SimulatedRecorder(log, actors, false) } {
+            simulated_load(setup.first)
+        }
+    }
+    let _ = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> bool {
+        simulated_act(world, log, made, renewals, setup, start, actor)
+    })
+    for one in move renewals { one.release() }
+    live_sleep(SIMULATED_LANDED_MS)
+    provide { storage.SimKvStore(world, setup.servers + 1) } { simulated_look() }
+    simulated_tell(world, log, setup, start)
+}

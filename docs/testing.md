@@ -94,12 +94,10 @@ The package `tenax-txn` has four kinds of test, and each finds what the others c
 | Orders | Runs [every order of two small transactions](../testkit/README.md#orders-of-two-transactions), also with one renewal in between, on the simulated store and on FoundationDB. | A wrong order or `40001` cause, or a lock that did not hold, in the complete list of small pairs. |
 | Proofs | [`testkit prove`](../testkit/README.md#proofs) visits every state of the small models of renewing, the marker and foreign keys. | An order of events in those protocols that breaks a rule, within the size of the model. |
 
-The judge of the simulation compares every attempt with the order in which commits landed in the simulated store.
+The simulation has no judge of its own. It records what every transaction did and was told, and the [history checker](#the-history-checker) judges the record.
 
-* **No attempt lands more than once.** An attempt that landed must have read the state before its own landing.
-* **A commit told as done must land.** A commit not told as done must not land, except after `08007`.
-* **An attempt that did not land must see every commit that somebody was told of before it began.** Its reads must fit one state that existed from then until it ended, but not in the middle of commits that share a version.
-* **`08007` and a failed attempt need a fault in the plan that explains them** (a skewed clock or a shared commit version alone does not count). `08007` is always a permitted answer for a client, so without this rule a resolver that always gives up would pass.
+* **The record is made beside the code under test.** What a transaction read and was told is noted where the client gets it, and what the store did to it is noted beneath `tenax-txn`. The read version comes from `tenax-txn` itself: a wrong one breaks `ReadVersion` or `RealTime`, unless it still fits all reads and times.
+* **Every rare answer needs a cause.** `08007` is always a permitted answer for a client, so without this rule a resolver that always gives up would pass.
 
 For more seeds, name the first one and their number: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test pkg/txn/simulation/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Tokens may not repeat a failure exactly ([why](#simulation-generated-input-and-model-checking)).
 
@@ -200,13 +198,40 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 Records: [ADR-0051](decisions/0051-replay-commits.md), [ADR-0068](decisions/0068-replay-sql-histories-on-postgresql.md)
 
-Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the checker takes the stamps from `SimKvStore` and replays the committed transactions in that order on the naive in-memory reference database:
+Checkers such as Elle have to work out the order of transactions from what clients saw. Tenax does not: FoundationDB stamps every commit, and the versionstamps have one order. The commit version alone is not enough, because several transactions can share one. After a simulated run, the package `tenax-history` takes a plain record of it and replays the transactions that landed in that order on a naive in-memory reference database. It does not know who ran them, so every simulation can use it. A transaction *landed* if the store applied its commit, whatever the client was told.
 
-* What a writing transaction read must be what the model holds at its place in the order.
-* What a read-only or failed transaction read must match the model at its read version.
-* Every commit the client was told about is there exactly once, and every `08007` once or not at all.
-* If a transaction finished before another began, the later one sees it.
-* At the end, the whole database equals the model.
+`check` lists every broken rule, not only the first:
+
+| Rule | What must hold |
+|---|---|
+| `PlaceInOrder` | What a transaction that landed has read is what the model holds just before its landing, together with its own earlier writes and savepoints. |
+| `ReadVersion` | What any other transaction has read is what the model holds at its read version, never in the middle of commits that share a version. No transaction, also none that landed, ends before a landing at or below its read version: the store could not have given out that version yet. |
+| `ExactlyOnce` | A commit that the client was told about landed exactly once, one that ended with `08007` once or not at all, and any other never. A transaction that sent nothing has no write left. Each landing belongs to somebody and has its own stamp. |
+| `RealTime` | If a transaction ended before another began, the later one has no older read version. If the first was told that it committed, the later one has a version that includes this commit, and lands after it. This holds even if the later one read nothing that differs. |
+| `WholeDatabase` | At the end the store holds the same rows as the model, also those that nobody mentioned. |
+| `Cause` | A rare outcome has a cause in the same run (below). |
+| `Survivor` | Each session that must survive has read, written and committed in one transaction after the faults had stopped. |
+
+**Causes.** The store saying that there was a conflict is no cause: a store that refuses for no reason would pass.
+
+| Outcome | What explains it |
+|---|---|
+| `40001`, or a renewal that was refused | Another transaction wrote a key that this one had read or scanned, and landed above its version before it ended. A read that was rolled back counts, a write that was rolled back does not. Or the snapshot expired, or the plan of faults made the conflict up. For a commit that was sent, a sweep of the markers explains it too. |
+| A commit that was fenced | The store left the end of a commit open. |
+| `08007` | The store left the end of a commit open, and settling it was hindered: by more trouble, or by a sweep. |
+| Any other error | The store left the end of a commit open, said that the snapshot is too old, or failed. |
+
+**What the record must hold** (`History`):
+
+* **Steps** in their order, with what the transaction was given. Reads and scans see its own earlier writes. Steps that were rolled back stay in the list. A scan covers `low <= key < high`, has its rows in the order in which they were given, and names only the part of the range that was really covered.
+* **Savepoints** have numbers that grow within a transaction. `RollBackTo` keeps its savepoint, `Release` forgets it and all later ones.
+* **Times** come from one clock that all servers share. A transaction ends when the client is told.
+* **`version`** is the read version at the end, because a renewal moves it. A transaction that never took one has none, and then it cannot have read anything.
+* **`sent`** names every store transaction that was sent to commit this one, but not those that only settle an unknown commit.
+* **`met`** is what the store really did to the transaction. It must be noted beneath the code under test.
+* **`upkeep` and `sweeps`** are the store transactions of the system itself. They may land, but must not touch rows.
+
+`Campaign` adds up many runs. It fails if a run had a problem, if a goal was never reached, if a run names a goal that the campaign does not have, or if there was no run at all.
 
 Numbers from sequences are left out of the comparison, because they do [not follow the order of transactions](transactions.md#sequences).
 

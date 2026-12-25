@@ -1,0 +1,446 @@
+namespace txn
+
+priv const SIMULATED_BROKEN_CODE: i32 = 2000
+priv const SIMULATED_IN_DOUBT_CODE: i32 = 1021
+priv const SIMULATED_AGAIN_MS: u32 = 60
+
+priv const SIMULATED_RULES: [history.Rule; 7] = [
+    history.Rule.PlaceInOrder,
+    history.Rule.ReadVersion,
+    history.Rule.ExactlyOnce,
+    history.Rule.RealTime,
+    history.Rule.WholeDatabase,
+    history.Rule.Cause,
+    history.Rule.Survivor,
+]
+
+@derive(Copy, Eq, Show)
+priv enum SimulatedMistake {
+    Nothing
+    LostWrite
+    LostCommit
+    AppliedTwice
+    WrongVersion
+    IgnoredConflicts
+    RowsOnly
+    MissedCommit
+    GivesUp
+    FencedAlone
+    RefusedRenewal
+    StaysBroken
+    NoRenewer
+}
+
+@derive(Copy)
+priv struct SimulatedPlace {
+    mistake: SimulatedMistake
+    server: u64
+    is_renewer: bool
+    calm: u64
+}
+
+@derive(Copy)
+priv struct SimulatedFirstVersion {
+    server: u64
+    version: i64
+}
+
+@derive(Copy)
+priv struct SimulatedShadow {
+    real: u64
+    id: u64
+    version: i64
+}
+
+priv enum SimulatedChange {
+    Set { key: Vec<u8>, value: Vec<u8> }
+    Clear(Vec<u8>)
+    Claim(storage.Span)
+}
+
+priv struct SimulatedKept {
+    transaction: u64
+    change: SimulatedChange
+}
+
+priv struct SimulatedMade {
+    is_used: bool = false
+    firsts: Vec<SimulatedFirstVersion> = []
+    broken: Vec<u64> = []
+    shadows: Vec<SimulatedShadow> = []
+    kept: Vec<SimulatedKept> = []
+}
+
+priv fn simulated_is_first_of_writer(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    place: SimulatedPlace,
+    mistake: SimulatedMistake,
+) -> bool
+    needs { std.sys.Clock }
+{
+    if place.mistake != mistake || place.server != SIMULATED_WRITER { return false }
+    if place.is_renewer || std.sys.Clock.now() >= place.calm { return false }
+    made.with_mutex { mut held =>
+        let is_first = !held.is_used
+        held.is_used = true
+        is_first
+    }
+}
+
+priv fn simulated_is_lost_change(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    place: SimulatedPlace,
+    key: [u8],
+) -> bool
+    needs { std.sys.Clock }
+{
+    if !(place.mistake is .LostWrite) || simulated_is_system(key) { return false }
+    simulated_is_first_of_writer(made, place, .LostWrite)
+}
+
+priv fn simulated_known_version(made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>, server: u64) -> Option<i64> {
+    made.with_mutex { mut held =>
+        if held.firsts.find_index({ first => first.server == server }) is .Some(at) {
+            .Some(held.firsts[at].version)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn simulated_first_version(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    server: u64,
+    version: i64,
+) -> i64 {
+    if simulated_known_version(made, server) is .Some(known) { return known }
+    made.with_mutex { mut held => held.firsts.push(SimulatedFirstVersion { server, version }) }
+    version
+}
+
+priv fn simulated_shadow(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    transaction: u64,
+) -> Option<SimulatedShadow> {
+    made.with_mutex { mut held =>
+        if held.shadows.find_index({ shadow => shadow.real == transaction }) is .Some(at) {
+            .Some(held.shadows[at])
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn simulated_drop_shadow(made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>, transaction: u64) {
+    made.with_mutex { mut held => held.shadows.retain({ shadow => shadow.real != transaction }) }
+}
+
+priv fn simulated_keep(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    transaction: u64,
+    change: SimulatedChange,
+) {
+    made.with_mutex { mut held => held.kept.push(SimulatedKept { transaction, change: change.clone() }) }
+}
+
+priv fn simulated_kept_of(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    transaction: u64,
+) -> Vec<SimulatedChange> {
+    made.with_mutex { mut held =>
+        let changes: Vec<SimulatedChange> = []
+        for kept in held.kept {
+            if kept.transaction == transaction { changes.push(kept.change.clone()) }
+        }
+        changes
+    }
+}
+
+priv fn simulated_changes_row(change: SimulatedChange) -> bool {
+    match change {
+        .Set { key, .. } => !simulated_is_system(key),
+        .Clear(key) => !simulated_is_system(key),
+        .Claim(_) => false,
+    }
+}
+
+priv layer SimulatedMistaken(
+    made: std.sync.Shared<std.sync.Mutex<SimulatedMade>>,
+    place: SimulatedPlace,
+): storage.KvStore needs { storage.KvStore, std.sys.Clock } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        if place.mistake is .StaysBroken && made.with_mutex({ mut held => held.broken.contains(place.server) }) {
+            fail storage.KvError { code: SIMULATED_BROKEN_CODE }
+        }
+        let is_on = std.sys.Clock.now() < place.calm && !place.is_renewer
+        if place.mistake is .MissedCommit && is_on && options.at is .None {
+            if simulated_known_version(made, place.server) is .Some(known) {
+                return storage.KvStore.begin(storage.Begin { timeout_ms: options.timeout_ms, at: .Some(known) })?
+            }
+        }
+        let tx = storage.KvStore.begin(options)?
+        let first = simulated_first_version(made, place.server, tx.version)
+        if place.mistake is .WrongVersion && is_on {
+            match (try storage.KvStore.begin(storage.Begin { timeout_ms: options.timeout_ms, at: .Some(first) })) {
+                .Ok(old) => {
+                    let real = tx.id
+                    let version = old.version
+                    let id = storage.Transaction.close(move old)
+                    made.with_mutex { mut held => held.shadows.push(SimulatedShadow { real, id, version }) }
+                },
+                .Err(_) => (),
+            }
+        }
+        return move tx
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        match simulated_shadow(made, tx.id) {
+            .Some(shadow) => {
+                let old = storage.Transaction.open(shadow.id, shadow.version)
+                storage.KvStore.start_read(old, tag, read)
+                let _ = storage.Transaction.close(move old)
+            },
+            .None => storage.KvStore.start_read(tx, tag, read),
+        }
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        match simulated_shadow(made, tx.id) {
+            .Some(shadow) => {
+                let old = storage.Transaction.open(shadow.id, shadow.version)
+                let answer = storage.KvStore.take_answer(old)
+                let _ = storage.Transaction.close(move old)
+                answer
+            },
+            .None => storage.KvStore.take_answer(tx),
+        }
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        match simulated_shadow(made, tx.id) {
+            .Some(shadow) => {
+                let old = storage.Transaction.open(shadow.id, shadow.version)
+                let answer = storage.KvStore.wait_answer(old)
+                let _ = storage.Transaction.close(move old)
+                answer
+            },
+            .None => storage.KvStore.wait_answer(tx),
+        }
+    }
+    fn stop_read(tx: storage.Transaction, tag: u64) {
+        match simulated_shadow(made, tx.id) {
+            .Some(shadow) => {
+                let old = storage.Transaction.open(shadow.id, shadow.version)
+                storage.KvStore.stop_read(old, tag)
+                let _ = storage.Transaction.close(move old)
+            },
+            .None => storage.KvStore.stop_read(tx, tag),
+        }
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        if simulated_is_lost_change(made, place, key) { return }
+        if place.mistake is .AppliedTwice {
+            simulated_keep(made, tx.id, .Set { key: key.to_vec(), value: value.to_vec() })
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        if simulated_is_lost_change(made, place, key) { return }
+        if place.mistake is .AppliedTwice { simulated_keep(made, tx.id, .Clear(key.to_vec())) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if place.mistake is .IgnoredConflicts && access is .Read && std.sys.Clock.now() < place.calm { return }
+        if place.mistake is .AppliedTwice && access is .Write {
+            simulated_keep(made, tx.id, .Claim(storage.Span { begin: begin.to_vec(), end: end.to_vec() }))
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        if simulated_shadow(made, id) is .Some(shadow) {
+            let old = storage.Transaction.open(shadow.id, shadow.version)
+            storage.KvStore.cancel(move old)
+            simulated_drop_shadow(made, id)
+        }
+        let is_on = std.sys.Clock.now() < place.calm
+        if place.mistake is .RefusedRenewal && place.is_renewer && is_on {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError { error: storage.KvError { code: SNAPSHOT_CONFLICT }, conflicts: [] }
+        }
+        if simulated_is_first_of_writer(made, place, .LostCommit) {
+            storage.KvStore.cancel(move tx)
+            return .None
+        }
+        if simulated_is_first_of_writer(made, place, .FencedAlone) {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError { error: storage.KvError { code: SIMULATED_IN_DOUBT_CODE }, conflicts: [] }
+        }
+        match (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => commit,
+            .Err(failed) => {
+                if failed.error.commit_outcome() is .Unknown {
+                    if place.mistake is .StaysBroken { made.with_mutex { mut held => held.broken.push(place.server) } }
+                    if place.mistake is .AppliedTwice && is_on {
+                        let changes = simulated_kept_of(made, id)
+                        if changes.any({ change => simulated_changes_row(change) }) {
+                            match (try storage.KvStore.begin(storage.Begin { timeout_ms: SIMULATED_AGAIN_MS })) {
+                                .Ok(again) => {
+                                    for change in changes {
+                                        match change {
+                                            .Set { key, value } => storage.KvStore.set(again, key, value),
+                                            .Clear(key) => storage.KvStore.clear(again, key),
+                                            .Claim(span) => storage.KvStore.add_conflict(again, .Write, span.begin, span.end),
+                                        }
+                                    }
+                                    return storage.KvStore.commit(move again)?
+                                },
+                                .Err(_) => (),
+                            }
+                        }
+                    }
+                }
+                fail failed.clone()
+            },
+        }
+    }
+    fn cancel(move tx: storage.Transaction) {
+        if simulated_shadow(made, tx.id) is .Some(shadow) {
+            let old = storage.Transaction.open(shadow.id, shadow.version)
+            storage.KvStore.cancel(move old)
+            simulated_drop_shadow(made, tx.id)
+        }
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}
+
+priv fn check_found(campaign: history.Campaign, mistake: SimulatedMistake, rules: [history.Rule])
+    needs { std.test.Asserts }
+{
+    if SIMULATED_SHOWS_COUNTS {
+        let shown: Vec<str> = []
+        for rule in SIMULATED_RULES { shown.push("$rule ${campaign.found(rule)}") }
+        std.test.assert_eq_str("$mistake: of ${campaign.runs()} runs", std.text.join(shown, ", "), "")
+    }
+    for rule in rules {
+        std.test.assert_msg(campaign.found(rule) > 0, "$rule did not find $mistake in ${campaign.runs()} runs")
+    }
+}
+
+priv fn check_goals_missed(campaign: history.Campaign, goals: [str]) needs { std.test.Asserts } {
+    check_found(campaign, .NoRenewer, [])
+    for rule in SIMULATED_RULES {
+        std.test.assert_msg(campaign.found(rule) == 0, "$rule complains about a run without renewers")
+    }
+    let failure = campaign.failure()
+    for goal in goals {
+        std.test.assert_msg(failure.contains(goal), "the goal \"$goal\" is not named as missing in: $failure")
+    }
+}
+
+test "the simulation finds a write that never reaches the store" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.RightAfter, .LostWrite, SIMULATED_RIGHT_AFTER_SEED, [])
+        check_found(campaign, .LostWrite, [.WholeDatabase])
+    }
+}
+
+test "the simulation finds a commit that is told as done but never sent" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.RightAfter, .LostCommit, SIMULATED_RIGHT_AFTER_SEED, [])
+        check_found(campaign, .LostCommit, [.ExactlyOnce])
+    }
+}
+
+test "the simulation finds a write that is applied again after a commit in doubt" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Unknown, .AppliedTwice, SIMULATED_UNKNOWN_SEED, [])
+        check_found(campaign, .AppliedTwice, [.ExactlyOnce])
+    }
+}
+
+test "the simulation finds reads from an older version than the transaction's" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.RightAfter, .WrongVersion, SIMULATED_RIGHT_AFTER_SEED, [])
+        check_found(campaign, .WrongVersion, [.ReadVersion, .PlaceInOrder])
+    }
+}
+
+test "the simulation finds a store that ignores read conflicts" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Gap, .IgnoredConflicts, SIMULATED_GAP_SEED, [])
+        check_found(campaign, .IgnoredConflicts, [.PlaceInOrder])
+    }
+}
+
+test "the simulation finds a scan that records only the rows it returned" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Gap, .RowsOnly, SIMULATED_GAP_SEED, [])
+        check_found(campaign, .RowsOnly, [.PlaceInOrder])
+    }
+}
+
+test "the simulation finds a transaction that misses a commit that ended before it began" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.RightAfter, .MissedCommit, SIMULATED_RIGHT_AFTER_SEED, [])
+        check_found(campaign, .MissedCommit, [.RealTime])
+    }
+}
+
+test "the simulation finds an 08007 that nothing explains" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Unknown, .GivesUp, SIMULATED_UNKNOWN_SEED, [])
+        check_found(campaign, .GivesUp, [.Cause])
+    }
+}
+
+test "the simulation finds a fenced commit that nothing explains" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.RightAfter, .FencedAlone, SIMULATED_RIGHT_AFTER_SEED, [])
+        check_found(campaign, .FencedAlone, [.Cause])
+    }
+}
+
+test "the simulation finds a refused renewal that nothing explains" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Renewing, .RefusedRenewal, SIMULATED_RENEWING_SEED, [])
+        check_found(campaign, .RefusedRenewal, [.Cause])
+    }
+}
+
+test "the simulation finds a server that stays broken after the faults" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Unknown, .StaysBroken, SIMULATED_UNKNOWN_SEED, [])
+        check_found(campaign, .StaysBroken, [.Survivor])
+    }
+}
+
+test "without renewers the simulation names the goals that it never reached" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        let campaign = simulated_campaign(.Renewing, .NoRenewer, SIMULATED_RENEWING_SEED, SIMULATED_RENEWING_GOALS)
+        check_goals_missed(campaign, SIMULATED_RENEWING_GOALS)
+    }
+}
