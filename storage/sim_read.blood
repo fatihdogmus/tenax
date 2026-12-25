@@ -1,0 +1,381 @@
+namespace storage
+
+priv const SIM_UNLIMITED: i64 = -1
+priv const SIM_ROW_COST: i64 = 8
+priv const SIM_SENT_ROW_COST: i64 = 24
+priv const SIM_REPLY_BYTES: i64 = 80_000
+priv const SIM_MOST_DOUBLINGS: u64 = 20
+priv const SIM_SKIPPED_RANGES: u64 = 100
+
+@derive(Copy, Eq)
+priv enum SimContent {
+    Unknown
+    Empty
+    Row
+}
+
+priv struct SimSegment {
+    begin: Vec<u8>
+    end: Vec<u8>
+    content: SimContent
+    is_unreadable: bool
+    place: SimPlace
+}
+
+@derive(Copy)
+priv struct SimPortion {
+    rows: i64
+    bytes: i64
+    least_rows: i64
+}
+
+priv enum SimSeen {
+    Asks
+    Unreadable
+    Value(Option<Vec<u8>>)
+    Rows { rows: Rows, has_more: bool }
+}
+
+priv struct SimReply {
+    last: Vec<u8>
+    has_more: bool
+}
+
+priv struct SimSnapshot {
+    version: i64
+    writes: Vec<SimWrite>
+    known: Vec<Span>
+}
+
+priv fn sim_is_reached(portion: SimPortion) -> bool {
+    portion.rows == 0 || (portion.bytes == 0 && portion.least_rows == 0)
+}
+
+priv fn sim_take_row(mut portion: SimPortion, size: u64) {
+    portion.least_rows = std.num.max(0, portion.least_rows - 1)
+    if portion.rows != SIM_UNLIMITED { portion.rows -= 1 }
+    if portion.bytes != SIM_UNLIMITED {
+        portion.bytes = std.num.max(0, portion.bytes - SIM_ROW_COST - size.to_i64())
+    }
+}
+
+priv fn sim_learn(mut known: Vec<Span>, begin: [u8], end: [u8]) {
+    if !sim_is_before(begin, end) { return }
+    let first = known.view_of().partition_point({ span => sim_is_before(span.begin, begin) })
+    let low = begin.to_vec()
+    if first > 0 && sim_is_before(begin, known[first - 1].end) { low = known[first - 1].end.clone() }
+    let last = known.view_of().partition_point({ span => !sim_is_before(end, span.begin) })
+    let high = end.to_vec()
+    if last > 0 && sim_is_before(end, known[last - 1].end) {
+        last -= 1
+        high = known[last].begin.clone()
+    }
+    if !sim_is_before(low, high) { return }
+    sim_remove(mut known, first, last)
+    sim_insert(mut known, first, Span { begin: low, end: high })
+}
+
+priv fn sim_known_before(history: Vec<SimKeyHistory>, snapshot: SimSnapshot, bound: [u8]) -> SimSegment {
+    let place = SimPlace { entry: 0, is_after: true }
+    let at = snapshot.known.view_of().partition_point({ span => sim_is_before(span.begin, bound) })
+    if at == 0 || sim_is_before(snapshot.known[at - 1].end, bound) {
+        let begin: Vec<u8> = if at == 0 { [] } else { snapshot.known[at - 1].end.clone() }
+        let end: Vec<u8> = if at == snapshot.known.len() {
+            SIM_SPECIAL_KEYS.to_vec()
+        } else {
+            snapshot.known[at].begin.clone()
+        }
+        return SimSegment { begin, end, content: .Unknown, is_unreadable: false, place }
+    }
+    let begin = snapshot.known[at - 1].begin.clone()
+    let end = snapshot.known[at - 1].end.clone()
+    let next = sim_first_key(history, bound)
+    let row = next
+    while row > 0 && !sim_is_before(history[row - 1].key, begin) {
+        row -= 1
+        if sim_is_present(history[row], snapshot.version) {
+            let after = sim_key_after(history[row].key)
+            if std.bytes.eq(after, bound) {
+                return SimSegment {
+                    begin: history[row].key.clone(), end: after, content: .Row, is_unreadable: false, place,
+                }
+            }
+            begin = after
+            break
+        }
+    }
+    while next < history.len() && sim_is_before(history[next].key, end) {
+        if sim_is_present(history[next], snapshot.version) {
+            end = history[next].key.clone()
+            break
+        }
+        next += 1
+    }
+    SimSegment { begin, end, content: .Empty, is_unreadable: false, place }
+}
+
+priv fn sim_segment_before(history: Vec<SimKeyHistory>, snapshot: SimSnapshot, bound: [u8]) -> SimSegment {
+    let known = sim_known_before(history, snapshot, bound)
+    let place = sim_place_before(snapshot.writes, bound)
+    let tint = sim_tint(snapshot.writes, place)
+    let content: SimContent = if tint.is_cleared {
+        .Empty
+    } else if place.is_after {
+        known.content
+    } else if sim_depends_on_snapshot(snapshot.writes, place) && known.content is .Unknown {
+        .Unknown
+    } else {
+        .Row
+    }
+    SimSegment {
+        begin: sim_later(known.begin, sim_place_begin(snapshot.writes, place)),
+        end: sim_earlier(known.end, sim_place_end(snapshot.writes, place)),
+        content,
+        is_unreadable: tint.is_unreadable,
+        place,
+    }
+}
+
+priv fn sim_segment_at(history: Vec<SimKeyHistory>, snapshot: SimSnapshot, key: [u8]) -> SimSegment {
+    sim_segment_before(history, snapshot, sim_key_after(key))
+}
+
+priv fn sim_step(
+    history: Vec<SimKeyHistory>,
+    snapshot: SimSnapshot,
+    segment: SimSegment,
+    is_reverse: bool,
+) -> SimSegment {
+    if is_reverse { return sim_segment_before(history, snapshot, segment.begin) }
+    sim_segment_at(history, snapshot, segment.end)
+}
+
+priv fn sim_is_known(segment: SimSegment) -> bool {
+    !segment.is_unreadable && !(segment.content is .Unknown)
+}
+
+priv fn sim_row_value(history: Vec<SimKeyHistory>, snapshot: SimSnapshot, segment: SimSegment) -> Vec<u8> {
+    let stored = sim_value_at(history, segment.begin, snapshot.version)
+    if segment.place.is_after { return stored ?? [] }
+    sim_written_value(snapshot.writes[segment.place.entry].operands, stored)
+}
+
+priv fn sim_resolve(history: Vec<SimKeyHistory>, snapshot: SimSnapshot, mut key: Vec<u8>) -> SimSegment {
+    let segment = sim_segment_at(history, snapshot, key)
+    while !segment.is_unreadable && segment.content is .Empty && sim_is_before(segment.end, SIM_KEYS_END) {
+        segment = sim_step(history, snapshot, segment, false)
+        key = segment.begin.clone()
+    }
+    segment
+}
+
+priv fn sim_skip_known(
+    history: Vec<SimKeyHistory>,
+    snapshot: SimSnapshot,
+    mut at: SimSegment,
+    stop: SimSegment,
+    most: u64,
+    is_reverse: bool,
+) -> u64 {
+    let begin = at.begin.clone()
+    let end = at.end.clone()
+    let singles: u64 = 0
+    for _ in 0..most {
+        if std.bytes.eq(at.begin, stop.begin) { break }
+        if at.is_unreadable || at.content is .Empty {
+            if at.is_unreadable || !sim_is_key_after(end, begin) { break }
+            singles += 1
+        } else if is_reverse {
+            end = begin.clone()
+        } else {
+            begin = end.clone()
+        }
+        at = sim_step(history, snapshot, at, is_reverse)
+        if is_reverse { begin = at.begin.clone() } else { end = at.end.clone() }
+    }
+    while at.is_unreadable || !(at.content is .Unknown) { at = sim_step(history, snapshot, at, !is_reverse) }
+    singles
+}
+
+priv fn sim_reply(
+    history: Vec<SimKeyHistory>,
+    version: i64,
+    begin: [u8],
+    end: [u8],
+    is_reverse: bool,
+    asked: SimPortion,
+) -> SimReply {
+    let left = asked
+    let reply = SimReply { last: [], has_more: false }
+    let low = sim_first_key(history, begin)
+    let high = sim_first_key(history, end)
+    while true {
+        let most_rows = if left.bytes == 0 {
+            left.least_rows
+        } else if left.rows == SIM_UNLIMITED {
+            SIM_REPLY_BYTES
+        } else {
+            std.num.min(SIM_REPLY_BYTES, left.rows)
+        }
+        let most_bytes = if left.bytes <= 0 { SIM_REPLY_BYTES } else { std.num.min(SIM_REPLY_BYTES, left.bytes) }
+        while low < high && most_rows > 0 && most_bytes > 0 {
+            let row = if is_reverse { high - 1 } else { low }
+            if is_reverse { high -= 1 } else { low += 1 }
+            let .Some(past) = sim_past(history[row], version) else { continue }
+            if history[row].pasts[past].value is .Some(value) {
+                let size = history[row].key.len() + value.len()
+                most_rows -= 1
+                most_bytes -= SIM_SENT_ROW_COST + size.to_i64()
+                sim_take_row(mut left, size)
+                reply.last = history[row].key.clone()
+            }
+        }
+        let is_cut = most_rows <= 0 || most_bytes <= 0
+        reply.has_more = is_cut || sim_is_reached(left)
+        if !is_cut || sim_is_reached(left) || (left.bytes != SIM_UNLIMITED && left.least_rows == 0) { break }
+    }
+    reply
+}
+
+priv fn sim_asked(portion: SimPortion, singles: u64, requests: u64) -> SimPortion {
+    let extra = singles.to_i64()
+    let doublings = std.num.min(requests, SIM_MOST_DOUBLINGS)
+    SimPortion {
+        rows: if portion.rows == SIM_UNLIMITED { SIM_UNLIMITED } else { portion.rows + extra },
+        bytes: if portion.bytes == SIM_UNLIMITED {
+            SIM_UNLIMITED
+        } else {
+            std.num.min(portion.bytes << doublings.to_i64(), SIM_REPLY_BYTES)
+        },
+        least_rows: 1 + extra,
+    }
+}
+
+priv fn sim_most_singles(requests: u64) -> u64 {
+    if requests == 0 { return 0 }
+    let one: u64 = 1
+    one << std.num.min(requests, SIM_MOST_DOUBLINGS)
+}
+
+priv fn sim_read_key(history: Vec<SimKeyHistory>, mut snapshot: SimSnapshot, key: [u8], can_ask: bool) -> SimSeen {
+    let segment = sim_segment_at(history, snapshot, key)
+    if segment.is_unreadable { return .Unreadable }
+    if segment.content is .Empty { return .Value(.None) }
+    if segment.content is .Row { return .Value(.Some(sim_row_value(history, snapshot, segment))) }
+    if !can_ask { return .Asks }
+    sim_learn(mut snapshot.known, key, sim_key_after(key))
+    if segment.place.is_after { return .Value(sim_value_at(history, key, snapshot.version)) }
+    SimSeen.Value(.Some(sim_row_value(history, snapshot, segment)))
+}
+
+priv fn sim_read_forward(
+    history: Vec<SimKeyHistory>,
+    mut snapshot: SimSnapshot,
+    span: Span,
+    asked: SimPortion,
+    can_ask: bool,
+) -> SimSeen {
+    let rows = Rows {}
+    let portion = asked
+    let begin = span.begin.clone()
+    let end = span.end.clone()
+    let at = sim_resolve(history, snapshot, mut begin)
+    let stop = sim_resolve(history, snapshot, mut end)
+    let requests: u64 = 0
+    let has_more = false
+    while sim_is_before(begin, end) && sim_is_before(begin, SIM_KEYS_END) {
+        if sim_is_known(at) && sim_is_before(stop.begin, at.begin) { break }
+        if sim_is_reached(portion) { break }
+        if std.bytes.eq(at.begin, stop.begin) && (sim_is_known(at) || std.bytes.eq(end, at.begin)) { break }
+        if at.is_unreadable { return .Unreadable }
+        if at.content is .Unknown {
+            if portion.bytes != SIM_UNLIMITED && !rows.is_empty() {
+                has_more = true
+                break
+            }
+            if !can_ask { return .Asks }
+            let most = sim_most_singles(requests)
+            let gap = at.clone()
+            let singles: u64 = 0
+            if sim_is_before(at.begin, stop.begin) {
+                let skipped = sim_skip_known(history, snapshot, mut gap, stop, most + SIM_SKIPPED_RANGES, false)
+                singles = std.num.min(skipped, most)
+            }
+            begin = sim_later(at.begin, begin)
+            let read_end = if std.bytes.eq(gap.begin, stop.begin) { end.clone() } else { gap.end.clone() }
+            let limits = sim_asked(portion, singles, requests)
+            requests += 1
+            let reply = sim_reply(history, snapshot.version, begin, read_end, false, limits)
+            if reply.has_more { read_end = sim_key_after(reply.last) }
+            sim_learn(mut snapshot.known, begin, read_end)
+            at = sim_resolve(history, snapshot, mut begin)
+            stop = sim_resolve(history, snapshot, mut end)
+            continue
+        }
+        if at.content is .Row {
+            let value = sim_row_value(history, snapshot, at)
+            sim_take_row(mut portion, at.begin.len() + value.len())
+            rows.push(at.begin, value)
+        }
+        at = sim_step(history, snapshot, at, false)
+    }
+    SimSeen.Rows { rows, has_more: has_more || sim_is_reached(portion) }
+}
+
+priv fn sim_read_backward(
+    history: Vec<SimKeyHistory>,
+    mut snapshot: SimSnapshot,
+    span: Span,
+    asked: SimPortion,
+    can_ask: bool,
+) -> SimSeen {
+    let rows = Rows {}
+    let portion = asked
+    let begin = span.begin.clone()
+    let end = span.end.clone()
+    let at = sim_resolve(history, snapshot, mut end)
+    let stop = sim_resolve(history, snapshot, mut begin)
+    let requests: u64 = 0
+    let has_more = false
+    while sim_is_before(begin, end) && sim_is_before(begin, SIM_KEYS_END) {
+        if sim_is_known(at) && sim_is_before(at.begin, stop.begin) { break }
+        if sim_is_reached(portion) { break }
+        if std.bytes.eq(end, at.begin) {
+            if std.bytes.eq(at.begin, stop.begin) { break }
+            at = sim_step(history, snapshot, at, true)
+        }
+        if at.is_unreadable { return .Unreadable }
+        if at.content is .Unknown {
+            if portion.bytes != SIM_UNLIMITED && !rows.is_empty() {
+                has_more = true
+                break
+            }
+            if !can_ask { return .Asks }
+            let most = sim_most_singles(requests)
+            let gap = at.clone()
+            let singles: u64 = 0
+            if sim_is_before(stop.begin, at.begin) {
+                let skipped = sim_skip_known(history, snapshot, mut gap, stop, most + SIM_SKIPPED_RANGES, true)
+                singles = std.num.min(skipped, most)
+            }
+            end = sim_earlier(at.end, end)
+            let read_begin = if std.bytes.eq(gap.begin, stop.begin) { begin.clone() } else { gap.begin.clone() }
+            let limits = sim_asked(portion, singles, requests)
+            requests += 1
+            let reply = sim_reply(history, snapshot.version, read_begin, end, true, limits)
+            if reply.has_more { read_begin = reply.last.clone() }
+            sim_learn(mut snapshot.known, read_begin, end)
+            at = sim_resolve(history, snapshot, mut end)
+            stop = sim_resolve(history, snapshot, mut begin)
+            continue
+        }
+        if at.content is .Row {
+            let value = sim_row_value(history, snapshot, at)
+            sim_take_row(mut portion, at.begin.len() + value.len())
+            rows.push(at.begin, value)
+        }
+        if std.bytes.eq(at.begin, stop.begin) { break }
+        at = sim_step(history, snapshot, at, true)
+    }
+    SimSeen.Rows { rows, has_more: has_more || sim_is_reached(portion) }
+}

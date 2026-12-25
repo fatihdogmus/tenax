@@ -18,7 +18,7 @@ How work is split, checked, committed and approved, and what CI runs.
 Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 
 * **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
-* **CI cache:** CI caches what it downloads or builds from pinned sources, under keys made of those pins: Blood, its packages, `libpg_query`, the PostgreSQL image and the image of the drivers. It never caches test results or Blood's store, so every run really runs every test.
+* **CI cache:** CI caches what it downloads or builds from pinned sources, under keys made of those pins: Blood, its packages, `libpg_query`, FoundationDB's client library, the PostgreSQL image and the image of the drivers. It never caches test results or Blood's store, so every run really runs every test.
 * **Mandatory pre-merge CI gate:**
   1. Blood incremental typecheck, `linear` check, and `@budget` checks.
   2. All Layer 1–4 PBT and `pkg/verify` suites (including fixed-seed stateful `SimKvStore` conformance and metamorphic planner PBT once unlocked).
@@ -29,7 +29,8 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
   7. No skipped tests: CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([no skipped tests](choices.md#no-skipped-tests)).
   8. The program `tenax` passes the wire scripts over a socket as listed, and the small [load test](../testkit/README.md#load-test).
   9. The five [real drivers](../testkit/README.md#real-drivers) get the same answers from `tenax` as from PostgreSQL.
-* **Before each milestone gate,** run the large load test on the development machine (`testkit/out/testkit load --tenax testkit/out/tenax`), and write its numbers into `docs/STATUS.md`. It needs about 12 GB of free memory and takes about three minutes.
+  10. The simulated store gives the same answers as a real FoundationDB in a container, in the [small comparison](../testkit/README.md#the-simulated-store-against-foundationdb).
+* **Before each milestone gate,** run the large load test on the development machine (`testkit/out/testkit load --tenax testkit/out/tenax`), and write its numbers into `docs/STATUS.md`. It needs about 12 GB of free memory and takes about three minutes. Run the [large comparison of the stores](../testkit/README.md#the-simulated-store-against-foundationdb) too.
 * **arm64,** also before each milestone gate: `.github/workflows/arm64.yaml` builds Tenax on GitHub's arm64 runners and runs the tests, the wire scripts against `tenax` and the small load test. A person starts it, on the Actions page or with `gh workflow run arm64.yaml --ref main`. Then write into `docs/STATUS.md` which commit passed.
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).

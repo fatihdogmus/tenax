@@ -1,0 +1,379 @@
+namespace storage
+
+priv enum SimStep<T> {
+    Ready(T)
+    Wait(u64)
+}
+
+@derive(Copy, Eq)
+priv struct SimOpened {
+    id: u64
+    version: i64
+}
+
+priv fn sim_recheck(w: SimWorld, now: u64, server: u64, checks: u64) -> u64 {
+    sim_moment(w, now + (SIM_MILLISECOND << std.num.min(checks, SIM_RECHECK_DOUBLINGS)), server)
+}
+
+priv fn sim_start_begin(mut w: SimWorld, now: u64, server: u64, options: Begin) -> Result<SimNumber, KvError> {
+    sim_advance(mut w, now)
+    let open = w.open.count({ tx => tx.server == server })
+    let begun = w.operations.count({ entry => entry.work is .Begin && entry.number.server == server })
+    if open + begun >= w.limits.open_transactions { return .Err(KvError { code: TOO_MANY_TRANSACTIONS }) }
+    let number = sim_next_number(mut w, server)
+    let timeout: u64 = std.num.max(options.timeout_ms, 1).to_u64()
+    let operation = SimOperation { number, work: .Begin, at: now, deadline: now + timeout * SIM_MILLISECOND }
+    if options.at is .Some(version) {
+        operation.version = version
+        operation.stage = .Done
+        sim_release(mut w, now, number)
+    } else {
+        operation.awaited = sim_awaited_now(mut w, number)
+        operation.at = if operation.awaited is .Some(_) { SIM_NEVER } else { sim_arrival(mut w, now, number) }
+    }
+    w.operations.push(operation)
+    .Ok(number)
+}
+
+priv fn sim_poll_begin(
+    mut w: SimWorld,
+    now: u64,
+    checks: u64,
+    number: SimNumber,
+    options: Begin,
+) -> SimStep<Result<SimOpened, KvError>> {
+    sim_advance(mut w, now)
+    let cancelled = sim_error(SIM_OPERATION_CANCELLED)
+    let .Some(i) = sim_operation_at(w, number) else { return .Ready(.Err(cancelled)) }
+    if !(w.operations[i].stage is .Done) { return .Wait(sim_next_look(w, now, checks, i)) }
+    let .Some(operation) = w.operations.try_remove(i) else { return .Ready(.Err(cancelled)) }
+    if operation.failure is .Some(error) { return .Ready(.Err(error)) }
+    let id = sim_next_handle(mut w, number.server)
+    let version = operation.version
+    w.open.push(SimTransaction {
+        id,
+        server: number.server,
+        deadline: operation.deadline,
+        reports_conflicts: options.reports_conflicts,
+        snapshot: SimSnapshot { version, writes: sim_no_writes(), known: [] },
+        error: if version <= 0 { .Some(sim_error(SIM_INVALID_VERSION)) } else { .None },
+    })
+    .Ready(.Ok(SimOpened { id, version }))
+}
+
+priv fn sim_operation_at(w: SimWorld, number: SimNumber) -> Option<u64> {
+    w.operations.find_index({ entry => entry.number == number })
+}
+
+priv fn sim_next_look(w: SimWorld, now: u64, checks: u64, i: u64) -> u64 {
+    let known = if w.operations[i].awaited is .Some(_) {
+        sim_recheck(w, now, w.operations[i].number.server, checks)
+    } else {
+        w.operations[i].at
+    }
+    std.num.min(known, w.operations[i].deadline)
+}
+
+priv fn sim_drop_operation(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.operations[i].number
+    let was_sent = w.operations[i].stage is .Sent
+    let _ = w.operations.try_remove(i)
+    if was_sent { sim_release(mut w, now, number) }
+}
+
+priv fn sim_give_up_begin(mut w: SimWorld, now: u64, number: SimNumber) {
+    sim_advance(mut w, now)
+    if sim_operation_at(w, number) is .Some(i) { sim_drop_operation(mut w, now, i) }
+}
+
+priv fn sim_ask(mut w: SimWorld, now: u64, at: u64, number: SimNumber, tag: u64, move work: SimWork) {
+    let transaction = w.open[at].id
+    let deadline = w.open[at].deadline
+    let version = w.open[at].snapshot.version
+    let awaited = sim_awaited_now(mut w, number)
+    let arrives = if awaited is .Some(_) { SIM_NEVER } else { sim_arrival(mut w, now, number) }
+    w.operations.push(SimOperation { number, work, transaction, tag, at: arrives, deadline, awaited, version })
+}
+
+priv fn sim_start_read(mut w: SimWorld, now: u64, transaction: u64, tag: u64, read: Read) {
+    sim_advance(mut w, now)
+    let .Some(at) = sim_transaction_at(w, transaction) else { return }
+    let server = w.open[at].server
+    let deadline = w.open[at].deadline
+    let number = sim_next_number(mut w, server)
+    let found = sim_refused_read(w.open[at], w.limits, read, now >= deadline)
+    if found is .None {
+        found = sim_evaluate(w.history, mut w.open[at], read, false)
+        if found is .None && sim_is_refused_version(w, server, w.open[at].snapshot.version) {
+            found = .Some(sim_failed(SIM_TOO_OLD))
+        }
+        if found is .Some(.Failed(error)) && w.open[at].failed_read is .None { w.open[at].failed_read = .Some(error) }
+    }
+    if found is .None { return sim_ask(mut w, now, at, number, tag, .Read(read.clone())) }
+    let work: SimWork = .Read(read.clone())
+    w.operations.push(SimOperation { number, work, transaction, tag, stage: .Done, at: now, deadline, found })
+    sim_release(mut w, now, number)
+}
+
+priv fn sim_is_read_of(operation: SimOperation, transaction: u64) -> bool {
+    operation.transaction == transaction && operation.work is .Read(_)
+}
+
+priv fn sim_take_answer(mut w: SimWorld, now: u64, transaction: u64) -> Option<Answer> {
+    sim_advance(mut w, now)
+    let first: Option<u64> = .None
+    let earliest: u64 = SIM_NEVER
+    for i in 0..w.operations.len() {
+        let is_answer = sim_is_read_of(w.operations[i], transaction) && w.operations[i].stage is .Done
+        if is_answer && w.operations[i].at < earliest {
+            earliest = w.operations[i].at
+            first = .Some(i)
+        }
+    }
+    let .Some(i) = first else { return .None }
+    let tag = w.operations[i].tag
+    let found = std.mem.take(mut w.operations[i].found)
+    let _ = w.operations.try_remove(i)
+    .Some(Answer { tag, found: found ?? sim_failed(SIM_OPERATION_CANCELLED) })
+}
+
+priv fn sim_poll_answer(mut w: SimWorld, now: u64, checks: u64, transaction: u64) -> SimStep<Option<Answer>> {
+    let answer = sim_take_answer(mut w, now, transaction)
+    if answer is .Some(_) { return .Ready(answer) }
+    let next: Option<u64> = .None
+    for i in 0..w.operations.len() {
+        if sim_is_read_of(w.operations[i], transaction) {
+            next = .Some(std.num.min(next ?? SIM_NEVER, sim_next_look(w, now, checks, i)))
+        }
+    }
+    let .Some(until) = next else { return .Ready(.None) }
+    .Wait(until)
+}
+
+priv fn sim_stop_read(mut w: SimWorld, now: u64, transaction: u64, tag: u64) {
+    sim_advance(mut w, now)
+    let i: u64 = 0
+    while i < w.operations.len() {
+        if sim_is_read_of(w.operations[i], transaction) && w.operations[i].tag == tag {
+            sim_drop_operation(mut w, now, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn sim_give_up_reads(mut w: SimWorld, now: u64, transaction: u64) {
+    sim_advance(mut w, now)
+    for i in 0..w.operations.len() {
+        if sim_is_read_of(w.operations[i], transaction) && !(w.operations[i].stage is .Done) {
+            w.operations[i].failure = .Some(sim_error(SIM_OPERATION_CANCELLED))
+            sim_finish_operation(mut w, now, i)
+        }
+    }
+}
+
+priv fn sim_writable(mut w: SimWorld, now: u64, transaction: u64) -> Option<u64> {
+    sim_advance(mut w, now)
+    let .Some(at) = sim_transaction_at(w, transaction) else { return .None }
+    if w.open[at].error is .Some(_) { return .None }
+    for i in 0..w.operations.len() {
+        let is_open = w.operations[i].transaction == transaction && !(w.operations[i].stage is .Done)
+        if is_open && w.operations[i].view is .None {
+            let view = w.open[at].snapshot.writes.clone()
+            w.operations[i].view = .Some(view)
+        }
+    }
+    .Some(at)
+}
+
+priv fn sim_set_key(mut w: SimWorld, now: u64, transaction: u64, key: [u8], value: [u8]) {
+    let .Some(at) = sim_writable(mut w, now, transaction) else { return }
+    sim_set(mut w.open[at], w.limits, key, value)
+    sim_note_own_write(mut w, now, transaction, key, sim_key_after(key), .Some(.Some(value.to_vec())))
+}
+
+priv fn sim_clear(mut w: SimWorld, now: u64, transaction: u64, key: [u8]) {
+    let .Some(at) = sim_writable(mut w, now, transaction) else { return }
+    sim_clear_key(mut w.open[at], w.limits, key)
+    sim_note_own_write(mut w, now, transaction, key, sim_key_after(key), .Some(.None))
+}
+
+priv fn sim_clear_range(mut w: SimWorld, now: u64, transaction: u64, begin: [u8], end: [u8]) {
+    let .Some(at) = sim_writable(mut w, now, transaction) else { return }
+    sim_clear_keys(mut w.open[at], w.limits, begin, end)
+    sim_note_own_write(mut w, now, transaction, begin, end, .Some(.None))
+}
+
+priv fn sim_mutate_key(mut w: SimWorld, now: u64, transaction: u64, atomic: Atomic, key: [u8], operand: [u8]) {
+    let .Some(at) = sim_writable(mut w, now, transaction) else { return }
+    let version = w.open[at].snapshot.version
+    sim_mutate(mut w.open[at], w.limits, atomic, key, operand)
+    let written = key.to_vec()
+    if atomic is .SetVersionstampedKey && sim_stamp_place(key) is .Some(place) {
+        sim_place_stamp(mut written, place, sim_stamp(version + 1, 0))
+    }
+    let after = sim_key_after(written)
+    sim_note_own_write(mut w, now, transaction, written, after, .None)
+}
+
+priv fn sim_claim(mut w: SimWorld, now: u64, transaction: u64, access: Access, begin: [u8], end: [u8]) {
+    let .Some(at) = sim_writable(mut w, now, transaction) else { return }
+    sim_add_conflict(mut w.open[at], w.limits, access, begin, end)
+}
+
+priv fn sim_start_commit(mut w: SimWorld, now: u64, transaction: u64) -> SimNumber {
+    sim_advance(mut w, now)
+    let none = SimNumber { server: SIM_CLUSTER, operation: 0 }
+    let .Some(at) = sim_transaction_at(w, transaction) else { return none }
+    let server = w.open[at].server
+    let number = sim_next_number(mut w, server)
+    w.requests.push(SimRequest {
+        number,
+        transaction,
+        version: w.open[at].snapshot.version,
+        reports_conflicts: w.open[at].reports_conflicts,
+        deadline: w.open[at].deadline,
+    })
+    number
+}
+
+priv fn sim_request_at(w: SimWorld, number: SimNumber) -> Option<u64> {
+    w.requests.find_index({ request => request.number == number })
+}
+
+priv fn sim_poll_commit(mut w: SimWorld, now: u64, checks: u64, number: SimNumber) -> SimStep<SimResult> {
+    sim_advance(mut w, now)
+    let cancelled = sim_commit_failure(sim_error(SIM_OPERATION_CANCELLED))
+    let .Some(i) = sim_request_at(w, number) else { return .Ready(cancelled) }
+    if w.requests[i].stage is .Collecting {
+        let doom = sim_doom(w, i, now)
+        if doom is .None {
+            if sim_next_read_end(w, now, checks, i) is .Some(until) { return .Wait(until) }
+        }
+        sim_send(mut w, now, i, doom)
+    }
+    let transaction = w.requests[i].transaction
+    let deadline = w.requests[i].deadline
+    let version = w.requests[i].version
+    if w.requests[i].tells <= now {
+        let result = std.mem.take(mut w.requests[i].result) ?? cancelled
+        let _ = w.requests.try_remove(i)
+        match result {
+            .Done(.Some(commit)) => sim_arm_watches(mut w, now, transaction, number.server, commit.version),
+            .Done(.None) => sim_arm_watches(mut w, now, transaction, number.server, version),
+            .Failed(failure) => sim_fail_watches(mut w, now, transaction, failure.error),
+        }
+        return .Ready(result)
+    }
+    if now >= deadline {
+        w.counts.timed_out += 1
+        sim_abandon(mut w, now, i, sim_error(SIM_TIMED_OUT))
+        return .Ready(sim_commit_failure(sim_error(SIM_TIMED_OUT)))
+    }
+    let next = w.requests[i].tells
+    if w.requests[i].stage is .Sent { next = w.requests[i].lands }
+    if w.requests[i].awaited is .Some(_) { next = sim_recheck(w, now, number.server, checks) }
+    .Wait(std.num.min(next, deadline))
+}
+
+priv fn sim_abandon(mut w: SimWorld, now: u64, i: u64, error: KvError) {
+    let transaction = w.requests[i].transaction
+    w.requests[i].is_abandoned = true
+    if w.requests[i].stage is .Done { let _ = w.requests.try_remove(i) }
+    sim_fail_watches(mut w, now, transaction, error)
+}
+
+priv fn sim_give_up_commit(mut w: SimWorld, now: u64, number: SimNumber) {
+    sim_advance(mut w, now)
+    let .Some(i) = sim_request_at(w, number) else { return }
+    let error = sim_error(SIM_OPERATION_CANCELLED)
+    if w.requests[i].stage is .Collecting { sim_send(mut w, now, i, .Some(error)) }
+    sim_abandon(mut w, now, i, error)
+}
+
+priv fn sim_doom(w: SimWorld, i: u64, now: u64) -> Option<KvError> {
+    let .Some(at) = sim_transaction_at(w, w.requests[i].transaction) else {
+        return .Some(sim_error(SIM_OPERATION_CANCELLED))
+    }
+    if w.open[at].error is .Some(error) { return .Some(error) }
+    if now >= w.open[at].deadline { return .Some(sim_error(SIM_TIMED_OUT)) }
+    w.open[at].failed_read
+}
+
+priv fn sim_next_read_end(w: SimWorld, now: u64, checks: u64, i: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for at in 0..w.operations.len() {
+        let is_open = w.operations[at].transaction == w.requests[i].transaction && !(w.operations[at].stage is .Done)
+        if is_open { next = .Some(std.num.min(next ?? SIM_NEVER, sim_next_look(w, now, checks, at))) }
+    }
+    next
+}
+
+priv fn sim_close(mut w: SimWorld, now: u64, transaction: u64) -> Option<SimTransaction> {
+    while w.operations.find_index({ entry => entry.transaction == transaction }) is .Some(i) {
+        sim_drop_operation(mut w, now, i)
+    }
+    let .Some(at) = sim_transaction_at(w, transaction) else { return .None }
+    w.open.try_remove(at)
+}
+
+priv fn sim_reply_now(mut w: SimWorld, now: u64, i: u64, move result: SimResult) {
+    let number = w.requests[i].number
+    w.requests[i].stage = .Done
+    w.requests[i].tells = now
+    w.requests[i].result = .Some(result)
+    sim_release(mut w, now, number)
+}
+
+priv fn sim_send(mut w: SimWorld, now: u64, i: u64, doom: Option<KvError>) {
+    let transaction = w.requests[i].transaction
+    let closed = sim_close(mut w, now, transaction)
+    if doom is .Some(error) { return sim_reply_now(mut w, now, i, sim_commit_failure(error)) }
+    let .Some(tx) = closed else { return }
+    sim_flush_writes(tx.snapshot.writes, b"", SIM_SPECIAL_KEYS, mut tx.mutations, mut tx.conflicts)
+    if tx.mutations.is_empty() && tx.conflicts.is_empty() { return sim_reply_now(mut w, now, i, .Done(.None)) }
+    if sim_commit_bytes(tx) > w.limits.transaction_bytes {
+        return sim_reply_now(mut w, now, i, sim_commit_failure(sim_error(SIM_TRANSACTION_TOO_LARGE)))
+    }
+    w.requests[i].reads = std.mem.take(mut tx.reads)
+    w.requests[i].mutations = std.mem.take(mut tx.mutations)
+    w.requests[i].conflicts = std.mem.take(mut tx.conflicts)
+    sim_dispatch(mut w, now, i)
+}
+
+priv fn sim_dispatch(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.requests[i].number
+    let commit = sim_next_commit(mut w, number.server)
+    let fault = sim_commit_fault(w.plan, number.server, commit)
+    let is_cut = sim_is_cut(w, now, number.server, .Requests)
+    w.requests[i].fault = fault
+    w.requests[i].shares_version = sim_shares_version(w.plan, number.server, commit)
+    let arrives = sim_arrival(mut w, now, number)
+    if fault is .Some(.Refused(code)) {
+        w.counts.refused += 1
+        sim_reply_now(mut w, now, i, sim_commit_failure(sim_error(code)))
+        let tells = sim_answer_time(mut w, arrives, number)
+        w.requests[i].tells = tells
+        return
+    }
+    if fault is .Some(.TimedOutAndLost) { return sim_lose(mut w, now, i) }
+    if is_cut || fault is .Some(.UnknownAndLost) {
+        sim_lose(mut w, now, i)
+        return sim_tell_unknown(mut w, arrives, i, false)
+    }
+    w.requests[i].stage = .Sent
+    if fault is .Some(.TimedOutThenDone(by_ns)) {
+        let lands = sim_moment(w, w.requests[i].deadline + by_ns, number.server)
+        w.requests[i].lands = lands
+        return
+    }
+    let awaited = sim_awaited_now(mut w, number)
+    w.requests[i].awaited = awaited
+    if awaited is .None { w.requests[i].lands = arrives }
+}
+
+priv fn sim_cancel(mut w: SimWorld, now: u64, transaction: u64) {
+    sim_advance(mut w, now)
+    let _ = sim_close(mut w, now, transaction)
+    sim_fail_watches(mut w, now, transaction, sim_error(SIM_TRANSACTION_CANCELLED))
+}

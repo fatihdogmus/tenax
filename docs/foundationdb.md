@@ -35,6 +35,42 @@ Tenax first uses FoundationDB's C client, and later one written in Blood.
 * **Permanent oracle & fallback:** Retain `tenax-fdb-ffi` permanently behind a runtime configuration flag and as the differential test oracle for `tenax-fdb-wire`. `tenax-fdb-ffi` stays the default until every Milestone 10 gate passes; switching the default is an owner decision.
 * **Explicitly excluded:** Rewriting `fdbserver` itself in Blood is out of scope. The plan calls the C client Scope 1, the Blood client Scope 2 and this Scope 3.
 
+## The capability `KvStore`
+
+Records: [ADR-0057](decisions/0057-one-read-queue-per-statement.md), [ADR-0061](decisions/0061-renew-the-snapshot.md), [ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)
+
+`storage/kv.blood` declares what Tenax asks of a store. `tenax-fdb-ffi` provides it with a real cluster, `SimKvStore` in memory. Both follow these rules, and `testkit store` [compares them](../testkit/README.md#the-simulated-store-against-foundationdb).
+
+* **A transaction is a `linear` value.** `begin` makes it, and `commit` or `cancel` uses it up, also when they fail. So nothing can be done with a transaction whose commit is under way or over. Only a store may call `Transaction.open` and `Transaction.close`, and the same two of `Watcher`. They are public because Blood lets no other package make or take apart a `linear` value.
+* **`begin` fetches the read version,** or takes the one it is given in `at`. A given version is not checked before the first read or the commit. FoundationDB's client refuses to read at a version older than the oldest one its process has fetched itself, with 1007. So a process must have begun one transaction without `at` before it can use `at`.
+* **Every transaction ends.** `timeout_ms` counts from `begin`, and afterwards everything but `Read.Size` fails with 1031. 0 counts as 1, because FoundationDB would take it as "never".
+* **Reads are started and then waited for.** `start_read` never waits. `wait_answer` waits for any answer and returns it with the caller's tag, `take_answer` returns one only if it is there already. Answers come in any order. Both return nothing if no read is open. A read that fails is an answer too.
+* **`stop_read` stops every open read with that tag.** Its answer never comes. Whether it still counts as read for conflicts is not defined.
+* **A range is read in portions.** A portion ends at `max_rows`, at `max_bytes` or at the end of the range. 0 means no limit, and at least one limit is needed (2210). `has_more` says that a limit ended it. The next portion begins behind the last key, or ends at it if `is_reverse`. Only the part up to the last returned key counts as read.
+* **Writes never fail at once.** A refused `set`, `clear`, `clear_range`, `mutate` or `add_conflict` makes every later read and the commit fail with its error, the first one if there are several.
+* **`commit` waits for the open reads,** and drops their answers. If any read of the transaction failed, the commit fails with the same error. It returns the version and the 10-byte versionstamp, or nothing if there was nothing to commit.
+* **A failed commit says whether it may have happened.** `KvError.commit_outcome` puts every error code into `NotCommitted` or `Unknown`, and a code it does not know is `Unknown`. After 1021 the commit has happened or never will. After any other unknown error it can still happen later.
+* **Conflicting ranges** come with the error 1020 if `reports_conflicts` was set.
+* **`METADATA_VERSION_KEY`** can be read like any key, and written only by `SetVersionstampedValue`. No other key from `\xff` on can be used. What a store answers for keys from `\xff\xff` on, FoundationDB's special keys, is not defined.
+* **A watch belongs to a `Watcher`,** which is one place to wait for many keys. It begins to watch when its transaction has committed, also if that wrote nothing, and reports once. It may miss a value that changed and changed back. If its transaction does not commit, it reports an error.
+* **Set a watch in a transaction that does not write the same key.** If the transaction writes another value to it, the watch reports at once, before the commit. A watch also reads its key, so a writing transaction can fail with 1020 because of it. FoundationDB allows 10,000 watches per process, and one more reports 1032.
+* **If the task's scope is cancelled,** every wait ends: open reads answer 1101, `begin` fails with 1101, and `wait_change` returns nothing. A commit that was sent fails with an unknown error.
+* **A transaction is used by one task at a time.** Three codes are Tenax's own: -1 if too many transactions are open, -2 if the system has no file descriptor left, and -3 if FoundationDB's client library cannot be loaded.
+
+### Surprises
+
+What FoundationDB 8.0.1 does although one would not expect it. `SimKvStore` does the same, and `testkit store` compares it.
+
+* **A read conflict that comes after the write is dropped.** `add_conflict(.Read)` does nothing for keys that the transaction has already set or cleared, and a read of them does not count either. So add the conflict **before** the write if nobody else may change the key. After `Add` or `ByteMax` it does count.
+* **A read of an inverted range returns no rows,** without an error. `clear_range` and `add_conflict` fail with 2005. A `Span` whose `end` is empty is inverted. It does not mean "no upper end".
+* **A key that is too long is not always an error.** Only writing it fails, with 2102. Reading it finds nothing, and clearing it does nothing.
+* **A read without any limit fails first.** 2210 comes even before the error of an earlier refused write, and does not stop the transaction.
+* **A read at a version in the future takes a second,** and then fails with 1009. For that second it keeps one of the few places for reads on the storage server, also after it was cancelled. 1,600 of them delayed all other reads by about 20 seconds.
+* **The version zero** is accepted by `begin`, and everything after it fails with 2011.
+* **A key that waits for its versionstamp cannot be read.** A read that touches it fails with 1036, and so does a range that could contain it.
+* **The size of a transaction** grows with its reads, but only when they have ended.
+* **On an idle cluster a version lives longer than five seconds.** Without commits the version moves on only every two seconds or so. A snapshot can then be read for up to about seven seconds, and a new one can already be two seconds old. `SimKvStore` does not do this: its versions always grow evenly.
+
 ## Overload
 
 Record: [ADR-0053](decisions/0053-bounded-statement-queue.md)

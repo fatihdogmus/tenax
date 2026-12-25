@@ -1,0 +1,443 @@
+namespace testkit
+
+const STORE_ROWS: u64 = 64
+const STORE_HOLDERS: u64 = 4
+const EACH_HOLDS: u64 = 102
+const STORE_CROWD: u64 = STORE_HOLDERS * EACH_HOLDS
+const CROWD_READS: u64 = 4
+const FEW_AT_AN_UNREACHABLE_VERSION: u64 = 4
+const PROGRESS_WANTED: u64 = 5
+const STORE_TIMEOUT_MS: u32 = 30_000
+const STORE_PATIENCE_NS: u64 = 3_000_000_000
+const QUIET_MS: u32 = 200
+const NANOSECONDS_PER_MS: u64 = 1_000_000
+const CHANGE_WAIT_MS: u32 = 10_000
+const CHANGED_TAG: u64 = 7
+const NOT_COMMITTED: i32 = 1020
+const OPERATION_CANCELLED: i32 = 1101
+const FAR_IN_THE_FUTURE: i64 = 1_000_000_000_000
+const STAMP_OPERAND: [u8; 14] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+
+@derive(Copy, Show)
+priv enum StoreCheck { Crowd, Descriptors, CancelledScope, Watches, Stamps, Conflicts }
+
+priv const EVERY_STORE_CHECK: [StoreCheck; 6] =
+    [.Crowd, .Descriptors, .CancelledScope, .Watches, .Stamps, .Conflicts]
+
+priv struct Crowd {
+    opened: std.sync.Atomic<u64>
+    others: std.sync.Atomic<u64>
+    rounds: std.sync.Atomic<u64>
+    is_over: std.sync.Atomic<bool>
+}
+
+pub fn store_client_problems(prefix: [u8]) -> Vec<str>
+    needs { storage.KvStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
+{
+    let base = prefix.to_vec()
+    let problems: Vec<str> = []
+    for check in EVERY_STORE_CHECK {
+        try { problems.append_move(run_store_check(check, base)?) } catch {
+            storage.KvError { code } => problems.push("$check: failed with $code"),
+            storage.CommitError { error, .. } => problems.push("$check: a commit failed with ${error.code}"),
+            std.sys.IoError { path, .. } => problems.push("$check: cannot read $path"),
+        }
+    }
+    problems
+}
+
+priv fn run_store_check(check: StoreCheck, base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
+    fails { storage.KvError, storage.CommitError, std.sys.IoError }
+{
+    match check {
+        .Crowd => crowd_problems(base)?,
+        .Descriptors => descriptor_problems(base)?,
+        .CancelledScope => cancelled_scope_problems(base)?,
+        .Watches => watch_problems(base)?,
+        .Stamps => stamp_problems(base)?,
+        .Conflicts => conflict_problems(base)?,
+    }
+}
+
+priv fn store_key(base: Vec<u8>, name: str, number: u64) -> Vec<u8> {
+    let key = base.clone()
+    key.push_str(name)
+    key.push_u32_be(number.to_u32())
+    key
+}
+
+priv fn row_value(row: u64) -> Vec<u8> { std.bytes.of_str("value $row") }
+
+priv fn begin_store() -> storage.Transaction needs { storage.KvStore } fails { storage.KvError } {
+    storage.KvStore.begin(storage.Begin { timeout_ms: STORE_TIMEOUT_MS })?
+}
+
+priv fn write_store(key: Vec<u8>, value: Vec<u8>)
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError }
+{
+    let tx = begin_store()?
+    storage.KvStore.set(tx, key, value)
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn code_of_write(key: Vec<u8>, value: Vec<u8>) -> i32 needs { storage.KvStore } {
+    try {
+        write_store(key, value)?
+        0
+    } catch {
+        storage.KvError { code } => code,
+        storage.CommitError { error, .. } => error.code,
+    }
+}
+
+priv fn read_store(tx: storage.Transaction, key: Vec<u8>) -> Option<storage.Found> needs { storage.KvStore } {
+    storage.KvStore.start_read(tx, 1, storage.Read.Get { key: key.clone(), is_snapshot: false })
+    let .Some(answer) = storage.KvStore.wait_answer(tx) else { return .None }
+    Option.Some(answer.found)
+}
+
+priv fn reaches(counter: std.sync.Atomic<u64>, wanted: u64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + STORE_PATIENCE_NS
+    while counter.load(.Acquire) < wanted {
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv fn open_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}
+
+priv fn push_leaks(before: u64, mut problems: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let end = std.sys.Clock.now() + STORE_PATIENCE_NS
+    let after = open_files()?
+    while after > before && std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(10))
+        after = open_files()?
+    }
+    if after > before { problems.push("$before open descriptors became $after") }
+}
+
+priv fn crowd_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.tasks.Tasks, std.sys.Clock }
+    fails { storage.KvError, storage.CommitError }
+{
+    write_rows(base)?
+    let crowd = Crowd {
+        opened: std.sync.Atomic.new<u64>(0),
+        others: std.sync.Atomic.new<u64>(0),
+        rounds: std.sync.Atomic.new<u64>(0),
+        is_over: std.sync.Atomic.new<bool>(false),
+    }
+    scope {
+        let one_busy = fork { keep_busy(crowd) }
+        let two_busy = fork { keep_busy(crowd) }
+        let other = fork { keep_writing(base, crowd) }
+        let told = std.tasks.run_workers(STORE_HOLDERS) { holder => hold_crowd(base, holder, crowd) }
+        crowd.is_over.store(true, .Release)
+        let _ = one_busy.join_ok()
+        let _ = two_busy.join_ok()
+        let problems = other.join_ok()
+        for some in move told { problems.append_move(move some) }
+        problems
+    }
+}
+
+priv fn write_rows(base: Vec<u8>) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = begin_store()?
+    for row in 0..STORE_ROWS { storage.KvStore.set(tx, store_key(base, "row/", row), row_value(row)) }
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn keep_busy(crowd: Crowd) -> u64 needs { std.sys.Clock } {
+    let number: u64 = 1
+    while !crowd.is_over.load(.Acquire) {
+        for _ in 0..200_000 { number = number * 48_271 % 2_147_483_647 }
+        let _ = crowd.rounds.fetch_add(1, .Release)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    number
+}
+
+priv fn keep_writing(base: Vec<u8>, crowd: Crowd) -> Vec<str> needs { storage.KvStore } {
+    while !crowd.is_over.load(.Acquire) {
+        let written = crowd.others.load(.Acquire)
+        let code = code_of_write(store_key(base, "other/", 0), row_value(written))
+        if code != 0 { return ["another transaction failed with $code while the crowd was open"] }
+        let _ = crowd.others.fetch_add(1, .Release)
+    }
+    []
+}
+
+priv fn hold_crowd(base: Vec<u8>, holder: u64, crowd: Crowd) -> Vec<str> needs { storage.KvStore, std.sys.Clock } {
+    let problems: Vec<str> = []
+    let first = holder * EACH_HOLDS
+    let open = Vec.new_linear<storage.Transaction>()
+    open_crowd(EACH_HOLDS, .None, mut open, mut problems)
+    let _ = crowd.opened.fetch_add(open.len(), .Release)
+    if !reaches(crowd.opened, STORE_CROWD) {
+        problems.push("only ${crowd.opened.load(.Acquire)} transactions were open at once")
+    }
+    start_all_reads(base, first, open)
+    let others = crowd.others.load(.Acquire)
+    let rounds = crowd.rounds.load(.Acquire)
+    if !reaches(crowd.others, others + PROGRESS_WANTED) { problems.push("the crowd stopped other transactions") }
+    if !reaches(crowd.rounds, rounds + PROGRESS_WANTED) { problems.push("the crowd stopped tasks that compute") }
+    let number = first
+    for tx in open {
+        push_wrong_answers(base, number, tx, mut problems)
+        number += 1
+    }
+    cancel_crowd(move open)
+    problems
+}
+
+priv fn open_crowd(count: u64, at: Option<i64>, mut open: Vec<storage.Transaction>, mut problems: Vec<str>)
+    needs { storage.KvStore }
+{
+    try {
+        for _ in 0..count {
+            open.push_linear(storage.KvStore.begin(storage.Begin { timeout_ms: STORE_TIMEOUT_MS, at })?)
+        }
+    } catch {
+        storage.KvError { code } => problems.push("begin failed with $code after ${open.len()} transactions"),
+    }
+}
+
+priv fn cancel_crowd(move open: Vec<storage.Transaction>) needs { storage.KvStore } {
+    Vec.drain_with(move open) { move tx => storage.KvStore.cancel(move tx) }
+}
+
+priv fn start_all_reads(base: Vec<u8>, first: u64, open: Vec<storage.Transaction>) needs { storage.KvStore } {
+    let number = first
+    for tx in open {
+        for which in 0..CROWD_READS {
+            storage.KvStore.start_read(tx, number * CROWD_READS + which, crowd_read(base, number, which))
+        }
+        number += 1
+    }
+}
+
+priv fn row_of(number: u64) -> u64 { number % (STORE_ROWS - 4) }
+
+priv fn crowd_read(base: Vec<u8>, number: u64, which: u64) -> storage.Read {
+    let row = row_of(number)
+    let span = storage.Span { begin: store_key(base, "row/", row), end: store_key(base, "row/", row + 4) }
+    match which {
+        0 => storage.Read.Get { key: store_key(base, "row/", row), is_snapshot: false },
+        1 => storage.Read.Get { key: store_key(base, "missing/", number), is_snapshot: true },
+        2 => storage.Read.Range { span, max_rows: 10, max_bytes: 0, is_reverse: false, is_snapshot: true },
+        _ => storage.Read.Range { span, max_rows: 2, max_bytes: 0, is_reverse: true, is_snapshot: false },
+    }
+}
+
+priv fn crowd_found(base: Vec<u8>, number: u64, which: u64) -> storage.Found {
+    let row = row_of(number)
+    match which {
+        0 => storage.Found.Value(.Some(row_value(row))),
+        1 => storage.Found.Value(.None),
+        2 => rows_found(base, [row, row + 1, row + 2, row + 3], false),
+        _ => rows_found(base, [row + 3, row + 2], true),
+    }
+}
+
+priv fn rows_found(base: Vec<u8>, wanted: Vec<u64>, has_more: bool) -> storage.Found {
+    let rows = storage.Rows {}
+    for row in wanted { rows.push(store_key(base, "row/", row), row_value(row)) }
+    storage.Found.Rows { rows, has_more }
+}
+
+priv fn push_wrong_answers(base: Vec<u8>, number: u64, tx: storage.Transaction, mut problems: Vec<str>)
+    needs { storage.KvStore }
+{
+    let first = number * CROWD_READS
+    let seen: Set<u64> = Set.new()
+    while storage.KvStore.wait_answer(tx) is .Some(answer) {
+        let is_ours = answer.tag >= first && answer.tag < first + CROWD_READS
+        if !is_ours || !seen.insert(answer.tag) {
+            problems.push("transaction $number: nobody waits for an answer with the tag ${answer.tag}")
+            continue
+        }
+        let wanted = crowd_found(base, number, answer.tag - first)
+        if answer.found != wanted {
+            problems.push("transaction $number, tag ${answer.tag}: ${answer.found} is not $wanted")
+        }
+    }
+    if seen.len() < CROWD_READS { problems.push("transaction $number: only ${seen.len()} reads were answered") }
+}
+
+priv fn descriptor_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.sys.Fs, std.sys.Clock }
+    fails { storage.KvError, std.sys.IoError }
+{
+    let problems: Vec<str> = []
+    let newest = begin_store()?
+    let unreachable = newest.version + FAR_IN_THE_FUTURE
+    storage.KvStore.cancel(move newest)
+    let before = open_files()?
+    let crowds: Vec<(u64, Option<i64>)> = [(STORE_CROWD, .None), (FEW_AT_AN_UNREACHABLE_VERSION, .Some(unreachable))]
+    for (count, at) in crowds {
+        let open = Vec.new_linear<storage.Transaction>()
+        open_crowd(count, at, mut open, mut problems)
+        start_all_reads(base, 0, open)
+        for tx in open {
+            if storage.KvStore.take_answer(tx).is_some() && at.is_some() {
+                problems.push("a read at an unreachable version was answered at once")
+            }
+        }
+        cancel_crowd(move open)
+        push_leaks(before, mut problems)?
+    }
+    problems
+}
+
+priv fn cancelled_scope_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
+    fails { storage.KvError, std.sys.IoError }
+{
+    let newest = begin_store()?
+    let unreachable = newest.version + FAR_IN_THE_FUTURE
+    storage.KvStore.cancel(move newest)
+    let before = open_files()?
+    let waiting = std.sync.Atomic.new<u64>(0)
+    let problems = scope {
+        let reader = fork { answers_when_cancelled(base, unreachable, waiting) }
+        let _ = reaches(waiting, 1)
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.tasks.scope_token().cancel()
+        reader.join_ok()
+    }
+    push_leaks(before, mut problems)?
+    problems
+}
+
+priv fn answers_when_cancelled(base: Vec<u8>, at: i64, waiting: std.sync.Atomic<u64>) -> Vec<str>
+    needs { storage.KvStore }
+{
+    try {
+        let tx = storage.KvStore.begin(storage.Begin { timeout_ms: STORE_TIMEOUT_MS, at: .Some(at) })?
+        for which in 0..CROWD_READS { storage.KvStore.start_read(tx, which, crowd_read(base, 0, which)) }
+        let _ = waiting.fetch_add(1, .Release)
+        let problems: Vec<str> = []
+        let answered: u64 = 0
+        while storage.KvStore.wait_answer(tx) is .Some(answer) {
+            answered += 1
+            if answer.found != .Failed(storage.KvError { code: OPERATION_CANCELLED }) {
+                problems.push("a read of a cancelled scope ended with ${answer.found}")
+            }
+        }
+        storage.KvStore.cancel(move tx)
+        if answered != CROWD_READS { problems.push("$answered of $CROWD_READS cancelled reads were answered") }
+        problems
+    } catch { storage.KvError { code } => ["begin failed with $code"] }
+}
+
+priv fn watch_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.sys.Fs, std.sys.Clock }
+    fails { storage.KvError, storage.CommitError, std.sys.IoError }
+{
+    let before = open_files()?
+    let problems = change_problems(base)?
+    push_leaks(before, mut problems)?
+    problems
+}
+
+priv fn change_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { storage.KvError, storage.CommitError }
+{
+    let problems: Vec<str> = []
+    let key = store_key(base, "watched/", 0)
+    write_store(key, std.bytes.of_str("before"))?
+    let watcher = storage.KvStore.open_watcher()?
+    defer storage.KvStore.close_watcher(move watcher)
+    watch_store(watcher, CHANGED_TAG, key)?
+    for number in 1..10 { watch_store(watcher, CHANGED_TAG + number, store_key(base, "watched/", number))? }
+
+    let began = std.sys.Clock.now()
+    let early = storage.KvStore.wait_change(watcher, QUIET_MS)
+    let waited = std.sys.Clock.now() - began
+    if early.is_some() { problems.push("nothing changed, but the watcher reports $early") }
+    if waited < QUIET_MS.to_u64() * NANOSECONDS_PER_MS || waited > STORE_PATIENCE_NS {
+        problems.push("a wait of $QUIET_MS ms took $waited ns")
+    }
+
+    write_store(key, std.bytes.of_str("after"))?
+    let change = storage.KvStore.wait_change(watcher, CHANGE_WAIT_MS)
+    if change != .Some(storage.Change { tag: CHANGED_TAG, error: .None }) {
+        problems.push("a watched key changed, and the watcher reports $change")
+    }
+    problems
+}
+
+priv fn watch_store(watcher: storage.Watcher, tag: u64, key: Vec<u8>)
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError }
+{
+    let tx = begin_store()?
+    storage.KvStore.watch(tx, watcher, tag, key)
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn stamp_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError }
+{
+    let key = store_key(base, "stamped/", 0)
+    let tx = begin_store()?
+    storage.KvStore.mutate(tx, .SetVersionstampedValue, key, STAMP_OPERAND)
+    storage.KvStore.mutate(tx, .SetVersionstampedValue, storage.METADATA_VERSION_KEY, STAMP_OPERAND)
+    let .Some(commit) = storage.KvStore.commit(move tx)? else { return ["a commit with writes has no version"] }
+
+    let problems: Vec<str> = []
+    if !is_stamp_of_version(commit) { problems.push("the stamp does not begin with the version: $commit") }
+    let reader = begin_store()?
+    let later = reader.version
+    let stamped = read_store(reader, key)
+    let metadata = read_store(reader, storage.METADATA_VERSION_KEY.to_vec())
+    let nothing = storage.KvStore.commit(move reader)?
+    if later < commit.version { problems.push("a later transaction reads at $later, before ${commit.version}") }
+    let wanted: Option<storage.Found> = .Some(.Value(.Some(commit.stamp.to_vec())))
+    if stamped != wanted { problems.push("the stamped value is $stamped and not $wanted") }
+    if metadata != wanted { problems.push("the metadata version is $metadata and not $wanted") }
+    if nothing.is_some() { problems.push("a commit without writes has a version: $nothing") }
+    problems
+}
+
+priv fn is_stamp_of_version(commit: storage.Commit) -> bool {
+    if commit.version < 0 { return false }
+    let version: Vec<u8> = []
+    version.push_u64_be(commit.version.to_u64())
+    std.bytes.starts_with(commit.stamp, version)
+}
+
+priv fn conflict_problems(base: Vec<u8>) -> Vec<str>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let problems: Vec<str> = []
+    let key = store_key(base, "contended/", 0)
+    let loser = storage.KvStore.begin(storage.Begin { timeout_ms: STORE_TIMEOUT_MS, reports_conflicts: true })?
+    let read = read_store(loser, key)
+    let code = code_of_write(key, std.bytes.of_str("winner"))
+    storage.KvStore.set(loser, store_key(base, "contended/", 1), "loser")
+    let committed = try storage.KvStore.commit(move loser)
+    if !(read is .Some(.Value(_))) { problems.push("the read of the contended key found $read") }
+    if code != 0 { problems.push("the first writer failed with $code") }
+
+    let end = key.clone()
+    end.push_byte(0)
+    let wanted = storage.CommitError {
+        error: storage.KvError { code: NOT_COMMITTED },
+        conflicts: [storage.Span { begin: key, end }],
+    }
+    let error = committed.err()
+    if error != .Some(wanted) { problems.push("the second writer ended with $error") }
+    problems
+}

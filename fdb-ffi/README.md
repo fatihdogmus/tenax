@@ -1,0 +1,92 @@
+# tenax-fdb-ffi
+
+A real FoundationDB cluster behind `storage.KvStore`, through FoundationDB's own C client `libfdb_c` 8.0.1 with API
+version 800. What the store promises is in
+[docs/foundationdb.md](../docs/foundationdb.md#the-capability-kvstore). The only C code is `shim.c`.
+
+```blood
+provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb_ffi.FdbSizes {}) } { .. }
+```
+
+`library` is the path of `libfdb_c.so`, and `cluster` is the text of a cluster file.
+
+- FoundationDB can be started once per process, and never again after it was stopped. So a process builds `FdbStore`
+  once. A second one fails with 2201.
+- The layer owns the only database object and the only thread that `shim.c` creates, which runs FoundationDB's network
+  loop. Both end with the layer, also if no cluster ever answered. If the program ends without that, they end with it.
+- The network thread blocks every signal, so a signal to the process always reaches a thread that expects it.
+- The library is opened with `dlopen` and not linked. Tests without host effects run in a temporary directory, where a
+  relative run path finds nothing, so linking would break every package that depends on this one. If the file or one
+  of its functions is missing, the layer fails with -3. The library is never closed, because its threads and
+  destructors may still use it.
+
+## Waiting
+
+- Each open transaction and each `Watcher` has one `inbox` in C, with one `eventfd`, its bell. FoundationDB calls
+  `on_ready` on its network thread when a read ends. That moves the read from the list `open` to the list `done`, and
+  rings the bell only if `done` was empty. The task waits for the bell through `std.sys.Poll`. So one task waits for
+  any number of reads, and taking an answer looks at the first entry only.
+- The bell is registered with `.Edge` and never read. Each ring is a new event, so nothing is missed. A ring for an
+  answer that was already taken only makes the task look once more.
+- An open transaction uses up to three descriptors: the bell, the `epoll` of its poller, and one that Blood opens when a
+  task waits inside a scope. 400 open transactions need about 1,200, which is more than the usual soft limit of 1,024.
+  All of them are closed when the transaction ends. If there are none left, `begin` and `open_watcher` fail with -2.
+- `FdbSizes.open_transactions` limits the transactions, not the watchers.
+- A transaction and a watcher are each used by one task at a time. Other tasks may call `watch` for a watcher that a
+  task is waiting on.
+
+## Lifetimes
+
+- The `id` of a `Transaction` or a `Watcher` is the address of its `inbox`. Both are `linear`, so nothing can use the
+  address after it was closed.
+- The `inbox` counts the callbacks that are still to come. FoundationDB calls each one exactly once, also for a future
+  that was destroyed. The memory is freed by whoever comes last: `close`, or the last callback.
+- A read that is no longer wanted is marked as dropped under the lock, and then its future is destroyed. Its callback
+  frees the entry and does not ring. The bell is closed under the same lock, when no read is left that could ring.
+- The poller of an `inbox` is closed before the `inbox`. Otherwise another task could get the same address from the
+  allocator and lose its poller to this one.
+- `shim.c` never calls FoundationDB while it holds the lock, because FoundationDB may run a callback inside
+  `fdb_future_set_callback` or `fdb_future_destroy`.
+- When the network stops before the last callbacks have come, they never come. Then a few small entries stay allocated,
+  but no descriptor stays open.
+
+## Commits and errors
+
+- The future for the versionstamp is made before the commit, because FoundationDB asks for that order. It is waited for
+  only if there is a commit version.
+- After 1020 the conflicting ranges are read from `\xff\xff/transaction/conflicting_keys/` of the same transaction. If
+  that fails, the error is still 1020, without ranges.
+- A commit whose scope is cancelled fails with 1101, which counts as unknown: it may still happen.
+- `fdb_transaction_add_conflict_range` is the only write that reports its error at once. `shim.c` then clears the same
+  impossible range, so that the error shows in the next read or the commit, as for every other write.
+- Keys and values longer than 1 MiB are cut to that length on the way to FoundationDB, which refuses them anyway (2102,
+  2103).
+- FoundationDB's own error numbers are passed on. There is no retry loop and no cache of read versions.
+- `shim.c` stops the process if it has no memory, or if the network loop cannot run. There is no way to go on then.
+
+## The library
+
+Download the client and its headers once before you build or test anything. Run this in `fdb-ffi/`, on x86-64 or arm64.
+It needs `curl` and Clang.
+
+```sh
+curl --fail --location --remote-name-all \
+  "https://github.com/apple/foundationdb/releases/download/8.0.1/libfdb_c.$(uname -m).so" \
+  https://github.com/apple/foundationdb/releases/download/8.0.1/fdb-headers-8.0.1.tar.gz \
+  https://raw.githubusercontent.com/apple/foundationdb/8.0.1/bindings/c/foundationdb/fdb_c_types.h
+sha256sum --check --ignore-missing libfdb_c.sha256
+mkdir -p libfdb_c/foundationdb
+tar --extract --gzip --file fdb-headers-8.0.1.tar.gz --directory libfdb_c/foundationdb
+mv fdb_c_types.h libfdb_c/foundationdb/
+mv "libfdb_c.$(uname -m).so" libfdb_c/libfdb_c.so
+```
+
+`fdb_c_types.h` comes from the source, because the archive with the headers lacks it. Git ignores the result.
+
+The tests of this package need the library but no cluster. `store_client_problems` in `testkit/store_client.blood`
+checks a store on a real cluster. It holds 408 transactions open, so it needs `FdbSizes { open_transactions: 416 }` or
+more, and a limit of at least 2,048 open files.
+
+After a change to `shim.c`, also run `ASAN_OPTIONS=detect_leaks=0 blood test fdb-ffi --asan`. With leak detection it always fails, because `libfdb_c`
+frees little of its own memory when it stops. `--tsan` always fails too: it cannot see how `libfdb_c` hands a future to its own thread, so it calls each
+first use of an entry in `on_ready` a race with the `calloc` that made it.

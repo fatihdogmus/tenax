@@ -11,9 +11,10 @@ You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#
 `curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [parser-ffi/README.md](../parser-ffi/README.md) says.
-2. Download the Blood packages in `package.lock`: `blood pkg fetch`
-3. Build the runner: `blood build testkit.main -o testkit/out/testkit`
-4. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
+2. Download FoundationDB's client once, as [fdb-ffi/README.md](../fdb-ffi/README.md#the-library) says.
+3. Download the Blood packages in `package.lock`: `blood pkg fetch`
+4. Build the runner: `blood build testkit.main -o testkit/out/testkit`
+5. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
 
 PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must prove a password with SCRAM. `scram_user` has the password
 `correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created, so after a change to it run
@@ -44,7 +45,7 @@ find out who waits, and it must allow 3 prepared transactions.
 Do not start two runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
 
 After a run that was interrupted, or whose server crashed, start with an empty server: run
-`docker compose down --volumes` and step 4 again. Roles and tablespaces are not part of a database, so they stay behind
+`docker compose down --volumes` and step 5 again. Roles and tablespaces are not part of a database, so they stay behind
 and make the next run fail.
 
 The results are in `testkit/out/` (or where `--out` says):
@@ -349,6 +350,57 @@ The test needs Linux, because it reads the server's memory and threads from `/pr
 inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
+## The simulated store against FoundationDB
+
+Most tests of Tenax run on a store in memory. This command runs the same scripts on that store and on a real FoundationDB 8.0.1, and fails if
+the two ever differ. Both follow [the same rules](../docs/foundationdb.md#the-capability-kvstore).
+
+```
+blood build testkit.main -o testkit/out/testkit
+testkit/out/testkit store
+testkit/out/testkit store --small
+testkit/out/testkit store --only orders
+testkit/out/testkit store --seed 7 --runs 20000 --only random
+testkit/out/testkit store --replay bt1_...
+```
+
+It needs a running cluster (`--cluster`) and FoundationDB's client library (`--library`), which
+[fdb-ffi/README.md](../fdb-ffi/README.md) says how to download. It opens up to 1,300 files, so raise the limit first if it is lower (`ulimit -n 4096`). Use a cluster for tests only: every key from `\xfetenax/` on may be deleted. The
+command deletes what it wrote, except the cluster's metadata version. Do not start two runs at the same time.
+
+| Part | What happens | What must hold |
+|---|---|---|
+| `random` | 4,000 random scripts of up to four overlapping transactions | Both stores give the same transcript |
+| `table` | Each of 218 operations in each of 7 states of a transaction, 1,526 in all. 696 of them break two rules or more | The same |
+| `sizes` | Transactions one byte below, at and above the largest one that commits | The same |
+| `orders` | Two transactions of up to two operations each, in all 131,943 orders | The same, and the judge agrees |
+| `concurrent` | 200 rounds with 16 tasks that use the same three keys at the same time, only on FoundationDB | The judge agrees |
+| `client` | What only the real client can get wrong | No problem is found |
+
+A **transcript** holds every answer, error code, portion and conflicting range, and all data after each commit. The **judge** knows neither
+store. It replays the commits in their order on a plain map and checks [the order and every conflict](../docs/decisions/0060-judge-tenax-by-commit-order.md).
+
+The command also fails if something that must happen never did, such as a conflict or two commits with the same version. With `--small` there are
+200 scripts, 543 orders and 10 rounds. A random script that differs is made smaller for up to a minute and gets a token for `--replay`.
+
+`blood test` needs no cluster. It judges all 131,943 orders, and 1,000 random scripts, on the simulated store alone.
+
+What is not compared, or never tried, is one list in `store_compare.blood`, which the command prints:
+
+- Versions and stamps differ. A version is shown as the number of commits it includes, a stamp as the place of its commit. A
+  conflicting range beside a stamped key can end at the lowest stamp its transaction could get, which is shown as the stamp after the last commit.
+- Only snapshot reads are stopped, because it is not defined whether a stopped read counts for conflicts.
+- A read with a byte limit runs alone in its transaction. With others beside it, where its portion ends depends on time.
+- The size of a transaction is asked for when none of its reads is open, because a read counts only once it has ended.
+- `Add` never changes the bytes of a stamp, because it would calculate with the clock of the store.
+- `SetVersionstampedKey` never gets a key that is only a stamp, because it would write outside the script's own keys.
+- `take_answer` is asked again until all answers came.
+- A random script waits for at most 2.5 seconds in all, or for at least eight. In between it depends on the other commits of the cluster
+  [whether a version is too old](../docs/foundationdb.md#the-capability-kvstore).
+
+Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the scripts. The part `client` tries the first two on
+FoundationDB, and the tests of `tenax-storage` on the simulated store.
+
 ## Why it works this way
 
 **Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_scram.blood`, `wire_run.blood`, `wire_net.blood`)
@@ -390,6 +442,18 @@ if the server holds more than the limit in `load_plan.blood`, and it stops as a 
 - The server's log is read all the time, because a server whose log is not read drops lines.
 - In `large`, the test tool makes a message before it starts to measure, and sends the same bytes again. After each 1 MiB, or one call that sends more, it
   looks at the other client. This keeps its own work small, but that work is still part of the measured time.
+
+**The simulated store against FoundationDB** (`store_*.blood`)
+
+- Every script has keys of its own, below a prefix of fixed length, so that many can run at once and sizes are the same on both stores.
+- Scripts that use the metadata version, the empty key or the end of the user keys run one at a time, because all scripts share these.
+- The simulated clock starts 30 seconds late, so that version 1 is too old on both stores. A new cluster counts its versions from about 0, a million
+  per second, and accepts a commit at version 1 for its first five seconds. So the command first waits until the cluster has reached version 10,000,000.
+- A transaction times out by sleeping longer than its limit. With a very short limit, the real store may already fail in `begin`.
+- Shrinking stops after a minute, because it repeats every sleep of a script in real time. The last difference it saw is always printed.
+- In the table, a second read and a commit follow each operation, because an error can also show up there.
+- Exchanging the two transactions, or the two keys, gives the same order again. Only one of each such group runs.
+- The largest transaction is searched on the simulated store. If FoundationDB's limit is another one, the bytes around it differ.
 
 **Scripts from the session model** (`session_scripts.blood`)
 

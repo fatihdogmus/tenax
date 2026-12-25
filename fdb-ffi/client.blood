@@ -1,0 +1,228 @@
+namespace fdb_ffi
+
+const NOT_COMMITTED: i32 = 1020
+const OPERATION_CANCELLED: i32 = 1101
+const CONNECTION_STRING_INVALID: i32 = 2104
+
+priv struct Waiter {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+}
+
+priv struct Held {
+    transactions: u64
+    waiters: Map<u64, Waiter>
+}
+
+struct Client {
+    held: std.sync.Mutex<Held>
+    most_transactions: u64
+}
+
+fn start_client(library: str, cluster: str, sizes: FdbSizes) -> Client needs { Fdb } fails { storage.KvError } {
+    if !is_loaded(library) { fail kv_error(storage.NO_CLIENT_LIBRARY) }
+    check(start_network(cluster))?
+    let held = std.sync.Mutex.new(Held { transactions: 0, waiters: Map.new() })
+    Client { held: move held, most_transactions: sizes.open_transactions }
+}
+
+fn stop_client(move client: Client) needs { Fdb } {
+    let Client { held, most_transactions: _ } = move client
+    let _ = std.sync.Mutex.into_inner(move held)
+    Fdb.stop()
+}
+
+priv fn check(code: i32) fails { storage.KvError } {
+    if code != 0 { fail kv_error(code) }
+}
+
+priv fn is_loaded(library: str) -> bool needs { Fdb } {
+    provide { std.mem.Arena } {
+        try { Fdb.load(std.ffi.CStr.from_str(library)?) } catch { std.Malformed { .. } => false }
+    }
+}
+
+priv fn start_network(cluster: str) -> i32 needs { Fdb } {
+    provide { std.mem.Arena } {
+        try { Fdb.start(std.ffi.CStr.from_str(cluster)?) } catch {
+            std.Malformed { .. } => CONNECTION_STRING_INVALID,
+        }
+    }
+}
+
+fn Client.begin(client: Client, options: storage.Begin) -> storage.Transaction
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    if !client.take_place() { fail kv_error(storage.TOO_MANY_TRANSACTIONS) }
+    errdefer client.give_place_back()
+    let inbox = client.open_inbox()?
+    errdefer client.close(inbox)
+    check(Fdb.begin(inbox, options.timeout_ms, options.is_batch, options.reports_conflicts))?
+    if options.at is .Some(at) {
+        Fdb.set_read_version(inbox, at)
+        return storage.Transaction.open(inbox.raw, at)
+    }
+    Fdb.start_version(inbox)
+    let version = client.wait_for_number(inbox, VERSION)?
+    storage.Transaction.open(inbox.raw, version)
+}
+
+fn Client.end_transaction(client: Client, inbox: Inbox) needs { Fdb, std.sys.Poll } {
+    client.close(inbox)
+    client.give_place_back()
+}
+
+priv fn Client.take_place(client: Client) -> bool {
+    let most = client.most_transactions
+    client.held.with { mut held =>
+        let has_room = held.transactions < most
+        if has_room { held.transactions += 1 }
+        has_room
+    }
+}
+
+priv fn Client.give_place_back(client: Client) { client.held.with { mut held => held.transactions -= 1 } }
+
+fn Client.open_watcher(client: Client) -> storage.Watcher
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    let inbox = client.open_inbox()?
+    storage.Watcher.open(inbox.raw)
+}
+
+priv fn Client.open_inbox(client: Client) -> Inbox needs { Fdb, std.sys.Poll } fails { storage.KvError } {
+    let .Some(inbox) = Fdb.open() else { fail kv_error(storage.NO_DESCRIPTORS) }
+    let .Some(waiter) = open_waiter(Fdb.bell(inbox)) else {
+        Fdb.close(inbox)
+        fail kv_error(storage.NO_DESCRIPTORS)
+    }
+    client.held.with { mut held => held.waiters.insert(inbox.raw, move waiter) }
+    inbox
+}
+
+priv fn open_waiter(bell: i32) -> Option<Waiter> needs { std.sys.Poll } {
+    let opened = try std.sys.Poll.open()
+    let .Some(poller) = opened.ok() else { return .None }
+    let waiter = Waiter { poller, events: [] }
+    let interest = std.sys.Interest.of(.Readable).with(.Edge)
+    let registered = try std.sys.Poll.register(mut waiter.poller, bell, std.sys.Token { raw: 0 }, interest)
+    if registered.is_ok() { return .Some(waiter) }
+    std.sys.Poll.close(mut waiter.poller) ?? ()
+    Option.None
+}
+
+fn Client.close(client: Client, inbox: Inbox) needs { Fdb, std.sys.Poll } {
+    let taken = client.held.with { mut held => held.waiters.remove(inbox.raw) }
+    if move taken is .Some(waiter) { std.sys.Poll.close(mut waiter.poller) ?? () }
+    Fdb.close(inbox)
+}
+
+priv fn Client.wait(client: Client, inbox: Inbox, timeout_ns: Option<u64>) needs { std.sys.Poll } {
+    let taken = client.held.with { mut held => held.waiters.remove(inbox.raw) }
+    let .Some(waiter) = taken else { return }
+    let waited = try std.sys.Poll.wait(mut waiter.poller, mut waiter.events, timeout_ns)
+    assert waited.is_ok()
+    client.held.with { mut held => held.waiters.insert(inbox.raw, move waiter) }
+}
+
+fn Client.wait_answer(client: Client, inbox: Inbox) -> Option<storage.Answer> needs { Fdb, std.sys.Poll } {
+    loop {
+        let answer = next_answer(inbox)
+        if answer.is_some() || !Fdb.has_requests(inbox) { break answer }
+        if !std.tasks.scope_cancelled() {
+            client.wait(inbox, .None)
+            continue
+        }
+        let tag: u64 = 0
+        if Fdb.give_up(inbox, mut tag) {
+            break Option.Some(storage.Answer { tag, found: .Failed(kv_error(OPERATION_CANCELLED)) })
+        }
+    }
+}
+
+fn Client.wait_change(client: Client, inbox: Inbox, timeout_ms: u32) -> Option<storage.Change>
+    needs { Fdb, std.sys.Poll }
+{
+    let end = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000
+    loop {
+        let change = next_change(inbox)
+        let left = std.u64.saturating_sub(end, std.perf.now_ns())
+        if change.is_some() || left == 0 || std.tasks.scope_cancelled() { break change }
+        client.wait(inbox, .Some(left))
+    }
+}
+
+priv fn Client.wait_for(client: Client, inbox: Inbox, kind: i32, mut finished: Finished) -> Request
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    loop {
+        let .Some(request) = Fdb.next(inbox, mut finished) else {
+            if std.tasks.scope_cancelled() { fail kv_error(OPERATION_CANCELLED) }
+            client.wait(inbox, .None)
+            continue
+        }
+        if finished.kind == kind { break request }
+        Fdb.free(request)
+    }
+}
+
+priv fn Client.wait_for_number(client: Client, inbox: Inbox, kind: i32) -> i64
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    let finished = Finished {}
+    let request = client.wait_for(inbox, kind, mut finished)?
+    Fdb.free(request)
+    check(finished.error)?
+    finished.number
+}
+
+fn Client.commit(client: Client, inbox: Inbox) -> Option<storage.Commit>
+    needs { Fdb, std.sys.Poll }
+    fails { storage.CommitError }
+{
+    defer client.end_transaction(inbox)
+    try { client.send_commit(inbox)? } catch {
+        error => fail storage.CommitError { error, conflicts: client.read_conflicts(inbox, error) },
+    }
+}
+
+priv fn Client.send_commit(client: Client, inbox: Inbox) -> Option<storage.Commit>
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    Fdb.start_commit(inbox)
+    let version = client.wait_for_number(inbox, COMMIT)?
+    if version < 0 { return .None }
+    Option.Some(storage.Commit { version, stamp: client.wait_for_stamp(inbox)? })
+}
+
+priv fn Client.wait_for_stamp(client: Client, inbox: Inbox) -> [u8; 10]
+    needs { Fdb, std.sys.Poll }
+    fails { storage.KvError }
+{
+    Fdb.start_stamp(inbox)
+    let finished = Finished {}
+    let request = client.wait_for(inbox, STAMP, mut finished)?
+    defer Fdb.free(request)
+    check(finished.error)?
+    let bytes = read_value(request, finished)
+    let stamp: [u8; 10] = [0; 10]
+    for at in 0..storage.STAMP_BYTES { stamp[at] = bytes[at] }
+    stamp
+}
+
+priv fn Client.read_conflicts(client: Client, inbox: Inbox, error: storage.KvError) -> Vec<storage.Span>
+    needs { Fdb, std.sys.Poll }
+{
+    if error.code != NOT_COMMITTED { return [] }
+    Fdb.start_range(inbox, CONFLICTS, 0, CONFLICTING_KEYS, CONFLICTING_KEYS_END, std.u32.MAX, 0, false, false)
+    let finished = Finished {}
+    let answered = try client.wait_for(inbox, CONFLICTS, mut finished)
+    let .Some(request) = answered.ok() else { return [] }
+    defer Fdb.free(request)
+    conflicting_spans(read_rows(request, finished))
+}

@@ -17,6 +17,7 @@ the same change.
 | Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
 | libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
+| FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `fdb-ffi/libfdb_c.sha256`, `fdb-ffi/README.md`, `fdb-ffi/shim.c`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.

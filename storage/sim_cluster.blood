@@ -1,0 +1,317 @@
+namespace storage
+
+@derive(Copy)
+priv enum SimDue {
+    Nothing
+    Outage(u64)
+    Operation(u64)
+    Landing(u64)
+}
+
+priv fn sim_start(mut w: SimWorld, now: u64) {
+    if w.started_at is .Some(_) { return }
+    w.started_at = .Some(now)
+    w.version_at = now
+    for i in 0..w.plan.faults.len() {
+        if w.plan.faults[i] is .Recovery { from_ns, for_ns } {
+            let begins = sim_moment(w, now + from_ns, SIM_CLUSTER)
+            w.outages.push(SimOutage { begins, ends: begins + for_ns, has_begun: false })
+        }
+    }
+}
+
+priv fn sim_advance(mut w: SimWorld, now: u64) {
+    sim_start(mut w, now)
+    while true {
+        let first: u64 = SIM_NEVER
+        let due: SimDue = .Nothing
+        for i in 0..w.outages.len() {
+            if !w.outages[i].has_begun && w.outages[i].begins < first {
+                first = w.outages[i].begins
+                due = .Outage(i)
+            }
+        }
+        for i in 0..w.operations.len() {
+            let at = std.num.min(w.operations[i].at, w.operations[i].deadline)
+            if !(w.operations[i].stage is .Done) && at < first {
+                first = at
+                due = .Operation(i)
+            }
+        }
+        for i in 0..w.requests.len() {
+            if w.requests[i].stage is .Sent && w.requests[i].lands < first {
+                first = w.requests[i].lands
+                due = .Landing(i)
+            }
+        }
+        if first > now { return }
+        match due {
+            .Outage(i) => sim_recover(mut w, first, i),
+            .Operation(i) => sim_perform(mut w, first, i),
+            .Landing(i) => sim_land(mut w, first, i),
+            .Nothing => return,
+        }
+    }
+}
+
+priv fn sim_recover(mut w: SimWorld, now: u64, at: u64) {
+    w.outages[at].has_begun = true
+    let ends = w.outages[at].ends
+    sim_tick(mut w, now)
+    w.jumps.push(SimJump { version: w.version, versions: w.limits.recovery_versions })
+    w.version += w.limits.recovery_versions
+    w.version_at = ends
+    w.batch = 0
+    w.counts.recoveries += 1
+    let version = w.version
+    sim_note_event(mut w, now, SimNumber { server: SIM_CLUSTER, operation: at }, .Recovery(version))
+    let i: u64 = 0
+    while i < w.requests.len() {
+        let is_late = w.requests[i].fault is .Some(.TimedOutThenDone(_))
+        if w.requests[i].stage is .Sent && !is_late {
+            sim_lose(mut w, now, i)
+            if w.requests[i].is_abandoned {
+                let _ = w.requests.try_remove(i)
+                continue
+            }
+            sim_tell_unknown(mut w, ends, i, false)
+        } else if w.requests[i].result is .Some(.Done(.Some(_))) && w.requests[i].tells > now {
+            let transaction = w.requests[i].transaction
+            sim_tell_unknown(mut w, ends, i, true)
+            sim_forget_telling(mut w, transaction)
+        }
+        i += 1
+    }
+}
+
+priv fn sim_forget_telling(mut w: SimWorld, transaction: u64) {
+    for i in 0..w.landings.len() {
+        if w.landings[i].transaction == transaction { w.landings[i].told_at = SIM_NEVER }
+    }
+}
+
+priv fn sim_lose(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.requests[i].number
+    w.requests[i].stage = .Done
+    w.requests[i].awaited = .None
+    sim_note_event(mut w, now, number, .Lost)
+    sim_release(mut w, now, number)
+}
+
+priv fn sim_tell_unknown(mut w: SimWorld, now: u64, i: u64, has_landed: bool) {
+    if has_landed { w.counts.unknown_but_done += 1 } else { w.counts.unknown_and_lost += 1 }
+    let number = w.requests[i].number
+    let tells = sim_answer_time(mut w, now, number)
+    w.requests[i].tells = tells
+    w.requests[i].result = .Some(sim_commit_failure(sim_error(SIM_UNKNOWN_RESULT)))
+}
+
+priv fn sim_commit_failure(error: KvError) -> SimResult { .Failed(CommitError { error, conflicts: [] }) }
+
+priv fn sim_perform(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.operations[i].number
+    if w.operations[i].at > w.operations[i].deadline {
+        w.operations[i].failure = .Some(sim_error(SIM_TIMED_OUT))
+        w.counts.timed_out += 1
+        return sim_finish_operation(mut w, now, i)
+    }
+    if w.operations[i].stage is .Answering { return sim_finish_operation(mut w, now, i) }
+    if w.operations[i].work is .Begin {
+        if sim_outage_end(w, now) is .Some(end) {
+            let next = sim_moment(w, end, number.server)
+            w.operations[i].at = next
+            return
+        }
+        sim_tick(mut w, now)
+        let version = w.version
+        w.operations[i].version = version
+        w.given = std.num.max(w.given, version)
+        sim_note_event(mut w, now, number, .ReadVersion(version))
+    } else {
+        sim_tick(mut w, now)
+        let version = w.operations[i].version
+        let is_future = version > w.version
+        if is_future && !w.operations[i].has_waited {
+            w.operations[i].has_waited = true
+            let next = sim_moment(w, now + w.limits.future_version_ns, number.server)
+            w.operations[i].at = next
+            return
+        }
+        if is_future { w.operations[i].failure = .Some(sim_error(SIM_FUTURE_VERSION)) }
+        if version < sim_oldest_readable(w) { w.operations[i].failure = .Some(sim_error(SIM_TOO_OLD)) }
+        if !is_future { w.given = std.num.max(w.given, version) }
+        sim_note_event(mut w, now, number, .Read)
+    }
+    let at = sim_answer_time(mut w, now, number)
+    w.operations[i].stage = .Answering
+    w.operations[i].at = at
+    sim_release(mut w, now, number)
+}
+
+priv fn sim_finish_operation(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.operations[i].number
+    let was_sent = w.operations[i].stage is .Sent
+    w.operations[i].stage = .Done
+    w.operations[i].at = now
+    w.operations[i].awaited = .None
+    if was_sent { sim_release(mut w, now, number) }
+    match w.operations[i].work.clone() {
+        .Begin => {
+            let version = w.operations[i].version
+            if w.operations[i].failure is .None { sim_note_given(mut w, number.server, version) }
+        },
+        .Read(read) => {
+            let found = sim_answer(mut w, i, read)
+            if found is .Failed(error) { sim_note_failed_read(mut w, i, error) }
+            w.operations[i].found = .Some(found)
+        },
+        .Watch(key) => {
+            let found = sim_answer(mut w, i, .Get { key: key.clone(), is_snapshot: false })
+            let _ = w.operations.try_remove(i)
+            sim_finish_watch(mut w, now, number, found)
+        },
+    }
+}
+
+priv fn sim_note_failed_read(mut w: SimWorld, i: u64, error: KvError) {
+    let .Some(at) = sim_transaction_at(w, w.operations[i].transaction) else { return }
+    if w.open[at].failed_read is .None { w.open[at].failed_read = .Some(error) }
+}
+
+priv fn sim_answer(mut w: SimWorld, i: u64, read: Read) -> Found {
+    if w.operations[i].failure is .Some(error) { return .Failed(error) }
+    let .Some(at) = sim_transaction_at(w, w.operations[i].transaction) else {
+        return sim_failed(SIM_OPERATION_CANCELLED)
+    }
+    let missing = sim_failed(SIM_OPERATION_CANCELLED)
+    let .Some(view) = std.mem.take(mut w.operations[i].view) else {
+        return sim_evaluate(w.history, mut w.open[at], read, true) ?? missing
+    }
+    let current = std.mem.replace(mut w.open[at].snapshot.writes, view)
+    let found = sim_evaluate(w.history, mut w.open[at], read, true)
+    w.open[at].snapshot.writes = current
+    found ?? missing
+}
+
+priv fn sim_land(mut w: SimWorld, now: u64, i: u64) {
+    let number = w.requests[i].number
+    if sim_outage_end(w, now) is .Some(end) {
+        let next = sim_moment(w, end, number.server)
+        w.requests[i].lands = next
+        return
+    }
+    sim_tick(mut w, now)
+    let is_shared = w.requests[i].shares_version && sim_can_share(w, now)
+    if is_shared {
+        w.batch += 1
+    } else {
+        w.version += std.num.min(w.limits.version_life, std.num.max(1, sim_versions_between(w, now)))
+        w.version_at = std.num.max(w.version_at, now)
+        w.batch = 0
+    }
+    w.requests[i].stage = .Done
+    let version = w.version
+    let conflicts = sim_conflicts(w, i)
+    let is_too_old = w.requests[i].version < version - w.limits.version_life
+    let is_applied = !is_too_old && conflicts.is_empty()
+    if is_too_old {
+        w.counts.too_old += 1
+        sim_note_event(mut w, now, number, .TooOld)
+        w.requests[i].result = .Some(sim_commit_failure(sim_error(SIM_TOO_OLD)))
+    } else if !conflicts.is_empty() {
+        w.counts.conflicts += 1
+        sim_note_event(mut w, now, number, .Conflict)
+        let reported: Vec<Span> = if w.requests[i].reports_conflicts { conflicts } else { [] }
+        w.requests[i].result = .Some(.Failed(CommitError { error: sim_error(SIM_CONFLICT), conflicts: reported }))
+    } else {
+        w.counts.commits += 1
+        if is_shared { w.counts.shared_versions += 1 }
+        sim_note_event(mut w, now, number, .Commit(version))
+        let commit = Commit { version, stamp: sim_stamp(version, w.batch) }
+        w.requests[i].result = .Some(.Done(.Some(commit)))
+        sim_apply(mut w, i, commit)
+        sim_log_landing(mut w, now, i, commit)
+    }
+    sim_tell_result(mut w, now, i, is_applied)
+    sim_release(mut w, now, number)
+    if is_applied { sim_fire_watches(mut w, now) }
+}
+
+priv fn sim_log_landing(mut w: SimWorld, now: u64, i: u64, commit: Commit) {
+    let at_ns = sim_elapsed(w, now)
+    let writes = std.mem.take(mut w.requests[i].conflicts)
+    let server = w.requests[i].number.server
+    let transaction = w.requests[i].transaction
+    w.landings.push(SimLanding { server, transaction, commit, at_ns, told_at: SIM_NEVER, writes })
+}
+
+priv fn sim_tell_result(mut w: SimWorld, now: u64, i: u64, is_applied: bool) {
+    if w.requests[i].is_abandoned {
+        if is_applied { w.counts.landed_after_error += 1 }
+        let _ = w.requests.try_remove(i)
+        return
+    }
+    let number = w.requests[i].number
+    let is_unknown = w.requests[i].fault is .Some(.UnknownButDone) || sim_is_cut(w, now, number.server, .Answers)
+    if is_unknown { return sim_tell_unknown(mut w, now, i, is_applied) }
+    let tells = sim_answer_time(mut w, now, number)
+    w.requests[i].tells = tells
+    let last = w.landings.len()
+    if is_applied && tells <= w.requests[i].deadline { w.landings[last - 1].told_at = tells }
+}
+
+priv fn sim_can_share(w: SimWorld, now: u64) -> bool {
+    if w.landings.is_empty() || w.given >= w.version { return false }
+    let last = w.landings.len() - 1
+    w.landings[last].commit.version == w.version && w.landings[last].told_at > now
+}
+
+priv fn sim_conflicts(w: SimWorld, i: u64) -> Vec<Span> {
+    let since = w.requests[i].version
+    let found: Vec<Span> = []
+    for span in w.requests[i].reads {
+        if sim_was_written(w, since, span, false) { found.push(span.clone()) }
+    }
+    if !found.is_empty() { return found }
+    for span in w.requests[i].reads {
+        if sim_was_written(w, since, span, true) {
+            found.push(span.clone())
+            break
+        }
+    }
+    found
+}
+
+priv fn sim_was_written(w: SimWorld, since: i64, span: Span, is_in_batch: bool) -> bool {
+    let at = w.landings.len()
+    while at > 0 && w.landings[at - 1].commit.version > since {
+        at -= 1
+        let is_same_batch = w.landings[at].commit.version == w.version
+        if is_same_batch == is_in_batch && sim_meets(w.landings[at].writes, span.begin, span.end) { return true }
+    }
+    false
+}
+
+priv fn sim_apply(mut w: SimWorld, i: u64, commit: Commit) {
+    let version = commit.version
+    let mutations = std.mem.take(mut w.requests[i].mutations)
+    for mutation in mutations {
+        match mutation.kind {
+            .Clear => sim_erase_keys(mut w.history, mutation.key, mutation.value, version),
+            .StampedKey => {
+                let key = sim_stamped(mutation.key, commit.stamp)
+                let after = sim_key_after(key)
+                sim_add_span(mut w.requests[i].conflicts, key, after)
+                sim_write_key(mut w.history, key, version, mutation.value.clone())
+            },
+            .StampedValue => {
+                sim_write_key(mut w.history, mutation.key, version, sim_stamped(mutation.value, commit.stamp))
+            },
+            .Set | .Add | .ByteMax => {
+                let existing = sim_value_at(w.history, mutation.key, version)
+                let operand = SimOperand { kind: mutation.kind, bytes: mutation.value.clone() }
+                sim_write_key(mut w.history, mutation.key, version, sim_combined(existing, operand))
+            },
+        }
+    }
+}

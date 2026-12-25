@@ -113,7 +113,7 @@ The nested statements show a gap: the memory of the parser [has no limit yet](se
 
 ## Milestone 2: values, keys, rows and layouts
 
-Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). Nothing writes these bytes to a store yet.
+Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). Nothing writes these bytes to [the store](#milestone-2-the-store) yet.
 
 | Part | State |
 |---|---|
@@ -128,6 +128,33 @@ Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes
 CI compares 160,000 values and about 60,000 rows.
 
 The first exit criterion of the milestone still lacks one thing: the limit on the bytes of a whole transaction, which comes with the write buffer.
+
+## Milestone 2: the store
+
+The capability [`KvStore`](foundationdb.md#the-capability-kvstore), with FoundationDB and [in memory](testing.md#the-simulated-store). The program `tenax` does not use it yet.
+
+| Part | State |
+|---|---|
+| `KvStore` (`tenax-storage`) | Done |
+| FoundationDB 8.0.1 behind it (`tenax-fdb-ffi`) | Done on x86-64. The workflow for arm64 has not run with it yet |
+| Error codes | Done: all 325 of FoundationDB and 3 of our own. After 30 of these 328 the commit did not happen, after any other code that is unknown |
+| `SimKvStore` with its faults | Done. A list says [what is simpler](testing.md#the-simulated-store) than in FoundationDB |
+| Planted bug that needs one order of two commits | Done. It shrinks to two transactions, and its token repeats it |
+
+[`testkit store`](../testkit/README.md#the-simulated-store-against-foundationdb) runs the same scripts on both. On 25 December 2026, with three `fdbserver` processes of version 8.0.1:
+
+| Part | Runs | Differences |
+|---|---|---|
+| Random scripts, seeds 1, 2, 3 and 4711, the last one on a new cluster | 27,929, with 155,807 transactions and 118,468 reads | 0 |
+| Table of operations, inputs and states | 1,526, of which 696 break two rules or more | 0 |
+| Sizes around the largest transaction | 6 | 0 |
+| Orders of two transactions | All 131,943, with 8,275 conflicts | 0 |
+| Concurrent transactions, only on FoundationDB | 200 rounds, with 2,179 commits that shared a version | The judge found nothing wrong |
+| Checks of the C client, with 408 open transactions | 1 | No problem found |
+
+- Every run in CI does a small version: 200 scripts, the table, 543 orders and 10 rounds.
+- The orders still lack a renewed snapshot in between, so that exit criterion is open.
+- Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the comparison.
 
 ## Waiting for the owner
 
@@ -150,4 +177,6 @@ Ideas to put to the owner when their milestone begins. None of them is decided:
 
 ## Regression seeds
 
-No `bt1_` tokens yet.
+| Token | Where | What it repeats |
+|---|---|---|
+| `bt1_7_planted_356_1_0_0_0_0_0_1_1` | `storage/sim_planted_tests.blood` | A bug built in on purpose that needs one certain order of two commits. Shrinking leaves two transactions |

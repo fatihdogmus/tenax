@@ -61,6 +61,20 @@ The files `server/simulation*_tests.blood` test the loop of the program `tenax` 
 * **Scenarios:** `server/simulation_scenario_tests.blood` holds one exact story for each rule. There every choice of the tape is 0.
 * **What it cannot see:** real sockets, real threads and the C parser. A statement runs in one step there, so two tasks never touch memory at the same time.
 
+### The simulated store
+
+`SimKvStore` in `storage/sim_*.blood` is FoundationDB in memory, for tests. All servers of a simulation share one `SimWorld`, and each has a layer with its own server number. Everything follows from the limits, the plan and the clock, so the same plan gives the same events, whatever order the tasks run in.
+
+* **`SimLimits`** holds FoundationDB's limits and all delays. The defaults are the real limits. A test can make them small.
+* **`SimPlan`** holds the faults, and `SimPlan.draw` takes them from the tape. A test can also write them down: request number 3 of server 1 is slow, or waits until request number 5 of server 0 has happened (`Held`), or commit number 2 of server 0 fails in a certain way (`FailedCommit`). An empty plan has no faults.
+* **The faults:** slow requests and answers, held requests, refused commits, commits with an unknown outcome that happened, did not happen, or happen after the client saw the error, several commits with one version, a connection that loses one direction, a recovery that ends all open transactions, and a wrong wall clock.
+* **For the checks,** `SimWorld` gives all commits in their order (`landings`), the data (`contents`), how often each fault did something (`counts`), and all events as text (`events`).
+* **The judge of the store is FoundationDB itself.** [`testkit store`](../testkit/README.md#the-simulated-store-against-foundationdb) runs the same scripts on both and compares every answer, every error code and the data after each step.
+* **What is simpler than in FoundationDB:** Versions grow evenly with the time. Data has one copy, so a read never waits for a storage server that lags behind. Two transactions of one server do not share a watch or a read version. After a recovery, old versions can still be read. There is no batch priority and no limit on the speed of commits.
+* **In the interpreter** a cancelled scope is invisible ([why](blood-problems.md#not-reported)), so a simulation there must cancel reads with `stop_read` or `cancel`.
+
+**Seeds must be far apart.** Trial number *i* of `verify.check` and `verify.property` uses the seed plus *i*. So two campaigns with the seeds 1 and 2 run nearly the same trials. A program that runs several campaigns gives each a range of its own, as `store_first_seed` does.
+
 ## Comparison modes
 
 Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)

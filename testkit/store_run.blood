@@ -1,0 +1,335 @@
+namespace testkit
+
+const STORE_TRIES: u64 = 5
+const STORE_MOST_POLLS: u64 = 5_000
+const STORE_DUMP_ROWS: u32 = 10_000
+const STORE_FUTURE: i64 = 1_000_000_000
+const STORE_TOO_OLD: i64 = 1
+const STORE_AGED_VERSION: i64 = 10_000_000
+const STORE_AGED_AFTER_S: u64 = 30
+const STORE_SIMULATED_AGE_S: i64 = 30
+
+priv struct StoreAsked {
+    tag: u64
+    read: storage.Read
+}
+
+priv struct StoreRun {
+    events: Vec<StoreEvent> = []
+    versions: Vec<i64> = [0, 0, 0, 0]
+    asked: Vec<Vec<StoreAsked>> = [[], [], [], []]
+    rest: Vec<Option<storage.Read>> = [.None, .None, .None, .None]
+}
+
+pub fn store_portion_after(read: storage.Read, rows: storage.Rows) -> Option<storage.Read> {
+    if rows.is_empty() { return .None }
+    let last = rows.key(rows.len() - 1).to_vec()
+    match read {
+        .Range { span, max_rows, max_bytes, is_reverse, is_snapshot } => {
+            let left = if is_reverse {
+                storage.Span { begin: span.begin.clone(), end: last }
+            } else {
+                storage.Span { begin: store_after(last), end: span.end.clone() }
+            }
+            .Some(.Range { span: left, max_rows, max_bytes, is_reverse, is_snapshot })
+        },
+        _ => .None,
+    }
+}
+
+priv fn store_write(tx: storage.Transaction, write: StoreWrite) needs { storage.KvStore } {
+    match write {
+        .Set { key, value } => storage.KvStore.set(tx, key, value),
+        .Clear { key } => storage.KvStore.clear(tx, key),
+        .ClearRange { span } => storage.KvStore.clear_range(tx, span.begin, span.end),
+        .Mutate { atomic, key, operand } => storage.KvStore.mutate(tx, atomic, key, operand),
+        .Conflict { access, span } => storage.KvStore.add_conflict(tx, access, span.begin, span.end),
+    }
+}
+
+priv fn store_sweep(prefix: [u8], is_alone: bool, data: Vec<StoreRow>) -> Option<storage.Commit> needs { storage.KvStore } {
+    for _ in 0..STORE_TRIES {
+        match (try storage.KvStore.begin(storage.Begin { timeout_ms: STORE_CALM_TIMEOUT_MS })) {
+            .Ok(tx) => {
+                let span = store_prefix_span(prefix)
+                storage.KvStore.clear_range(tx, span.begin, span.end)
+                if is_alone {
+                    storage.KvStore.clear(tx, b"")
+                    storage.KvStore.mutate(tx, .SetVersionstampedValue, storage.METADATA_VERSION_KEY, Vec.zeroed_u8(14))
+                }
+                for row in data { storage.KvStore.set(tx, row.key, row.value) }
+                match (try storage.KvStore.commit(move tx)) {
+                    .Ok(done) => return done,
+                    .Err(_) => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+priv fn store_ask(tx: storage.Transaction, read: storage.Read) -> storage.Found needs { storage.KvStore } {
+    storage.KvStore.start_read(tx, 0, read)
+    match storage.KvStore.wait_answer(tx) {
+        .Some(answer) => answer.found.clone(),
+        .None => .Failed(storage.KvError { code: 0 }),
+    }
+}
+
+priv fn store_read_key(tx: storage.Transaction, key: Vec<u8>, mut rows: Vec<StoreRow>) -> Option<str> needs { storage.KvStore } {
+    match store_ask(tx, .Get { key: key.clone(), is_snapshot: true }) {
+        .Value(.Some(value)) => {
+            rows.push(StoreRow { key: key.clone(), value: value.clone() })
+            .None
+        },
+        .Value(.None) => .None,
+        other => .Some("$other"),
+    }
+}
+
+priv fn store_read_all(tx: storage.Transaction, prefix: [u8], mut rows: Vec<StoreRow>) -> Option<str> needs { storage.KvStore } {
+    let read: storage.Read = .Range {
+        span: store_prefix_span(prefix), max_rows: STORE_DUMP_ROWS, max_bytes: 0, is_reverse: false, is_snapshot: true,
+    }
+    let is_over = false
+    while !is_over {
+        match store_ask(tx, read) {
+            .Rows { rows: portion, has_more } => {
+                for i in 0..portion.len() {
+                    rows.push(StoreRow { key: portion.key(i).to_vec(), value: portion.value(i).to_vec() })
+                }
+                is_over = !has_more
+                if has_more {
+                    match store_portion_after(read, portion) {
+                        .Some(next) => { read = next.clone() },
+                        .None => return .Some("an empty portion with more to come"),
+                    }
+                }
+            },
+            other => return .Some("$other"),
+        }
+    }
+    .None
+}
+
+priv fn store_dump(prefix: [u8], is_alone: bool) -> StoreEvent needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: STORE_CALM_TIMEOUT_MS })) {
+        .Ok(tx) => {
+            let version = tx.version
+            let rows: Vec<StoreRow> = []
+            let problem: Option<str> = if is_alone { store_read_key(tx, [], mut rows) } else { .None }
+            if problem is .None { problem = store_read_all(tx, prefix, mut rows) }
+            if is_alone && problem is .None { problem = store_read_key(tx, store_meta_key(), mut rows) }
+            storage.KvStore.cancel(move tx)
+            match problem {
+                .Some(what) => .Odd { what: "reading all data gave $what" },
+                .None => .Data { version, rows },
+            }
+        },
+        .Err(error) => .Odd { what: "reading all data could not begin: ${error.code}" },
+    }
+}
+
+priv fn store_answers(tx: storage.Transaction, count: u64, polls: bool) -> Vec<storage.Answer> needs { storage.KvStore, std.sys.Clock } {
+    let answers: Vec<storage.Answer> = []
+    let pauses: u64 = 0
+    while polls && answers.len() < count && pauses < STORE_MOST_POLLS {
+        match storage.KvStore.take_answer(tx) {
+            .Some(answer) => answers.push(answer.clone()),
+            .None => {
+                pauses += 1
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+        }
+    }
+    while storage.KvStore.wait_answer(tx) is .Some(answer) { answers.push(answer.clone()) }
+    answers.sort_by_key { answer => answer.tag }
+    answers
+}
+
+priv fn store_begin(mut run: StoreRun, mut open: Vec<Option<storage.Transaction>>, tx: u64, at: StoreAt, timeout_ms: u32, reports: bool)
+    needs { storage.KvStore }
+{
+    let given: Option<i64> = match at {
+        .Fresh => .None,
+        .SameAs(other) => .Some(run.versions[other]),
+        .TooOld => .Some(STORE_TOO_OLD),
+        .Zero => .Some(0),
+        .Future => match (try storage.KvStore.begin(storage.Begin { timeout_ms: STORE_CALM_TIMEOUT_MS })) {
+            .Ok(probe) => {
+                let version = probe.version
+                storage.KvStore.cancel(move probe)
+                .Some(version + STORE_FUTURE)
+            },
+            .Err(_) => .None,
+        },
+    }
+    let options = storage.Begin { timeout_ms, at: given, reports_conflicts: reports }
+    match (try storage.KvStore.begin(options)) {
+        .Ok(begun) => {
+            let version = begun.version
+            let is_as_given = if given is .Some(wanted) { wanted == version } else { !(at is .Future) }
+            run.versions[tx] = version
+            run.events.push(.Began { tx, version, is_given: given is .Some(_), is_as_given })
+            let before = std.mem.replace<Option<storage.Transaction>>(mut open[tx], .Some(move begun))
+            if move before is .Some(old) { storage.KvStore.cancel(move old) }
+        },
+        .Err(error) => run.events.push(.Refused { tx, code: error.code }),
+    }
+    run.asked[tx] = []
+    run.rest[tx] = .None
+}
+
+priv fn store_start(mut run: StoreRun, tx: storage.Transaction, slot: u64, tag: u64, read: storage.Read) needs { storage.KvStore } {
+    storage.KvStore.start_read(tx, tag, read)
+    run.asked[slot].push(StoreAsked { tag, read: read.clone() })
+    run.events.push(.Started { tx: slot, tag, read: read.clone() })
+}
+
+priv fn store_wait(mut run: StoreRun, tx: storage.Transaction, slot: u64, polls: bool) needs { storage.KvStore, std.sys.Clock } {
+    let waiting: Vec<StoreAsked> = std.mem.take(mut run.asked[slot])
+    let answers = store_answers(tx, waiting.len(), polls)
+    if answers.len() != waiting.len() {
+        run.events.push(.Odd { what: "$slot got ${answers.len()} answers to ${waiting.len()} reads" })
+    }
+    for answer in answers {
+        if answer.found is .Rows { rows, has_more } {
+            for asked in waiting {
+                if asked.tag == answer.tag { run.rest[slot] = if has_more { store_portion_after(asked.read, rows) } else { .None } }
+            }
+        }
+    }
+    run.events.push(.Answered { tx: slot, answers })
+}
+
+priv fn store_commit(mut run: StoreRun, mut open: Vec<Option<storage.Transaction>>, tx: u64) needs { storage.KvStore } {
+    let taken = std.mem.replace<Option<storage.Transaction>>(mut open[tx], .None)
+    if move taken is .Some(ending) {
+        match (try storage.KvStore.commit(move ending)) {
+            .Ok(commit) => run.events.push(.Committed { tx, commit }),
+            .Err(failed) => run.events.push(.NotCommitted { tx, code: failed.error.code, conflicts: failed.conflicts.clone() }),
+        }
+    }
+}
+
+priv fn store_cancel(mut run: StoreRun, mut open: Vec<Option<storage.Transaction>>, tx: u64) needs { storage.KvStore } {
+    let taken = std.mem.replace<Option<storage.Transaction>>(mut open[tx], .None)
+    if move taken is .Some(ending) {
+        storage.KvStore.cancel(move ending)
+        run.events.push(.Cancelled { tx })
+    }
+}
+
+priv fn store_step(mut run: StoreRun, mut open: Vec<Option<storage.Transaction>>, step: StoreStep) needs { storage.KvStore, std.sys.Clock } {
+    match step {
+        .Begin { tx, at, timeout_ms, reports } => store_begin(mut run, mut open, tx, at, timeout_ms, reports),
+        .Start { tx, tag, read } => {
+            if open[tx] is .Some(on) { store_start(mut run, on, tx, tag, read) }
+        },
+        .More { tx, tag } => {
+            if open[tx] is .Some(on) {
+                let next = run.rest[tx].clone()
+                match next {
+                    .Some(read) => store_start(mut run, on, tx, tag, read),
+                    .None => run.events.push(.NoMore { tx }),
+                }
+            }
+        },
+        .Stop { tx, tag } => {
+            if open[tx] is .Some(on) {
+                storage.KvStore.stop_read(on, tag)
+                run.asked[tx].retain { asked => asked.tag != tag }
+                run.events.push(.Stopped { tx, tag })
+            }
+        },
+        .Wait { tx, polls } => {
+            if open[tx] is .Some(on) { store_wait(mut run, on, tx, polls) }
+        },
+        .Write { tx, write } => {
+            if open[tx] is .Some(on) {
+                store_write(on, write)
+                run.events.push(.Wrote { tx, write: write.clone() })
+            }
+        },
+        .Commit { tx } => store_commit(mut run, mut open, tx),
+        .Cancel { tx } => store_cancel(mut run, mut open, tx),
+        .Sleep { ms } => {
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            run.events.push(.Slept { ms })
+        },
+    }
+}
+
+pub fn store_play(prefix: [u8], script: StoreScript, shows_data: bool) -> Vec<StoreEvent> needs { storage.KvStore, std.sys.Clock } {
+    let run = StoreRun {}
+    let open: Vec<Option<storage.Transaction>> = Vec.new_linear<Option<storage.Transaction>>()
+    for _ in 0..STORE_SLOTS { open.push_linear(.None) }
+    for step in script.steps {
+        store_step(mut run, mut open, step)
+        if shows_data && step is .Commit { .. } { run.events.push(store_dump(prefix, script.is_alone)) }
+    }
+    Vec.drain_with<Option<storage.Transaction>>(move open) { move slot =>
+        if move slot is .Some(left) { storage.KvStore.cancel(move left) }
+    }
+    if shows_data { run.events.push(store_dump(prefix, script.is_alone)) }
+    std.mem.take(mut run.events)
+}
+
+pub fn store_open(prefix: [u8], script: StoreScript) -> StoreTranscript needs { storage.KvStore } {
+    let started_by = store_sweep(prefix, script.is_alone, script.data)
+    let start = script.data.clone()
+    if script.is_alone && started_by is .Some(commit) {
+        start.push(StoreRow { key: store_meta_key(), value: store_joined(commit.stamp, b"") })
+    }
+    let events: Vec<StoreEvent> = if started_by is .None { [.Odd { what: "the first data could not be written" }] } else { [] }
+    StoreTranscript { start, started_by, events }
+}
+
+pub fn store_close(prefix: [u8], is_alone: bool) -> Option<str> needs { storage.KvStore } {
+    if store_sweep(prefix, is_alone, []) is .None { .Some("the data could not be removed") } else { .None }
+}
+
+pub fn store_left_behind(prefix: [u8]) -> Option<str> needs { storage.KvStore } {
+    match store_dump(prefix, false) {
+        .Data { rows, .. } => if rows.is_empty() { .None } else { .Some("${rows.len()} rows are left behind") },
+        .Odd { what } => .Some(what.clone()),
+        _ => .None,
+    }
+}
+
+pub fn store_run(prefix: [u8], script: StoreScript) -> StoreTranscript needs { storage.KvStore, std.sys.Clock } {
+    let transcript = store_open(prefix, script)
+    if transcript.started_by is .Some(_) {
+        transcript.events.append_move(store_play(prefix, script, true))
+        if store_close(prefix, script.is_alone) is .Some(problem) { transcript.events.push(.Odd { what: problem }) }
+    }
+    transcript
+}
+
+pub fn store_wait_until_aged() -> Option<str> needs { storage.KvStore, std.sys.Clock } {
+    for _ in 0..STORE_AGED_AFTER_S {
+        match (try storage.KvStore.begin(storage.Begin { timeout_ms: STORE_CALM_TIMEOUT_MS })) {
+            .Ok(probe) => {
+                let version = probe.version
+                storage.KvStore.cancel(move probe)
+                if version >= STORE_AGED_VERSION { return .None }
+            },
+            .Err(error) => return .Some("the cluster does not answer: code ${error.code}"),
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    .Some("the cluster's version is still below $STORE_AGED_VERSION")
+}
+
+pub fn store_run_simulated(prefix: [u8], script: StoreScript) -> StoreTranscript
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan {})
+    let transcript = provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        std.sys.Clock.sleep(std.time.seconds(STORE_SIMULATED_AGE_S))
+        store_run(prefix, script)
+    }
+    std.sync.Shared.release_mutex(move world)
+    transcript
+}
