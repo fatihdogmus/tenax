@@ -10,9 +10,9 @@
 
 ## Exit criteria
 
-* [ ] Statements are cancelled through the load balancer, and each one ends early, whichever server the request reaches.
-* [ ] Killing a SQL node drops only its own sockets; other SQL nodes continue uninterrupted.
-* [ ] While clients connect all the time through HAProxy, each Tenax server is stopped and started again in turn. No new connection fails, and no statement that is running is cut before the shutdown timeout.
-* [ ] A Tenax server's machine vanishes without closing its connections. Its clients get an error soon and not after minutes, and can connect again. A server that is only slow for a moment keeps its sessions.
-* [ ] A Tenax server that is added under load gets its share of new connections, without a change of the configuration and without being flooded.
-* [ ] The same load runs through PgBouncer in transaction mode, beside the application, also with prepared statements and cancelled statements.
+* [x] Statements are cancelled through the load balancer, and each one ends early, whichever server the request reaches.
+* [x] Killing a SQL node drops only its own sockets; other SQL nodes continue uninterrupted.
+* [x] While clients connect all the time through HAProxy, each Tenax server is stopped and started again in turn. No new connection fails, and no statement that is running is cut before the shutdown timeout.
+* [x] A Tenax server's machine vanishes without closing its connections. Its clients get an error soon and not after minutes, and can connect again. A server that is only slow for a moment keeps its sessions.
+* [x] A Tenax server that is added under load gets its share of new connections, without a change of the configuration and without being flooded.
+* [x] The same load runs through PgBouncer in transaction mode, beside the application, also with prepared statements and cancelled statements.

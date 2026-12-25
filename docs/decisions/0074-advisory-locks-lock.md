@@ -52,3 +52,8 @@ A simulated cluster under faults never has two sessions that both hold the same 
 
 * Good, because applications start.
 * Bad, because two servers could change the schema at once and damage it, and nobody would see why.
+
+## More information
+
+The design that this record asks for is [ADR-0079](0079-advisory-locks-with-a-fence.md). What `LOCK TABLE` and `lock_timeout` do is in
+[transactions.md](../transactions.md#advisory-locks).

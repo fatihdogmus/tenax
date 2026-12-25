@@ -37,8 +37,9 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 
 ## A cluster for Tenax
 
-The program `tenax` needs a running FoundationDB cluster. The commands that start it (`wire --tenax`, `passwords --tenax`, `drivers --tenax`, `load` and
-`cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it at the end.
+The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
+`queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
 With `--cluster-file FILE` they use a cluster that is already running, and start none. For the three processes of `compose.yaml`, start them with
@@ -59,8 +60,10 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit run test_setup boolean` | Runs only these. Most tests need `test_setup` first |
 | `testkit/out/testkit run --suite isolation` | Runs PostgreSQL's isolation tests instead |
 | `testkit/out/testkit run --suite hermitage` | Runs the Hermitage scenarios, and the [serial-order check](#the-serial-order-check) |
+| `testkit/out/testkit run --tenax PROGRAM` | Runs the regression tests [against Tenax](#the-regression-tests-against-tenax) |
 | `testkit/out/testkit self-test` | Shows that the runner fails when it must |
 | `testkit/out/testkit check-vendored` | Checks that no vendored test was changed, added or deleted |
+| `testkit/out/testkit check-history` | Checks that [no passed statement was taken off its list](#no-statement-goes-backwards) |
 | `testkit/out/testkit audit` | Lists the features each test needs, in `docs/audit/regression-features.md` |
 | `testkit/out/testkit audit join` | Shows them for one test, with line numbers |
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
@@ -68,9 +71,11 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
+| `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
+| `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -78,7 +83,13 @@ container. It drops and creates the database `regression` on that server, or `is
 other two suites. For those, the server needs the function `pg_isolation_test_session_is_blocked`, which `isolationtester` calls to
 find out who waits, and it must allow 3 prepared transactions.
 
-Do not start two runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
+Do not start two of these runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
+
+A run of the regression tests also counts the [core statements](../docs/testing.md#the-core-statements): in the core files of `tiers.toml`, the statements
+that need only Tier A, as the [audit](#why-it-works-this-way) sorts them. So it asks the oracle for the signatures of PostgreSQL's functions, in the
+container that `--container` names, whatever server it tests. A run of all tests fails if the audit finds another number of core statements than
+`core_statements` says. A core statement passes if it passes in order-aware mode. One that was not scored counts as not passed. PostgreSQL itself
+misses two for that reason: `create_table` hides them with `\set ECHO none`.
 
 After a run that was interrupted, or whose server crashed, start with an empty server: run
 `docker compose down --volumes` and step 6 again. Roles and tablespaces are not part of a database, so they stay behind
@@ -88,7 +99,7 @@ The results are in `testkit/out/` (or where `--out` says):
 
 | File | Contents |
 |---|---|
-| `scoreboard.md` | Pass rates per tier, and the tests that failed |
+| `scoreboard.md` | Pass rates per tier, the tests that failed, the core statements of each core file, and [what to fix next](#what-to-fix-next) |
 | `scoreboard.json` | The same for every test, with the lines of each failed statement |
 | `regression.diffs` | Expected and actual output side by side, as from `diff` |
 | `results/` | What psql or `isolationtester` printed |
@@ -103,6 +114,43 @@ docker exec --workdir /regress-build tenax-psql-1 /regress-lib/pg_isolation_regr
 ```
 
 When you are done: `docker compose down --volumes`
+
+### The regression tests against Tenax
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress
+testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress test_setup boolean
+```
+
+The command starts the program on a free port of `127.0.0.1`, with [a cluster of its own](#a-cluster-for-tenax), and psql in a container of its own on
+this computer's network, so that two such runs do not disturb each other. The oracle is only asked for the signatures: no test runs on it. The program
+starts with `--login trust`, the databases `regression`, `postgres` and `template1`, the superuser `postgres`, the version of PostgreSQL 18.6 and the
+settings that `pg_regress` gives its database. The runner does not drop or create the database, because Tenax cannot.
+
+Only the regression suite runs this way, one test at a time, because Tenax does not wait for locks but reports `40001`, so the results of tests at the
+same time would depend on timing. So `--parallel`, `--host`, `--port`, `--user` and the other suites are refused.
+
+The command does not ask that every test passes. It fails if a [statement goes backwards](#no-statement-goes-backwards), or if the program does not end
+with exit code 0 after `SIGTERM`. A run of a few tests is good for a quick look, but it can name statements that fail only because the tests before
+them did not run.
+
+### What to fix next
+
+The scoreboard of the regression tests ends with a list of causes, sorted by how many statements each one holds back. A failing statement counts for
+
+1. every feature above Tier A that it needs, as the audit says,
+2. else the statement that aborted its transaction, or that should have made or changed what it uses: it takes over the cause of that statement,
+3. else the error that PostgreSQL does not give, without its names and numbers,
+4. else the kind of difference, such as other rows or other column headings.
+
+A refusal ("... is not supported yet") always counts for itself. The table of causes explains its columns. The list has gaps:
+
+- Only the first thing that breaks a table is named. The next cause appears when the first one is fixed.
+- A file that uses tables of another file, except `test_setup`, shows their absence as a cause of its own.
+- Accepted differences in `ledger.toml` are still on the list.
 
 ## How it decides
 
@@ -145,6 +193,27 @@ What the check cannot see:
 - A needless conflict, as long as one transaction commits.
 - How many rows a statement changed, because `isolationtester` does not print it. Add `RETURNING` to a step where it matters.
 - The SQLSTATE, which `isolationtester` does not print. It goes by the message, `could not serialize access`.
+
+## No statement goes backwards
+
+`testkit/passed/<test>.txt` lists the statements of a regression test that have passed: on each line, the number of the line where
+a statement starts in PostgreSQL's script. A statement on a list must go on passing, also if other statements begin to pass.
+
+`run --tenax` compares each statement with the lists. When statements begin to pass that are not listed, it fails too, because nothing protects
+them yet. Run all tests again with `--record`, and commit the lists with your change. `--record` only adds lines. Two changes that add lines to the
+same list merge without a conflict.
+
+Some statements pass by accident: a query that should find no rows also finds none if the `INSERT` before it was refused. Such a statement is not put
+on a list, because later progress could make it fail. It counts as an accident if something it uses is broken and its answer has only what missing data
+would give too: no output, no rows, only empty cells, `0`, `t` or `f`, or an error that something does not exist. A statement that is already on a
+list stays there.
+
+Never take a line off a list. If a change has to give a statement up, add an entry to `testkit/given_up.toml`, which only the
+project's owner approves. The line stays on its list. When the statement passes again, remove the entry.
+
+`check-history` fails if a list has ever held a line, in any commit before the current one or in it, that it does not hold now.
+So a line that was taken off stays visible. It also fails if [counted work](#counted-work) rose without a new reason. It needs Git and the whole
+history, so it fails in a shallow clone.
 
 ## Wire scripts
 
@@ -376,6 +445,62 @@ What it cannot see:
 - A mistake that needs a longer or rarer combination than the drawn ones.
 - How other clients than `psql` prepare a password.
 
+## Queries nobody has seen
+
+`queries` draws new queries from a seed, runs each on PostgreSQL 18.6 and on Tenax, and compares every reply. If the pass rate of the test suites
+rises and this rate does not, Tenax is being fitted to the tests.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit queries --tenax testkit/out/tenax
+testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
+testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
+```
+
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps. The same seed and number
+always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
+too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
+For each kind the command prints the script, what Tenax said, and the command that repeats it.
+
+| File in `testkit/out/queries/` (or `--out`) | Contents |
+|---|---|
+| `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece |
+| `failures/<n>.wire` | The small script of each kind, with PostgreSQL's replies |
+
+It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
+It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
+
+`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
+
+To keep a failure as a wire script, copy it to `testkit/wire/` under a new name and run `record-wire` on it, because the database there has another name.
+
+**To add a piece,** which is a part of SQL that Tenax has learned:
+
+1. Write a function in a new file `queries/piece_<name>.blood`. It draws from the tape and calls `drawn.add` once for each statement.
+2. Add one line to `query_pieces`, with a name and a weight.
+
+- Draw the kind first and then the value. Choice 0 is the simplest, so that a failure can shrink.
+- After each element of a list, call `t.mark`, so that shrinking can remove it at once.
+- At most one part of a statement may fail, or several that contain each other, such as `(1 / 0) + 1`. PostgreSQL does not promise which of two separate errors it reports.
+- Set `is_free` if PostgreSQL does not promise the order of the rows. Compute nothing over such rows that can fail.
+- Never remove a piece because Tenax fails it.
+
+What is not compared:
+
+- The order of rows from a table. The same rows must come, each as often.
+- What [wire scripts do not compare](#what-is-not-compared) either.
+- What differs on purpose, such as `version()` and some catalog tables. It is never drawn. `query_exclusions.blood` lists it with the reasons, and
+  the command prints how many entries it has.
+
+What it cannot see:
+
+- A feature that no piece draws. A new feature counts only when it has a piece.
+- Two mistakes of the same kind, such as two different wrong values. The second one shows up when the first is fixed.
+- Sessions that overlap, cancelled statements and large results.
+- How long a query takes, unless it needs more than ten seconds.
+
 ## Real drivers
 
 Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
@@ -478,6 +603,37 @@ to the bounds, and fails if a value is out of its bound.
 
 Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
 [removes it](../docs/server.md#the-server-number). The command does not wait for that.
+
+## One address for clients
+
+Clients reach all servers at [one address](../docs/architecture.md#how-clients-reach-a-server), through HAProxy. `one-address` starts the containers of
+`compose.servers.yaml` (FoundationDB, three servers, HAProxy and PgBouncer), sends clients to that address, and disturbs the servers meanwhile.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit one-address
+testkit/out/testkit one-address --only restart --seed 7
+```
+
+It needs Docker, and FoundationDB's client library ([pkg/fdb-ffi/README.md](../pkg/fdb-ffi/README.md)). The containers belong to a project
+`tenax-one-address-<process number>` with free ports, and are removed at the end. If a run was killed, the next one removes what it left.
+
+In every scenario, short visits come all the time. A visit logs in, sends a few statements, checks the value of each answer and leaves. The command prints what it
+measured next to the bounds, and fails if a value is out of its bound. If something failed, it also prints the last lines of the servers' and
+HAProxy's logs, without the servers' lines about single statements.
+
+| Scenario | What happens | What must hold |
+|---|---|---|
+| `cancel` | Sleeping statements on all servers are cancelled through HAProxy, first one after another and then all at once | Each ends with `57014` within 2 seconds, and no other statement is hit. Some requests reach the server of their session, and some another one |
+| `kill` | One server is killed | Its sessions end at once. Nobody else loses a session or a statement, and new clients are served. Only a client that is just connecting to the lost server when HAProxy gives it up is cut too, and must connect again |
+| `restart` | Each server in turn is stopped and started again | No visit fails. A statement that can end before the shutdown timeout is answered, and a longer one gets `57P01` when the timeout is over, not before |
+| `pause` | Each server in turn stands still for 1 to 3 seconds | Everybody waits, and nobody loses anything |
+| `vanish` | One server is cut off from the network | Its clients are cut off within 12 seconds and served when they connect again. HAProxy gave it up because its health check got no answer. As in `kill`, a client that is just connecting to it at that moment is cut too |
+| `add` | A fourth server joins, and is taken away at the end | No client reaches it before it is ready. It fills slowly, and then holds its fair share of the open sessions and goes on getting new ones. HAProxy is not restarted |
+| `pool` | The clients use PgBouncer. Statements are cancelled, then one server is stopped and started again | PgBouncer needs fewer connections than it has clients. At most 1 in 100 statements is lost during the stop, and only together with its server connection |
+
+`--seed` changes the choices: what the visits do, how long statements sleep, and which server is hit.
 
 ## The simulated store against FoundationDB
 
@@ -617,6 +773,41 @@ byte by byte, and drops the database again. It prints one line for each table. I
 on a row that only Tenax has, and on a reason that no difference is left for. The options `--host`, `--port` and `--user` name the server, as
 seen from this computer.
 
+## Counted work
+
+`work/work.toml` says how much work a fixed set of statements does in FoundationDB. `blood test` runs each of them on the simulated store without
+faults, with the server's own `Connection`, and fails if a count differs from the file in either direction. Times are not measured, because they
+vary too much.
+
+For each scenario it counts:
+
+- **requests:** read versions fetched, reads of a key or a range (every further portion of a range is one), commits of a transaction that wrote or
+  added a write conflict, and watches. A transaction that begins at a known version and a read-only commit cost nothing.
+- **rounds:** how often the program waited for the cluster after it had asked for something new. Ten reads that are asked together are one round,
+  ten reads asked one after another are ten.
+- **keys_read** and **bytes_read:** the rows and values that were answered, with their keys. A key that was not found counts too.
+- **keys_written** and **bytes_written:** each `set`, `clear`, `clear_range` and `mutate`, with its keys, value and operand.
+
+Only the work between the start and the end of a scenario counts. Making the database is not part of any entry.
+
+**A count changed.** The message prints the whole entry, ready to copy.
+
+- A higher count: find the needless trip. If the work is needed, write the new number and add or change the `reason`. A rise needs a `reason` that
+  differs from the one the accepted number came with.
+- A lower count: write the lower number. From then on it is protected.
+- Entries are never removed or renamed. `testkit/out/testkit check-history` compares the versions of the file in Git, oldest first, and names every rise
+  without a new `reason` and every entry that is gone.
+
+**Add a scenario.** Run the statement in `work_tests.blood`, take the tally before and after it, and give the result a name of its own. The test
+then prints the entry that `work.toml` must get. Assert that the statement succeeded, so that an error cannot look like a cheap statement.
+
+**What it cannot see:**
+
+- Work of background tasks, and of a server's own start and login code that the scenarios do not call.
+- Retries, renewals and ranges that a real cluster splits, because the simulated store has no faults and a scenario is over at once.
+- Reads that the real client answers from its own memory, such as `\xff/metadataVersion`, count like all others.
+- A read whose answer is never taken counts as a request, but none of its keys.
+
 ## Why it works this way
 
 **Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_scram.blood`, `wire_run.blood`, `wire_net.blood`)
@@ -665,6 +856,25 @@ seen from this computer.
 - The server's log is read all the time, because a server whose log is not read drops lines.
 - In `large`, the test tool makes a message before it starts to measure, and sends the same bytes again. After each 1 MiB, or one call that sends more, it
   looks at the other client. This keeps its own work small, but that work is still part of the measured time.
+
+**One address for clients** (`one_address/`)
+
+- The part that talks to the servers only writes down what happened to each visit. Whether that was right is decided afterwards by functions that touch
+  nothing, so tests can hand them wrong records of every kind.
+- A scenario also fails if the thing it is about never happened, for example if no statement was still running when the shutdown timeout ended.
+- A Docker command takes a while, and nobody knows when in that time it took effect. The bounds hold for every moment between its start and its end.
+- The health check decides that a server is gone after several failures, not after one, so a short pause cuts nobody. That is also why the clients of a
+  vanished server wait for some seconds.
+- A killed container does not refuse connections. Docker removes its network, so there is only silence, as from a vanished server. HAProxy tries another
+  server after a short wait. But when it gives a server up, it cuts everybody who belongs to that server at once, also a client whose connection to it is
+  still being made. No setting avoids that while the sessions of a silent server are cut. So `kill` and `vanish` allow it at that moment only, and only for
+  clients that were not logged in yet. HAProxy's statistics tell when the moment was.
+- In `add`, longer sessions run beside the visits. Without them the servers would hold hardly any open sessions, and a server that is flooded would look like
+  one that is not.
+- HAProxy balances the open sessions, not the new connections. So in `add` the fair share is judged by the open sessions. The share of new connections swings
+  by chance, and its wide bounds only show that the new server goes on getting some.
+- PgBouncer closes a client's connection if it loses the server connection that runs the client's statement. So in `pool` a lost statement ends its visit
+  too, and the bound counts both as one. The client gets the server's `57P01`, or PgBouncer's own `08P01`.
 
 **The simulated store against FoundationDB** (`store_*.blood`)
 
@@ -750,13 +960,15 @@ seen from this computer.
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `cluster/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
-- `tiers.toml`: which tier each test is in. Only the owner may change it.
+  `passwords/`, `queries/`, `cluster/`, `one_address/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+- `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
+- `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
 - `hermitage/`: the Hermitage scenarios.
 - `wire/`: our own wire scripts.
+- `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.
 - `drivers/`: the programs that use real drivers, and the image for them.
 - `foundationdb.sha256`: the checksums of `fdbserver` and `fdbcli`, which are the version of the client in `pkg/fdb-ffi/`.
@@ -766,4 +978,5 @@ To move to another PostgreSQL version, replace `third_party/postgres-regress/`, 
 `third_party/postgres-catalog/`, change the version and checksums in `oracle/Dockerfile`, `drivers/Dockerfile` and `psql.blood`. PostgreSQL's
 `COPYRIGHT` file belongs into each of these directories. Then change the version in `wire_run.blood` and `wire_tenax.blood`, record all wire scripts
 again, read what changed in them, run `testkit/out/testkit catalog-data` and `testkit/out/testkit catalog`, and run
-`testkit/out/testkit list-vendored`.
+`testkit/out/testkit list-vendored`. The lists in `passed/` hold line numbers of the old scripts, and Git's history keeps asking for them. So give
+the lists of the new version a directory of their own (`PASSED` in `passed.blood`), and check that they hold as many statements as the old ones.
