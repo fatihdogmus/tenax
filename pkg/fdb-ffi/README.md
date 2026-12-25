@@ -26,6 +26,9 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
   `on_ready` on its network thread when a read ends. That moves the read from the list `open` to the list `done`, and
   rings the bell only if `done` was empty. The task waits for the bell through `std.sys.Poll`. So one task waits for
   any number of reads, and taking an answer looks at the first entry only.
+- Nothing rings the bell for an [interruption](../../docs/foundationdb.md#the-capability-kvstore). A wait that can be
+  interrupted ends its poll at the latest after the time that `storage.Interrupts.patience` allows, and asks again. Every
+  other wait polls without an end.
 - The bell is registered with `.Edge` and never read. Each ring is a new event, so nothing is missed. A ring for an
   answer that was already taken only makes the task look once more.
 - An open transaction uses up to three descriptors: the bell, the `epoll` of its poller, and one that Blood opens when a
@@ -56,7 +59,7 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
   only if there is a commit version.
 - After 1020 the conflicting ranges are read from `\xff\xff/transaction/conflicting_keys/` of the same transaction. If
   that fails, the error is still 1020, without ranges.
-- A commit whose scope is cancelled fails with 1101, which counts as unknown: it may still happen.
+- A commit whose scope is cancelled, or that is interrupted, fails with 1101, which counts as unknown: it may still happen.
 - `fdb_transaction_add_conflict_range` is the only write that reports its error at once. `shim.c` then clears the same
   impossible range, so that the error shows in the next read or the commit, as for every other write.
 - Keys and values longer than 1 MiB are cut to that length on the way to FoundationDB, which refuses them anyway (2102,

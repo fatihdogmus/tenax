@@ -15,6 +15,7 @@ Core OLTP SQL on a distributed core that survives network splits.
 3. **Online rebalancing:** Adding/excluding FDB storage processes under active load moves data automatically with nothing worse than retryable errors.
 4. **Tier A Postgres compatibility:** 100% of Tier A passes serially and in parallel (order-aware mode) with frozen expected files and an empty or owner-approved ledger, and the owner's share of the [core statements](../testing.md#the-core-statements) passes; full-suite scoreboard tracked on every commit.
 5. **Ubiquitous PBT:** Codec order/round-trip, algebraic hash/equality coherence, wire text-vs-binary, stateful `SimKvStore` ↔ FDB 8.0 conformance, metamorphic planner equivalence, and shrunk differential SQL fuzzing all pass in CI.
+6. **Deployment:** somebody else can install Tenax by the guides, with Docker Compose and with the Helm chart.
 
 ## Phase 2: Scale (Milestones 8–10)
 

@@ -17,18 +17,20 @@ priv struct Held {
 struct Client {
     held: std.sync.Mutex<Held>
     most_transactions: u64
+    never: storage.Interrupts
 }
 
 fn start_client(library: str, cluster: str, sizes: FdbSizes) -> Client needs { Fdb } fails { storage.KvError } {
     if !is_loaded(library) { fail kv_error(storage.NO_CLIENT_LIBRARY) }
     check(start_network(cluster))?
     let held = std.sync.Mutex.new(Held { transactions: 0, waiters: Map.new() })
-    Client { held: move held, most_transactions: sizes.open_transactions }
+    Client { held: move held, most_transactions: sizes.open_transactions, never: storage.Interrupts.new() }
 }
 
 fn stop_client(move client: Client) needs { Fdb } {
-    let Client { held, most_transactions: _ } = move client
+    let Client { held, most_transactions: _, never } = move client
     let _ = std.sync.Mutex.into_inner(move held)
+    never.release()
     Fdb.stop()
 }
 
@@ -50,10 +52,12 @@ priv fn start_network(cluster: str) -> i32 needs { Fdb } {
     }
 }
 
-fn Client.begin(client: Client, options: storage.Begin) -> storage.Transaction
-    needs { Fdb, std.sys.Poll }
-    fails { storage.KvError }
-{
+fn Client.begin(
+    client: Client,
+    options: storage.Begin,
+    interrupts: storage.Interrupts,
+    key: u64,
+) -> storage.Transaction needs { Fdb, std.sys.Poll } fails { storage.KvError } {
     if !client.take_place() { fail kv_error(storage.TOO_MANY_TRANSACTIONS) }
     errdefer client.give_place_back()
     let inbox = client.open_inbox()?
@@ -64,7 +68,7 @@ fn Client.begin(client: Client, options: storage.Begin) -> storage.Transaction
         return storage.Transaction.open(inbox.raw, at)
     }
     Fdb.start_version(inbox)
-    let version = client.wait_for_number(inbox, VERSION)?
+    let version = client.wait_for_number(inbox, VERSION, interrupts, key)?
     storage.Transaction.open(inbox.raw, version)
 }
 
@@ -127,14 +131,25 @@ priv fn Client.wait(client: Client, inbox: Inbox, timeout_ns: Option<u64>) needs
     client.held.with { mut held => held.waiters.insert(inbox.raw, move waiter) }
 }
 
-fn Client.wait_answer(client: Client, inbox: Inbox) -> Option<storage.Answer> needs { Fdb, std.sys.Poll } {
+priv fn Client.wait_unless(client: Client, inbox: Inbox, interrupts: storage.Interrupts, key: u64) -> bool
+    needs { std.sys.Poll }
+{
+    let timeout_ns: Option<u64> = match interrupts.patience(key, std.perf.now_ns()) {
+        .Over => return false,
+        .For(most) => .Some(most),
+        .Endless => .None,
+    }
+    client.wait(inbox, timeout_ns)
+    true
+}
+
+fn Client.wait_answer(client: Client, inbox: Inbox, interrupts: storage.Interrupts, key: u64) -> Option<storage.Answer>
+    needs { Fdb, std.sys.Poll }
+{
     loop {
         let answer = next_answer(inbox)
         if answer.is_some() || !Fdb.has_requests(inbox) { break answer }
-        if !std.tasks.scope_cancelled() {
-            client.wait(inbox, .None)
-            continue
-        }
+        if client.wait_unless(inbox, interrupts, key) { continue }
         let tag: u64 = 0
         if Fdb.give_up(inbox, mut tag) {
             break Option.Some(storage.Answer { tag, found: .Failed(kv_error(OPERATION_CANCELLED)) })
@@ -154,14 +169,17 @@ fn Client.wait_change(client: Client, inbox: Inbox, timeout_ms: u32) -> Option<s
     }
 }
 
-priv fn Client.wait_for(client: Client, inbox: Inbox, kind: i32, mut finished: Finished) -> Request
-    needs { Fdb, std.sys.Poll }
-    fails { storage.KvError }
-{
+priv fn Client.wait_for(
+    client: Client,
+    inbox: Inbox,
+    kind: i32,
+    mut finished: Finished,
+    interrupts: storage.Interrupts,
+    key: u64,
+) -> Request needs { Fdb, std.sys.Poll } fails { storage.KvError } {
     loop {
         let .Some(request) = Fdb.next(inbox, mut finished) else {
-            if std.tasks.scope_cancelled() { fail kv_error(OPERATION_CANCELLED) }
-            client.wait(inbox, .None)
+            if !client.wait_unless(inbox, interrupts, key) { fail kv_error(OPERATION_CANCELLED) }
             continue
         }
         if finished.kind == kind { break request }
@@ -169,44 +187,44 @@ priv fn Client.wait_for(client: Client, inbox: Inbox, kind: i32, mut finished: F
     }
 }
 
-priv fn Client.wait_for_number(client: Client, inbox: Inbox, kind: i32) -> i64
+priv fn Client.wait_for_number(client: Client, inbox: Inbox, kind: i32, interrupts: storage.Interrupts, key: u64) -> i64
     needs { Fdb, std.sys.Poll }
     fails { storage.KvError }
 {
     let finished = Finished {}
-    let request = client.wait_for(inbox, kind, mut finished)?
+    let request = client.wait_for(inbox, kind, mut finished, interrupts, key)?
     Fdb.free(request)
     check(finished.error)?
     finished.number
 }
 
-fn Client.commit(client: Client, inbox: Inbox) -> Option<storage.Commit>
+fn Client.commit(client: Client, inbox: Inbox, interrupts: storage.Interrupts, key: u64) -> Option<storage.Commit>
     needs { Fdb, std.sys.Poll }
     fails { storage.CommitError }
 {
     defer client.end_transaction(inbox)
-    try { client.send_commit(inbox)? } catch {
-        error => fail storage.CommitError { error, conflicts: client.read_conflicts(inbox, error) },
+    try { client.send_commit(inbox, interrupts, key)? } catch {
+        error => fail storage.CommitError { error, conflicts: client.read_conflicts(inbox, error, interrupts, key) },
     }
 }
 
-priv fn Client.send_commit(client: Client, inbox: Inbox) -> Option<storage.Commit>
+priv fn Client.send_commit(client: Client, inbox: Inbox, interrupts: storage.Interrupts, key: u64) -> Option<storage.Commit>
     needs { Fdb, std.sys.Poll }
     fails { storage.KvError }
 {
     Fdb.start_commit(inbox)
-    let version = client.wait_for_number(inbox, COMMIT)?
+    let version = client.wait_for_number(inbox, COMMIT, interrupts, key)?
     if version < 0 { return .None }
-    Option.Some(storage.Commit { version, stamp: client.wait_for_stamp(inbox)? })
+    Option.Some(storage.Commit { version, stamp: client.wait_for_stamp(inbox, interrupts, key)? })
 }
 
-priv fn Client.wait_for_stamp(client: Client, inbox: Inbox) -> [u8; 10]
+priv fn Client.wait_for_stamp(client: Client, inbox: Inbox, interrupts: storage.Interrupts, key: u64) -> [u8; 10]
     needs { Fdb, std.sys.Poll }
     fails { storage.KvError }
 {
     Fdb.start_stamp(inbox)
     let finished = Finished {}
-    let request = client.wait_for(inbox, STAMP, mut finished)?
+    let request = client.wait_for(inbox, STAMP, mut finished, interrupts, key)?
     defer Fdb.free(request)
     check(finished.error)?
     let bytes = read_value(request, finished)
@@ -215,13 +233,17 @@ priv fn Client.wait_for_stamp(client: Client, inbox: Inbox) -> [u8; 10]
     stamp
 }
 
-priv fn Client.read_conflicts(client: Client, inbox: Inbox, error: storage.KvError) -> Vec<storage.Span>
-    needs { Fdb, std.sys.Poll }
-{
+priv fn Client.read_conflicts(
+    client: Client,
+    inbox: Inbox,
+    error: storage.KvError,
+    interrupts: storage.Interrupts,
+    key: u64,
+) -> Vec<storage.Span> needs { Fdb, std.sys.Poll } {
     if error.code != NOT_COMMITTED { return [] }
     Fdb.start_range(inbox, CONFLICTS, 0, CONFLICTING_KEYS, CONFLICTING_KEYS_END, std.u32.MAX, 0, false, false)
     let finished = Finished {}
-    let answered = try client.wait_for(inbox, CONFLICTS, mut finished)
+    let answered = try client.wait_for(inbox, CONFLICTS, mut finished, interrupts, key)
     let .Some(request) = answered.ok() else { return [] }
     defer Fdb.free(request)
     conflicting_spans(read_rows(request, finished))

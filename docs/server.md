@@ -10,9 +10,18 @@ tenax serve --users FILE [--cluster-file FILE] [--fdb-library libfdb_c.so] [--li
 tenax user NAME [--superuser] [--iterations 4096]
 ```
 
-`tenax serve` needs a FoundationDB cluster and FoundationDB's client library ([how to get it](../pkg/fdb-ffi/README.md#the-library)). It opens its sockets at once, but lets clients in only when it has its [server number](#the-server-number). If the cluster does not answer, the server waits for it and does not end.
+`tenax serve` needs a FoundationDB cluster and FoundationDB's client library ([how to get it](../pkg/fdb-ffi/README.md#the-library)). It opens its sockets at once, so that the health check answers. Then it does this, in this order:
 
-Every value is checked once at the start. A bad one ends the program with exit code 1 and one line on standard error. A command line that cannot be read ends it with exit code 2. After a [shutdown](#shutdown), the exit code is 0 if it finished in time, and 1 otherwise.
+1. It checks the [stored format](#an-unknown-stored-format) of the cluster. In an empty cluster it writes the format and what all databases share.
+2. It takes its [server number](#the-server-number).
+3. It creates each database of `--database` that is missing, and loads the catalog of each one.
+4. It is *ready*: the health check answers 200, the log says `ready`, and clients are let in.
+
+Several servers may start at the same time, also on an empty cluster. If the cluster does not answer, the server waits for it and does not end. It writes nothing before the first step has succeeded.
+
+If two servers create the same database, one of them is first, and the other one waits until that database is complete. If its creator dies halfway, another server that needs the database makes it again, after the same unfinished one has been there for 20 seconds on its own clock.
+
+Every value is checked once at the start. A bad one ends the program with exit code 1 and one line on standard error. A command line that cannot be read ends it with exit code 2. After a [shutdown](#shutdown), the exit code is 0 if it finished in time, and 1 otherwise. It is also 1 if the server ended because of an [unknown format](#an-unknown-stored-format).
 
 ### Options
 
@@ -23,7 +32,7 @@ Every value is checked once at the start. A bad one ends the program with exit c
 | `--fdb-library` | `libfdb_c.so` | FoundationDB's client library. A name without a `/` is searched for like any shared library. |
 | `--listen` | `127.0.0.1:5432` | IP address and port for clients. Port 0 takes a free port. |
 | `--login` | `scram` | What happens to a user whose line has no verifier. `trust` lets the user in. `scram` asks for a password and always refuses it. |
-| `--database` | `postgres` | A database that clients can name. It can be repeated. |
+| `--database` | `postgres` | A database that the server creates at its start if it is missing. At most 63 bytes. It can be repeated. Clients can also name every other [database of the cluster](#databases). |
 | `--health-listen` | none | IP address and port of the [health check](#health-check). |
 | `-c` | | A setting. It can be repeated, and the last value wins. |
 
@@ -83,12 +92,20 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Number task** | 1 | Takes, keeps and gives up the [server number](#the-server-number), and reads this server's [mailbox](#cancel-requests). |
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
+| **Catalog task** | 1 | Checks or writes the stored format at the start, creates and opens the databases of `--database`, and later looks up [databases](#databases) that a client names. |
 
-Only the last three wait for FoundationDB on behalf of the server. They tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
+Only the last four wait for FoundationDB on behalf of the server. They tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
-One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task only remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
+One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 
-The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that waits or sleeps. A statement task looks at it before each piece of work, because a statement that is computing cannot be interrupted. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
+A statement that waits for FoundationDB does not wait until then. The watching task also notes the interruption in a small table, `storage.Interrupts`, which has one entry for each connection that is away. The waits of the statement task [look into it](foundationdb.md#the-capability-kvstore) and end within about 50 ms. The table is locked only for a look, never during a wait.
+
+* A cancel request ends the statement with `57014`. It counts as done with that, so it is not applied again when the connection returns.
+* After a lost client, or at the end of the shutdown time, nobody waits for the answer. The statement task drops it and gives the connection back as if the work had not begun. The session then ends as usual: `08006` in the log, or `57P01` for the client, without a `57014` before it.
+* An entry belongs to one job and is gone when the job is done. So an interruption that comes too late finds nothing, and never hits the next statement or another client.
+* `COMMIT` and `ROLLBACK` are never interrupted.
+
+The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that stands in the queue or sleeps. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and the timeout both happen during a wait, the error names the first one. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
 
 A socket event names its client by a number that is never used twice. An event that was reported before its client left therefore finds nobody. The session number of a client that left is free again only at the end of the turn.
 
@@ -111,7 +128,7 @@ What a server does when it has no number that it can trust:
 
 | Situation | New clients | Open sessions | Health check |
 |---|---|---|---|
-| It has not had a number yet | `57P03 the database system is starting up` | there are none | 503 |
+| It is not ready yet | `57P03 the database system is starting up` | there are none | 503 |
 | Its 20 seconds are over | `57P03 the database system is not accepting connections` | go on | 200 |
 | Its record is gone, and nobody took the number | nothing changes: it takes the number back | go on | 200 |
 | Another server has its number | get process numbers with a new number | go on with their old process numbers | 200 |
@@ -120,17 +137,43 @@ In the last case a cancel for an old session still works if it arrives at the se
 
 All these times follow a clock that stands still while the computer sleeps. A virtual machine that is suspended and wakes up can so trust its number for a few seconds although it has a new owner. Its first renewal ends that. Until then, a cancel for a session that it opens then can get lost, but never hits another session, because the secrets differ.
 
+## Databases
+
+The databases of the cluster are the rows of `pg_database`. The server keeps the open ones in memory and never reads FoundationDB to answer a login that names one of them. A client may name any usable database, also one that another server created a moment ago. If the server does not know it, the login waits while the catalog task looks it up. This happens only after the user and the password are checked, so a stranger cannot find out which databases exist.
+
+| What the look-up finds | The client gets |
+|---|---|
+| A usable database | its session, and the database stays open |
+| No such database | `3D000 database "..." does not exist` |
+| A database that is not complete | `55000 cannot connect to invalid database "..."` |
+| No answer from FoundationDB in a few seconds | `58030 could not look up database "..." in FoundationDB` |
+| 256 look-ups wait already | `53300 sorry, too many clients already` |
+
+Only what was found is remembered. A name that was missing is looked up again the next time. Each login has a look-up of its own, so a client that goes away does not disturb another one that waits for the same database.
+
+## An unknown stored format
+
+A server never reads or writes a [stored format](storage.md#changing-a-stored-format) that it does not know. While it runs, a format that is missing or damaged counts as unknown too, and the log then calls the version found 0.
+
+* **At the start** a cluster without a format counts as empty. If the format is unknown, the server stays up, but is never ready, and writes nothing. The log says which version was found and which one the server knows, again about every 10 seconds. The server goes on by itself when the format becomes one that it knows.
+* **While it runs,** every transaction in which the server writes for itself also reads the format, with a conflict range. So once the format is raised, nothing that such a transaction writes can land. The first task that sees the new version tells the watching task, and the server ends:
+  * It logs both versions and then shuts down as after a [signal](#shutdown). It lets no new client in, the health check answers 503, and sessions end with `57P01`: idle ones at once, others after the answer to their current request, or when `tenax.shutdown_timeout` is over.
+  * It writes nothing more, not even to give up its number. Another server removes the number later.
+  * The exit code is 1.
+
+An idle server sees a raised format with its next renewal, so after about 5 seconds. To upgrade a cluster, replace all servers first and raise the format afterwards.
+
 ## Life of a connection
 
 1. **Accepted.** At most 64 connections are accepted in one turn, so a flood of them does not delay the others. If the process has no free file descriptors, the server stops accepting for a moment.
-2. **Logging in.** Counts as an unfinished login until the login is complete or refused. `authentication_timeout` limits the whole time.
+2. **Logging in.** Counts as an unfinished login until the login is complete or refused. `authentication_timeout` limits the whole time, also the wait for a [database](#databases) that the server does not know yet.
 3. **Idle.** Only data: the connection and its socket. No task and no buffer.
 4. **Waiting.** It has something to run and stands in the queue. It costs no task.
 5. **Running.** It is with a statement task.
 6. **Sleeping.** `pg_sleep` keeps its place in the limit of running statements, but no task.
 7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 
-While a connection waits, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
+While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 
 ## The statement queue
 
@@ -192,23 +235,24 @@ A mailbox is removed together with the record of its server. A server that takes
 The first `SIGTERM` or `SIGINT` starts it:
 
 1. The server accepts no new clients, and the health check answers 503.
-2. Idle sessions, and statements that wait outside a transaction, end with `57P01`. Connections that are not logged in yet are closed without a word.
+2. Idle sessions, and statements that wait outside a transaction, end with `57P01`. Connections that are not logged in yet are closed without a word, except that one which waits for its [database](#databases) gets `57P01` too.
 3. Running statements, and waiting ones inside a transaction, get `tenax.shutdown_timeout`. A session ends as soon as the answer to its current request is complete. So a `COMMIT` in the same request still runs, but one that the client sent behind it does not, and the transaction is rolled back.
-4. Then the rest is ended with `57P01`. Connections get 5 more seconds to take their last bytes.
+4. Then the rest is ended with `57P01`, also a statement that waits for FoundationDB. Connections get 5 more seconds to take their last bytes.
 5. The server gives up its number. If FoundationDB does not answer within 4 seconds, the program ends without that, and another server removes the number later.
 
 A second signal ends the program at once.
 
 ## Health check
 
-With `--health-listen`, the server answers every HTTP request on a second port: `503` until it has its first [number](#the-server-number), then `200`, and `503` while it stops. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
+With `--health-listen`, the server answers every HTTP request on a second port: `503` until it is [ready](#start), then `200`, and `503` while it stops. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
 
 ## Log
 
 One line of JSON for each event, on standard error:
 
 * **One line for each statement when it ends**, also if it failed or was cancelled: start, time in the queue, time until its end, rows, SQLSTATE, fingerprint, server number and process number. A statement whose client went away is logged with `08006`. The fingerprint is missing if the text was never parsed, for example because the queue was full.
-* `ready` when the server has its first number, `renumbered` when it had to take another one, the start of a shutdown, and the end. Before the first number, the server number in a line is `null`.
+* `ready` when the server is [ready](#start), `renumbered` when it had to take another number after that, the start of a shutdown, and the end. Before `ready`, the server number in a line is `null`.
+* `unknown_format` with the version `found` and the version `known`, when the [stored format](#an-unknown-stored-format) is not the one that the server knows.
 * `trouble` with FoundationDB, with the kind of work and the error: at most one line in 10 seconds for each kind, with the number of times. Conflicts are not trouble.
 * Refusals, counted: at most one line in a second for each kind. The first one is written at once. Those after it are written with the next refusal of the same kind after that second, or when the server ends.
 
@@ -218,6 +262,6 @@ Writing never blocks a statement. If the log task cannot keep up, lines are drop
 
 ## Simulation
 
-The server reaches the outside only through services: `Sockets`, `StatementTasks`, `Cluster`, `ServerLog`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
+The server reaches the outside only through services: `Sockets`, `StatementTasks`, `Cluster`, `ServerLog`, `Databases`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
 
-The three tasks that wait for FoundationDB have a simulation of their own in `pkg/server/cluster/`. Their real code runs for two to five servers on one `SimWorld`. The servers start, stop, crash, pause and lose the network, and their clocks run at different speeds. A small table of sessions stands in for the rest of each server.
+The tasks that wait for FoundationDB on behalf of the server have a simulation of their own in `pkg/server/cluster/`. Their real code runs for two to five servers on one `SimWorld`. The servers start, stop, crash, pause and lose the network, and their clocks run at different speeds. A small table of sessions stands in for the rest of each server.

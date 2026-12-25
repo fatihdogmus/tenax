@@ -98,6 +98,7 @@ Not supported yet, and refused with `0A000`:
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
 * `VALUES` with `ORDER BY`, `LIMIT` or in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
+* In a `SELECT` from a table: views, user tables, expressions, system columns, whole rows, and columns of the types `regproc`, `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`. Only columns and `*` of one table of the system catalog are read.
 * `FunctionCall` messages for any function but those of the integer operators `+`, `-`, `*`, `/` and `%`.
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.

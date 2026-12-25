@@ -21,6 +21,7 @@ the same change.
 | libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `pkg/parser-ffi/libpg_query.sha256`, `pkg/parser-ffi/README.md`, `.github/actions/tools/action.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
 | FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `pkg/fdb-ffi/libfdb_c.sha256`, `pkg/fdb-ffi/README.md`, `pkg/fdb-ffi/shim.c`, `.github/actions/tools/action.yaml` |
+| FoundationDB's `fdbserver` and `fdbcli`, only for tests | 8.0.1, the version of the client | release files for x86-64 and arm64, one SHA-256 for each | `testkit/foundationdb.sha256`, `testkit/README.md`, `.github/actions/fdbserver/action.yaml` |
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.
@@ -51,7 +52,7 @@ those of the Rust crates.
 
 ## Not pinned
 
-- Clang, `make`, `curl`, `diff` and Docker come from the machine. The development machine has Clang 21.1.8, make 4.4.1, Docker 29.1.3 and
+- Clang, `make`, `curl`, `diff`, `setpriv` and Docker come from the machine. The development machine has Clang 21.1.8, make 4.4.1, Docker 29.1.3 and
   Compose 5.8.1.
 - The PostgreSQL image adds a compiler from Debian to build the regression suite's helper library and `isolationtester`. The server and `psql` are not
   built from source.

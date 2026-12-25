@@ -1,0 +1,222 @@
+namespace server
+
+priv const INVALID_DATABASE_HINT: str = "hint Use DROP DATABASE to drop invalid databases."
+
+priv layer GrowingDatabases(known: std.sync.Shared<std.sync.Mutex<Vec<(str, u32)>>>): Databases {
+    fn named(name: [u8]) -> Option<u32> { known.with_mutex { mut all => listed_oid(all, name) } }
+    fn catalog(_database: u32) -> Option<catalog.CatalogCache> { .None }
+}
+
+priv fn known_databases() -> std.sync.Shared<std.sync.Mutex<Vec<(str, u32)>>> {
+    std.sync.Shared.new_mutex<Vec<(str, u32)>>([("wire", 16_384)])
+}
+
+priv fn learn_database(known: std.sync.Shared<std.sync.Mutex<Vec<(str, u32)>>>, name: str) {
+    known.with_mutex { mut all => all.push((name.clone(), 20_000)) }
+}
+
+priv fn startup_at(user: str, database: str) -> Vec<u8> {
+    startup_bytes(0, [("user", user.clone()), ("database", database.clone())])
+}
+
+priv fn caller_looking_for(database: str) -> Caller needs { Databases, Directory, std.test.Asserts } {
+    let caller = new_caller()
+    caller.connection.push(startup_at("postgres", database))
+    std.test.assert_msg(caller.connection.next() == .FindDatabase(database.clone()), "it does not look for $database")
+    caller
+}
+
+test "a login asks for a database it does not know, and each answer has its own words" {
+    let cases: Vec<(DatabaseAnswer, str)> = [
+        (.Missing, "FATAL 3D000 database \"late\" does not exist"),
+        (.NotUsable, "FATAL 55000 cannot connect to invalid database \"late\" ${INVALID_DATABASE_HINT}"),
+        (.NoAnswer, "FATAL 58030 could not look up database \"late\" in FoundationDB"),
+        (.TooManyWaiting, "FATAL 53300 sorry, too many clients already"),
+    ]
+    provide {
+        WireDatabase, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test,
+        NeverInterrupted, UnreadStore
+    } {
+        for (answer, wanted) in cases {
+            let caller = caller_looking_for("late")
+            assert caller.connection.next() == .FindDatabase("late")
+            caller.connection.answer_database(answer)
+            std.test.assert_eq_str("$answer", caller.answer(), "auth 0 | $wanted | closed")
+        }
+    }
+}
+
+test "a database that is found in the meantime lets the login in" {
+    let known = known_databases()
+    defer std.sync.Shared.release_mutex(move known)
+    provide {
+        GrowingDatabases(known), Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test,
+        NeverInterrupted, UnreadStore
+    } {
+        let caller = caller_looking_for("late")
+        learn_database(known, "late")
+        caller.connection.answer_database(.Found)
+        let welcome = caller.answer()
+        std.test.assert_msg(welcome.starts_with("auth 0 | ") && welcome.ends_with(" | ready I"), welcome)
+        std.test.assert_eq_str("a statement", caller.say(query_bytes("SELECT 1")), ONE_ROW)
+    }
+}
+
+test "a login looks for its database only after its password and its role, and only if the name is text" {
+    provide {
+        WireDatabase, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test,
+        NeverInterrupted, UnreadStore
+    } {
+        let nobody = new_caller()
+        nobody.connection.push(startup_at("nobody", "late"))
+        assert !(nobody.connection.next() is .FindDatabase(_))
+        let proving = new_caller()
+        std.test.assert_eq_str("asked", proving.say(startup_at("scram_user", "late")), "auth 10")
+        let _ = proving.say(sasl_start())
+        proving.connection.push(sasl_proof("right", last_body(proving.heard, 0)))
+        let step = proving.connection.next()
+        while step is .Send(_) { step = proving.connection.next() }
+        assert step == .FindDatabase("late")
+        let odd = new_caller()
+        odd.connection.push(first_packet(196_608, b"user\0postgres\0database\0l\xff\0\0"))
+        assert !(odd.connection.next() is .FindDatabase(_))
+    }
+}
+
+test "a deadline, a shutdown and a lost client end the wait for a database, and an answer after it changes nothing" {
+    let known = known_databases()
+    defer std.sync.Shared.release_mutex(move known)
+    provide {
+        GrowingDatabases(known), Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test,
+        NeverInterrupted, UnreadStore
+    } {
+        let cases: Vec<(Disruption, str)> = [
+            (.Deadline, "closed"), (.Shutdown, "auth 0 | ${SHUT_DOWN} | closed"), (.Loss, "closed"),
+        ]
+        for (by, wanted) in cases {
+            for answer in [DatabaseAnswer.Found, DatabaseAnswer.Missing] {
+                let caller = caller_looking_for("late $by $answer")
+                caller.connection.disrupt(by)
+                if answer is .Found { learn_database(known, "late $by $answer") }
+                caller.connection.answer_database(answer)
+                std.test.assert_eq_str("$by, then $answer", caller.answer(), wanted)
+            }
+        }
+    }
+}
+
+priv fn knock(database: str) -> i32 needs { Stage } {
+    let socket = Stage.connect(.Clients)
+    Stage.arrive(socket, startup_at("postgres", database))
+    socket
+}
+
+test "each waiting login gets the answer of its own look-up, and one that leaves does not disturb the other" {
+    let known = known_databases()
+    defer std.sync.Shared.release_mutex(move known)
+    provide {
+        Stage.Memory, ServerLog.Staged, GrowingDatabases(known), Directory.Listed, parser_ffi.SqlParser.Libpg,
+        parser_ffi.Libpg, std.sys.Clock.Test, std.sys.Random.Fixed, NeverInterrupted, UnreadStore
+    } {
+        let server = staged_server(Limits {}, Sizes {})
+        std.sys.Clock.Test.advance(std.time.nanos(70))
+        let leaving = knock("late")
+        let _ = turn_often(mut server)
+        let staying = knock("late")
+        let _ = turn_often(mut server)
+        let mistaken = knock("gone")
+        let _ = turn_often(mut server)
+        let asked = Stage.take_look_ups()
+        std.test.assert_eq("asked", asked.map({ request => request.name.clone() }), ["late", "late", "gone"])
+        assert asked.all({ request => request.since == std.sys.Clock.now() })
+        assert asked[0].client != asked[1].client && asked[1].client != asked[2].client
+        assert server.counts() == Counts { clients: 3, sessions: 3, unfinished_logins: 3, ..Counts {} }
+        Stage.hang_up(leaving)
+        Stage.tell_news(.Database { client: asked[2].client, answer: .Missing })
+        let _ = turn_often(mut server)
+        assert Stage.is_closed(leaving) && Stage.take_heard(leaving).is_empty()
+        let refusal = "auth 0 | FATAL 3D000 database \"gone\" does not exist"
+        std.test.assert_eq_str("mistaken", shown_bytes(Stage.take_heard(mistaken), 0), refusal)
+        assert !Stage.is_closed(staying) && Stage.take_heard(staying).is_empty()
+        learn_database(known, "late")
+        Stage.tell_news(.Database { client: asked[0].client, answer: .Found })
+        Stage.tell_news(.Database { client: asked[1].client, answer: .Found })
+        let _ = turn_often(mut server)
+        let welcome = shown_bytes(Stage.take_heard(staying), 0)
+        std.test.assert_msg(welcome.ends_with(" | ready I"), welcome)
+        assert server.counts() == Counts { clients: 1, sessions: 1, ..Counts {} }
+        let another = knock("late")
+        let _ = turn_often(mut server)
+        let at_once = shown_bytes(Stage.take_heard(another), 0)
+        std.test.assert_msg(at_once.ends_with(" | ready I") && Stage.take_look_ups().is_empty(), at_once)
+    }
+}
+
+test "a login that waits for its database too long is closed without a word, and the answer comes to nobody" {
+    provide {
+        Stage.Memory, ServerLog.Staged, WireDatabase, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test, std.sys.Random.Fixed, NeverInterrupted,
+        UnreadStore
+    } {
+        let server = staged_server(Limits { authentication_timeout: 100, ..Limits {} }, Sizes {})
+        let waiting = knock("late")
+        let _ = turn_often(mut server)
+        assert Stage.wakes_at() == .Some(std.sys.Clock.now() + 100)
+        std.sys.Clock.Test.advance(std.time.nanos(99))
+        let _ = turn_often(mut server)
+        assert !Stage.is_closed(waiting)
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        let _ = turn_often(mut server)
+        assert Stage.is_closed(waiting) && Stage.take_heard(waiting).is_empty()
+        let logged: Vec<LogEntry> = [.Refused { refusal: .LoginTimeout, times: 1 }]
+        std.test.assert_eq("logged", Stage.take_entries(), logged)
+        let asked = Stage.take_look_ups()
+        assert asked.len() == 1
+        let next = enter_stage(mut server)
+        Stage.tell_news(.Database { client: asked[0].client, answer: .Missing })
+        let _ = turn_often(mut server)
+        assert !Stage.is_closed(next.socket) && heard_by(next).is_empty()
+        assert server.counts() == Counts { clients: 1, sessions: 1, ..Counts {} }
+    }
+}
+
+test "a server that stops tells a login that waits for its database, and ends without the answer" {
+    provide {
+        Stage.Memory, ServerLog.Staged, WireDatabase, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test, std.sys.Random.Fixed, NeverInterrupted,
+        UnreadStore
+    } {
+        let server = staged_server(Limits {}, Sizes {})
+        let waiting = knock("late")
+        let _ = turn_often(mut server)
+        assert Stage.take_look_ups().len() == 1
+        Stage.signal()
+        assert turn_often(mut server) == .Some(.Finished)
+        std.test.assert_eq_str("told", shown_bytes(Stage.take_heard(waiting), 0), "auth 0 | ${SHUT_DOWN}")
+        assert Stage.is_closed(waiting) && server.counts() == Counts {}
+    }
+}
+
+test "when too many look-ups wait, a login is refused like one client too many, and is counted" {
+    provide {
+        Stage.Memory, ServerLog.Staged, WireDatabase, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, std.sys.Clock.Test, std.sys.Random.Fixed, NeverInterrupted,
+        UnreadStore
+    } {
+        let server = staged_server(Limits {}, Sizes {})
+        let early = knock("late")
+        let _ = turn_often(mut server)
+        Stage.fill_look_ups(true)
+        let refused = knock("later")
+        let _ = turn_often(mut server)
+        let words = "auth 0 | FATAL 53300 sorry, too many clients already"
+        std.test.assert_eq_str("refused", shown_bytes(Stage.take_heard(refused), 0), words)
+        assert Stage.is_closed(refused) && !Stage.is_closed(early)
+        let logged: Vec<LogEntry> = [.Refused { refusal: .TooManyLogins, times: 1 }]
+        std.test.assert_eq("logged", Stage.take_entries(), logged)
+        std.test.assert_eq("asked", Stage.take_look_ups().map({ request => request.name.clone() }), ["late"])
+        let listed = enter_stage(mut server)
+        assert listed.key.len() == 8
+        assert server.counts() == Counts { clients: 2, sessions: 2, unfinished_logins: 1, ..Counts {} }
+    }
+}

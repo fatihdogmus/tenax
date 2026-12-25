@@ -153,8 +153,9 @@ After some errors nobody knows whether the commit happened: `commit_unknown_resu
 
 1. Every read-write transaction generates a unique `(txn_id, epoch_bucket)`, writes `("sys", "m", shard_byte, epoch_bucket, txn_id) -> 0x01` (where `shard_byte` is the first byte of the random `txn_id`, spreading marker writes uniformly across all FDB shards), and adds a **read-conflict range on its own marker key**.
 2. A background sweeper periodically range-clears expired `epoch_bucket` ranges older than retention window `R` (default 15 minutes) and **atomically** advances `("sys", "m_gc_watermark")` to the highest cleared bucket.
-3. On an ambiguous outcome, the SQL node receives a `linear CommitUnknownToken` and must resolve it in a fresh **read-write** transaction reading both `("sys", "m_gc_watermark")` and the marker key:
-   * **If `txn_epoch <= gc_watermark`:** The marker may have been swept while this node was partitioned. **Fail closed:** report SQLSTATE `08007` (`transaction_resolution_unknown`) and close the client connection. Never assume uncommitted and never retry.
+3. On an ambiguous outcome, the SQL node receives a `linear CommitUnknownToken` and must resolve it in a fresh **read-write** transaction reading `("sys", "m_gc_watermark")`, the marker key and the [format version](storage.md#changing-a-stored-format), the last one with a conflict range:
+   * **If the format version is unknown or missing:** This server may no longer understand the marker, and must not write a fence. Fail closed with `08007`.
+   * **Else if `txn_epoch <= gc_watermark`:** The marker may have been swept while this node was partitioned. **Fail closed:** report SQLSTATE `08007` (`transaction_resolution_unknown`) and close the client connection. Never assume uncommitted and never retry.
    * **Else if the marker is `0x01`:** The commit succeeded. Return `CommandComplete` to the client.
    * **Else if the marker is `0x00`:** An earlier attempt of this resolver already fenced the original. The commit did not and cannot happen.
    * **Else (marker absent):** Write `0x00` to the marker key and commit. Once that commits, the original can never commit, because its read conflict on the marker key now fails. Only then is it safe to repeat the transaction, if the rules of the [automatic retry](#automatic-retry) allow it, or to surface the error cleanly.
@@ -165,7 +166,7 @@ More about this:
 
 * **A commit that surely did not happen** and may be repeated is sent again with the same marker at the same read version, for a limited time. A conflict is never sent again.
 * **The resolver must run where it cannot be cancelled.** In a cancelled scope it can ask nothing, and answers `08007` at once.
-* **The sweeper** clears all buckets up to the new watermark, not only those since the last one, so it also removes markers that a server with a slow clock wrote late. The watermark never goes back.
+* **The sweeper** clears all buckets up to the new watermark, not only those since the last one, so it also removes markers that a server with a slow clock wrote late. The watermark never goes back. It sweeps nothing if it does not know the format version.
 * [`testkit prove`](../testkit/README.md#proofs) proves this protocol wherever the original commit lands, and finds a wrong answer if the fence, the watermark or the read conflict on the marker is missing.
 
 **Compile-time safety.** Transaction handles (`linear struct ActiveTxn`) and ambiguous commit tokens (`linear struct CommitUnknownToken`) are `linear` types: forgetting to commit or abort a transaction, or to resolve an ambiguous commit, is a compile error (`linear_not_consumed`).
@@ -200,5 +201,5 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every
 
 * **A version for declared reads.** `declare_reads_at` takes the read version the caller's copy came from. A renewal between the lookup and the declaration checked nothing about those keys, so the call returns `false` and the caller must look again.
 * **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
-* **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.
+* **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, `XX000` for an unknown format version, and `XX001` for damaged data.
 * **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

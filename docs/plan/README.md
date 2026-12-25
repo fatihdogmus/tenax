@@ -51,6 +51,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [7.1](milestone-7.1.md) | Django, SQLAlchemy, Gitea, Keycloak | |
 | [7.2](milestone-7.2.md) | Temporal, Redmine, Nextcloud, and how long transactions last | |
 | [7.3](milestone-7.3.md) | Phase 1 benchmarks | |
+| [7.4](milestone-7.4.md) | Deployment: Helm chart, Docker Compose, guides | |
 | **Phase 2: Scale** | **Removes what limits Phase 1 in large deployments** | |
 | [8](milestone-8.md) | Online schema changes | |
 | [9](milestone-9.md) | Writes that scale with the number of machines | |
@@ -75,7 +76,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [13.4](milestone-13.4.md) | The climb to all of Tier B | |
 | [**14**](milestone-14.md) | **Ready for production** | |
 | [14.1](milestone-14.1.md) | TLS and the client's address | |
-| [14.2](milestone-14.2.md) | Kubernetes, metrics, tracing | |
+| [14.2](milestone-14.2.md) | Metrics, tracing, and Kubernetes for production | |
 | [14.3](milestone-14.3.md) | Backup, restore, upgrades | |
 | [14.4](milestone-14.4.md) | Certification of v1.0 | |
 
@@ -107,6 +108,7 @@ A part starts as soon as what it needs is on `main`, not when the part with the 
 | 6 | 5.6 | The tool that breaks the code on purpose |
 | 7.1, 7.2 | 5.6 | The tests of the applications, run on PostgreSQL |
 | 7.3 | 6, 7.1, 7.2 | |
+| 7.4 | 4.1, 4.2 | Its design, after 4.1 |
 | 8 | 5.6 | The proof of its states |
 | 9 | 5.6. Hash buckets need 8 | |
 | 10.1 | 2 | |
@@ -124,7 +126,7 @@ A part starts as soon as what it needs is on `main`, not when the part with the 
 | 13.3 | 5.6. The cost of hash buckets needs 9 | |
 | 13.4 | 11, 12, 13.1 to 13.3 | |
 | 14.1 | 4.1. Its tests of rights need 13.1 | |
-| 14.2 | 4.2 | |
+| 14.2 | 7.4. TLS and backups in the chart need 14.1 and 14.3 | Metrics and tracing |
 | 14.3 | 5.6 | |
 | 14.4 | everything | |
 
@@ -137,7 +139,7 @@ A part starts as soon as what it needs is on `main`, not when the part with the 
 | 3 | 4.2 | 4.3 | 5.4 |
 | 4 | 5.1 | 5.2 | 5.5, arrays, JSON and advisory locks |
 | 5 | 5.3 | 5.5, the rest | 10.1 |
-| 6 | 5.6 | 10.1 | 8, its proof |
+| 6 | 5.6 | 10.1 | 7.4 |
 | 7 | 7.1 | 7.2 | 6 |
 | 8 | 7.3 | | |
 

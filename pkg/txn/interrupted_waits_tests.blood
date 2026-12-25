@@ -1,0 +1,172 @@
+namespace txn
+
+priv const LIVE_JOB: u64 = 1
+priv const LIVE_REFUSED: i32 = 1037
+
+@derive(Copy, Eq, Show)
+priv enum LiveHelperWait {
+    DeclaredRead
+    DeclaredReadAtVersion
+    Write
+    Get
+    Commit
+}
+
+priv layer LiveRefusesBegins(is_on: std.sync.Shared<std.sync.Mutex<bool>>): storage.KvStore needs { storage.KvStore } {
+    fn begin_unless(options: storage.Begin, interrupts: storage.Interrupts, key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        if is_on.with_mutex({ mut on => on }) { fail storage.KvError { code: LIVE_REFUSED } }
+        storage.KvStore.begin_unless(options, interrupts, key)?
+    }
+    ..
+}
+
+priv fn live_interrupt_in(interrupts: storage.Interrupts, ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    interrupts.enter(LIVE_JOB)
+    interrupts.start_work(LIVE_JOB, now + ms * TXN_MILLISECOND, false)
+    now
+}
+
+priv fn live_expect_end_after(label: str, began: u64, least_ms: u64) needs { std.sys.Clock, std.test.Asserts } {
+    let took_ms = (std.sys.Clock.now() - began) / TXN_MILLISECOND
+    std.test.assert_msg(took_ms >= least_ms && took_ms <= least_ms + 20, "$label took $took_ms ms")
+}
+
+priv fn live_code_of(result: Result<(), Error>) -> str {
+    match result {
+        .Ok(_) => "fine",
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+test "an interruption ends the retries of a store that refuses every transaction" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    let is_on = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex<bool>(move is_on)
+    provide {
+        std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveRefusesBegins(is_on),
+        storage.Interruptible(interrupts, LIVE_JOB),
+    } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        is_on.with_mutex { mut on => on = true }
+        let first = live_interrupt_in(interrupts, 100)
+        std.test.assert_eq_str("the first view", live_get_code(mut t, "a"), "57014")
+        live_expect_end_after("the first view", first, 100)
+
+        is_on.with_mutex { mut on => on = false }
+        interrupts.enter(LIVE_JOB)
+        live_write(mut t, "a", "1")?
+        is_on.with_mutex { mut on => on = true }
+        let last = live_interrupt_in(interrupts, 100)
+        std.test.assert_eq_str("the commit", live_end(move t), "57014")
+        live_expect_end_after("the commit", last, 100)
+        assert live_commits(world) == 0
+    }
+}
+
+priv fn live_waits_for_helper(move t: ActiveTxn, wait: LiveHelperWait, version: i64) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    if wait is .Commit { return live_end(move t) }
+    let told = match wait {
+        .DeclaredRead => live_code_of(try t.declare_read(key_span("a"))),
+        .DeclaredReadAtVersion => declared_result(mut t, [key_span("a")], version),
+        .Write => live_write_code(mut t, "a"),
+        _ => live_get_code(mut t, "a"),
+    }
+    t.roll_back()
+    told
+}
+
+test "an interruption ends every wait for a helper that is out" {
+    let waits: Vec<LiveHelperWait> = [.DeclaredRead, .DeclaredReadAtVersion, .Write, .Get, .Commit]
+    for wait in waits {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let interrupts = storage.Interrupts.new()
+        defer storage.Interrupts.release(move interrupts)
+        provide {
+            std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), storage.Interruptible(interrupts, LIVE_JOB),
+        } {
+            let t = ActiveTxn.begin(renewals, TxnSettings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let version = t.open_view()?
+            if wait is .Commit { live_write(mut t, "b", "1")? }
+            let started = t.cell.with_mutex { mut cell => cell_starts_renewal(mut cell) }
+            assert started is .Some(_)
+            let began = live_interrupt_in(interrupts, 100)
+            std.test.assert_eq_str("$wait", live_waits_for_helper(move t, wait, version), "57014")
+            live_expect_end_after("$wait", began, 100)
+            assert live_commits(world) == 0
+        }
+    }
+}
+
+priv fn live_with_write(renewals: Renewals, key: str) -> ActiveTxn
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    live_write(mut t, key, "1")?
+    move t
+}
+
+test "a commit that was interrupted before it was sent is never sent" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    provide {
+        std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), storage.Interruptible(interrupts, LIVE_JOB),
+    } {
+        interrupts.enter(LIVE_JOB)
+        let t = live_with_write(renewals, "a")?
+        interrupts.ask(LIVE_JOB, .Request, std.sys.Clock.now())
+        std.test.assert_eq_str("the end", live_end(move t), "57014")
+        interrupts.leave(LIVE_JOB)
+        live_sleep(6_000)
+        live_put("b", "1")?
+        assert live_stored(world, "a") is .None
+
+        interrupts.enter(LIVE_JOB)
+        let shielded = live_with_write(renewals, "c")?
+        interrupts.start_work(LIVE_JOB, 0, true)
+        interrupts.ask(LIVE_JOB, .Request, std.sys.Clock.now())
+        std.test.assert_eq_str("a COMMIT", live_end(move shielded), "committed")
+    }
+}
+
+test "an interruption ends the search for the end of an unknown commit" {
+    let world = live_world([.FailedCommit { server: 0, commit: 0, how: .UnknownButDone }])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    let is_on = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex<bool>(move is_on)
+    provide {
+        std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveRefusesBegins(is_on),
+        storage.Interruptible(interrupts, LIVE_JOB),
+    } {
+        let end = live_send_unknown(renewals)?
+        errdefer live_forget(move end)
+        is_on.with_mutex { mut on => on = true }
+        let began = live_interrupt_in(interrupts, 100)
+        std.test.assert_eq_str("the end", live_resolve(move end, 10_000), "08007")
+        live_expect_end_after("the search", began, 100)
+    }
+}

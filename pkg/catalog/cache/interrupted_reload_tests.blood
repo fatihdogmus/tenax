@@ -1,0 +1,128 @@
+namespace catalog
+
+priv const CAT_JOB: u64 = 1
+priv const CAT_REFUSED_FOR_NOW: i32 = 1037
+priv const CAT_STALE_TURNS: u64 = 20
+
+priv layer CatRefusesReloads(is_on: Shared<Mutex<bool>>): storage.KvStore needs { storage.KvStore } {
+    fn begin_unless(options: storage.Begin, interrupts: storage.Interrupts, key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        let refuses = options.at is .Some(_) && is_on.with_mutex({ mut on => on })
+        if refuses { fail storage.KvError { code: CAT_REFUSED_FOR_NOW } }
+        storage.KvStore.begin_unless(options, interrupts, key)?
+    }
+    ..
+}
+
+priv layer CatTooOldUntilAsked(begins: Shared<Mutex<u64>>, from: u64): storage.KvStore
+    needs { storage.KvStore, std.sys.Clock }
+{
+    fn begin_unless(options: storage.Begin, _interrupts: storage.Interrupts, _key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        begins.with_mutex { mut count => count += 1 }
+        storage.KvStore.begin(options)?
+    }
+    fn wait_answer_unless(tx: storage.Transaction, interrupts: storage.Interrupts, key: u64) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        let turn = begins.with_mutex { mut count => count }
+        if turn == from + 2 { interrupts.ask(key, .Request, std.sys.Clock.now()) }
+        if turn < from || turn >= from + CAT_STALE_TURNS { return answer }
+        let tag: u64 = if answer is .Some(given) { given.tag } else { 0 }
+        .Some(storage.Answer { tag, found: .Failed(storage.KvError { code: STORE_TOO_OLD }) })
+    }
+    ..
+}
+
+priv fn cat_interrupt_in(interrupts: storage.Interrupts, ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    interrupts.enter(CAT_JOB)
+    interrupts.start_work(CAT_JOB, now + ms * CATALOG_MILLISECOND, false)
+    now
+}
+
+priv fn cat_reload_code(cache: CatalogCache) -> str needs { storage.KvStore, std.sys.Clock } {
+    match (try cat_reloaded(cache)) {
+        .Ok(_) => "fine",
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+test "an interrupted reload ends at its time and gives its place back, so that the next statement loads" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let is_on = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move is_on)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    provide {
+        std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0), CatRefusesReloads(is_on),
+        storage.Interruptible(interrupts, CAT_JOB),
+    } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        std.test.assert_eq_str("a change", cat_change(cache, oids, [.CreateSchema("s")]), "committed")
+        is_on.with_mutex { mut on => on = true }
+        let began = cat_interrupt_in(interrupts, 100)
+        std.test.assert_eq_str("the reload", cat_reload_code(cache), "57014")
+        let took_ms = (std.sys.Clock.now() - began) / CATALOG_MILLISECOND
+        std.test.assert_msg(took_ms >= 100 && took_ms <= 120, "the reload took ${took_ms} ms")
+        assert !cache.shelf.with_mutex({ mut shelf => shelf.is_loading })
+        interrupts.leave(CAT_JOB)
+
+        is_on.with_mutex { mut on => on = false }
+        interrupts.enter(CAT_JOB)
+        std.test.assert_eq_str("the next statement", cat_reloaded(cache)?, cat_loaded(database)?)
+    }
+}
+
+test "an interruption ends the wait for the reload of another statement and leaves that reload alone" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    provide {
+        std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0), storage.Interruptible(interrupts, CAT_JOB),
+    } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        std.test.assert_eq_str("a change", cat_change(cache, oids, [.CreateSchema("s")]), "committed")
+        cache.shelf.with_mutex { mut shelf => shelf.is_loading = true }
+        let began = cat_interrupt_in(interrupts, 100)
+        std.test.assert_eq_str("the wait", cat_reload_code(cache), "57014")
+        let took_ms = (std.sys.Clock.now() - began) / CATALOG_MILLISECOND
+        std.test.assert_msg(took_ms >= 100 && took_ms <= 120, "the wait took ${took_ms} ms")
+        assert cache.shelf.with_mutex({ mut shelf => shelf.is_loading })
+    }
+}
+
+test "an interruption ends a first load whose version always gets too old, wherever it is" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let places: Vec<str> = ["the stamps", "the whole catalog", "the changes since"]
+        for at in 0..places.len() {
+            let from = at + 1
+            let begins = Shared.new_mutex<u64>(0)
+            defer Shared.release_mutex(move begins)
+            let interrupts = storage.Interrupts.new()
+            defer storage.Interrupts.release(move interrupts)
+            interrupts.enter(CAT_JOB)
+            let told = provide { CatTooOldUntilAsked(begins, from), storage.Interruptible(interrupts, CAT_JOB) } {
+                cat_open_code(database)
+            }
+            std.test.assert_eq_str(places[at], told, "57014")
+            std.test.assert_eq(places[at], begins.with_mutex({ mut count => count }), from + 2)
+        }
+    }
+}
