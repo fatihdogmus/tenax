@@ -152,7 +152,10 @@ The capability [`KvStore`](foundationdb.md#the-capability-kvstore), with Foundat
 | Concurrent transactions, only on FoundationDB | 200 rounds, with 2,179 commits that shared a version | The judge found nothing wrong |
 | Checks of the C client, with 408 open transactions | 1 | No problem found |
 
-- Every run in CI does a small version: 200 scripts, the table, 543 orders and 10 rounds.
+- Every run in CI does a small version: 200 scripts, the table, 543 orders and 10 rounds. The [nightly run](workflow.md#the-nightly-run) does all of it with a new seed.
+- **Two open differences,** found by the first nightly run with a new seed (51757449102) in 4,642 random scripts. Both repeat every time with `testkit store --replay`, and the nightly run fails until they are settled:
+  - A transaction starts a snapshot read of a range that holds a key waiting for its versionstamp, and stops the read. FoundationDB then refuses the commit with 1036, and the simulated store commits: `bt1_5_store_14863961316883043225_8_0_0_0_0_0_0_0_7_0_0_0_0_0_0_0_0_0_0_0_0_0_0_1_0_0_12_2_0_0_0_0_0_0_0_0_1_3_0_0_2_0_0_3_0_0_0_0_0_0_0_0_0_0_0_0_1_26_0_0_0_0_0`
+  - A transaction that is eight seconds old reads the metadata version. FoundationDB still answers, and the simulated store says 1007: `bt1_5_store_14863961316883047234_14_0_9_1_0_0_1_1_5_1_3_0_0_15_2_4_1_3_5_2_11_1_0_16_1_2_0_5_0_1_25_1_1_2_0_8_3_4_0_1_7_1_0_1_2_1_0_2_0_0_0_0_0_0_0_0_0_0_0_0`
 - The orders still lack a renewed snapshot in between, so that exit criterion is open.
 - Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the comparison.
 

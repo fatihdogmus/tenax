@@ -302,7 +302,7 @@ It creates the database `tenax_passwords` (or `--database`) as `order` creates i
 
 What it cannot see:
 
-- Without `--every`, and so in CI, a wrong entry of a SASLprep table is found only if a drawn password holds that code point.
+- Without `--every`, which runs only at night, a wrong entry of a SASLprep table is found only if a drawn password holds that code point.
 - A mistake that needs a longer or rarer combination than the drawn ones.
 - How other clients than `psql` prepare a password.
 

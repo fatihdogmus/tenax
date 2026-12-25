@@ -17,12 +17,14 @@ How work is split, checked, committed and approved, and what CI runs.
 
 Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 
-* **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, longer random-seed runs nightly, and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
+* **CI:** The repository is public and uses only GitHub-hosted runners: the gate below on every push, the [nightly run](#the-nightly-run), and arm64 before each milestone gate. **Never register a self-hosted runner on this repository**, because pull requests from strangers could run code on it. Suites too heavy for hosted runners (long real-cluster chaos runs, long `fdbserver` simulations) are run by hand on the development machine before each milestone gate, with results recorded in `docs/STATUS.md`.
+* **Keep the gate short:** One job builds the programs, another runs the Blood tests, and the jobs that need the programs run at the same time. The slowest path decides how long the gate takes. Put a new check into a short job, and what takes more than a minute into the nightly run, unless a decision record wants it on every push. The steps that several jobs share are in `.github/actions/`.
+* **Builds in CI:** `tenax` is built as it is shipped. `testkit` is a development build, because it mostly waits for servers and builds in less than half the time.
 * **CI cache:** CI caches what it downloads or builds from pinned sources, under keys made of those pins: Blood, its packages, `libpg_query`, FoundationDB's client library, the PostgreSQL image and the image of the drivers. It never caches test results or Blood's store, so every run really runs every test.
 * **Mandatory pre-merge CI gate:**
   1. Blood incremental typecheck, `linear` check, and `@budget` checks.
   2. All Layer 1–4 PBT and `pkg/verify` suites (including fixed-seed stateful `SimKvStore` conformance and metamorphic planner PBT once unlocked).
-  3. Current milestone's PostgreSQL regression tier.
+  3. Current milestone's PostgreSQL regression tier. PostgreSQL itself runs the whole suite in parallel on every push, and one test at a time every night.
   4. Fixed-seed `std.Tape` differential SQL fuzz budget.
   5. Fixed-seed Blood multi-node DST partition pack (plus all committed `bt1_` regression tokens).
   6. From Milestone 3: no statement goes backwards, and no needless trips to FoundationDB ([climbing with agents](testing.md#climbing-with-agents)).
@@ -34,6 +36,21 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 * **arm64,** also before each milestone gate: `.github/workflows/arm64.yaml` builds Tenax on GitHub's arm64 runners and runs the tests, the wire scripts against `tenax` and the small load test. A person starts it, on the Actions page or with `gh workflow run arm64.yaml --ref main`. Then write into `docs/STATUS.md` which commit passed.
 
 The layers are listed in [testing.md](testing.md#the-nine-layers).
+
+### The nightly run
+
+`.github/workflows/nightly.yaml` runs every night on `main`, or by hand with `gh workflow run nightly.yaml --ref main`:
+
+| Check | More than on every push |
+|---|---|
+| [Simulated store against FoundationDB](../testkit/README.md#the-simulated-store-against-foundationdb) | The full size: 4,000 random scripts, all 131,943 orders and 200 rounds |
+| [Sort order](../testkit/README.md#sort-order) | 20,000 values for each type and form instead of 2,000 |
+| [Passwords](../testkit/README.md#passwords) | Every code point in three passwords |
+| PostgreSQL's regression tests | One at a time |
+
+- The number of the run is the seed, so every night draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again.
+- A failure found at night gets a regression test like any other bug. Do not start the run again until it passes.
+- The property tests of `blood test` do not draw new input at night yet, because their seeds are written in the code. [Milestone 2](PLAN.md) changes that.
 
 ## Sources
 

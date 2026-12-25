@@ -7,8 +7,8 @@ the same change.
 
 | What | Version | Pinned by | Where |
 |---|---|---|---|
-| Blood | 0.0.22 | release archive for x86-64, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` | `workspace.blood`, `.github/workflows/ci.yaml`, `AGENTS.md` (skill) |
-| Blood for arm64 | 0.0.22 | release archive, SHA-256 `2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468` | `.github/workflows/arm64.yaml` |
+| Blood | 0.0.22 | release archive for x86-64, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` | `workspace.blood`, `.github/actions/tools/action.yaml`, `AGENTS.md` (skill) |
+| Blood for arm64 | 0.0.22 | release archive, SHA-256 `2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468` | `.github/actions/tools/action.yaml` |
 | Blood packages `pg` (with `tls`), `toml`, `verify` | tag `v0.0.22` | commit `0d07ddcf89721ce27cff19f8a346029fc0f28937` | `package.lock` |
 | PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/psql.blood` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
@@ -17,9 +17,9 @@ the same change.
 | PostgreSQL, `src/common/saslprep.c` | 18.6 | SHA-256 `a47ab6c21ce2a2ae4b8027108bf340d7a714d940d152774d2b9cc3fad31af998` | `testkit/unicode_tables.blood` |
 | Unicode data | 16.0.0, as in PostgreSQL 18.6 | SHA-256 of `UnicodeData.txt` `ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f`, and of `CompositionExclusions.txt` `89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee` | `testkit/unicode_tables.blood` |
 | Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
-| libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
+| libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/actions/tools/action.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
-| FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `fdb-ffi/libfdb_c.sha256`, `fdb-ffi/README.md`, `fdb-ffi/shim.c`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
+| FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `fdb-ffi/libfdb_c.sha256`, `fdb-ffi/README.md`, `fdb-ffi/shim.c`, `.github/actions/tools/action.yaml` |
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.
