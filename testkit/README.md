@@ -68,6 +68,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit audit join` | Shows them for one test, with line numbers |
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
+| `testkit/out/testkit zone-abbreviations` | Writes PostgreSQL 18.6's abbreviations of time zones into `pkg/types/zone/zone_abbreviations.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
@@ -392,17 +393,25 @@ testkit/out/testkit types --seed 7 --values 500
 It draws right, nearly right and wrong input with `pkg/types/io/draw_text.blood` and `draw_date_time.blood`, 2,000 values for each type, part and
 setting, and gives each one to PostgreSQL and to `pkg/types`:
 
-- **Text in:** a text and a modifier, such as that of `numeric(5,2)`. Dates and times are read with every field order of `DateStyle` and in three
-  session time zones, and intervals with every `IntervalStyle`.
+- **Text in:** a text and a modifier, such as that of `numeric(5,2)`. Dates and times are read with every field order of `DateStyle` and in four
+  session time zones, `GMT` and three drawn ones, and intervals with every `IntervalStyle`.
 - **Text out:** a value, with every `extra_float_digits` for floats, both forms of `bytea_output` for `bytea`, every `DateStyle` for dates and
-  timestamps, and every `IntervalStyle` for intervals.
+  timestamps, in the same four time zones, and every `IntervalStyle` for intervals.
 - **Binary in:** bytes as a parameter, or as an element of an array.
 - **Fitting:** a value of a type with a modifier cast to one, for strings as an assignment or an explicit cast.
 - **Modifiers:** the numbers in parentheses, and how the type is then written.
+- **At time zone:** a `timestamp`, `timestamptz` or `timetz` with a drawn zone: a name, an abbreviation, a rule such as `EST5EDT`, or an interval.
 
-Text is read inside one transaction for each type, so that words such as `now` and `today` mean the same on both sides. Tenax does not know the
-names of time zones yet. When it meets an unknown word in a date or time, the command asks PostgreSQL whether that is a time zone. If so, it leaves
-the text out and counts it. Any other unknown word is compared.
+It also compares every time zone that PostgreSQL has, whatever `--values` says:
+
+- **Names of time zones:** for each file, whether it is a zone.
+- **Timestamptz in every zone:** the local time and the abbreviation, right before and at each change of the zone, on a grid of days from 1850 to
+  2100, and on a wide grid over all years that a timestamp can have.
+- **Timestamp at every time zone:** the way back, on the same grids and at the edges and in the middle of each local time that is skipped or happens twice.
+
+Both sides read the same zones: the command copies `/usr/share/zoneinfo` of the PostgreSQL server into `testkit/out/zoneinfo` and reads them there.
+
+Text is read inside one transaction for each type, so that words such as `now` and `today` mean the same on both sides.
 
 Both must give the same bytes or text, or refuse with the same SQLSTATE, message, `DETAIL` and `HINT`. The command prints the first ten differences,
 one line for each part, and a total. It succeeds only if there is no difference, and PostgreSQL accepted some input in every part and refused some
@@ -977,6 +986,6 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 To move to another PostgreSQL version, replace `third_party/postgres-regress/`, `third_party/postgres-isolation/` and
 `third_party/postgres-catalog/`, change the version and checksums in `oracle/Dockerfile`, `drivers/Dockerfile` and `psql.blood`. PostgreSQL's
 `COPYRIGHT` file belongs into each of these directories. Then change the version in `wire_run.blood` and `wire_tenax.blood`, record all wire scripts
-again, read what changed in them, run `testkit/out/testkit catalog-data` and `testkit/out/testkit catalog`, and run
+again, read what changed in them, run `testkit/out/testkit` with `catalog-data`, `catalog`, `settings-table` and `zone-abbreviations`, and run
 `testkit/out/testkit list-vendored`. The lists in `passed/` hold line numbers of the old scripts, and Git's history keeps asking for them. So give
 the lists of the new version a directory of their own (`PASSED` in `passed.blood`), and check that they hold as many statements as the old ones.
