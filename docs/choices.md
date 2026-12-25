@@ -132,7 +132,7 @@ unnoticed until then. (0044)
 
 ## Planning
 
-[PLAN.md](PLAN.md) has the milestones.
+The [plan](plan/README.md) has the milestones.
 
 ### Correct first, fast later
 

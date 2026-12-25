@@ -36,7 +36,7 @@ built, and `thread` needs nothing from Blood beyond its documented functions. Th
   handles them.
 
 The details are in [testing.md](../testing.md#simulation-generated-input-and-model-checking) and in
-[Milestone 10](../PLAN.md#milestone-10-pure-blood-fdb-80-wire-client-tenax-fdb-wire--full-stack-fdbserver-80-simulation).
+[Milestone 10](../plan/milestone-10.md).
 
 ### Consequences
 

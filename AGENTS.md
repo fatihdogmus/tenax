@@ -11,12 +11,12 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 > something a document covers, you must read that document first.** Of the decision records, read the index and open only
 > the ones your task touches.
 
-> **Keep documents current.** Update a document only when a change affects a lasting rule, design, interface or workflow,
-> and prefer an existing document to a new one. This file holds only what every task needs.
-
-> **Keep one-off content out.** Task reports, test output and temporary findings belong in the conversation. What we
+> **Most changes touch no document.** A document changes only when a decision, a rule or something users see changes.
+> **Never write down** results, test numbers, dates, commits, progress, or what the code already says: they belong in the
+> conversation, in CI and in Git. If the next ordinary change to the code would make a sentence wrong, leave it out. What we
 > decided goes to the plan or a topic document, and only a major design decision to `docs/decisions/`, with its
-> measurements in `docs/decisions/evidence/`. Current test numbers go to `docs/STATUS.md`.
+> measurements in `docs/decisions/evidence/`. This file holds only what every task needs.
+> [More](docs/workflow.md#when-a-document-changes)
 
 ## Documents
 
@@ -24,7 +24,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 |---|---|---|---|
 | **Decisions** | [docs/decisions/README.md](docs/decisions/README.md) | Asking why something is as it is, questioning a major choice, meeting an old D number, and **always before adding a decision record** | Index of all decision records by topic, replaced and rejected ones included, what deserves a record, and the rules for writing one |
 | **Other choices** | [docs/choices.md](docs/choices.md) | Questioning a licence, a version, the order of the plan, an application, a benchmark or a way of working, and before copying anything from another project | What the owner chose outside design, architecture and verification, why, and what was turned down |
-| **Plan** | [docs/PLAN.md](docs/PLAN.md) | Starting, finishing or reviewing milestone work. Read the goals and your own milestone only. | Goals, phases, non-goals, milestones with exit criteria, known risks |
+| **Plan** | [docs/plan/README.md](docs/plan/README.md) | Starting, finishing or reviewing milestone work. Read this page and the file of your own milestone only. | Goal, all milestones and which are done, what is not built. One file per milestone with its tasks and exit criteria, plus [phase gates](docs/plan/phase-gates.md) and [risks](docs/plan/risks.md) |
 | **Architecture** | [docs/architecture.md](docs/architecture.md) | Adding a package, moving code between packages, or changing what a package depends on | The whole system in one page, life of a statement, packages and their jobs, FFI isolation, security and deployment |
 | **PostgreSQL compatibility** | [docs/postgres-compatibility.md](docs/postgres-compatibility.md) | Changing the parser, types, built-in functions, collations, error messages or the PostgreSQL version | Parser, catalog data, versions, collations, errors |
 | **FoundationDB** | [docs/foundationdb.md](docs/foundationdb.md) | Calling FoundationDB, or writing anything that waits, reads in parallel or can meet a limit | Limits, the two clients, the thread rule, the capability `KvStore` and its rules, what surprised us, and what an overloaded server refuses |
@@ -41,10 +41,9 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Test audit** | [docs/audit/tier-a-dependencies.md](docs/audit/tier-a-dependencies.md) | Planning which features a milestone needs, working on `test_setup`, or proposing a tier change | Tier split and its reasons, hidden needs of the Tier A tests. [Counts for every test](docs/audit/regression-features.md) are generated |
 | **Isolation specs** | [docs/audit/isolation-specs.md](docs/audit/isolation-specs.md) | Testing overlapping transactions, or deciding which of PostgreSQL's isolation tests Tenax must pass | Every spec, sorted by what it says about Tenax |
 | **Application audit** | [docs/audit/application-sql.md](docs/audit/application-sql.md) | Working on arrays, locking clauses, JDBC metadata or Milestone 7 | What Gitea and Keycloak really send, and what Phase 1 lacks for them |
-| **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | Commits, owner decisions, CI gate, weekly upgrade |
+| **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | When a document changes, commits, owner decisions, CI, weekly upgrade |
 | **Problems with Blood** | [docs/blood-problems.md](docs/blood-problems.md) | Blood blocks or surprises you, before reporting anything upstream, and after upgrading Blood | Known problems, our workarounds, what was reported and what waits for the owner |
 | **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
-| **Status** | [docs/STATUS.md](docs/STATUS.md) | Starting a milestone, and after every merge to update it | Current test numbers, ledger size, open owner decisions |
 | **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
@@ -110,8 +109,8 @@ stop and tell the owner why. Write a new record only if the owner agrees.
   `blood map --sig '<pattern>'` over what you remember about the language.
 - After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
 - **When Blood blocks you** ([Blood's gaps](docs/choices.md#bloods-gaps)), work around it (a small C shim inside an
-  existing FFI package is fine), and write the problem, the workaround and a minimal reproducer into
-  [docs/blood-problems.md](docs/blood-problems.md). **Report nothing upstream without the owner's permission.** Blood takes no outside pull requests, and we do not maintain a fork. If there is no
+  existing FFI package is fine), and add the problem and the workaround to
+  [docs/blood-problems.md](docs/blood-problems.md) as it says there. **Report nothing upstream without the owner's permission.** Blood takes no outside pull requests, and we do not maintain a fork. If there is no
   workaround, stop and raise it with the owner.
 
 ## Updating the skill

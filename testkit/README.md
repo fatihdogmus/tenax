@@ -194,8 +194,7 @@ The session model (`session_model*.blood`) says what a server answers to each me
 | `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds` | All that need no table | None |
 | `session_strings_deferred`, `session_blocks_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
 
-Of the 3,262 steps of the models, 2,960 need no table, 301 do, and one is in no file, because PostgreSQL [loses a commit](../docs/postgres-compatibility.md#the-session)
-there. The files have more steps than that, because the way to a new step often repeats old ones.
+One step of the models is in no file, because PostgreSQL [loses a commit](../docs/postgres-compatibility.md#the-session) there. The files have more steps than that, because the way to a new step often repeats old ones.
 
 A test compares every recorded reply with the model's. Never edit these files by hand. After you change the model, write and record them again:
 
@@ -403,20 +402,20 @@ command deletes what it wrote, except the cluster's metadata version. Do not sta
 
 | Part | What happens | What must hold |
 |---|---|---|
-| `random` | 4,000 random scripts of up to four overlapping transactions | Both stores give the same transcript |
-| `table` | Each of 218 operations in each of 7 states of a transaction, 1,526 in all. 696 of them break two rules or more | The same |
+| `random` | Random scripts of up to four overlapping transactions | Both stores give the same transcript |
+| `table` | Each operation in each state of a transaction, also when it breaks two rules at once | The same |
 | `sizes` | Transactions one byte below, at and above the largest one that commits | The same |
-| `orders` | Two transactions of up to two operations each, in all 131,943 orders | The same, and the judge agrees |
-| `concurrent` | 200 rounds with 16 tasks that use the same three keys at the same time, only on FoundationDB | The judge agrees |
+| `orders` | Two transactions of up to two operations each, in every order | The same, and the judge agrees |
+| `concurrent` | Several tasks that use the same three keys at the same time, only on FoundationDB | The judge agrees |
 | `client` | What only the real client can get wrong | No problem is found |
 
 A **transcript** holds every answer, error code, portion and conflicting range, and all data after each commit. The **judge** knows neither
 store. It replays the commits in their order on a plain map and checks [the order and every conflict](../docs/decisions/0060-judge-tenax-by-commit-order.md).
 
-The command also fails if something that must happen never did, such as a conflict or two commits with the same version. With `--small` there are
-200 scripts, 543 orders and 10 rounds. A random script that differs is made smaller for up to a minute and gets a token for `--replay`.
+The command also fails if something that must happen never did, such as a conflict or two commits with the same version. `--small` runs a
+part of each. A random script that differs is made smaller for up to a minute and gets a token for `--replay`.
 
-`blood test` needs no cluster. It judges all 131,943 orders, and 1,000 random scripts, on the simulated store alone.
+`blood test` needs no cluster. It judges all orders, and some random scripts, on the simulated store alone.
 
 What is not compared, or never tried, is one list in `store_compare.blood`, which the command prints:
 
@@ -455,7 +454,7 @@ The judge demands:
 5. Each transaction ends once, only with a commit or `40001`. An unknown commit, another error or an odd event is a failure.
 6. A lock holds: if both commit and one holds a lock on a key when the other commits, the other did not write, lock or clear that key.
 
-`--small` runs 517 scripts, and the full run has 183,473. A failure prints the events and the order of the steps. `blood test` runs every order of programs of up to two acts on the simulated store alone.
+`--small` runs a part of the scripts. A failure prints the events and the order of the steps. `blood test` runs every order of programs of up to two acts on the simulated store alone.
 
 ## Proofs
 
@@ -477,7 +476,7 @@ testkit/out/testkit prove --mistakes
 - The command prints one line for each configuration: `PROVED` with the number of states and steps, or the shortest run that breaks a rule. It also
   counts the states of situations that must occur, and fails if one never does. A run that reaches its limit of states counts as not proven.
 - `--mistakes` builds in every known mistake, one at a time, and prints the shortest run that goes wrong.
-- It needs no server and no cluster, but 7 GB of memory, and up to 15 GB with `--mistakes`. On a machine with 32 CPUs it took two and a half minutes, and nine with `--mistakes` in a dev build. `blood test` checks small configurations and finds every mistake too.
+- It needs no server and no cluster, but 7 GB of memory, and up to 15 GB with `--mistakes`. It takes minutes. `blood test` checks small configurations and finds every mistake too.
 - The proof holds for the sizes that are printed, such as two or three transactions.
 
 ## Unicode tables

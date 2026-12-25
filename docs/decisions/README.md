@@ -42,7 +42,7 @@ Everything else has another place, also when the owner decided it:
 
 | What | Where |
 |---|---|
-| Which features, applications, tests or benchmarks belong to which milestone | [PLAN.md](../PLAN.md) |
+| Which features, applications, tests or benchmarks belong to which milestone | The [plan](../plan/README.md) |
 | How we work: agents, reviews, commits, CI | [workflow.md](../workflow.md), `AGENTS.md` |
 | Exact versions of dependencies | [VERSIONS.md](../VERSIONS.md) |
 | Licences, and what may be copied | [choices.md](../choices.md#licences-and-code-from-others), `NOTICE` |
@@ -50,7 +50,7 @@ Everything else has another place, also when the owner decided it:
 | A detail or a small extension of a design that already has a record | The topic document |
 | A choice inside one package that is easy to change | The code |
 | What PostgreSQL's behaviour already decides | A test |
-| An idea that is not decided yet | [STATUS.md](../STATUS.md#waiting-for-the-owner) |
+| An idea that is not decided yet | "To decide with the owner" in the file of its [milestone](../plan/README.md#milestones) |
 | A bug, a report or a finding | The conversation, or an issue |
 
 When in doubt, write no record, and change the topic document. An agent that thinks a record is needed first tells the owner in one or two sentences what

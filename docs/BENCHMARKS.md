@@ -1,6 +1,6 @@
 # Tenax benchmarks
 
-Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so that its results can be read next to theirs. `docs/PLAN.md` says when each one runs; this file says what it is and how to run it fairly.
+Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so that its results can be read next to theirs. The [plan](plan/README.md) says when each one runs; this file says what it is and how to run it fairly.
 
 Records: [published benchmarks](choices.md#published-benchmarks) on which benchmarks, [one development machine](choices.md#one-development-machine) on where they run.
 

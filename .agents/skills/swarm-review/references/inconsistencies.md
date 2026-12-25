@@ -10,7 +10,8 @@ rule, or the way the rest of the code already does the same job.
 - Two documents that disagree.
 - A version or checksum that differs between `docs/VERSIONS.md` and the place that uses it.
 - The same job done in different ways: errors, naming, file layout, test structure.
-- A box ticked in `docs/PLAN.md`, or a number in `docs/STATUS.md`, that the repository does not support.
+- A box ticked in `docs/plan/` that the repository does not support.
+- A result, date, commit or progress note in a document. `docs/workflow.md` says what may be written down.
 
 Not: preferences without a rule or pattern behind them, anything the formatter or linter enforces, a deliberate exception
 that is explained where it happens, or something the plan schedules for a later milestone.

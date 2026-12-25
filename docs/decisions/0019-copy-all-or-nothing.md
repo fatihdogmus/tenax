@@ -48,5 +48,5 @@ rejected.
 Written down after the fact, in December 2026. The decision first appears in commit `f6ac45d`.
 
 The same idea, batches that the user must ask for, is planned for large `UPDATE` and `DELETE` statements in
-[Milestone 9](../PLAN.md). Larger or longer atomic loads need the work planned for after v1.0
+[Milestone 9](../plan/milestone-9.md). Larger or longer atomic loads need the work planned for after v1.0
 ([ADR-0040](0040-long-transactions-later.md)).

@@ -11,7 +11,7 @@ Related: [workflow.md](workflow.md) for what CI runs on every push, [ADR-0003](d
 
 Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [test first](choices.md#test-first)
 
-**DST and PBT are the default engineering methodology, not an afterthought.** This applies from Milestone 0 on. The Phase 0 prototype is exempt, and none of its code is carried over.
+**DST and PBT are the default engineering methodology, not an afterthought.**
 
 * **PBT-first everywhere:** Never rely solely on hand-picked example tests when a general invariant can be stated. Every codec, type, operator, wire message, FDB RPC frame, binder rule, planner rewrite, executor operator, and state machine must have property-based tests driven by `std.Tape` with automatic shrinking to `bt1_` replay tokens.
 * **DST-first everywhere:** Every concurrent, stateful, multi-step, or distributed behavior—whether single-node session pipelining, background GC, multi-node SQL + FDB clusters, native FDB wire-client failover, online DDL, or `PL/pgSQL` exception handling—must be engineered to run deterministically under `Tasks.Deterministic` + `SimClock` + `SimNet` + `SimKvStore`, with *both* client workloads and fault schedules drawn from `std.Tape`.
@@ -35,7 +35,7 @@ DST and PBT are architectural primitives across the entire workspace, not option
 * **Each run draws its own shape:** mostly few nodes and few keys, sometimes many, and a random subset of the kinds of statements and faults (`swarm_mask`, `swarm_fault_mask`).
 * **Every step fails once.** Short scenarios run again and again: the Nth store operation fails, is slow, or its node stops, once and then from there on. From Milestone 3 the Nth reservation of memory is refused in the same way. Afterwards nothing may be left over: no reserved memory, no open transaction, no read without an answer, and the session answers the next statement.
 * **Every run ends quietly.** The faults stop, and each surviving session must complete a read and a write. A test names the outcomes that a fault may cause, never "any error".
-* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. Milestone P measured about 1,000 minimal transactions per second per process, and about 12,000 with 16 processes on 32 CPUs. Real transactions cost more, so measure again in Milestone 2 and size seed budgets from that.
+* **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. [ADR-0003](decisions/0003-simulation-speed.md) says how fast that is.
 * **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
 * **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
 * **Built-in model checking (`pkg/verify`):** Goes through every state of a small model: wire sessions, the [marker and its clean-up](transactions.md#unknown-commits), [renewing the snapshot](transactions.md#renewing-the-snapshot), [sequence epochs](transactions.md#sequences), [online DDL](catalog.md#online-schema-changes).
@@ -59,9 +59,8 @@ The files `server/simulation*_tests.blood` test the loop of the program `tenax` 
 * **The tape decides everything:** the limits, what each client does, every delay, how many bytes a read or a write moves, and the order of what the server is told. So a token repeats a run exactly.
 * **The clients are good and bad:** they work, sleep, read slowly or not at all, vanish, stay silent, or send cancel requests. Signals come at any moment.
 * **A model judges every answer.** `53000`, `53200`, `53300`, `57014`, `57P01` and a closed connection need a cause in the same run. The limits, the deadlines, the order of the queue and the log are checked too.
-* **The goals are the list `SIM_GOALS`.** The test prints in how many runs each was reached, and fails if one never was.
-* **More runs or other runs:** change `SIM_RUNS` or the seed in `server/simulation_tests.blood`. A failure prints its events and a token. Put the token into `regress:`.
-* **Scenarios:** `server/simulation_scenario_tests.blood` holds one exact story for each rule. There every choice of the tape is 0.
+* **It has goals,** and fails if one was never reached. A failure prints its events and a token. Put the token into `regress:`.
+* **Scenarios** tell one exact story for each rule. There every choice of the tape is 0.
 * **What it cannot see:** real sockets, real threads and the C parser. A statement runs in one step there, so two tasks never touch memory at the same time.
 
 ### The simulated store
@@ -74,7 +73,7 @@ The files `server/simulation*_tests.blood` test the loop of the program `tenax` 
 * **For the checks,** `SimWorld` gives all commits in their order (`landings`), the data (`contents`), how often each fault did something (`counts`), and all events as text (`events`).
 * **The judge of the store is FoundationDB itself.** [`testkit store`](../testkit/README.md#the-simulated-store-against-foundationdb) runs the same scripts on both and compares every answer, every error code and the data after each step.
 * **What is simpler than in FoundationDB:** Versions grow evenly with the time. Data has one copy, so a read never waits for a storage server that lags behind. Two transactions of one server do not share a watch or a read version. After a recovery, old versions can still be read. There is no batch priority and no limit on the speed of commits.
-* **In the interpreter** a cancelled scope is invisible ([why](blood-problems.md#not-reported)), so a simulation there must cancel reads with `stop_read` or `cancel`.
+* **In the interpreter** a cancelled scope is invisible ([why](blood-problems.md#reported)), so a simulation there must cancel reads with `stop_read` or `cancel`.
 
 **Seeds must be far apart.** Trial number *i* of `verify.check` and `verify.property` uses the seed plus *i*. So two campaigns with the seeds 1 and 2 run nearly the same trials. A program that runs several campaigns gives each a range of its own, as `store_first_seed` does.
 
@@ -84,9 +83,9 @@ The package `tenax-txn` has four kinds of test, and each finds what the others c
 
 | Test | What it does | What it finds |
 |---|---|---|
-| Stateful comparison | `txn/stateful_tests.blood` runs a random history of commands, savepoints, reads, scans, locks, renewals and expiries on two transactions and compares every answer with a naive reference that copies all data. It runs natively. Seven tests put a mistake into the reference and require it to be found. | Wrong read sights, savepoints, command numbers, scan portions and renewals. |
-| Simulation | `txn/simulation_tests.blood` runs 2 or 3 simulated servers with sessions, one renewer per server and a sweeper as fibers in the interpreter; faults come from the tape. Six tests require the rare goals to be reached, and five take `(seed: u64)`, so `blood test` runs seeds 0 to 7. | Races between servers, renewers and the sweeper, and the truth told after unknown commits, losses and sweeps. |
-| Orders | `testkit/txn_orders.blood` runs every order of two transactions of up to two acts, also with one renewal in between: 1,381 pairs and 183,473 scripts. `blood test` judges all of them on the simulated store; `testkit txn` runs them on FoundationDB and the simulated store and compares both. [testkit/README.md](../testkit/README.md#orders-of-two-transactions) lists the judge's rules. | A wrong order or `40001` cause, or a lock that did not hold, in the complete list of small pairs. |
+| Stateful comparison | Runs a random history of commands, savepoints, reads, scans, locks, renewals and expiries on two transactions and compares every answer with a naive reference that copies all data. Some tests put a mistake into the reference and require it to be found. | Wrong read sights, savepoints, command numbers, scan portions and renewals. |
+| Simulation | Runs a few simulated servers with sessions, one renewer per server and a sweeper in the interpreter; faults come from the tape. | Races between servers, renewers and the sweeper, and the truth told after unknown commits, losses and sweeps. |
+| Orders | Runs [every order of two small transactions](../testkit/README.md#orders-of-two-transactions), also with one renewal in between, on the simulated store and on FoundationDB. | A wrong order or `40001` cause, or a lock that did not hold, in the complete list of small pairs. |
 | Proofs | [`testkit prove`](../testkit/README.md#proofs) visits every state of the small models of renewing, the marker and foreign keys. | An order of events in those protocols that breaks a rule, within the size of the model. |
 
 The judge of the simulation compares every attempt with the order in which commits landed in the simulated store.
@@ -96,10 +95,7 @@ The judge of the simulation compares every attempt with the order in which commi
 * **An attempt that did not land must see every commit that somebody was told of before it began.** Its reads must fit one state that existed from then until it ended, but not in the middle of commits that share a version.
 * **`08007` and a failed attempt need a fault in the plan that explains them** (a skewed clock or a shared commit version alone does not count). `08007` is always a permitted answer for a client, so without this rule a resolver that always gives up would pass.
 
-* **Trials and more seeds:** the numbers are `STATEFUL_TRIALS` and `STATEFUL_MISTAKE_TRIALS` in `txn/stateful_tests.blood` and `SIMULATED_TRIALS` in `txn/simulation_tests.blood`. For more seeds, name the first one and their number, as the nightly run does: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test txn/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Three trials per seed fit into the 64 MiB that the interpreter gives one test.
-* **Goal counts:** set `STATEFUL_SHOWS_COUNTS` in `txn/stateful_tests.blood` or `SIMULATED_SHOWS_COUNTS` in `txn/simulation_tests.blood` to true to make the test fail and print how often each goal was reached.
-* **Tokens may not repeat a failure exactly** ([why](#simulation-generated-input-and-model-checking)).
-* **Left out:** undoing DDL waits for the catalog.
+For more seeds, name the first one and their number: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test txn/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Tokens may not repeat a failure exactly ([why](#simulation-generated-input-and-model-checking)).
 
 ## Comparison modes
 
@@ -143,13 +139,13 @@ Whole files say little about joins, constraints or sequences, because every such
 * It cannot be 100%, because some of these statements read rows that a Tier B statement wrote.
 * A statement counts as passed in order-aware mode, as on the scoreboard.
 
-Milestone 5 also builds [what real applications need](PLAN.md#milestone-5-relational-breadth--metamorphic-planner-pbt), such as some of arrays, stored JSON and deferrable foreign keys. In the tiers and the audit, all of that still counts as Tier B.
+Milestone 5 also builds [what real applications need](plan/milestone-5.md#what-real-applications-need), such as some of arrays, stored JSON and deferrable foreign keys. In the tiers and the audit, all of that still counts as Tier B.
 
 ### Isolation tests
 
 Records: [ADR-0052](decisions/0052-isolation-suites.md), [ADR-0050](decisions/0050-serial-order.md), [ADR-0060](decisions/0060-judge-tenax-by-commit-order.md)
 
-Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier. [PLAN.md](PLAN.md) says from which milestone Tenax must pass which of them.
+Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier. The [plan](plan/README.md) says from which milestone Tenax must pass which of them.
 
 * **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
 * **Serial orders:** For Hermitage, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
@@ -163,7 +159,7 @@ Records: [borrowed tests](choices.md#borrowed-tests), [ADR-0050](decisions/0050-
 
 A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
 
-* A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. [PLAN.md](PLAN.md) names the files.
+* A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. The [plan](plan/README.md) names the files.
 * Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
 * Once recorded, the files are frozen like PostgreSQL's. Each names its source, and `NOTICE` lists them.
 * They count in no tier and have a row of their own on the scoreboard.

@@ -16,7 +16,7 @@
   <a href="#built-to-be-broken">Testing</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#known-limits">Known limits</a> ·
-  <a href="docs/PLAN.md">Full plan</a>
+  <a href="docs/plan/README.md">Full plan</a>
 </p>
 
 ---
@@ -26,7 +26,7 @@
 The name is Latin for *holding fast*.
 
 > [!WARNING]
-> **There is nothing to install yet.** So far there are a throwaway prototype, the [tool that measures Tenax](testkit/README.md) against PostgreSQL, and a [server](docs/server.md) that logs clients in and answers statements without tables, such as `SELECT 1`. This page describes what it is being built to do, and [Status](docs/STATUS.md) says where it stands. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+> **There is nothing to install yet.** So far there are a throwaway prototype, the [tool that measures Tenax](testkit/README.md) against PostgreSQL, and a [server](docs/server.md) that logs clients in and answers statements without tables, such as `SELECT 1`. This page describes what it is being built to do, and the [plan](docs/plan/README.md) says which milestones are done. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
 
 ## The idea
 
@@ -98,7 +98,7 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 | **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes | Planned |
 | **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |
 
-Each phase has concrete pass or fail gates in the [plan](docs/PLAN.md).
+Each phase has concrete [pass or fail gates](docs/plan/phase-gates.md).
 
 ## Known limits
 
@@ -113,8 +113,7 @@ Better to hear these now than in production. For v1.0:
 
 | Document | What's inside |
 |---|---|
-| [Status](docs/STATUS.md) | What works today, and current test numbers |
-| [Plan](docs/PLAN.md) | Goals, phases, milestones and what each one must prove |
+| [Plan](docs/plan/README.md) | The goal, the milestones and which are done, and what each one must prove |
 | [Architecture](docs/architecture.md) | How a statement travels through Tenax, and which package does what |
 | [Server](docs/server.md) | How to start `tenax`, its settings, and how it serves many clients with few threads |
 | [Transactions](docs/transactions.md), [storage](docs/storage.md), [catalog](docs/catalog.md), [execution](docs/execution.md) | How the engine is designed |

@@ -57,6 +57,6 @@ This was the plan before.
 ## More information
 
 Hermitage is under the Creative Commons Attribution 4.0 licence, and `NOTICE` names it. The numbers are in
-[STATUS.md](../STATUS.md).
+the scoreboards that every CI run attaches.
 
 Related: [ADR-0033](0033-postgresql-test-suite.md) on PostgreSQL's own tests, [ADR-0036](0036-three-tiers.md) on the tiers.
