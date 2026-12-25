@@ -40,14 +40,15 @@ DST and PBT are architectural primitives across the entire workspace, not option
 * **Native tests:** Anything that calls C, such as the FDB conformance PBT, runs natively and shrinks through `pkg/verify`'s in-process driver.
 * **Built-in model checking (`pkg/verify`):** Goes through every state of a small model: wire sessions, the [marker and its clean-up](transactions.md#unknown-commits), [renewing the snapshot](transactions.md#renewing-the-snapshot), [sequence epochs](transactions.md#sequences), [online DDL](catalog.md#online-schema-changes).
   * Code that is a plain function from state and event to state and answer is checked **itself** against the model (`Spec.refine_out`). The session and the cache of sequence blocks are written that way.
-  * Protocols that wait in the middle, such as resolving an unknown commit, share only their *decision* with the model. The rest is tested by driving the real code through the orders that the model finds.
+  * Protocols that wait in the middle, such as resolving an unknown commit, share only their *decision* with the model: the model calls the same function as the server. The code around it is tested against the simulated store, where a commit can land before, during and after it is resolved.
+  * **[`testkit prove`](../testkit/README.md#proofs)** checks the large models of transactions: renewing, the marker, and foreign keys. `blood test` checks small sizes of the same models. Each model must also find every mistake on its list, because a proof that cannot fail proves nothing.
   * PostgreSQL judges the model of the session: each of its steps becomes a [wire script](../testkit/README.md#scripts-from-the-session-model), recorded from PostgreSQL 18. The model is written by somebody who has not seen the function, and the other way round. The only step that PostgreSQL cannot judge is a commit that [PostgreSQL loses](postgres-compatibility.md#the-session).
   * The small models cannot hold every combination. So long random conversations, with several names in use at once, are compared with the same model.
   * The result holds for the size that was checked, such as three transactions. Say that size.
 * **Stateful `SimKvStore` ↔ FDB 8.0 conformance PBT:** Continuously prove `SimKvStore` matches real FDB 8.0.1+ by firing identical `std.Tape`-generated random sequences of reads, range scans, writes, clears, conflict ranges, and concurrent commits against both backends. The sequences hold invalid requests too: keys, values and transactions that are too large, read versions that are too old or in the future, and requests that break two rules at once. Both must give the same error code. A stand-in is most often wrong there: in a [study of cloud emulators](https://tianyin.github.io/pub/cloudtest.pdf), 94 of 255 functions answered differently from the real service.
   * **A complete table as well.** Random sequences miss rare combinations. So a table sorts every input and state into a few classes, such as "key: ordinary, just at the limit, too long", and every combination with no, one and two broken rules runs once against both. Two broken rules show which error comes first. The idea comes from [a study at AWS](https://www.usenix.org/system/files/osdi26-jaber.pdf).
   * **The stored data is compared too,** after each step, because two stores can give the same answer and keep different data.
-* **Every order of two small transactions:** All pairs of transactions with up to two statements each, over two keys and one range, run in every possible order, and again with a renewed snapshot between any two steps. Each result must fit the order of the commits, and each `40001` must have a cause. Random runs probably meet most of these, but only the complete list makes it certain for this size.
+* **Every order of two small transactions:** All pairs of transactions with up to two acts each, over two keys and one range, run in every possible order, and again with a renewed snapshot between any two steps. Each result must fit the order of the commits, and each `40001` must have a cause. Random runs probably meet most of these, but only the complete list makes it certain for this size.
 * **Large runs without faults:** Faults keep a run small, and a small run never reaches a limit. [Turso](https://finance.biggo.com/news/202509030754_Turso_SQLite_Rewrite_1GB_Bug) missed a bug that damaged every database over 1 GB, because its injected faults kept the databases below that size. So from Milestone 4 on, some native runs on a real FoundationDB have no faults at all, and cross every limit: the size of a key, a value and a transaction, the pieces of a large row, five seconds, and the splitting of a range.
 * **Full-stack `fdbserver` 8.0 simulation (Phase 2):** Load Tenax workloads as a shared library into the unmodified, released `fdbserver` 8.0 and run them under its Buggify simulator for end-to-end storage + SQL fault verification. FoundationDB is never built from source for this.
 
@@ -76,6 +77,29 @@ The files `server/simulation*_tests.blood` test the loop of the program `tenax` 
 * **In the interpreter** a cancelled scope is invisible ([why](blood-problems.md#not-reported)), so a simulation there must cancel reads with `stop_read` or `cancel`.
 
 **Seeds must be far apart.** Trial number *i* of `verify.check` and `verify.property` uses the seed plus *i*. So two campaigns with the seeds 1 and 2 run nearly the same trials. A program that runs several campaigns gives each a range of its own, as `store_first_seed` does.
+
+### The tests of transactions
+
+The package `tenax-txn` has four kinds of test, and each finds what the others cannot.
+
+| Test | What it does | What it finds |
+|---|---|---|
+| Stateful comparison | `txn/stateful_tests.blood` runs a random history of commands, savepoints, reads, scans, locks, renewals and expiries on two transactions and compares every answer with a naive reference that copies all data. It runs natively. Seven tests put a mistake into the reference and require it to be found. | Wrong read sights, savepoints, command numbers, scan portions and renewals. |
+| Simulation | `txn/simulation_tests.blood` runs 2 or 3 simulated servers with sessions, one renewer per server and a sweeper as fibers in the interpreter; faults come from the tape. Six tests require the rare goals to be reached, and five take `(seed: u64)`, so `blood test` runs seeds 0 to 7. | Races between servers, renewers and the sweeper, and the truth told after unknown commits, losses and sweeps. |
+| Orders | `testkit/txn_orders.blood` runs every order of two transactions of up to two acts, also with one renewal in between: 1,381 pairs and 183,473 scripts. `blood test` judges all of them on the simulated store; `testkit txn` runs them on FoundationDB and the simulated store and compares both. [testkit/README.md](../testkit/README.md#orders-of-two-transactions) lists the judge's rules. | A wrong order or `40001` cause, or a lock that did not hold, in the complete list of small pairs. |
+| Proofs | [`testkit prove`](../testkit/README.md#proofs) visits every state of the small models of renewing, the marker and foreign keys. | An order of events in those protocols that breaks a rule, within the size of the model. |
+
+The judge of the simulation compares every attempt with the order in which commits landed in the simulated store.
+
+* **No attempt lands more than once.** An attempt that landed must have read the state before its own landing.
+* **A commit told as done must land.** A commit not told as done must not land, except after `08007`.
+* **An attempt that did not land must see every commit that somebody was told of before it began.** Its reads must fit one state that existed from then until it ended, but not in the middle of commits that share a version.
+* **`08007` and a failed attempt need a fault in the plan that explains them** (a skewed clock or a shared commit version alone does not count). `08007` is always a permitted answer for a client, so without this rule a resolver that always gives up would pass.
+
+* **Trials and more seeds:** the numbers are `STATEFUL_TRIALS` and `STATEFUL_MISTAKE_TRIALS` in `txn/stateful_tests.blood` and `SIMULATED_TRIALS` in `txn/simulation_tests.blood`. For more seeds, name the first one and their number, as the nightly run does: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test txn/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Three trials per seed fit into the 64 MiB that the interpreter gives one test.
+* **Goal counts:** set `STATEFUL_SHOWS_COUNTS` in `txn/stateful_tests.blood` or `SIMULATED_SHOWS_COUNTS` in `txn/simulation_tests.blood` to true to make the test fail and print how often each goal was reached.
+* **Tokens may not repeat a failure exactly** ([why](#simulation-generated-input-and-model-checking)).
+* **Left out:** undoing DDL waits for the catalog.
 
 ## Comparison modes
 

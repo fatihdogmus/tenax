@@ -87,8 +87,8 @@ There is no setting of our own for the longest transaction, because PostgreSQL's
 
 ## More information
 
-* [Evidence](evidence/0061-renew-the-snapshot.md): the model, the mistakes and the measurements on a real cluster. The model is
-  [next to it](evidence/0061-renew-the-snapshot/) until it moves into the tests of `tenax-txn` in Milestone 2.
+* [Evidence](evidence/0061-renew-the-snapshot.md): the model, the mistakes and the measurements on a real cluster. The model has
+  moved to [`testkit prove`](../../testkit/README.md#proofs) in Milestone 2.
 * The idea: [FoundationDB forum, "Layer for read-write transactions lasting longer than 5 seconds"](https://forums.foundationdb.org/t/layer-for-read-write-transactions-lasting-longer-than-5-seconds/1318),
   posts 8 and 10. Nobody there reports having built it.
 * A relative with the same check: CockroachDB's "read refresh", [SIGMOD 2020](https://rcs.uwaterloo.ca/~ali/cs854-f23/papers/cockroachdb.pdf),

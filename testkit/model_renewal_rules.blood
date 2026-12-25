@@ -1,0 +1,292 @@
+namespace testkit
+
+const RENEWAL_ORDERS: [[u64; 3]; 6] = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+const RENEWAL_NOBODY: u64 = 3
+
+@derive(Copy, Eq)
+pub enum RenewalRule {
+    TellsTheTruth
+    LostStaysLost
+    LostForAReason
+    OneRequestAtATime
+    OlderHelperIsIgnored
+    StrictlySerializable
+    OneSnapshot
+    FittingState
+}
+
+pub fn RenewalRule.text(rule: RenewalRule) -> str {
+    match rule {
+        .TellsTheTruth => "whoever is told an outcome is told the right one",
+        .LostStaysLost => "a lost transaction gets no data and commits nothing",
+        .LostForAReason => "a transaction is lost only if its snapshot is gone, or if it writes without being renewed",
+        .OneRequestAtATime => "no helper runs beside another one or beside the final commit",
+        .OlderHelperIsIgnored => "the result of an older helper changes nothing",
+        .StrictlySerializable => "one order of all transactions explains what they read and wrote",
+        .OneSnapshot => "an open transaction sees one snapshot",
+        .FittingState => "what an open transaction sees fits the order of the others",
+    }
+}
+
+priv fn renewal_used_versions(p: RenewalModel, w: RenewalWorld) -> [bool; 12] {
+    let used: [bool; 12] = [false, false, false, false, false, false, false, false, false, false, false, false]
+    for v in w.visible.to_u64()..w.newest.to_u64() + 1 { used[v] = true }
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        if x.stage == .Open && !x.snapshot.is_lost {
+            used[x.snapshot.version.to_u64()] = true
+            if x.held != 0 { used[x.held_at.to_u64()] = true }
+            if p.fault == .KeepsOldCatalog { used[x.first_version.to_u64()] = true }
+        }
+        for slot in RENEWAL_SLOTS {
+            let request = renewal_request(x, slot)
+            if request.status == .Sent { used[request.snapshot.to_u64()] = true }
+            if request.status == .Passed && slot is .Helper | .Late {
+                used[request.version.to_u64()] = true
+                used[request.version.to_u64() - 1] = true
+            }
+        }
+    }
+    used
+}
+
+priv fn renewal_renumbered(request: RenewalRequest, number: [u8; 12]) -> RenewalRequest {
+    RenewalRequest { snapshot: number[request.snapshot.to_u64()], version: number[request.version.to_u64()], ..request }
+}
+
+priv fn renewal_merge_versions(p: RenewalModel, w: RenewalWorld) -> RenewalWorld {
+    let used = renewal_used_versions(p, w)
+    let number: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n = w
+    n.data = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    n.written = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let next: u8 = 0
+    let merged: u8 = 0
+    for v in 0..w.newest.to_u64() + 1 {
+        merged |= w.written[v]
+        number[v] = next
+        if !used[v] { continue }
+        n.data[next.to_u64()] = w.data[v]
+        if next > 0 { n.written[next.to_u64()] = merged }
+        merged = 0
+        next += 1
+    }
+    n.newest = number[w.newest.to_u64()]
+    n.visible = number[w.visible.to_u64()]
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        n.txns[t].snapshot.version = number[x.snapshot.version.to_u64()].to_i64()
+        n.txns[t].first_version = number[x.first_version.to_u64()]
+        n.txns[t].held_at = number[x.held_at.to_u64()]
+        n.txns[t].helper = renewal_renumbered(x.helper, number)
+        n.txns[t].late = renewal_renumbered(x.late, number)
+        n.txns[t].final = renewal_renumbered(x.final, number)
+        n.txns[t].fence = renewal_renumbered(x.fence, number)
+        n.txns[t].late_fence = renewal_renumbered(x.late_fence, number)
+    }
+    n
+}
+
+priv fn renewal_forgets_reads(x: RenewalTxn) -> RenewalTxn {
+    RenewalTxn {
+        stage: .Open,
+        snapshot: txn.Snapshot { version: 0, ..x.snapshot },
+        was_refused: x.was_refused,
+        wrote: x.wrote,
+        is_doomed: true,
+        finished_before: x.finished_before,
+        helper: x.helper,
+        late: x.late,
+    }
+}
+
+priv fn renewal_forget_ended(p: RenewalModel, w: RenewalWorld) -> RenewalWorld {
+    let n = w
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        if x.stage == .Open && x.is_doomed && x.snapshot.is_lost { n.txns[t] = renewal_forgets_reads(x) }
+        if x.stage != .Done || x.final.status == .Sent { continue }
+        n.txns[t].final = RenewalRequest { status: x.final.status }
+        if x.outcome == .Aborted && x.final.status != .Passed {
+            n.txns[t] = RenewalTxn { stage: .Done, outcome: .Aborted, final: RenewalRequest { status: x.final.status } }
+        }
+        for v in 0..w.newest.to_u64() + 1 {
+            n.data[v] = renewal_with_value(n.data[v], RENEWAL_KEYS + t, 0)
+            n.written[v] &= ~renewal_marker_bit(t)
+        }
+    }
+    n
+}
+
+priv fn renewal_renumber_helpers(w: RenewalWorld) -> RenewalWorld {
+    let n = w
+    for t in 0..RENEWAL_TXNS {
+        let x = w.txns[t]
+        let has_late = x.late.status != .Absent
+        let has_helper = x.helper.status != .Absent
+        if has_late && has_helper && x.late.id >= x.helper.id { continue }
+        let late: u8 = if has_late { 1 } else { 0 }
+        let helper: u8 = if has_helper { late + 1 } else { 0 }
+        n.txns[t].late.id = late
+        n.txns[t].helper.id = helper
+        n.txns[t].snapshot.helpers = std.num.max(late, helper).to_u64()
+    }
+    n
+}
+
+priv fn renewal_took_effect(x: RenewalTxn) -> bool {
+    x.final.status == .Passed || x.stage == .Done && x.writes == 0 && x.outcome == .Committed
+}
+
+priv fn renewal_order_explains(p: RenewalModel, w: RenewalWorld, order: [u64; 3], observer: u64) -> bool {
+    let store: [u8; 2] = [0, 0]
+    let placed: u8 = 0
+    for t in order {
+        let x = w.txns[t]
+        if !renewal_took_effect(x) && t != observer { continue }
+        for earlier in 0..RENEWAL_TXNS {
+            let is_placed = (placed & renewal_bit(earlier)) != 0
+            if is_placed && (w.txns[earlier].finished_before & renewal_bit(t)) != 0 { return false }
+        }
+        for key in 0..p.keys {
+            if x.seen[key] != 0 && x.seen[key] - 1 != store[key] { return false }
+        }
+        for key in 0..p.keys {
+            if renewal_took_effect(x) && (x.writes & renewal_bit(key)) != 0 { store[key] = t.to_u8() + 1 }
+        }
+        placed |= renewal_bit(t)
+    }
+    for key in 0..p.keys {
+        if store[key] != renewal_value(w.data[w.newest.to_u64()], key) { return false }
+    }
+    true
+}
+
+priv fn renewal_some_order_explains(p: RenewalModel, w: RenewalWorld, observer: u64) -> bool {
+    let orders: u64 = if p.txns == 3 { 6 } else { 2 }
+    for i in 0..orders {
+        if renewal_order_explains(p, w, RENEWAL_ORDERS[i], observer) { return true }
+    }
+    false
+}
+
+priv fn renewal_saw_a_fitting_state(p: RenewalModel, w: RenewalWorld, t: u64) -> bool {
+    let x = w.txns[t]
+    renewal_took_effect(x) || x.seen == [0, 0] || renewal_some_order_explains(p, w, t)
+}
+
+priv fn renewal_reads_match(p: RenewalModel, w: RenewalWorld, t: u64) -> bool {
+    let x = w.txns[t]
+    if x.stage != .Open { return true }
+    for key in 0..p.keys {
+        if x.seen[key] != 0 && x.seen[key] - 1 != renewal_value(w.data[x.snapshot.version.to_u64()], key) { return false }
+    }
+    true
+}
+
+priv fn renewal_told_the_truth(x: RenewalTxn) -> bool {
+    match x.outcome {
+        .Unsettled => true,
+        .Committed => x.writes == 0 || x.final.status == .Passed,
+        .Aborted => x.final.status != .Passed,
+    }
+}
+
+priv fn renewal_keeps_the_mark(x: RenewalTxn) -> bool {
+    if !x.is_doomed { return true }
+    if x.stage != .Open { return x.final.status == .Absent && x.outcome != .Committed }
+    let reading = x.snapshot
+    let ending = x.snapshot
+    reading.take_answer(x.snapshot.version, false) == .Lost && ending.start_commit() == .Lost
+}
+
+priv fn renewal_sends_one_request(x: RenewalTxn) -> bool {
+    let has_helper = x.helper.status != .Absent
+    if x.stage == .Committing && has_helper { return false }
+    if x.stage != .Committing && !(x.stage == .Open && has_helper) { return true }
+    let asked = x.snapshot
+    asked.send_helper() is .None
+}
+
+priv fn renewal_ignores_older_helper(x: RenewalTxn) -> bool {
+    if x.late.status == .Absent { return true }
+    let results: [txn.HelperResult; 3] = [.Committed(x.snapshot.version + 2), .Refused, .Unknown]
+    for result in results {
+        let hearing = x.snapshot
+        hearing.take_helper_result(x.late.id.to_u64(), result)
+        if hearing != x.snapshot { return false }
+    }
+    true
+}
+
+priv fn broken_renewal_rules(p: RenewalModel, w: RenewalWorld) -> Vec<RenewalRule> {
+    let broken: Vec<RenewalRule> = []
+    for t in 0..p.txns {
+        let x = w.txns[t]
+        if !renewal_told_the_truth(x) { broken.push(.TellsTheTruth) }
+        if !renewal_keeps_the_mark(x) { broken.push(.LostStaysLost) }
+        if x.snapshot.is_lost && !x.is_doomed { broken.push(.LostForAReason) }
+        if !renewal_sends_one_request(x) { broken.push(.OneRequestAtATime) }
+        if !renewal_ignores_older_helper(x) { broken.push(.OlderHelperIsIgnored) }
+    }
+    if !renewal_some_order_explains(p, w, RENEWAL_NOBODY) { broken.push(.StrictlySerializable) }
+    if !p.checks_open { return broken }
+    for t in 0..p.txns {
+        if !renewal_reads_match(p, w, t) { broken.push(.OneSnapshot) }
+        if !renewal_saw_a_fitting_state(p, w, t) { broken.push(.FittingState) }
+    }
+    broken
+}
+
+impl verify.Model<RenewalWorld, RenewalAct> for RenewalModel {
+    fn init(_p: Self, mut out: Vec<RenewalWorld>) { out.push(first_renewal_world()) }
+
+    fn actions(p: Self, w: RenewalWorld, mut out: Vec<RenewalAct>) {
+        out.push(.Publish)
+        for i in 0..p.txns {
+            let t = i.to_u8()
+            let x = w.txns[i]
+            match x.stage {
+                .Waiting => out.push(.Begin(t)),
+                .Open => {
+                    for key in 0..p.keys { out.push(.Ask { t, key: key.to_u8() }) }
+                    out.push(.Take(t))
+                    out.push(.Expire(t))
+                    out.push(.Write(t))
+                    out.push(.Renew(t))
+                    out.push(.HelperAnswer(t))
+                    out.push(.HelperLost(t))
+                    out.push(.LateAnswer(t))
+                    out.push(.Finish(t))
+                    for writes in 1..renewal_bit(p.keys) { out.push(.Commit { t, writes }) }
+                },
+                .Committing => {
+                    out.push(.CommitAnswer(t))
+                    out.push(.CommitLost(t))
+                },
+                .Settling => {
+                    out.push(.Settle(t))
+                    out.push(.FenceAnswer(t))
+                    out.push(.FenceLost(t))
+                },
+                .Done => (),
+            }
+            for slot in RENEWAL_SLOTS {
+                if renewal_request(x, slot).status == .Sent {
+                    out.push(.Land { t, slot, join: false })
+                    out.push(.Land { t, slot, join: true })
+                }
+            }
+        }
+    }
+
+    fn step(p: Self, w: RenewalWorld, act: RenewalAct) -> Option<RenewalWorld> {
+        let .Some(next) = next_renewal_world(p, w, act) else { return .None }
+        let numbered = renewal_renumber_helpers(next)
+        .Some(if p.compact { renewal_merge_versions(p, renewal_forget_ended(p, numbered)) } else { numbered })
+    }
+
+    fn check(p: Self, w: RenewalWorld, mut broken: Vec<verify.FailureId>) {
+        for rule in broken_renewal_rules(p, w) { broken.push(verify.FailureId.invariant(rule.text(), .Custom("broken"))) }
+    }
+}

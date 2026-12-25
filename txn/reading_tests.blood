@@ -1,0 +1,272 @@
+namespace txn
+
+priv const LIVE_KEYS: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+priv const LIVE_MOST_PORTIONS: u64 = 20
+priv const LIVE_MOST_OFFERS: u64 = 10
+
+priv struct LiveScanCase {
+    stored: Vec<bool>
+    own: Vec<u64>
+    from: u64
+    to: u64
+    is_reverse: bool
+    page_bytes: u32
+    most: u64
+    renews_after: u64
+}
+
+priv fn live_draw_scan(mut t: std.Tape) -> LiveScanCase {
+    let from = t.pick(8)
+    let stored: Vec<bool> = []
+    let own: Vec<u64> = []
+    for _ in 0..8 {
+        stored.push(t.bool())
+        own.push(t.pick(3))
+    }
+    LiveScanCase {
+        stored,
+        own,
+        from,
+        to: from + t.pick(8 - from),
+        is_reverse: t.bool(),
+        page_bytes: if t.bool() { 1 } else { 80_000 },
+        most: 1 + t.pick(4),
+        renews_after: t.pick(6),
+    }
+}
+
+priv fn live_scan_expected(c: LiveScanCase) -> str {
+    let shown: Vec<str> = []
+    for at in c.from..c.to {
+        if c.own[at] == 1 {
+            shown.push("${LIVE_KEYS[at]}=own")
+        } else if c.own[at] == 0 && c.stored[at] {
+            shown.push("${LIVE_KEYS[at]}=stored")
+        }
+    }
+    if c.is_reverse { shown.reverse() }
+    std.text.join(shown, " ")
+}
+
+priv struct LiveScanSeen {
+    rows: str = ""
+    was_renewed_between: bool = false
+}
+
+priv fn live_scan_seen(c: LiveScanCase, renewals: Renewals) -> LiveScanSeen
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+    fails { TxnError }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: c.page_bytes, ..TxnSettings {} })
+    errdefer ActiveTxn.roll_back(move t)
+    for at in 0..8 {
+        if c.own[at] == 1 { live_write(mut t, LIVE_KEYS[at], "own")? }
+        if c.own[at] == 2 {
+            let command = t.begin_command()
+            t.write(command, LIVE_KEYS[at], .Clear)?
+            t.end_command(command)
+        }
+    }
+    let scan = t.start_scan(live_span(LIVE_KEYS[c.from], LIVE_KEYS[c.to]), c.is_reverse, .Latest)?
+    let shown: Vec<str> = []
+    let portions: u64 = 0
+    let was_renewed_between = false
+    let is_over = false
+    while !is_over && portions < LIVE_MOST_PORTIONS {
+        if portions == c.renews_after {
+            live_sleep(2_600)
+            was_renewed_between = renewals.renew_due(TxnSettings {}) == 1 && portions > 0
+        }
+        let portion = t.next_rows(scan, c.most)?
+        portions += 1
+        if portion.rows.len() > c.most { shown.push("too many rows") }
+        for at in 0..portion.rows.len() {
+            let key = live_text(portion.rows.key(at))
+            let value = live_text(portion.rows.value(at))
+            shown.push("$key=$value")
+        }
+        is_over = portion.is_over
+    }
+    if !is_over { shown.push("and no end") }
+    t.stop_read(scan)
+    t.roll_back()
+    LiveScanSeen { rows: std.text.join(shown, " "), was_renewed_between }
+}
+
+priv fn live_scan(c: LiveScanCase) -> LiveScanSeen needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks } {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        try {
+            for at in 0..8 {
+                if c.stored[at] { live_put(LIVE_KEYS[at], "stored")? }
+            }
+            live_scan_seen(c, renewals)?
+        } catch {
+            storage.KvError { code } => LiveScanSeen { rows: "an error: store code $code" },
+            storage.CommitError { error, .. } => LiveScanSeen { rows: "an error: commit code ${error.code}" },
+            error => LiveScanSeen { rows: "an error: $error" },
+        }
+    }
+}
+
+test "a scan shows stored and own rows once and in order, for every page, portion and moment of a renewal" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewed_between: u64 = 0
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        verify.property(name: "live scans", seed: 611, trials: 1_000) { mut t =>
+            let c = live_draw_scan(mut t)
+            let seen = live_scan(c)
+            let wanted = live_scan_expected(c)
+            if seen.was_renewed_between { renewed_between += 1 }
+            if seen.rows != wanted { t.show("seen", seen.rows) }
+            seen.rows == wanted
+        }
+    }
+    assert renewed_between > 0
+}
+
+priv fn live_change_and_renew(cell: std.sync.Shared<std.sync.Mutex<TxnCell>>, key: [u8]) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let change: Option<()> = try live_put(key, "2")
+    change is .Some(_) && renew_cell(cell, TxnSettings {})
+}
+
+test "a value is read again if a renewal ends while the caller says what it depends on" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let cell = t.cell.share()
+        defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+        let read = t.start_get("a", .Latest)?
+        let offered: Vec<str> = []
+        let has_moved = false
+        let value = t.take_value_declaring(read, { found =>
+            assert offered.len() < LIVE_MOST_OFFERS
+            offered.push(if found is .Some(text) { live_text(text) } else { "nothing" })
+            if offered.len() == 1 { has_moved = live_change_and_renew(cell, "a") }
+            [key_span("a")]
+        })?
+        assert has_moved
+        std.test.assert_eq_str("the values offered", std.text.join(offered, " "), "1 2")
+        assert value == .Some(b"2")
+        live_write(mut t, "b", "1")?
+        std.test.assert_eq_str("the end", live_end(move t), "committed")
+    }
+}
+
+test "rows are read again if a renewal ends while the caller says what they depend on" {
+    let page_sizes: Vec<u32> = [1, 80_000]
+    for page_bytes in page_sizes {
+        for is_reverse in [true, false] {
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let renewals = Renewals.new()
+            defer Renewals.release(move renewals)
+            provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+                live_put("a", "1")?
+                live_put("b", "1")?
+                let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes, ..TxnSettings {} })
+                errdefer ActiveTxn.roll_back(move t)
+                let cell = t.cell.share()
+                defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+                let scan = t.start_scan(live_span("a", "c"), is_reverse, .Latest)?
+                let first_key = if is_reverse { "b" } else { "a" }
+                let offered: Vec<str> = []
+                let has_moved = false
+                let portion = t.next_rows_declaring(scan, 1, { rows, covered =>
+                    assert offered.len() < LIVE_MOST_OFFERS
+                    offered.push(live_text(rows.value(0)))
+                    if offered.len() == 1 { has_moved = live_change_and_renew(cell, first_key) }
+                    [covered.clone()]
+                })?
+                assert has_moved
+                std.test.assert_eq_str("the values offered", std.text.join(offered, " "), "1 2")
+                std.test.assert_eq_str("the row", live_text(portion.rows.value(0)), "2")
+                live_write(mut t, "z", "1")?
+                std.test.assert_eq_str("the end", live_end(move t), "committed")
+            }
+        }
+    }
+}
+
+test "a scan keeps the sight it was opened with" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        live_write(mut t, "a", "1")?
+        let command = t.begin_command()
+        let scan = t.start_scan(live_span("a", "z"), false, .Before(command))?
+        t.write(command, "b", .Set(b"2"))?
+        let portion = t.next_rows(scan, 10)?
+        assert portion.is_over && portion.rows.len() == 1 && std.bytes.eq(portion.rows.key(0), "a")
+        t.stop_read(scan)
+        assert live_get(mut t, "b")? == .Some(b"2")
+        t.roll_back()
+    }
+}
+
+test "several open reads each get their own answer, a stopped one none" {
+    let world = live_world([.SlowAnswer { server: 0, operation: 5, by_ns: 3_000_000 }])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        live_put("b", "2")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let first = t.start_get("a", .Latest)?
+        let stopped = t.start_get("b", .Latest)?
+        let second = t.start_get("b", .Latest)?
+        t.stop_read(stopped)
+        assert t.take_value(second)? == .Some(b"2")
+        assert t.take_value(first)? == .Some(b"1")
+        t.roll_back()
+    }
+}
+
+test "reads go on after the store's transaction timed out" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings { store_timeout_ms: 100, ..TxnSettings {} })
+        errdefer ActiveTxn.roll_back(move t)
+        assert live_get(mut t, "a")? == .Some(b"1")
+        live_put("a", "2")?
+        live_sleep(200)
+        assert live_get(mut t, "a")? == .Some(b"1")
+        t.roll_back()
+    }
+}
+
+test "a cancelled scope ends a read with 57014" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        defer ActiveTxn.roll_back(move t)
+        scope {
+            std.tasks.scope_token().cancel()
+            std.test.assert_eq_str("a read", live_get_code(mut t, "a"), "57014")
+        }
+    }
+}

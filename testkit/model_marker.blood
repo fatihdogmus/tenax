@@ -1,0 +1,270 @@
+namespace testkit
+
+const MARKER_BUCKET: u8 = 1
+const MARKER_BUCKETS: u8 = 3
+const MARKER_ATTEMPTS: u64 = 3
+
+@derive(Copy, Eq)
+pub enum MarkerRule { CommittedIsTrue, NotCommittedIsTrue, AppliedOnce, TooLateHasAReason }
+
+pub fn MarkerRule.text(rule: MarkerRule) -> str {
+    match rule {
+        .CommittedIsTrue => "whoever is told committed did commit",
+        .NotCommittedIsTrue => "whoever is told not committed never commits",
+        .AppliedOnce => "no write is applied twice",
+        .TooLateHasAReason => "08007 needs a watermark that has reached the bucket",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MarkerFault {
+    None
+    NoFence
+    CommitIgnoresItsMarker
+    WatermarkFromAnotherTransaction
+    IgnoresTheWatermark
+    SweepsBeforeTheWatermark
+    WatermarkGoesBack
+    SparesTheLastBucket
+    GivesUpABucketEarly
+    TakesFenceForCommit
+}
+
+pub const MARKER_FAULTS: [(MarkerFault, str, MarkerRule); 9] = [
+    (.NoFence, "the resolver sends no fence", .NotCommittedIsTrue),
+    (.CommitIgnoresItsMarker, "the final commit has no read conflict on its own marker", .NotCommittedIsTrue),
+    (.WatermarkFromAnotherTransaction, "the watermark is read in an earlier transaction than the marker", .NotCommittedIsTrue),
+    (.IgnoresTheWatermark, "the watermark is not read at all", .NotCommittedIsTrue),
+    (.SweepsBeforeTheWatermark, "the sweeper clears markers before it advances the watermark", .NotCommittedIsTrue),
+    (.WatermarkGoesBack, "a sweeper with a slow clock sets the watermark back", .NotCommittedIsTrue),
+    (.SparesTheLastBucket, "the bucket of the watermark itself counts as not swept", .NotCommittedIsTrue),
+    (.GivesUpABucketEarly, "the bucket after the watermark counts as swept", .TooLateHasAReason),
+    (.TakesFenceForCommit, "the marker of a fence is taken for that of a commit", .CommittedIsTrue),
+]
+
+@derive(Copy, Eq, Hash)
+pub enum MarkerCommit {
+    Waiting
+    Sent { is_stale: bool }
+    Landed
+    Refused
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MarkerAttempt {
+    Idle
+    KnowsWatermark { swept: u8 }
+    Fencing { is_stale: bool, is_abandoned: bool }
+    Fenced
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MarkerStored { Absent, Committed, Fenced }
+
+@derive(Copy, Eq, Hash)
+pub struct MarkerWorld {
+    pub commit: MarkerCommit
+    pub attempts: [MarkerAttempt; 3]
+    pub marker: MarkerStored
+    pub swept: u8 = 0
+    pub cleared: u8 = 0
+    pub applied: u8 = 0
+    pub is_repeated: bool = false
+    pub is_told_committed: bool = false
+    pub is_told_not_committed: bool = false
+    pub is_told_too_late: bool = false
+    pub is_told_needlessly: bool = false
+}
+
+@derive(Copy)
+pub enum MarkerAct {
+    Send
+    Land
+    LookAtWatermark { attempt: u8 }
+    Look { attempt: u8 }
+    LandFence { attempt: u8 }
+    HearFence { attempt: u8 }
+    LoseFence { attempt: u8 }
+    Sweep { last: u8 }
+    Announce
+    Repeat
+}
+
+@derive(Copy)
+pub struct MarkerModel {
+    pub attempts: u64 = 2
+    pub checks_answers: bool = true
+    pub fault: MarkerFault = .None
+}
+
+priv fn first_marker_world() -> MarkerWorld { MarkerWorld { commit: .Waiting, attempts: [.Idle, .Idle, .Idle], marker: .Absent } }
+
+pub fn model_settlement(watermark: Option<u64>, marker: Option<Vec<u8>>, bucket: u64) -> txn.Settlement {
+    let stored: Option<Vec<u8>> = if watermark is .Some(last) { .Some(txn.watermark_value(last)) } else { .None }
+    try { txn.settle_commit(stored, marker, bucket)? } catch { types.Damaged { .. } => .TooLate }
+}
+
+priv fn marker_as_stored(m: MarkerModel, marker: MarkerStored) -> Option<Vec<u8>> {
+    match marker {
+        .Absent => .None,
+        .Committed => .Some(txn.MARKER_COMMITTED.to_vec()),
+        .Fenced => .Some(if m.fault == .TakesFenceForCommit { txn.MARKER_COMMITTED.to_vec() } else { txn.MARKER_FENCED.to_vec() }),
+    }
+}
+
+priv fn marker_settles(m: MarkerModel, marker: MarkerStored, swept: u8) -> txn.Settlement {
+    let watermark: Option<u64> = if swept == 0 || m.fault == .IgnoresTheWatermark { .None } else { .Some(swept.to_u64() - 1) }
+    let bucket = match m.fault {
+        .SparesTheLastBucket => MARKER_BUCKET + 1,
+        .GivesUpABucketEarly => MARKER_BUCKET - 1,
+        _ => MARKER_BUCKET,
+    }
+    model_settlement(watermark, marker_as_stored(m, marker), bucket.to_u64())
+}
+
+priv fn marker_with(w: MarkerWorld, attempt: u64, now: MarkerAttempt) -> MarkerWorld {
+    let n = w
+    n.attempts[attempt] = now
+    n
+}
+
+priv fn marker_written(w: MarkerWorld, marker: MarkerStored) -> MarkerWorld {
+    let n = w
+    n.marker = marker
+    if w.commit is .Sent(_) { n.commit = .Sent(true) }
+    for a in 0..MARKER_ATTEMPTS {
+        if w.attempts[a] is .Fencing { is_abandoned, .. } { n.attempts[a] = .Fencing { is_stale: true, is_abandoned } }
+    }
+    n
+}
+
+priv fn marker_commit_lands(m: MarkerModel, w: MarkerWorld) -> Option<MarkerWorld> {
+    let .Sent(is_stale) = w.commit else { return .None }
+    let n = w
+    if is_stale && m.fault != .CommitIgnoresItsMarker {
+        n.commit = .Refused
+        return .Some(n)
+    }
+    n = marker_written(w, .Committed)
+    n.commit = .Landed
+    n.applied += 1
+    .Some(n)
+}
+
+priv fn marker_is_next(w: MarkerWorld, attempt: u64) -> bool {
+    for earlier in 0..attempt {
+        if w.attempts[earlier] == .Idle { return false }
+    }
+    w.attempts[attempt] == .Idle && w.commit != .Waiting
+}
+
+priv fn marker_looks(m: MarkerModel, w: MarkerWorld, attempt: u64) -> Option<MarkerWorld> {
+    let swept = w.swept
+    if m.fault == .WatermarkFromAnotherTransaction {
+        let .KnowsWatermark(known) = w.attempts[attempt] else { return .None }
+        swept = known
+    } else if !marker_is_next(w, attempt) { return .None }
+    let n = marker_with(w, attempt, .Idle)
+    match marker_settles(m, w.marker, swept) {
+        .TooLate => {
+            n.is_told_too_late = true
+            if w.swept <= MARKER_BUCKET { n.is_told_needlessly = true }
+        },
+        .Committed => n.is_told_committed = true,
+        .NotCommitted => n.is_told_not_committed = true,
+        .Fence => if m.fault == .NoFence {
+            n.is_told_not_committed = true
+        } else {
+            n.attempts[attempt] = .Fencing { is_stale: false, is_abandoned: false }
+        },
+    }
+    .Some(n)
+}
+
+priv fn marker_fence_lands(w: MarkerWorld, attempt: u64) -> Option<MarkerWorld> {
+    let .Fencing { is_stale, is_abandoned } = w.attempts[attempt] else { return .None }
+    if is_stale { return .Some(marker_with(w, attempt, .Idle)) }
+    .Some(marker_with(marker_written(w, .Fenced), attempt, if is_abandoned { .Idle } else { .Fenced }))
+}
+
+priv fn marker_fence_is_heard(w: MarkerWorld, attempt: u64) -> Option<MarkerWorld> {
+    if w.attempts[attempt] != .Fenced { return .None }
+    let n = marker_with(w, attempt, .Idle)
+    n.is_told_not_committed = true
+    .Some(n)
+}
+
+priv fn marker_fence_is_lost(w: MarkerWorld, attempt: u64) -> Option<MarkerWorld> {
+    match w.attempts[attempt] {
+        .Fencing { is_stale, is_abandoned: false } => .Some(marker_with(w, attempt, .Fencing { is_stale, is_abandoned: true })),
+        .Fenced => .Some(marker_with(w, attempt, .Idle)),
+        _ => .None,
+    }
+}
+
+priv fn marker_sweeps(m: MarkerModel, w: MarkerWorld, last: u8) -> MarkerWorld {
+    let n = if last >= MARKER_BUCKET { marker_written(w, .Absent) } else { w }
+    match m.fault {
+        .SweepsBeforeTheWatermark => n.cleared = std.num.max(w.cleared, last + 1),
+        .WatermarkGoesBack => n.swept = last + 1,
+        _ => n.swept = std.num.max(w.swept, last + 1),
+    }
+    n
+}
+
+pub fn next_marker_world(m: MarkerModel, w: MarkerWorld, act: MarkerAct) -> Option<MarkerWorld> {
+    match act {
+        .Send => if w.commit == .Waiting { .Some(MarkerWorld { commit: .Sent(false), ..w }) } else { .None },
+        .Land => marker_commit_lands(m, w),
+        .LookAtWatermark(attempt) => {
+            if m.fault != .WatermarkFromAnotherTransaction || !marker_is_next(w, attempt.to_u64()) { return .None }
+            .Some(marker_with(w, attempt.to_u64(), .KnowsWatermark(w.swept)))
+        },
+        .Look(attempt) => marker_looks(m, w, attempt.to_u64()),
+        .LandFence(attempt) => marker_fence_lands(w, attempt.to_u64()),
+        .HearFence(attempt) => marker_fence_is_heard(w, attempt.to_u64()),
+        .LoseFence(attempt) => marker_fence_is_lost(w, attempt.to_u64()),
+        .Sweep(last) => .Some(marker_sweeps(m, w, last)),
+        .Announce => if w.cleared == 0 { .None } else { .Some(MarkerWorld { swept: std.num.max(w.swept, w.cleared), cleared: 0, ..w }) },
+        .Repeat => {
+            if !w.is_told_not_committed || w.is_repeated { return .None }
+            .Some(MarkerWorld { is_repeated: true, applied: w.applied + 1, ..w })
+        },
+    }
+}
+
+priv fn broken_marker_rules(m: MarkerModel, w: MarkerWorld) -> Vec<MarkerRule> {
+    let broken: Vec<MarkerRule> = []
+    if w.applied > 1 { broken.push(.AppliedOnce) }
+    if !m.checks_answers { return broken }
+    if w.is_told_committed && w.commit != .Landed { broken.push(.CommittedIsTrue) }
+    if w.is_told_not_committed && w.commit == .Landed { broken.push(.NotCommittedIsTrue) }
+    if w.is_told_needlessly { broken.push(.TooLateHasAReason) }
+    broken
+}
+
+impl verify.Model<MarkerWorld, MarkerAct> for MarkerModel {
+    fn init(_m: Self, mut out: Vec<MarkerWorld>) { out.push(first_marker_world()) }
+
+    fn actions(m: Self, _w: MarkerWorld, mut out: Vec<MarkerAct>) {
+        out.push(.Send)
+        out.push(.Land)
+        out.push(.Repeat)
+        out.push(.Announce)
+        for last in 0..MARKER_BUCKETS { out.push(.Sweep(last)) }
+        for a in 0..m.attempts {
+            let attempt = a.to_u8()
+            out.push(.LookAtWatermark(attempt))
+            out.push(.Look(attempt))
+            out.push(.LandFence(attempt))
+            out.push(.HearFence(attempt))
+            out.push(.LoseFence(attempt))
+        }
+    }
+
+    fn step(m: Self, w: MarkerWorld, act: MarkerAct) -> Option<MarkerWorld> { next_marker_world(m, w, act) }
+
+    fn check(m: Self, w: MarkerWorld, mut broken: Vec<verify.FailureId>) {
+        for rule in broken_marker_rules(m, w) { broken.push(verify.FailureId.invariant(rule.text(), .Custom("broken"))) }
+    }
+}

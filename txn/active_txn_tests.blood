@@ -1,0 +1,172 @@
+namespace txn
+
+@derive(Copy, Eq, Show)
+priv enum LiveRead { Recorded, Unrecorded, ReadAhead, HandedOver, EmptyRange, OwnWrite }
+
+priv const LIVE_READS: [LiveRead; 6] = [.Recorded, .Unrecorded, .ReadAhead, .HandedOver, .EmptyRange, .OwnWrite]
+
+priv fn live_is_checked(kind: LiveRead) -> bool { kind is .Recorded | .HandedOver | .EmptyRange }
+
+priv fn live_perform(mut t: ActiveTxn, kind: LiveRead) needs { storage.KvStore, std.sys.Clock } fails { TxnError } {
+    match kind {
+        .Recorded => { let _ = live_get(mut t, "c")? },
+        .Unrecorded => { let _ = live_get_unrecorded(mut t, "c")? },
+        .ReadAhead => {
+            let scan = t.start_scan(live_span("a", "d"), false, .Latest)?
+            let _ = t.next_rows(scan, 1)?
+        },
+        .HandedOver => {
+            let scan = t.start_scan(live_span("a", "d"), false, .Latest)?
+            let _ = t.next_rows(scan, 2)?
+        },
+        .EmptyRange => {
+            let scan = t.start_scan(live_span("b", "d"), false, .Latest)?
+            let _ = t.next_rows(scan, 1)?
+        },
+        .OwnWrite => {
+            live_write(mut t, "c", "own")?
+            let _ = live_get(mut t, "c")?
+        },
+    }
+}
+
+priv fn live_end_after(kind: LiveRead) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { TxnError, storage.KvError, storage.CommitError }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    live_put("a", "1")?
+    if !(kind is .EmptyRange) { live_put("c", "1")? }
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    live_perform(mut t, kind)?
+    live_put("c", "2")?
+    live_write(mut t, "z", "1")?
+    live_end(move t)
+}
+
+test "a commit fails exactly when somebody changed what was handed over with a record" {
+    for kind in LIVE_READS {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let wanted = if live_is_checked(kind) { "40001" } else { "committed" }
+            std.test.assert_eq_str("$kind", live_end_after(kind)?, wanted)
+        }
+    }
+}
+
+test "BEGIN, savepoints and commands send nothing, and the view begins at the first read" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let command = t.begin_command()
+        let savepoint = t.savepoint()
+        t.end_command(command)
+        t.rollback_to(savepoint)
+        t.release(savepoint)
+        std.test.assert_eq_str("events", live_events(world), "")
+        live_put("a", "1")?
+        assert live_get(mut t, "a")? == .Some(b"1")
+        live_put("a", "2")?
+        live_put("b", "2")?
+        assert live_get(mut t, "b")? is .None
+        std.test.assert_eq_str("the end", live_end(move t), "nothing sent")
+    }
+}
+
+test "a transaction that did nothing commits without asking the store" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        std.test.assert_eq_str("the end", live_end(move t), "nothing sent")
+        std.test.assert_eq_str("events", live_events(world), "")
+    }
+}
+
+test "a new format version aborts who writes or locks, and nobody who only reads" {
+    let steps: u64 = 3
+    for step in 0..steps {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let t = ActiveTxn.begin(renewals, TxnSettings {})
+            errdefer ActiveTxn.roll_back(move t)
+            if step == 0 { live_write(mut t, "a", "1")? }
+            if step == 1 { t.lock("a", .Update)? }
+            if step == 2 { t.lock("a", .Share)? }
+            live_put(storage.format_version_key(), b"\0\0\0\x02")?
+            std.test.assert_eq_str("step $step", live_end(move t), if step == 2 { "nothing sent" } else { "40001" })
+        }
+    }
+}
+
+priv fn live_parent_end(is_there: bool, during: u64) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { TxnError, storage.KvError, storage.CommitError }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    if is_there { live_put("parent", "1")? }
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    let _ = live_get_unrecorded(mut t, "view")?
+    if during == 0 { live_change_parent(is_there)? }
+    let read = t.start_get("parent", .Latest)?
+    if during == 1 { live_change_parent(is_there)? }
+    let found = t.take_value_declaring(read, { row => [if row is .Some(_) { key_span("reference") } else { key_span("parent") }] })?
+    if (found is .Some(_)) != is_there {
+        t.roll_back()
+        return "another version"
+    }
+    if during == 2 { live_change_parent(is_there)? }
+    live_write(mut t, "child", "1")?
+    live_end(move t)
+}
+
+priv fn live_change_parent(is_there: bool) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    if is_there { storage.KvStore.clear(tx, "parent") } else { storage.KvStore.set(tx, "parent", "1") }
+    storage.KvStore.add_conflict(tx, .Write, "reference", key_after("reference"))
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+test "a child is refused if its parent comes or goes before, during or after the check" {
+    let moments: u64 = 3
+    for during in 0..moments {
+        for is_there in [true, false] {
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+                std.test.assert_eq_str("$during $is_there", live_parent_end(is_there, during)?, "40001")
+            }
+        }
+    }
+}
+
+test "a changed parent row does not disturb a check that found it" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("parent", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let read = t.start_get("parent", .Latest)?
+        let _ = t.take_value_declaring(read, { _ => [key_span("reference")] })?
+        live_put("parent", "2")?
+        live_write(mut t, "child", "1")?
+        std.test.assert_eq_str("the end", live_end(move t), "committed")
+    }
+}

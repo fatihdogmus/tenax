@@ -70,7 +70,7 @@ the 10 MB limit.
 
 ## Evidence 1: the model
 
-[`0096-renew-the-snapshot/model/`](0061-renew-the-snapshot/) describes the protocol, FoundationDB and the marker with its fence
+A model, today in [`testkit prove`](../../../testkit/README.md#proofs), describes the protocol, FoundationDB and the marker with its fence
 ([ADR-0021](../0021-commit-marker-and-fence.md)) as a state machine. Blood's `pkg/verify` visits every state that can be reached.
 
 **What it contains**
@@ -262,7 +262,8 @@ Tag 8.0.1, paths below the repository's root:
 
 ## Reproduce
 
-In [`0096-renew-the-snapshot/`](0061-renew-the-snapshot/), with Blood 0.0.22. The first `prove` needs 10.5 GB of memory:
+The numbers above come from the program that lay in `evidence/0061-renew-the-snapshot/` up to commit `be7ac50`, with Blood 0.0.22. The model that
+replaced it is run with [`testkit prove`](../../../testkit/README.md#proofs). The first `prove` needs 10.5 GB of memory:
 
 ```sh
 blood check

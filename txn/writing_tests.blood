@@ -1,0 +1,167 @@
+namespace txn
+
+priv struct SizeNote {
+    counted: u64 = 0
+    stored: u64 = 0
+}
+
+priv layer SizeAtCommit(note: std.sync.Shared<std.sync.Mutex<SizeNote>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        storage.KvStore.start_read(tx, 0, .Size)
+        if storage.KvStore.wait_answer(tx) is .Some(answer) {
+            if answer.found is .Size(bytes) { note.with_mutex { mut seen => seen.stored = bytes } }
+        }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv fn live_draw_key(mut t: std.Tape) -> Vec<u8> { Vec.filled(1 + t.pick(40), 97 + t.pick(4).to_u8()) }
+
+priv fn live_draw_step(mut t: ActiveTxn, mut tape: std.Tape) needs { storage.KvStore, std.sys.Clock } fails { TxnError } {
+    let key = live_draw_key(mut tape)
+    match tape.pick(6) {
+        0 => { let _ = live_get(mut t, key)? },
+        1 => t.lock(key, .Update)?,
+        2 => t.lock(key, .Share)?,
+        3 => {
+            let command = t.begin_command()
+            t.write(command, key, .Clear)?
+            t.end_command(command)
+        },
+        4 => {
+            let savepoint = t.savepoint()
+            live_write(mut t, key, "gone")?
+            t.rollback_to(savepoint)
+        },
+        _ => {
+            let value: Vec<u8> = Vec.filled(tape.pick(200), 7)
+            live_write(mut t, key, value)?
+        },
+    }
+}
+
+priv fn live_counts_enough(mut tape: std.Tape, note: std.sync.Shared<std.sync.Mutex<SizeNote>>) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { TxnError }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    for _ in 0..tape.pick(12) { live_draw_step(mut t, mut tape)? }
+    let counted = counted_bytes(t)
+    note.with_mutex { mut seen => seen.counted = counted }
+    let end = live_end(move t)
+    end == "committed" || end == "nothing sent"
+}
+
+priv fn live_size_case(mut tape: std.Tape) -> bool needs { storage.KvStore, std.sys.Clock } {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let note = std.sync.Shared.new_mutex<SizeNote>(SizeNote {})
+    defer std.sync.Shared.release_mutex(move note)
+    let has_ended = provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), SizeAtCommit(note) } {
+        live_counts_enough(mut tape, note) ?? false
+    }
+    let (counted, stored) = note.with_mutex { mut seen => (seen.counted, seen.stored) }
+    has_ended && counted >= stored
+}
+
+test "what a transaction counts is never less than what the store counts" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        verify.property(name: "live sizes", seed: 612, trials: 300) { mut t => live_size_case(mut t) }
+    }
+}
+
+priv fn live_limited(bytes: u64) -> TxnSettings { TxnSettings { limits: TxnLimits { bytes }, ..TxnSettings {} } }
+
+priv fn live_fill(settings: TxnSettings, reads: bool) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, settings)
+    let filled = try { if reads { let _ = live_get(mut t, "key")? } else { live_write(mut t, "key", "value")? } }
+    let end = live_end(move t)
+    if filled is .Err(error) { error.sqlstate() } else { end }
+}
+
+test "the size limit holds to the byte, for writes and for reads" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let written = marker_cost() + key_span_bytes(storage.format_version_key()) + set_bytes("key", "value")
+        std.test.assert_eq_str("writes that fit", live_fill(live_limited(written), false), "committed")
+        std.test.assert_eq_str("writes too big", live_fill(live_limited(written - 1), false), "54000")
+        let read = marker_cost() + key_span_bytes("key")
+        std.test.assert_eq_str("reads that fit", live_fill(live_limited(read), true), "nothing sent")
+        std.test.assert_eq_str("reads too big", live_fill(live_limited(read - 1), true), "54000")
+    }
+}
+
+test "a rollback that brings a larger value back is refused at the commit" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let large: Vec<u8> = Vec.filled(1_000, 1)
+        let fixed = marker_cost() + key_span_bytes(storage.format_version_key())
+        let t = ActiveTxn.begin(renewals, live_limited(fixed + set_bytes("a", large) + 20))
+        errdefer ActiveTxn.roll_back(move t)
+        live_write(mut t, "a", large)?
+        let savepoint = t.savepoint()
+        live_write(mut t, "a", "small")?
+        live_write(mut t, "b", "small")?
+        let _ = live_get(mut t, "read")?
+        t.rollback_to(savepoint)
+        std.test.assert_eq_str("the end", live_end(move t), "54000")
+        assert live_commits(world) == 0
+    }
+}
+
+test "a row locked for update aborts who else locks it, one locked for share aborts nobody" {
+    for first in [RowLock.Update, RowLock.Share] {
+        for second in [RowLock.Update, RowLock.Share] {
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let renewals = Renewals.new()
+            defer Renewals.release(move renewals)
+            provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+                let one = ActiveTxn.begin(renewals, TxnSettings {})
+                errdefer ActiveTxn.roll_back(move one)
+                let two = ActiveTxn.begin(renewals, TxnSettings {})
+                errdefer ActiveTxn.roll_back(move two)
+                one.lock("row", first)?
+                two.lock("row", second)?
+                live_write(mut two, "other", "1")?
+                let _ = live_end(move one)
+                std.test.assert_eq_str("$first $second", live_end(move two), if first is .Update { "40001" } else { "committed" })
+            }
+        }
+    }
+}
+
+test "a rollback to a savepoint takes back writes, but neither reads nor locks" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let one = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move one)
+        let two = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move two)
+        let savepoint = one.savepoint()
+        one.lock("row", .Update)?
+        live_write(mut one, "a", "1")?
+        one.rollback_to(savepoint)
+        two.lock("row", .Update)?
+        std.test.assert_eq_str("the first", live_end(move one), "committed")
+        assert live_stored(world, "a") is .None
+        std.test.assert_eq_str("the second", live_end(move two), "40001")
+    }
+}

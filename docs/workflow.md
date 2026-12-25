@@ -32,6 +32,7 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
   8. The program `tenax` passes the wire scripts over a socket as listed, and the small [load test](../testkit/README.md#load-test).
   9. The five [real drivers](../testkit/README.md#real-drivers) get the same answers from `tenax` as from PostgreSQL.
   10. The simulated store gives the same answers as a real FoundationDB in a container, in the [small comparison](../testkit/README.md#the-simulated-store-against-foundationdb).
+  11. The [orders of two transactions](../testkit/README.md#orders-of-two-transactions) give the same answers as a real FoundationDB in a container, in `testkit txn --small`.
 * **Before each milestone gate,** run the large load test on the development machine (`testkit/out/testkit load --tenax testkit/out/tenax`), and write its numbers into `docs/STATUS.md`. It needs about 12 GB of free memory and takes about three minutes. Run the [large comparison of the stores](../testkit/README.md#the-simulated-store-against-foundationdb) too.
 * **arm64,** also before each milestone gate: `.github/workflows/arm64.yaml` builds Tenax on GitHub's arm64 runners and runs the tests, the wire scripts against `tenax` and the small load test. A person starts it, on the Actions page or with `gh workflow run arm64.yaml --ref main`. Then write into `docs/STATUS.md` which commit passed.
 
@@ -44,13 +45,16 @@ The layers are listed in [testing.md](testing.md#the-nine-layers).
 | Check | More than on every push |
 |---|---|
 | [Simulated store against FoundationDB](../testkit/README.md#the-simulated-store-against-foundationdb) | The full size: 4,000 random scripts, all 131,943 orders and 200 rounds |
+| [Orders of two transactions](../testkit/README.md#orders-of-two-transactions) | All 183,473 orders |
+| [Proofs](../testkit/README.md#proofs) | The large models and every planted mistake |
+| [Simulation of transactions](testing.md#the-tests-of-transactions) | 100 seeds other than the 0 to 7 of `blood test` |
 | [Sort order](../testkit/README.md#sort-order) | 20,000 values for each type and form instead of 2,000 |
 | [Passwords](../testkit/README.md#passwords) | Every code point in three passwords |
 | PostgreSQL's regression tests | One at a time |
 
 - The number of the run is the seed, so every night draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again.
 - A failure found at night gets a regression test like any other bug. Do not start the run again until it passes.
-- The property tests of `blood test` do not draw new input at night yet, because their seeds are written in the code. [Milestone 2](PLAN.md) changes that.
+- The simulation of transactions draws new input at night: `blood test txn/simulation_tests.blood --seeds` starts from `SEED`. The property tests of `blood test` do not draw new input at night yet, because their seeds are written in the code. [Milestone 2](PLAN.md) changes that.
 
 ## Sources
 

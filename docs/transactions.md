@@ -15,6 +15,7 @@ Related: [foundationdb.md](foundationdb.md) for the limits, [storage.md](storage
 * [Writes and savepoints](#writes-and-savepoints)
 * [Unknown commits](#unknown-commits)
 * [Sequences](#sequences)
+* [Using `tenax-txn`](#using-tenax-txn)
 
 ## Isolation and the view of the data
 
@@ -23,7 +24,7 @@ Records: [ADR-0014](decisions/0014-one-foundationdb-transaction.md), [ADR-0015](
 Every SQL transaction maps to one FDB transaction at a time through v1.0. Only the last one writes. A transaction that outlives FDB's five seconds [renews its snapshot](#renewing-the-snapshot).
 
 * All isolation levels execute with FDB's strict serializability. `SHOW transaction_isolation` reports the level the client asked for (default `read committed`), as PostgreSQL does.
-* **The view of the data begins at the first statement, not at `BEGIN`,** as in PostgreSQL. `BEGIN`, `SET` and `SHOW` do not fetch the read version. Idle time after `BEGIN` therefore does not count towards the 5 seconds.
+* **The view of the data begins at the first statement, not at `BEGIN`,** as in PostgreSQL. `BEGIN`, `SET` and `SHOW` do not fetch the read version. Idle time after `BEGIN` therefore does not count towards the 5 seconds. In `tenax-txn` the first read, write or lock begins it.
 * Commit-time conflicts map to SQLSTATE `40001` (`serialization_failure`).
 * Keep `tenax-txn` and `tenax-storage` capability interfaces cleanly decoupled from raw FDB handles, so that [long transactions](future/long-transactions.md) can be added after v1.0 without altering the binder, planner, or executor ([ADR-0040](decisions/0040-long-transactions-later.md)).
 
@@ -35,15 +36,16 @@ FDB keeps a version for five seconds. A transaction that lives longer proves tha
 
 When the snapshot at version `R` is about 2.5 seconds old:
 
-1. **Ask.** A helper FDB transaction sets its read version to `R`, adds everything recorded as read-conflict ranges, adds a write-conflict range on one fixed key that nobody ever reads, and commits. Without the write-conflict range FDB checks nothing and still reports success.
+1. **Ask.** A helper FDB transaction sets its read version to `R`, adds everything recorded as read-conflict ranges, adds a write-conflict range on one fixed key that nobody ever reads (the [renewal key](storage.md#key-layout)), and commits. Without the write-conflict range FDB checks nothing and still reports success.
 2. **Wait with new results.** While the helper runs, reads may go on, but their results are not handed to the executor yet. The helper may also cover ranges that are being read. The final commit is never sent while a helper runs, and no helper after the final commit.
 3. **It committed at version `V`.** Nothing recorded has changed before `V`. The transaction continues in a new FDB transaction at read version **`V - 1`**, with the same conflict ranges. It is not `V`: FDB gives one version to a whole batch of commits, and a later one in the same batch may have changed something we read.
-4. **Forget what the helper did not cover.** Results that were held back in step 2 and rows that were read ahead belong to `R`. They are read again at `V - 1`, unless their range was in the helper.
+4. **Forget what the helper did not cover.** Results that were held back in step 2 and rows that were read ahead belong to `R`. They would hold at `V - 1` only if their range was in the helper. `tenax-txn` keeps none of them and always reads them again.
 5. **It conflicted.** A transaction that has written or locked nothing may read on at `R` until that expires. Any other one is [lost](#a-lost-snapshot).
-6. **The result is unknown, or takes too long.** Another helper starts from `R` again. A late helper does no harm, because it changes no data. Its late answer is ignored: an answer counts only for the helper it belongs to.
+6. **The result is unknown, or takes too long.** Another helper starts from `R` again. A late helper does no harm, because it changes no data. Its late answer is ignored: an answer counts only for the helper it belongs to. A session that waits for a helper gives up after the helper's time limit of one second, and the helper then counts as unknown.
 
 Rules that are easy to break:
 
+* **A result is handed over and recorded in one step.** If a helper started between the two, it would not cover what the client has already seen. So a read that records something else than itself, as a [foreign key check](#foreign-keys) does, says so in the call that takes the result.
 * The helper is never repeated by FDB's retry loop (`fdb_transaction_on_error`), which would take a new read version and forget the reads.
 * It never writes the rows that were read, those of `FOR UPDATE`, or the transaction's [marker](#unknown-commits). Every later commit of the transaction would fail. Write-conflict ranges of `FOR UPDATE` belong to the final commit only.
 * What was read **without** a conflict range is not covered by any helper:
@@ -56,7 +58,7 @@ Rules that are easy to break:
 | The epoch of a [sequence](#sequences) | Read again at the next `nextval()` |
 
 * The [write buffer](#writes-and-savepoints), savepoints and `now()` do not change. The `epoch_bucket` of the marker is chosen at the final commit.
-* One task renews the snapshots of all transactions of a server ([thread rule](foundationdb.md#the-client)). Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
+* One task finds the snapshots of a server that are due, and sends their helpers, eight at a time ([thread rule](foundationdb.md#the-client)). A transaction holds its results back only while its own helper is on its way. Its session then begins the new FDB transaction itself. Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
 * Neighbouring recorded ranges are merged, because every renewal sends all of them again.
 * `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, as in PostgreSQL.
 * After a recovery of FDB, every open transaction that has written or locked something is [lost](#a-lost-snapshot).
@@ -92,11 +94,12 @@ Foreign key checks conflict only with changes of the key. Rows are stored under 
 * A check that finds the parent reads it without a conflict range, and adds a read-conflict range on the parent's [reference key](storage.md#key-layout), which means "this parent key exists". Nothing is ever stored there.
 * Deleting a referenced parent, or changing its referenced columns, adds a write-conflict range on that reference key. Other updates of the parent abort nobody.
 * A check that finds no parent uses ordinary reads with conflict ranges.
-* Giving a child row a new foreign key value, by `INSERT` or `UPDATE`, adds a write-conflict range on the [children key](storage.md#key-layout) of that parent, which means "the set of children of this parent". Nothing is ever stored there either.
+* Giving a child row a new foreign key value, by `INSERT` or `UPDATE`, or a new primary key, adds a write-conflict range on the [children key](storage.md#key-layout) of that parent, which means "the set of children of this parent". Nothing is ever stored there either.
 * Deleting a parent, or changing its referenced columns, adds a read-conflict range on its children key, and searches for children **without** a conflict range. Each child that is found gets a read-conflict range on its row. So a new child, or a change to a child that was found, causes a conflict, and children of other parents do not, even without an index.
 * A **deferred** check runs just before the commit, or at `SET CONSTRAINTS ... IMMEDIATE` ([deferrable foreign keys](choices.md#deferrable-foreign-keys-in-phase-1)). It is the same check, on the rows as they are then. The list of checks still to do follows savepoints: what is rolled back is not checked.
 * Both keys hold the value as the parent's index encodes it, because the two columns may have different types, such as `int4` and `int8`.
-* `pkg/verify` must prove this protocol in Milestone 2, before Milestone 5 uses it. If the proof fails for one of the two keys, ordinary reads take its place, and the needless `40001` errors become a known limit.
+* **The rules are one plain function,** `foreign_key_rule` in `txn/foreign_key.blood`. [`testkit prove`](../testkit/README.md#proofs) proves them for two and three transactions, also with renewals, and fails if any one conflict range is missing. Not in the proof: deferred checks, savepoints other than those of a failed statement, `SET DEFAULT`, a table that references itself, several foreign keys at once, a child with a `NULL` in its key at the start, and unknown commits.
+* **For Milestone 5:** if the parent is found through a unique index that is not its primary key, the "row" of the first and third rule is the index entry, because that is what the check reads.
 
 ## Automatic retry
 
@@ -123,7 +126,7 @@ A repeat starts as if the first try had never happened:
 Records: [ADR-0014](decisions/0014-one-foundationdb-transaction.md), [ADR-0019](decisions/0019-copy-all-or-nothing.md)
 
 * A transaction may last longer than five seconds while nobody changes what it has read ([renewing](#renewing-the-snapshot)). Otherwise it fails with `40001`.
-* What was read counts towards the 10 MB, about 90 bytes for a single row with a 32-byte key.
+* **The limit is 9,000,000 bytes** ([storage.md](storage.md#key-and-row-encoding)), else `54000`. Writes, everything recorded as read, write-conflict ranges and the marker all count, as FoundationDB counts them. What was read costs about 90 bytes for a single row with a 32-byte key, also in a transaction that only reads. The limit is checked after every read, write and lock, and again at the commit, because a rollback can bring a larger old value back.
 * **`COPY` is all-or-nothing by default**, inside or outside an explicit transaction. If it exceeds the 10 MB limit it fails, writes nothing, and its `HINT` names both opt-ins below.
 * **Chunked `COPY` is opt-in**, per session with `SET tenax.copy_chunked = on` or per statement with `COPY t FROM STDIN WITH (CHUNKED true)`; the statement option wins. It loads in bounded FDB transactions (about 1 MB each). If it fails partway, earlier chunks stay, and the error reports how many rows were committed.
 * Chunked `COPY` inside an explicit `BEGIN ... COMMIT` block is an error, never a silent break of atomicity.
@@ -139,7 +142,7 @@ All mutations wait inside the SQL node, in an ordered in-memory map. Each write 
 * **Queries** see what FoundationDB holds, together with the writes whose number is lower than their own. So `INSERT INTO t SELECT * FROM t` ends, and a failed statement leaves no partial writes. A portal or cursor keeps the number it began with. A `STABLE` function uses the number of its caller, a query in a `VOLATILE` function takes a new one.
 * **Checks** see the latest write, also one of their own command: unique keys, `ON CONFLICT`, and foreign keys. Unique keys are checked when the row is written, foreign keys after all rows of the command.
 * **Changing a row** starts from its latest version. If the command itself wrote that version, the row is skipped, and `ON CONFLICT DO UPDATE` and `MERGE` fail with `21000`. If a later command wrote it, as a trigger can, the statement fails with `27000`.
-* **A savepoint is a value of the counter.** `ROLLBACK TO SAVEPOINT` drops the writes with that number or a higher one, **but never read-conflict ranges:** the client has already seen those values and may act on them, so forgetting the reads would allow wrong results.
+* **A savepoint is a value of the counter.** `ROLLBACK TO SAVEPOINT` drops the writes with that number or a higher one, **but never read-conflict ranges:** the client has already seen those values and may act on them, so forgetting the reads would allow wrong results. Row locks and other write-conflict ranges stay too, which can only cause a needless `40001`.
 * An older version of a key stays in the buffer as long as a running query or a savepoint can need it.
 
 ## Unknown commits
@@ -148,7 +151,7 @@ Record: [ADR-0021](decisions/0021-commit-marker-and-fence.md)
 
 After some errors nobody knows whether the commit happened: `commit_unknown_result`, `transaction_timed_out`, `cluster_version_changed`, and any commit cancelled after it was sent. So every read-write transaction leaves a *marker* that proves its commit. Finding no marker is not enough by itself: the original commit may still be in flight and land after the check, so a retry could apply the write twice. The resolver therefore **fences** the original.
 
-1. Every read-write transaction generates a unique `(txn_id, epoch_bucket)`, writes `("sys", "m", shard_byte, epoch_bucket, txn_id) -> 0x01` (where `shard_byte = hash(txn_id) as u8`, spreading marker writes uniformly across all FDB shards), and adds a **read-conflict range on its own marker key**.
+1. Every read-write transaction generates a unique `(txn_id, epoch_bucket)`, writes `("sys", "m", shard_byte, epoch_bucket, txn_id) -> 0x01` (where `shard_byte` is the first byte of the random `txn_id`, spreading marker writes uniformly across all FDB shards), and adds a **read-conflict range on its own marker key**.
 2. A background sweeper periodically range-clears expired `epoch_bucket` ranges older than retention window `R` (default 15 minutes) and **atomically** advances `("sys", "m_gc_watermark")` to the highest cleared bucket.
 3. On an ambiguous outcome, the SQL node receives a `linear CommitUnknownToken` and must resolve it in a fresh **read-write** transaction reading both `("sys", "m_gc_watermark")` and the marker key:
    * **If `txn_epoch <= gc_watermark`:** The marker may have been swept while this node was partitioned. **Fail closed:** report SQLSTATE `08007` (`transaction_resolution_unknown`) and close the client connection. Never assume uncommitted and never retry.
@@ -157,6 +160,13 @@ After some errors nobody knows whether the commit happened: `commit_unknown_resu
    * **Else (marker absent):** Write `0x00` to the marker key and commit. Once that commits, the original can never commit, because its read conflict on the marker key now fails. Only then is it safe to repeat the transaction, if the rules of the [automatic retry](#automatic-retry) allow it, or to surface the error cleanly.
    * **If the resolver itself fails or is ambiguous:** Run it again (it is idempotent) until a bounded deadline, then fail closed with `08007` and close the connection.
 4. `SimKvStore` must model ambiguous commits that land *late*, after the client has seen the error, and `tenax-fdb-wire` must not rely on `libfdb_c`'s internal in-flight check.
+
+More about this:
+
+* **A commit that surely did not happen** and may be repeated is sent again with the same marker at the same read version, for a limited time. A conflict is never sent again.
+* **The resolver must run where it cannot be cancelled.** In a cancelled scope it can ask nothing, and answers `08007` at once.
+* **The sweeper** clears all buckets up to the new watermark, not only those since the last one, so it also removes markers that a server with a slow clock wrote late. The watermark never goes back.
+* [`testkit prove`](../testkit/README.md#proofs) proves this protocol wherever the original commit lands, and finds a wrong answer if the fence, the watermark or the read conflict on the marker is missing.
 
 **Compile-time safety.** Transaction handles (`linear struct ActiveTxn`) and ambiguous commit tokens (`linear struct CommitUnknownToken`) are `linear` types: forgetting to commit or abort a transaction, or to resolve an ambiguous commit, is a compile error (`linear_not_consumed`).
 
@@ -168,3 +178,24 @@ Record: [ADR-0022](decisions/0022-sequence-blocks.md)
 * **A sequence that the open transaction created or altered is served inside that transaction,** from its write buffer and without a block. A separate transaction could not see it, so `BEGIN; CREATE TABLE t (id serial, ...); INSERT INTO t ...` would fail. After a rollback the sequence is as it was before.
 * `setval()`, `ALTER SEQUENCE` and `DROP SEQUENCE` atomically increment the sequence's `seq_epoch`. `setval()` commits at once in its own short transaction, so it survives a rollback, as in PostgreSQL. The node also drops its cached block, so the next `nextval()` continues from the new value even in the same transaction. `setval()` does **not** touch `\xff/metadataVersion` or any schema key, so it aborts no other transaction. `ALTER`/`DROP SEQUENCE` are DDL and also follow the [rules for schema changes](catalog.md#which-transactions-a-schema-change-aborts).
 * The first `nextval()` on a sequence in each snapshot of a transaction, so also after a [renewal](#renewing-the-snapshot), reads the sequence key without a conflict range. If the epoch has advanced, the node discards its cached block before serving a value. Every transaction that starts after a `setval`/`RESTART` commits therefore sees it, on every SQL node, at the cost of one small read that can run in parallel with the statement's other reads.
+
+## Using `tenax-txn`
+
+A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
+
+| To | Call |
+|---|---|
+| Begin and end | `ActiveTxn.begin`, `commit`, `roll_back`. The last two consume the handle |
+| Run a command | `begin_command` gives its number, `end_command` says that nobody reads with that number any more |
+| Read a key | `start_get`, then `take_value`. Several reads can be on their way at once |
+| Scan a range | `start_scan`, `next_rows` for each portion, `stop_read` at the end |
+| Read what is recorded differently | `take_value_declaring` and `next_rows_declaring`: a function says which ranges to record for this result |
+| Read and write rows of any size | `start_row`, `take_row`, `write_row`, `delete_row` |
+| Lock | `lock`, `declare_read`, `declare_written` |
+| Savepoints | `savepoint`, `rollback_to`, `release` |
+| Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |
+| Sweep old markers | `sweep_markers`. Nothing calls it regularly yet |
+
+* **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
+* **Errors.** `TxnError.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.
+* **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

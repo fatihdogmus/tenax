@@ -1,0 +1,149 @@
+namespace txn
+
+priv const HELPER_LOOK_MS: i64 = 1
+
+pub linear struct ActiveTxn {
+    priv settings: TxnSettings
+    priv renewals: Renewals
+    priv listed_as: u64
+    priv cell: std.sync.Shared<std.sync.Mutex<TxnCell>>
+    priv has_view: bool
+    priv store: Option<storage.Transaction>
+    priv buffer: WriteBuffer
+    priv written: SpanSet
+    priv reads: Vec<OpenRead>
+    priv next_tag: u64
+    priv marker_bytes: u64
+}
+
+pub fn ActiveTxn.begin(renewals: Renewals, settings: TxnSettings) -> ActiveTxn {
+    let cell = std.sync.Shared.new_mutex<TxnCell>(new_cell())
+    let listed_as = list_cell(renewals, cell)
+    ActiveTxn {
+        settings,
+        renewals: renewals.share(),
+        listed_as,
+        cell: move cell,
+        has_view: false,
+        store: .None,
+        buffer: WriteBuffer.new(),
+        written: SpanSet.new(),
+        reads: [],
+        next_tag: 0,
+        marker_bytes: marker_cost(),
+    }
+}
+
+pub fn ActiveTxn.begin_command(mut t: ActiveTxn) -> u32 { t.buffer.begin_command() }
+
+pub fn ActiveTxn.end_command(mut t: ActiveTxn, number: u32) { t.buffer.end_command(number) }
+
+pub fn ActiveTxn.savepoint(mut t: ActiveTxn) -> u32 { t.buffer.savepoint() }
+
+pub fn ActiveTxn.rollback_to(mut t: ActiveTxn, savepoint: u32) { t.buffer.rollback_to(savepoint) }
+
+pub fn ActiveTxn.release(mut t: ActiveTxn, savepoint: u32) { t.buffer.release(savepoint) }
+
+pub fn ActiveTxn.roll_back(move t: ActiveTxn) needs { storage.KvStore } { end_txn(move t) }
+
+priv fn end_txn(move t: ActiveTxn) needs { storage.KvStore } {
+    let ActiveTxn { renewals, listed_as, cell, store, .. } = move t
+    unlist_cell(renewals, listed_as)
+    renewals.release()
+    std.sync.Shared.release_mutex<TxnCell>(move cell)
+    if move store is .Some(open) { storage.KvStore.cancel(move open) }
+}
+
+priv fn begin_view(mut t: ActiveTxn) needs { storage.KvStore, std.sys.Clock } fails { TxnError } {
+    if t.has_view { return }
+    let until = patience_end(t.settings)
+    loop {
+        let asked_at = std.sys.Clock.now()
+        match (try storage.KvStore.begin(storage.Begin { timeout_ms: t.settings.store_timeout_ms })) {
+            .Ok(begun) => {
+                let version = begun.version
+                put_store(mut t, move begun)
+                t.cell.with_mutex { mut cell => cell_begins_view(mut cell, version, asked_at) }
+                t.has_view = true
+                return
+            },
+            .Err(error) => pause_after(until, error)?,
+        }
+    }
+}
+
+priv fn begin_again(t: ActiveTxn, until: u64) -> storage.Transaction
+    needs { storage.KvStore, std.sys.Clock }
+    fails { TxnError }
+{
+    let timeout_ms = t.settings.store_timeout_ms
+    loop {
+        let version = current_version(t)
+        match (try storage.KvStore.begin(storage.Begin { timeout_ms, at: .Some(version) })) {
+            .Ok(begun) => return move begun,
+            .Err(error) => pause_after(until, error)?,
+        }
+    }
+}
+
+priv fn put_store(mut t: ActiveTxn, move begun: storage.Transaction) needs { storage.KvStore } {
+    let before = std.mem.replace<Option<storage.Transaction>>(mut t.store, .Some(move begun))
+    if move before is .Some(old) { storage.KvStore.cancel(move old) }
+}
+
+priv fn drop_store(mut t: ActiveTxn) needs { storage.KvStore } {
+    let before = std.mem.replace<Option<storage.Transaction>>(mut t.store, .None)
+    if move before is .Some(old) { storage.KvStore.cancel(move old) }
+}
+
+priv fn store_version(t: ActiveTxn) -> Option<i64> {
+    if t.store is .Some(open) { .Some(open.version) } else { .None }
+}
+
+priv fn current_version(t: ActiveTxn) -> i64 { t.cell.with_mutex { mut cell => cell.snapshot.version } }
+
+priv fn check_not_lost(t: ActiveTxn) fails { TxnError } {
+    let is_lost = t.cell.with_mutex { mut cell => cell.snapshot.is_lost }
+    if is_lost { fail TxnError.Serialization }
+}
+
+priv fn check_size(t: ActiveTxn) fails { TxnError } {
+    let bytes = counted_bytes(t)
+    let limit = t.settings.limits.bytes
+    if bytes > limit { fail TxnError.TooBig(TooBig { bytes, limit }) }
+}
+
+priv fn counted_bytes(t: ActiveTxn) -> u64 {
+    let read = t.cell.with_mutex { mut cell => cell.reads.bytes() }
+    read + t.buffer.bytes() + t.written.bytes() + t.marker_bytes
+}
+
+priv fn marker_cost() -> u64 {
+    let key = storage.marker_key(0, 0, [0; 16])
+    set_bytes(key, MARKER_COMMITTED) + key_span_bytes(key)
+}
+
+priv fn is_settled(t: ActiveTxn, step: CellStep) -> bool needs { std.sys.Clock } fails { TxnError } {
+    match step {
+        .Done => true,
+        .Wait => {
+            wait_for_helper(t)?
+            false
+        },
+        .Lost => fail TxnError.Serialization,
+    }
+}
+
+priv fn wait_for_helper(t: ActiveTxn) needs { std.sys.Clock } fails { TxnError } {
+    let until = std.sys.Clock.now() + t.settings.helper_timeout_ms.to_u64() * TXN_MILLISECOND
+    loop {
+        if std.tasks.scope_cancelled() { fail TxnError.Cancelled }
+        let is_late = std.sys.Clock.now() >= until
+        let is_out = t.cell.with_mutex { mut cell =>
+            if is_late { cell_gives_up_helper(mut cell) }
+            cell.snapshot.is_renewing
+        }
+        if !is_out { return }
+        std.sys.Clock.sleep(std.time.millis(HELPER_LOOK_MS))
+    }
+}

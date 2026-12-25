@@ -1,0 +1,118 @@
+namespace txn
+
+priv const RENEWAL_LOOK_MS: i64 = 100
+
+pub linear struct Renewals {
+    priv list: std.sync.Shared<std.sync.Mutex<RenewalList>>
+}
+
+priv struct RenewalList {
+    next_id: u64
+    entries: Vec<ListedCell>
+}
+
+priv struct ListedCell {
+    id: u64
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>
+}
+
+pub fn Renewals.new() -> Renewals {
+    let list = RenewalList { next_id: 0, entries: Vec.new_linear<ListedCell>() }
+    Renewals { list: std.sync.Shared.new_mutex<RenewalList>(move list) }
+}
+
+pub fn Renewals.share(r: Renewals) -> Renewals { Renewals { list: r.list.share() } }
+
+pub fn Renewals.release(move r: Renewals) {
+    let Renewals { list } = move r
+    std.sync.Shared.release_mutex_with<RenewalList>(move list) { move left => release_list(move left) }
+}
+
+pub fn Renewals.renew_due(r: Renewals, settings: TxnSettings) -> u64
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let due = due_cells(r, settings, std.sys.Clock.now())
+    let moved = std.tasks.for_n_bounded(due.len(), settings.helpers_at_once, |at: u64| -> bool { renew_cell(due[at], settings) })
+    for cell in move due { std.sync.Shared.release_mutex<TxnCell>(move cell) }
+    moved.count({ has_moved => has_moved })
+}
+
+pub fn Renewals.keep_renewing(r: Renewals, settings: TxnSettings)
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    while !std.tasks.scope_cancelled() {
+        let _ = r.renew_due(settings)
+        std.sys.Clock.sleep(std.time.millis(RENEWAL_LOOK_MS))
+    }
+}
+
+priv fn list_cell(r: Renewals, cell: std.sync.Shared<std.sync.Mutex<TxnCell>>) -> u64 {
+    r.list.with_mutex { mut list =>
+        let id = list.next_id
+        list.next_id += 1
+        list.entries.push_linear(ListedCell { id, cell: cell.share() })
+        id
+    }
+}
+
+priv fn unlist_cell(r: Renewals, id: u64) {
+    let taken = r.list.with_mutex { mut list => take_entry(mut list, id) }
+    if move taken is .Some(entry) { release_entry(move entry) }
+}
+
+priv fn take_entry(mut list: RenewalList, id: u64) -> Option<ListedCell> {
+    for at in 0..list.entries.len() {
+        if list.entries[at].id == id { return list.entries.try_remove(at) }
+    }
+    .None
+}
+
+priv fn release_list(move list: RenewalList) {
+    let RenewalList { next_id: _, entries } = move list
+    for entry in move entries { release_entry(move entry) }
+}
+
+priv fn release_entry(move entry: ListedCell) {
+    let ListedCell { id: _, cell } = move entry
+    std.sync.Shared.release_mutex<TxnCell>(move cell)
+}
+
+priv fn due_cells(r: Renewals, settings: TxnSettings, now: u64) -> Vec<std.sync.Shared<std.sync.Mutex<TxnCell>>> {
+    r.list.with_mutex { mut list => collect_due(list, settings, now) }
+}
+
+priv fn collect_due(list: RenewalList, settings: TxnSettings, now: u64) -> Vec<std.sync.Shared<std.sync.Mutex<TxnCell>>> {
+    let due = Vec.new_linear<std.sync.Shared<std.sync.Mutex<TxnCell>>>()
+    for at in 0..list.entries.len() {
+        let is_due = list.entries[at].cell.with_mutex { mut cell => cell_is_due(cell, settings.renew_after_ms, now) }
+        if is_due { due.push_linear(list.entries[at].cell.share()) }
+    }
+    due
+}
+
+priv fn renew_cell(shared: std.sync.Shared<std.sync.Mutex<TxnCell>>, settings: TxnSettings) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let sent_at = std.sys.Clock.now()
+    let started = shared.with_mutex { mut cell => cell_starts_renewal(mut cell) }
+    let .Some(StartedRenewal { helper, reads }) = started else { return false }
+    let result = send_helper_commit(helper, reads, settings.helper_timeout_ms)
+    shared.with_mutex { mut cell => cell_ends_renewal(mut cell, helper.id, result, sent_at) }
+}
+
+priv fn send_helper_commit(helper: Helper, reads: Vec<storage.Span>, timeout_ms: u32) -> HelperResult
+    needs { storage.KvStore }
+{
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms, at: .Some(helper.version) })) {
+        .Ok(tx) => {
+            for span in reads { storage.KvStore.add_conflict(tx, .Read, span.begin, span.end) }
+            let written = key_span(storage.renewal_key())
+            storage.KvStore.add_conflict(tx, .Write, written.begin, written.end)
+            match (try storage.KvStore.commit(move tx)) {
+                .Ok(commit) => HelperResult.from_commit(commit),
+                .Err(failed) => HelperResult.from_error(failed.error),
+            }
+        },
+        .Err(error) => HelperResult.from_error(error),
+    }
+}

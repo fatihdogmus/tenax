@@ -1,0 +1,349 @@
+namespace txn
+
+priv struct JournalEntry {
+    command: u32
+    key: Vec<u8>
+    change: Written
+}
+
+priv struct Journal {
+    entries: Vec<JournalEntry> = []
+    running: Vec<u32> = []
+    savepoints: Vec<u32> = []
+    next: u32 = 0
+}
+
+priv fn buffer_keys() -> Vec<Vec<u8>> {
+    [[], [0x00], [0x00, 0x00], [0x01], [0x01, 0x00], [0xff], [0xff, 0x00], [0xff, 0xff]]
+}
+
+priv fn journal_visible(entries: Vec<JournalEntry>, key: [u8], sight: Sight) -> Option<u64> {
+    let found: Option<u64> = .None
+    for at in 0..entries.len() {
+        let is_seen = match sight {
+            .Latest => true,
+            .Before(number) => entries[at].command < number,
+        }
+        if is_seen && std.bytes.eq(entries[at].key, key) { found = .Some(at) }
+    }
+    found
+}
+
+priv fn journal_get(entries: Vec<JournalEntry>, key: [u8], sight: Sight) -> Option<Written> {
+    let .Some(at) = journal_visible(entries, key, sight) else { return .None }
+    .Some(entries[at].change.clone())
+}
+
+priv fn journal_bytes(entries: Vec<JournalEntry>, keys: Vec<Vec<u8>>) -> u64 {
+    let total: u64 = 0
+    for key in keys {
+        match journal_get(entries, key, .Latest) {
+            .Some(.Set(value)) => { total += set_bytes(key, value) },
+            .Some(.Clear) => { total += clear_bytes(key) },
+            .None => {},
+        }
+    }
+    total
+}
+
+priv fn journal_kept(journal: Journal, key: [u8]) -> Vec<(u32, Written)> {
+    let sights: Vec<Sight> = [.Latest]
+    for number in journal.running { sights.push(.Before(number)) }
+    for number in journal.savepoints { sights.push(.Before(number)) }
+    let is_seen = Vec.filled(journal.entries.len(), false)
+    for sight in sights {
+        if journal_visible(journal.entries, key, sight) is .Some(at) { is_seen[at] = true }
+    }
+    let kept: Vec<(u32, Written)> = []
+    for at in 0..journal.entries.len() {
+        if is_seen[at] { kept.push((journal.entries[at].command, journal.entries[at].change.clone())) }
+    }
+    kept
+}
+
+priv fn buffer_versions(b: WriteBuffer, key: Vec<u8>) -> Vec<(u32, Written)> {
+    let held: Vec<(u32, Written)> = []
+    if b.keys.get_view(key) is .Some(versions) {
+        for at in 0..versions.len() { held.push((versions[at].command, versions[at].change.clone())) }
+    }
+    held
+}
+
+priv fn journal_begin(mut b: WriteBuffer, mut journal: Journal) -> bool {
+    let number = b.begin_command()
+    let is_next = number == journal.next
+    journal.running.push(number)
+    journal.next += 1
+    is_next
+}
+
+priv fn journal_savepoint(mut b: WriteBuffer, mut journal: Journal) -> bool {
+    let number = b.savepoint()
+    let is_next = number == journal.next
+    journal.savepoints.push(number)
+    journal.next += 1
+    is_next
+}
+
+priv fn journal_write(mut b: WriteBuffer, mut journal: Journal, command: u32, key: [u8], move change: Written) {
+    b.write(command, key, change.clone())
+    journal.entries.push(JournalEntry { command, key: key.to_vec(), change: move change })
+}
+
+priv fn journal_draw_change(mut t: std.Tape) -> Written {
+    if t.pick(4) == 3 { .Clear } else { .Set(t.bytes(6)) }
+}
+
+priv fn journal_step_write(
+    mut t: std.Tape,
+    mut b: WriteBuffer,
+    mut journal: Journal,
+    keys: Vec<Vec<u8>>,
+    mut reached: verify.ReachTracker,
+) -> bool {
+    if journal.running.is_empty() && !journal_begin(mut b, mut journal) { return false }
+    let running = journal.running.len()
+    let at = if t.pick(3) == 2 { t.pick(running) } else { running - 1 }
+    let command = journal.running[at]
+    let key = keys[t.pick(4)].clone()
+    let change = journal_draw_change(mut t)
+    let before = buffer_versions(b, key)
+    if journal_visible(journal.entries, key, .Latest) is .Some(latest) {
+        let newest = journal.entries[latest].command
+        let _ = reached.sometimes("a write replaces a version of its own command", newest == command)
+        let _ = reached.sometimes("a write has an older number than the one before it", command < newest)
+    }
+    journal_write(mut b, mut journal, command, key, move change)
+    let after = buffer_versions(b, key)
+    let _ = reached.sometimes("an older version is kept", after.len() > 1)
+    let is_dropped = before.any({ old => old.0 != command && !after.any({ held => held.0 == old.0 }) })
+    let _ = reached.sometimes("a write drops a version of another command", is_dropped)
+    after == journal_kept(journal, key)
+}
+
+priv fn journal_step_end(
+    mut t: std.Tape,
+    mut b: WriteBuffer,
+    mut journal: Journal,
+    mut reached: verify.ReachTracker,
+) {
+    let running = journal.running.len()
+    if running == 0 { return }
+    let at = if t.pick(3) == 2 { t.pick(running) } else { running - 1 }
+    let number = journal.running[at]
+    let _ = reached.sometimes("a command ends while a newer one runs", at < running - 1)
+    b.end_command(number)
+    journal.running.retain({ other => other != number })
+}
+
+priv fn journal_step_rollback(
+    mut t: std.Tape,
+    mut b: WriteBuffer,
+    mut journal: Journal,
+    keys: Vec<Vec<u8>>,
+    mut reached: verify.ReachTracker,
+) {
+    if journal.savepoints.is_empty() { return }
+    let savepoint = journal.savepoints[t.pick(journal.savepoints.len())]
+    let held = journal.entries.len()
+    let cost = b.bytes()
+    let before: Vec<Option<Written>> = []
+    for key in keys { before.push(journal_get(journal.entries, key, .Latest)) }
+    let _ = reached.sometimes("a rollback forgets a later savepoint", journal.savepoints.any({ other => other > savepoint }))
+    let _ = reached.sometimes("a rollback happens under a newer command", journal.running.any({ number => number > savepoint }))
+    b.rollback_to(savepoint)
+    journal.entries.retain({ entry => entry.command < savepoint })
+    journal.savepoints.retain({ other => other <= savepoint })
+    let _ = reached.sometimes("a rollback drops a write", journal.entries.len() < held)
+    let _ = reached.sometimes("a rollback makes the commit larger", b.bytes() > cost)
+    for at in 0..keys.len() {
+        let after = journal_get(journal.entries, keys[at], .Latest)
+        let _ = reached.sometimes("a rollback brings back an older write", after is .Some(_) && after != before[at])
+        let _ = reached.sometimes("a rollback removes a key", after is .None && before[at] is .Some(_))
+    }
+}
+
+priv fn journal_step_release(
+    mut t: std.Tape,
+    mut b: WriteBuffer,
+    mut journal: Journal,
+    mut reached: verify.ReachTracker,
+) {
+    if journal.savepoints.is_empty() { return }
+    let savepoint = journal.savepoints[t.pick(journal.savepoints.len())]
+    reached.reachable("a savepoint is released")
+    b.release(savepoint)
+    journal.savepoints.retain({ other => other < savepoint })
+}
+
+priv fn journal_step_scan(mut t: std.Tape, b: WriteBuffer, journal: Journal, keys: Vec<Vec<u8>>) -> bool {
+    let sight: Sight = if journal.running.is_empty() || t.pick(2) == 0 {
+        .Latest
+    } else {
+        .Before(journal.running[t.pick(journal.running.len())])
+    }
+    let scan = merge_draw_scan(mut t, keys)
+    let pages = merge_follow(mut t, b, sight, scan)
+    merge_pages_are_right(pages, journal.entries, keys, sight, scan)
+}
+
+priv fn journal_step(
+    mut t: std.Tape,
+    mut b: WriteBuffer,
+    mut journal: Journal,
+    keys: Vec<Vec<u8>>,
+    mut reached: verify.ReachTracker,
+) -> bool {
+    match t.pick(9) {
+        0 | 1 | 2 => journal_step_write(mut t, mut b, mut journal, keys, mut reached),
+        3 => journal.running.len() == 3 || journal_begin(mut b, mut journal),
+        4 => {
+            journal_step_end(mut t, mut b, mut journal, mut reached)
+            true
+        },
+        5 => journal_savepoint(mut b, mut journal),
+        6 => {
+            journal_step_rollback(mut t, mut b, mut journal, keys, mut reached)
+            true
+        },
+        7 => {
+            journal_step_release(mut t, mut b, mut journal, mut reached)
+            true
+        },
+        _ => journal_step_scan(mut t, b, journal, keys),
+    }
+}
+
+priv fn journal_agrees(
+    b: WriteBuffer,
+    journal: Journal,
+    keys: Vec<Vec<u8>>,
+    mut reached: verify.ReachTracker,
+) -> bool {
+    if b.bytes() != journal_bytes(journal.entries, keys) { return false }
+    let _ = reached.sometimes("commands are nested", journal.running.len() > 1)
+    let last_writes: Vec<(Vec<u8>, Written)> = []
+    for key in keys {
+        let latest = journal_get(journal.entries, key, .Latest)
+        if b.get(key, .Latest) != latest { return false }
+        for number in journal.running {
+            let seen = journal_get(journal.entries, key, .Before(number))
+            let _ = reached.sometimes("a check sees what a query does not", seen != latest)
+            if b.get(key, .Before(number)) != seen { return false }
+        }
+        let writer: Option<u32> = if journal_visible(journal.entries, key, .Latest) is .Some(at) {
+            .Some(journal.entries[at].command)
+        } else {
+            .None
+        }
+        if b.latest_command(key) != writer { return false }
+        if latest is .Some(change) { last_writes.push((key.clone(), change.clone())) }
+    }
+    let gone_through: Vec<(Vec<u8>, Written)> = []
+    b.final_writes({ key, change => gone_through.push((key.clone(), change.clone())) })
+    gone_through == last_writes
+}
+
+priv fn journal_case(mut t: std.Tape, keys: Vec<Vec<u8>>, mut reached: verify.ReachTracker) -> bool {
+    let b = WriteBuffer.new()
+    let journal = Journal {}
+    for _ in 0..1 + t.pick(40) {
+        if !journal_step(mut t, mut b, mut journal, keys, mut reached) { return false }
+        if !journal_agrees(b, journal, keys, mut reached) { return false }
+    }
+    true
+}
+
+test "a write buffer answers like a journal of all writes, and keeps only the versions somebody sees" {
+    let keys = buffer_keys()
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, "a write replaces a version of its own command")
+    reached.expect(.Sometimes, "a write has an older number than the one before it")
+    reached.expect(.Sometimes, "an older version is kept")
+    reached.expect(.Sometimes, "a write drops a version of another command")
+    reached.expect(.Sometimes, "a command ends while a newer one runs")
+    reached.expect(.Sometimes, "a rollback forgets a later savepoint")
+    reached.expect(.Sometimes, "a rollback happens under a newer command")
+    reached.expect(.Sometimes, "a rollback drops a write")
+    reached.expect(.Sometimes, "a rollback makes the commit larger")
+    reached.expect(.Sometimes, "a rollback brings back an older write")
+    reached.expect(.Sometimes, "a rollback removes a key")
+    reached.expect(.Reachable, "a savepoint is released")
+    reached.expect(.Sometimes, "commands are nested")
+    reached.expect(.Sometimes, "a check sees what a query does not")
+    verify.property(name: "write buffer journal", seed: 22000, trials: 1_000) { mut t =>
+        journal_case(mut t, keys, mut reached)
+    }
+    reached.assert_all()
+}
+
+test "a scan that writes while it reads ends, because it does not see its own writes" {
+    let b = WriteBuffer.new()
+    let command = b.begin_command()
+    let store = storage.Rows {}
+    store.push(b"a", b"1")
+    store.push(b"b", b"2")
+    let asked: Option<storage.Span> = .Some(storage.Span { begin: b"a", end: b"z" })
+    let read: u64 = 0
+    for _ in 0..10 {
+        let .Some(span) = asked.clone() else { break }
+        let (rows, has_more) = merge_store_answer(store, span, false, 1, false)
+        let page = b.merge(.Before(command), span, false, rows, has_more)
+        for at in 0..page.rows.len() {
+            let copy = page.rows.key(at).to_vec()
+            copy.push(0x01)
+            b.write(command, copy, .Set(page.rows.value(at).to_vec()))
+            read += 1
+        }
+        asked = page.rest.clone()
+    }
+    assert asked is .None
+    assert read == 2
+}
+
+test "an older version stays while a savepoint needs it, and goes when nothing does" {
+    let key: Vec<u8> = b"k"
+    let b = WriteBuffer.new()
+    let first = b.begin_command()
+    b.write(first, key, .Set(b"a long value"))
+    b.end_command(first)
+    let savepoint = b.savepoint()
+    let second = b.begin_command()
+    b.write(second, key, .Set(b"v"))
+    b.end_command(second)
+    let older: Option<Written> = .Some(.Set(b"a long value"))
+    let newer: Option<Written> = .Some(.Set(b"v"))
+    assert b.get(key, .Latest) == newer
+    assert b.bytes() == set_bytes(key, b"v")
+    b.rollback_to(savepoint)
+    assert b.get(key, .Latest) == older
+    assert b.bytes() == set_bytes(key, b"a long value")
+    let third = b.begin_command()
+    b.write(third, key, .Clear)
+    b.end_command(third)
+    let with_savepoint: Vec<(u32, Written)> = [(first, .Set(b"a long value")), (third, .Clear)]
+    assert buffer_versions(b, key) == with_savepoint
+    b.release(savepoint)
+    let fourth = b.begin_command()
+    b.write(fourth, key, .Set(b"w"))
+    let without_savepoint: Vec<(u32, Written)> = [(third, .Clear), (fourth, .Set(b"w"))]
+    assert buffer_versions(b, key) == without_savepoint
+}
+
+test "a write with an older number after a newer one is what checks and later queries see" {
+    let key: Vec<u8> = b"k"
+    let b = WriteBuffer.new()
+    let outer = b.begin_command()
+    let savepoint = b.savepoint()
+    let inner = b.begin_command()
+    b.write(inner, key, .Set(b"trigger"))
+    b.write(outer, key, .Set(b"statement"))
+    let statement: Option<Written> = .Some(.Set(b"statement"))
+    assert b.get(key, .Latest) == statement
+    assert b.latest_command(key) == .Some(outer)
+    assert b.get(key, .Before(inner)) == statement
+    assert b.get(key, .Before(outer)) is .None
+    b.rollback_to(savepoint)
+    assert b.get(key, .Latest) == statement
+    assert b.bytes() == set_bytes(key, b"statement")
+}

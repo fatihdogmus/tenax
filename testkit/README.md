@@ -434,6 +434,52 @@ What is not compared, or never tried, is one list in `store_compare.blood`, whic
 Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the scripts. The part `client` tries the first two on
 FoundationDB, and the tests of `tenax-storage` on the simulated store.
 
+## Orders of two transactions
+
+`txn` runs two real transactions of `tenax-txn` in every order, on FoundationDB and on the simulated store, and judges each run. Each transaction does up to two acts on the two keys `a` and `b` and then commits: it reads or writes a key, locks a key, reads the range of both keys, or deletes that range. Some runs also renew the snapshot of one transaction between two steps.
+
+```
+blood build testkit.main -o testkit/out/testkit
+testkit/out/testkit txn
+testkit/out/testkit txn --small
+```
+
+It needs a running cluster (`--cluster`) and FoundationDB's client library (`--library`), as `store` does. It removes its keys and the markers it wrote when it ends. Do not start it while another `txn` or `store` runs on the cluster: `store` reads and deletes ranges that hold the keys of both. The command fails if a run breaks one of the judge's rules, or if a situation that must happen never did.
+
+The judge demands:
+
+1. The data at the end is what the committed transactions make of the starting data in commit order. A transaction that wrote, locked or cleared something commits with a version, and one that only read commits without one.
+2. What a writing transaction read fits the state before its commit, with its own earlier writes.
+3. A transaction that did not commit a change fits all its reads into one state that existed, with its own earlier writes; if the other transaction committed before its first act, it must see that commit.
+4. Every `40001` has a cause: the transaction had an act, and the other transaction committed after its first act and wrote, locked or cleared a key that this transaction read or locked.
+5. Each transaction ends once, only with a commit or `40001`. An unknown commit, another error or an odd event is a failure.
+6. A lock holds: if both commit and one holds a lock on a key when the other commits, the other did not write, lock or clear that key.
+
+`--small` runs 517 scripts, and the full run has 183,473. A failure prints the events and the order of the steps. `blood test` runs every order of programs of up to two acts on the simulated store alone.
+
+## Proofs
+
+Some protocols between transactions are proven: `pkg/verify` visits every state that a small model can reach, and checks the rules in each of them.
+The models call the functions of `tenax-txn` that decide, so a mistake there breaks the proof.
+
+```
+blood build testkit.main --release -o testkit/out/testkit
+testkit/out/testkit prove
+testkit/out/testkit prove --mistakes
+```
+
+| Model | What it proves | Real code it drives |
+|---|---|---|
+| `model_renewal*.blood` | [Renewing the snapshot](../docs/transactions.md#renewing-the-snapshot), with lost answers, late helpers and shared commit versions | `txn/snapshot.blood` |
+| `model_marker*.blood` | [Unknown commits](../docs/transactions.md#unknown-commits): the marker, the fence and the sweeper, wherever the original commit lands | `txn/marker.blood` |
+| `model_foreign_key*.blood` | [Foreign keys](../docs/transactions.md#foreign-keys): no child without its parent, every answer fits the order of the commits, and nobody is refused without a reason | `txn/foreign_key.blood` |
+
+- The command prints one line for each configuration: `PROVED` with the number of states and steps, or the shortest run that breaks a rule. It also
+  counts the states of situations that must occur, and fails if one never does. A run that reaches its limit of states counts as not proven.
+- `--mistakes` builds in every known mistake, one at a time, and prints the shortest run that goes wrong.
+- It needs no server and no cluster, but 7 GB of memory, and up to 15 GB with `--mistakes`. On a machine with 32 CPUs it took two and a half minutes, and nine with `--mistakes` in a dev build. `blood test` checks small configurations and finds every mistake too.
+- The proof holds for the sizes that are printed, such as two or three transactions.
+
 ## Unicode tables
 
 `types/nfkc_table.blood` and `wire/saslprep_table.blood` are generated, so never edit them by hand. To make them again, download their three

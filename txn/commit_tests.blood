@@ -1,0 +1,163 @@
+namespace txn
+
+priv const LIVE_UNKNOWNS: [storage.SimCommitFault; 9] = [
+    .UnknownButDone, .UnknownAndLost, .TimedOutAndLost, .TimedOutThenDone(1_000), .TimedOutThenDone(300_000),
+    .TimedOutThenDone(500_000), .TimedOutThenDone(700_000), .TimedOutThenDone(900_000), .TimedOutThenDone(20_000_000),
+]
+
+priv fn live_send_unknown(renewals: Renewals) -> CommitEnd
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { TxnError }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings { store_timeout_ms: 1_000, ..TxnSettings {} })
+    errdefer ActiveTxn.roll_back(move t)
+    live_write(mut t, "a", "1")?
+    t.commit()
+}
+
+priv fn live_resolve(move end: CommitEnd, for_ms: u64) -> str needs { storage.KvStore, std.sys.Clock } {
+    match move end {
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + for_ms * TXN_MILLISECOND
+            match (try token.resolve(TxnSettings {}, until)) {
+                .Ok(resolution) => if resolution is .Committed { "Committed" } else { "NotCommitted" },
+                .Err(error) => error.sqlstate(),
+            }
+        },
+        other => live_told(move other),
+    }
+}
+
+test "an unknown commit is resolved with the truth, also if the original lands before or after the fence" {
+    let landed: u64 = 0
+    for how in LIVE_UNKNOWNS {
+        let world = live_world([.FailedCommit { server: 0, commit: 0, how }])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let told = live_resolve(live_send_unknown(renewals)?, 10_000)
+            live_sleep(100)
+            live_put("later", "1")?
+            let has_landed = live_stored(world, "a") is .Some(_)
+            if has_landed { landed += 1 }
+            std.test.assert_eq_str("$how", told, if has_landed { "Committed" } else { "NotCommitted" })
+        }
+    }
+    assert landed >= 2 && landed <= LIVE_UNKNOWNS.len() - 3
+}
+
+test "a fence whose own end is unknown is tried again" {
+    let faults: Vec<storage.SimFault> = [
+        .FailedCommit { server: 0, commit: 0, how: .UnknownAndLost },
+        .FailedCommit { server: 0, commit: 1, how: .UnknownButDone },
+    ]
+    let world = live_world(faults)
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        std.test.assert_eq_str("the end", live_resolve(live_send_unknown(renewals)?, 10_000), "NotCommitted")
+    }
+}
+
+test "nobody claims to know an unknown commit whose marker was swept, or whose store stays away" {
+    for is_swept in [true, false] {
+        let faults: Vec<storage.SimFault> = [.FailedCommit { server: 0, commit: 0, how: .UnknownButDone }]
+        if !is_swept {
+            faults.push(.Cut { server: 0, direction: .Requests, from_ns: 1_000_000_000, for_ns: 600_000_000_000 })
+        }
+        let world = live_world(faults)
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let end = live_send_unknown(renewals)?
+            errdefer live_forget(move end)
+            live_sleep(if is_swept { 1_100_000 } else { 1_000 })
+            if is_swept { assert sweep_markers(TxnSettings {})? is .Some(_) }
+            let before = std.sys.Clock.now()
+            std.test.assert_eq_str("swept $is_swept", live_resolve(move end, 20_000), "08007")
+            assert std.sys.Clock.now() - before < 21_000 * TXN_MILLISECOND
+        }
+    }
+}
+
+priv fn live_forget(move end: CommitEnd) { let _ = live_told(move end) }
+
+test "a damaged watermark is reported as damage" {
+    let world = live_world([.FailedCommit { server: 0, commit: 0, how: .UnknownAndLost }])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let end = live_send_unknown(renewals)?
+        errdefer live_forget(move end)
+        live_put(storage.marker_watermark_key(), "short")?
+        std.test.assert_eq_str("the end", live_resolve(move end, 10_000), "XX001")
+    }
+}
+
+test "a commit that was surely refused is sent again, a conflict is reported" {
+    for code in [1037i32, 1213, 1020, 1007] {
+        let world = live_world([.FailedCommit { server: 0, commit: 0, how: .Refused(code) }])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let wanted = if code == 1020 || code == 1007 { "40001" } else { "committed" }
+            std.test.assert_eq_str("code $code", live_told(live_send_unknown(renewals)?), wanted)
+        }
+    }
+}
+
+priv fn live_end_cancelled(renewals: Renewals) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { TxnError }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    live_write(mut t, "a", "1")?
+    scope {
+        std.tasks.scope_token().cancel()
+        live_end(move t)
+    }
+}
+
+test "a commit cancelled after it was sent is unknown, one cancelled before is refused" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        std.test.assert_eq_str("before", live_end_cancelled(renewals)?, "57014")
+        let marker = Marker { key: storage.marker_key(1, 0, [1; 16]), bucket: 0 }
+        let sent = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move sent)
+        live_write(mut sent, "b", "1")?
+        let tx = begin_again(sent, std.u64.MAX)?
+        scope {
+            std.tasks.scope_token().cancel()
+            let result = try send_writes(sent, marker, move tx)
+            let is_unknown = if result is .Err(failed) { failed.error.commit_outcome() is .Unknown } else { false }
+            assert is_unknown
+        }
+        sent.roll_back()
+        assert live_stored(world, "a") is .None
+    }
+}
+
+test "without random bytes nothing is sent" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveNoRandom, storage.SimKvStore(world, 0) } {
+        std.test.assert_eq_str("the end", live_told(live_send_unknown(renewals)?), "XX000")
+        assert live_commits(world) == 0
+    }
+}
+
+priv layer LiveNoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}

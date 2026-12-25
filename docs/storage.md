@@ -33,6 +33,7 @@ children key:      (db, "k", constraint_oid, referenced_cols...)                
 sequence:          (db, "s", sequence_oid)                                         -> (next_block_start, seq_epoch)
 txn marker:        ("sys", "m", shard_byte, epoch_bucket, txn_id)                  -> 0x01 committed | 0x00 fenced (never committed)
 marker watermark:  ("sys", "m_gc_watermark")                                       -> u64 epoch_bucket
+renewal key:       ("sys", "renewal")                                              -> never stored, only used in conflict ranges
 format version:    ("sys", "format")                                               -> the stored-format version of the cluster
 schema job (Ph.2): (db, "j", job_id)                                               -> backfill checkpoint state
 cluster catalog:   ("sys", "c", catalog_table_oid, key_cols...)                    -> databases, roles, and the counter for new OIDs
@@ -41,7 +42,7 @@ cancel mailbox:    ("sys", "x", server_no [, versionstamp])                     
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
 
 **One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
@@ -138,6 +139,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Sequence | database, `"s"`, `u32` sequence |
 | Transaction marker | `"sys"`, `"m"`, `u8` shard, `u64` epoch bucket, 16 bytes of transaction ID |
 | Marker watermark | `"sys"`, `"m_gc_watermark"` |
+| Renewal key | `"sys"`, `"renewal"` |
 | Format version | `"sys"`, `"format"` |
 | Row of a table of the cluster | `"sys"`, `"c"`, `u32` table, the key columns |
 | Server | `"sys"`, `"n"`, `u16` server |
@@ -197,6 +199,10 @@ The first byte is the format, and the second the kind of layout. *Unique* is `01
 | `07` | Float8 | `0f` | Uuid |
 | `08` | Text | `10` | Numeric, then `00`, or `01` and the display scale as `u16` |
 
+### The marker of a transaction and the watermark
+
+The value of a marker is one byte: `01` if the transaction committed, `00` if it was [fenced](transactions.md#unknown-commits). The watermark is a `u64`, the last epoch bucket that was swept. An epoch bucket is a number of minutes since 1970.
+
 ### The format version of the cluster
 
 The value is a `u32`. The only version so far is 1.
@@ -210,7 +216,7 @@ During an upgrade, old and new servers share one database. If the new one writes
 * Everything Tenax stores has a versioned format: rows, keys, markers, sequences and schema jobs. A server that meets a version it does not know stops with an error and never guesses.
 * The cluster has one format version, at `("sys", "format")`. Servers keep it with the cached catalog, and raising it bumps `\xff/metadataVersion`. Every write transaction adds a read-conflict range on it, so raising it also aborts writes of servers that have not noticed yet. Neither costs a read.
 * A new server keeps writing the old format until every server is upgraded and the version is raised.
-* The repository keeps example bytes of every format in `storage/format_examples_tests.blood`, and a test reads and writes them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
+* The repository keeps example bytes of every format in `storage/format_examples_tests.blood`, those of markers in `txn/marker_tests.blood`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
 * Until the first release, the owner may decide to throw old data away instead.
 
 ## Index families

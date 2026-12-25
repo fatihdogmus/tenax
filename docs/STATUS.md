@@ -123,7 +123,8 @@ only in `tenax-fdb-ffi`, that the simulated store (`tenax-storage/sim_*`) is use
 
 ## Milestone 2: values, keys, rows and layouts
 
-Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). Nothing writes these bytes to [the store](#milestone-2-the-store) yet.
+Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). `tenax-txn` writes large rows in pieces to
+[the store](#milestone-2-the-store) (`txn/rows.blood`). Indexes and tables are not written yet.
 
 | Part | State |
 |---|---|
@@ -131,13 +132,11 @@ Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes
 | Key codec, and which types are faithful | Done |
 | Row codec, and large rows in pieces | Done |
 | Layouts, and all keys and ranges built from them | Done for the one layout of Phase 1. A test runs a second, invented layout |
-| Versions and example bytes | Done for rows, index entries, layouts and the cluster. Markers, sequences and schema jobs get theirs with their code |
+| Versions and example bytes | Done for rows, index entries, layouts, the cluster and markers. Sequences and schema jobs get theirs with their code |
 
 [`testkit order`](../testkit/README.md#sort-order) lets PostgreSQL 18.6 sort drawn values of 20 types in all four forms, and compares the result with
 `Value.compare` and with the key bytes. On 25 December 2026 there was no difference in 1,600,000 values and 60,246 rows of 2 to 4 columns. Every run in
 CI compares 160,000 values and about 60,000 rows.
-
-The first exit criterion of the milestone still lacks one thing: the limit on the bytes of a whole transaction, which comes with the write buffer.
 
 ## Milestone 2: the store
 
@@ -166,8 +165,56 @@ The capability [`KvStore`](foundationdb.md#the-capability-kvstore), with Foundat
 - **Two open differences,** found by the first nightly run with a new seed (51757449102) in 4,642 random scripts. Both repeat every time with `testkit store --replay`, and the nightly run fails until they are settled:
   - A transaction starts a snapshot read of a range that holds a key waiting for its versionstamp, and stops the read. FoundationDB then refuses the commit with 1036, and the simulated store commits: `bt1_5_store_14863961316883043225_8_0_0_0_0_0_0_0_7_0_0_0_0_0_0_0_0_0_0_0_0_0_0_1_0_0_12_2_0_0_0_0_0_0_0_0_1_3_0_0_2_0_0_3_0_0_0_0_0_0_0_0_0_0_0_0_1_26_0_0_0_0_0`
   - A transaction that is eight seconds old reads the metadata version. FoundationDB still answers, and the simulated store says 1007: `bt1_5_store_14863961316883047234_14_0_9_1_0_0_1_1_5_1_3_0_0_15_2_4_1_3_5_2_11_1_0_16_1_2_0_5_0_1_25_1_1_2_0_8_3_4_0_1_7_1_0_1_2_1_0_2_0_0_0_0_0_0_0_0_0_0_0_0`
-- The orders still lack a renewed snapshot in between, so that exit criterion is open.
 - Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the comparison.
+
+## Milestone 2: transactions
+
+One SQL transaction as FoundationDB transactions over [`KvStore`](foundationdb.md#the-capability-kvstore). The calls are in
+[Using `tenax-txn`](transactions.md#using-tenax-txn). The program `tenax` does not use the package yet.
+
+| Part | State |
+|---|---|
+| Write buffer with command numbers and savepoints | Done |
+| Recorded reads | Done |
+| One byte limit of 9,000,000 for the whole transaction (`54000`) | Done, also for a transaction that only reads |
+| Large rows | Done |
+| Foreign key conflict ranges | Done as plain functions |
+| Commit markers, the sweeper and the resolver | Done. Nobody calls the sweeper regularly yet; that comes with several servers |
+| Renewing snapshots by one task for the whole server | Done |
+
+The tests are in [The tests of transactions](testing.md#the-tests-of-transactions). On 25 December 2026:
+
+| Test | Numbers | Result |
+|---|---|---|
+| [Orders of two transactions](../testkit/README.md#orders-of-two-transactions) | 1,381 pairs, 183,473 orders | 0 differences between FoundationDB and the simulated store, with three `fdbserver` processes of version 8.0.1, and every result fits the order of the commits |
+| Stateful comparison | 1,000 histories in each of 3 tests, in every `blood test` | Every goal reached at least 205 times in 1,000, with each of 10 seeds |
+| Simulation of 2 or 3 servers | 100 seeds, 3 trials in each of 5 tests | No problem |
+| [Proofs](../testkit/README.md#proofs) | See below | Every model proved, and every planted mistake found |
+
+| Model | Runs | Largest run | Mistakes found |
+|---|---|---|---|
+| Renewing the snapshot | 8 | 10,653,532 states, 62,054,711 steps | 15 of 15 |
+| Marker, fence and sweeper | 1 | 1,654 states, 12,316 steps | 9 of 9 |
+| Foreign keys | 17 | 1,126,204 states, 5,801,168 steps | 11 of 11 (9 leave out something, 2 declare too much) |
+
+- CI runs 517 of the orders on FoundationDB on every push, and `blood test` runs all of them on the simulated store.
+- The [nightly run](workflow.md#the-nightly-run) does all orders on FoundationDB and the proofs, and draws 100 new seeds of
+  the simulation. The proofs take about 9 minutes with 4 CPUs in a dev build.
+- What the foreign key model leaves out: deferred checks, savepoints other than those of a failed statement, `SET DEFAULT`,
+  a table that references itself, a child whose key is `NULL` at the start, several foreign keys at once, and commits with an
+  unknown end.
+
+What the exit criteria still lack:
+
+- **Stateful transaction/savepoint model:** everything holds except DDL that is undone by `ROLLBACK TO SAVEPOINT`. That
+  needs the catalog.
+- **Multi-node simulation:** marker recovery against the sweeper passes in the simulation of `tenax-txn` with 2 or 3
+  simulated servers. Missing: whole servers with sessions and network, and schema changes.
+- **A simulation campaign fails when a goal is never reached:** the simulation of `tenax-txn` checks its own goals, that
+  every surviving session commits after the faults, and that `08007` has a cause, shown with invented wrong stories.
+  Missing: the campaign of whole servers.
+- **A server that refuses an unknown stored format:** raising the format version aborts a transaction that writes or locks
+  a row for update (a test of `tenax-txn` shows it). Missing: the server that refuses to start or read.
 
 ## Waiting for the owner
 
