@@ -73,6 +73,8 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 
 **FFI isolation.** Only `tenax-parser-ffi`, `tenax-fdb-ffi` and, from Milestone 10, `tenax-fdb-sim` may declare `ffi: Ffi { .. }` in their `package.blood`. (`allow_ffi: true` is what a *dependent* sets on its `Dep` or `Grant` for one of these packages, or for a package that depends on one. It appears nowhere else.) No program or other package may depend on `tenax-fdb-sim`. All other packages, including the Phase 2 pure-Blood FDB wire client (`tenax-fdb-wire`), must be pure safe Blood with explicit `needs` capability sets so any module can be dropped into a DST or PBT harness without modifying production code.
 
+**Checked on every push.** `testkit/architecture_tests.blood` lists which packages each package may use, and which may declare FFI. A use that is not listed, a circle, or a package that is missing from the list fails `blood test`. The check is done by [BloodArch](../bloodarch/README.md), a package of its own that uses nothing of Tenax, so that it can move into its own repository later. Whoever adds a package or a use between packages adds it to that list too.
+
 | Package | FFI? | Responsibility |
 |---|---|---|
 | `tenax-parser-ffi` | Declares `ffi` | Minimal C FFI wrapper around `libpg_query` (PostgreSQL 18). Also the few operating system calls that Blood's library lacks: TCP keepalive, and the limit of open files. |

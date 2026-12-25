@@ -111,6 +111,13 @@ The [large load test](../testkit/README.md#load-test) of 25 December 2026, with 
 
 The nested statements show a gap: the memory of the parser [has no limit yet](server.md#limits).
 
+## Milestone 2: BloodArch
+
+[BloodArch](../bloodarch/README.md) checks on every push which packages use each other. On 25 December 2026 it was shown once with a deliberately bad change
+that it reports a use that is not allowed (`tenax-types` of `tenax-wire`, `tenax-server` of `tenax-testkit`, and `bloodarch` of `tenax-types`), a circle, and
+a package that declares FFI but may not. The rule that shipped code never uses the simulated store is open: the smallest unit is a folder, and the
+simulated store gets its own only with the new package structure.
+
 ## Milestone 2: values, keys, rows and layouts
 
 Plain functions from values to bytes and back ([storage.md](storage.md#the-bytes)). Nothing writes these bytes to [the store](#milestone-2-the-store) yet.
