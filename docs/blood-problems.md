@@ -15,9 +15,7 @@ Problems with the Blood language, its compiler, library or tools that made us wr
 
 ## Not reported
 
-**A test can provide a layer that calls C only if its package comes from `deps`.** In `test_deps`, also with `allow_ffi: true`, it is refused with `service_wiring`: `package does not declare capability .Ffi`. The hint of the error says so, so it is a rule and not a mistake. But a package whose tests alone need the layer then depends on C code for everybody. To see it, move `tenax-parser-ffi` from `deps` to `test_deps` in `pkg/binder/package.blood` and run `blood test pkg/binder`.
-
-What we do instead: it stands in the `deps` of `tenax-binder`, and `testkit/architecture_tests.blood` accepts this one entry by name.
+Nothing.
 
 ## Reported
 
@@ -46,6 +44,9 @@ What we do instead: it stands in the `deps` of `tenax-binder`, and `testkit/arch
 | `blood test` remembers no result for a package that links a C library of more than 16 MiB | [#3939](https://github.com/anomalyco/blood/issues/3939) | Nothing. It costs some seconds in each run |
 | The library has no call for TCP keepalive times or `TCP_USER_TIMEOUT`, and none that raises the limit of open files | [#1274](https://github.com/anomalyco/blood/issues/1274), [#3755](https://github.com/anomalyco/blood/issues/3755) | `pkg/parser-ffi/os_calls.blood` declares the C library's calls itself |
 | `blood check` demands a `.clone()` that `blood lint` forbids, when a `@derive(Copy)` struct that holds a view goes to a `move` parameter | [#1548](https://github.com/anomalyco/blood/issues/1548) | A `let` in between: `let piece: Piece = pieces[at]`, then `out.push(piece)` |
+| A test can provide a layer that calls C from `test_deps` only if its own package has an `ffi` block. `allow_ffi: true` is enough only in `deps` | None needed, `docs/blood-defaults.md` of Blood says so | `tenax-parser-ffi` stands in the `deps` of `tenax-binder`, and `testkit/architecture_tests.blood` accepts this one entry by name. With `ffi: Ffi {}` the package itself could call C |
+| A view of a part of `items[i]` cannot be kept in a loop, for example of the value inside an `Option`: `LenderKilled` | [#470](https://github.com/anomalyco/blood/issues/470) | A function takes the whole element and returns the view (`value_of_cell` in `pkg/catalog/store/catalog_tables.blood`) |
+| Two `blood` commands at the same time in one checkout stop each other: `source was superseded by a newer owner` | [#3777](https://github.com/anomalyco/blood/issues/3777), [#3159](https://github.com/anomalyco/blood/issues/3159) | Run them one after the other |
 | A view of what is inside an `Option` cannot be returned if it comes from a called function: `view_escapes` | [#789](https://github.com/anomalyco/blood/issues/789) | A field that says whether the value counts (`LayoutEdge` in `pkg/storage/layout/layout_scan_tests.blood`) |
 | `blood build` refuses a function with `UseUninit` that starts a loop of `fork`s and then more, once all of them together capture about 64 values. The state of the layers around it counts too, so `blood check` and the tests pass and only the program fails | [#581](https://github.com/anomalyco/blood/issues/581) | `serve_live` in `pkg/server/live/live_server.blood` starts the loop of statement tasks last |
 | `blood lint` calls a `needs` row unused that `blood check` demands, in a function that provides a layer itself | [#475](https://github.com/anomalyco/blood/issues/475) | Name the service of the layer and all that the layer needs, and ignore the advice (`store_run_simulated` in `testkit/store/store_run.blood`) |
