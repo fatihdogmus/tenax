@@ -108,16 +108,16 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Build a runner in `testkit` for wire scripts: messages to send, and the replies recorded from PostgreSQL 18. It compares every field except process numbers, secret keys and object numbers. The first scripts are 39 of the 43 of CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)), with all replies recorded anew. The other four test only what CockroachDB or PostGIS has.
 
 **Exit criteria:**
-* [ ] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
-* [ ] Through JDBC, a new connection reports the isolation level `READ COMMITTED`, and after a change the level that was set. Keycloak [refuses to start](https://github.com/keycloak/keycloak/blob/ce60841c614732531770409d53d214b48e085335/quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/storage/database/jpa/QuarkusJpaConnectionProviderFactory.java) on any other answer than `READ COMMITTED`.
+* [x] `psql`, `libpq`, JDBC, `psycopg`, and `tokio-postgres` connect and execute simple and extended queries.
+* [x] Through JDBC, a new connection reports the isolation level `READ COMMITTED`, and after a change the level that was set. Keycloak [refuses to start](https://github.com/keycloak/keycloak/blob/ce60841c614732531770409d53d214b48e085335/quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/storage/database/jpa/QuarkusJpaConnectionProviderFactory.java) on any other answer than `READ COMMITTED`.
 * [x] With 5,000 idle connections open, new clients still connect and get answers.
 * [x] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
 * [x] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
 * [x] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
-* [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers.
+* [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers. The steps with a failing `COMMIT` need the deferred foreign keys of Milestone 5.
 * [x] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
 * [x] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
-* [ ] The wire scripts that need only constant queries pass. The runner reports 100% against PostgreSQL 18, and fails on a script with one changed field.
+* [x] The wire scripts that need only constant queries pass. The runner reports 100% against PostgreSQL 18, and fails on a script with one changed field.
 
 ### Milestone 2: Storage Foundation, Catalog Bootstrap & Multi-Node Blood DST Core
 
@@ -159,7 +159,7 @@ Build the measurement harness and uncover hidden test-suite prerequisites before
 * Implement `tenax-binder` with PostgreSQL catalog-driven overload resolution and implicit coercions.
 * Implement Phase 1 scalar types (`bool`, `int2`, `int4`, `int8`, `float4`, `float8`, `numeric`, `text`, `varchar`, `char(n)`, `name`, `bytea`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `uuid`, `oid`, `reg*`) and core Tier A built-in OIDs.
 * Implement DDL (`CREATE`/`ALTER`/`DROP TABLE`, `SCHEMA`, `DATABASE`, `TEMP TABLE` per M0 audit, no-op `VACUUM`/`ANALYZE` if required by M0 audit) and DML (`INSERT`, `UPDATE`, `DELETE`, `SELECT`, `WHERE`, `ORDER BY`, `LIMIT`, `RETURNING`, `TRUNCATE`).
-* Implement PK point lookups, PK range scans, and full table scans via closed-enum Volcano operators over `std.mem.Arena`. They read through the [read queue](execution.md#the-read-queue), and memory is reserved from the server's [budget](foundationdb.md#overload).
+* Implement PK point lookups, PK range scans, and full table scans via closed-enum Volcano operators over `std.mem.Arena`. They read through the [read queue](execution.md#the-read-queue), and memory is reserved from the server's [budget](foundationdb.md#overload). The budget covers the parser too, whose memory [has no limit](server.md#limits) before.
 * Implement full transaction lifecycle (`BEGIN`/`COMMIT`/`ROLLBACK`, savepoints, error-aborts-transaction, implicit-statement auto-retry, `commit_unknown_result` resolution).
 * Renew the snapshots of open transactions ([ADR-0061](decisions/0061-renew-the-snapshot.md)).
 * Read results ahead of slow clients, and pause without a thread ([ADR-0066](decisions/0066-slow-clients-hold-memory-not-threads.md)).

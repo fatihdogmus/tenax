@@ -47,6 +47,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 * **The loop.** Call `next()` until it returns `Receive`, `Pause` or `Close`. `Send` and `Cancel` are done at once and followed by another `next()`. Call `push` only after `Receive`, or memory is no longer bounded.
 * **`Pause`** means that a statement sleeps. Call `resume()` when the time is over. `next()` repeats the same `Pause` until then, so keep the moment at which it ends.
+* **The time.** Call `tell_time(now)` before each `next()` and `run()`, and again at `statement_deadline()` while the statement waits or sleeps. Without it, `statement_timeout` does nothing.
 * **At any time** a cancel, a shutdown, the end of `authentication_timeout` or a lost client may come: `cancel()`, `shut_down()`, `pass_deadline()`, `lose_client()`.
 * **The secret for cancel requests** is 32 random bytes. A client of protocol 3.0 is told only the first four, so after the login give `told_secret()` to `ServerSessions.replace_secret`.
 * **Users and databases** come from the service `Directory`. None of the calls above computes a password hash. Only `Verifier.make` is slow, and it is needed only when a password is set.
@@ -62,6 +63,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 * `settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand.
 * A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
+* Of the timeouts, `statement_timeout` works ([server.md](server.md#limits)). `lock_timeout`, `transaction_timeout` and `idle_in_transaction_session_timeout` are accepted and have no effect yet.
 * Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).
 
 ## The session
@@ -93,6 +95,8 @@ Not supported yet, and refused with `0A000`:
 
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
+* `VALUES` with `ORDER BY`, `LIMIT` or in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
+* `FunctionCall` messages for any function but those of the integer operators `+`, `-`, `*`, `/` and `%`.
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 

@@ -76,7 +76,7 @@ priv fn Client.work(mut c: Client, work: wire.Work) needs { parser_ffi.SqlParser
         c.hear(answer.events)
         if c.cancels {
             c.feed(.Cancel)
-            answer = c.backend.interrupt()
+            answer = c.backend.interrupt(canceled_by_user())
         } else {
             answer = c.backend.resume()
         }
@@ -133,6 +133,7 @@ priv fn shown(message: wire.ServerMessage) -> str {
         .NoData => "no columns",
         .PortalSuspended => "suspended",
         .EmptyQueryResponse => "empty",
+        .FunctionCallResponse(value) => "gives ${shown_value(value)}",
         _ => "unexpected",
     }
 }
@@ -294,7 +295,280 @@ test "a target list has at most 1664 entries" {
     }
 }
 
-priv const OUTSIDE: [str; 62] = [
+test "a large value is made once and copied twice on its way out" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let _ = client.backend.run(.Parse { query: "SELECT repeat('x', 1000000)" }, false)
+        let before = std.perf.heap_bytes()
+        let answer = client.backend.run(.RunParsed { index: 0 }, false)
+        let used = std.perf.heap_bytes() - before
+        assert answer.events[1] == .Row([.Some(Vec.filled(1_000_000, 'x'))])
+        std.test.assert_msg(used < 3_100_000, "${used}")
+    }
+}
+
+test "VALUES names its columns by number and gives each one type over all rows" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        expect_answers([
+            ("VALUES (1)", "(column1:23/4) | [1] | SELECT 1"),
+            ("VALUES (1), (2)", "(column1:23/4) | [1] | [2] | SELECT 2"),
+            (
+                "VALUES (1, 'a', true), (2, NULL, false)",
+                "(column1:23/4,column2:25/-1,column3:16/1) | [1,a,t] | [2,NULL,f] | SELECT 2",
+            ),
+            ("VALUES (1::int2), (2::int8), ('3')", "(column1:20/8) | [1] | [2] | [3] | SELECT 3"),
+            ("VALUES ('1'), (NULL), (2)", "(column1:23/4) | [1] | [NULL] | [2] | SELECT 3"),
+            ("VALUES (NULL), (NULL)", "(column1:25/-1) | [NULL] | [NULL] | SELECT 2"),
+            (
+                "VALUES (current_schema), ('x'::text), ('y'::varchar)",
+                "(column1:19/64) | [public] | [x] | [y] | SELECT 3",
+            ),
+            (
+                "VALUES ('y'::varchar), (current_schema), ('x'::text)",
+                "(column1:19/64) | [y] | [public] | [x] | SELECT 3",
+            ),
+            ("VALUES (pg_sleep(0))", "(column1:2278/4) | [] | SELECT 1"),
+        ])?
+        let client = new_client()?
+        std.test.assert_eq_str(
+            "among other statements",
+            client.ask("VALUES (1); VALUES (2), (3)"),
+            "(column1:23/4) | [1] | SELECT 1 | (column1:23/4) | [2] | [3] | SELECT 2 | idle",
+        )
+    }
+}
+
+test "an error in VALUES points at the leftmost part of the wrong expression" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let uneven = "ERROR 42601 VALUES lists must all be the same length"
+        let integer = "ERROR 42804 VALUES types boolean and integer cannot be matched"
+        let bigint = "ERROR 42804 VALUES types boolean and bigint cannot be matched"
+        let no_column = "ERROR 42703 column \"missing\" does not exist"
+        let no_integer = "ERROR 22P02 invalid input syntax for type integer:"
+        expect_answers([
+            ("VALUES (true), (1)", "${integer} at 17"),
+            ("VALUES (true), (1 + 2)", "${integer} at 17"),
+            ("VALUES (true), (CAST(1 AS int4))", "${integer} at 22"),
+            ("VALUES (true), (CAST('1' AS int4))", "${integer} at 22"),
+            ("VALUES (true), (CAST(1 AS int8))", "${bigint} at 17"),
+            ("VALUES (true), ((1 + 2)::int8)", "${bigint} at 18"),
+            ("VALUES (1), ('a'), (true)", "ERROR 42804 VALUES types integer and boolean cannot be matched at 21"),
+            ("VALUES (pg_sleep(0)), (1)", "ERROR 42804 VALUES types void and integer cannot be matched at 24"),
+            ("VALUES (1), (2, 3), (missing)", "${uneven} at 14"),
+            ("VALUES (true), (1), (2, 3)", "${uneven} at 22"),
+            ("VALUES (1), (repeat('a', 2), 2)", "${uneven} at 14"),
+            ("VALUES (1), (current_schema, 2)", "${uneven} at 14"),
+            ("VALUES (1), (CAST('a'::varchar AS text), 2)", "${uneven} at 14"),
+            ("VALUES (missing)", "${no_column} at 9"),
+            ("VALUES (1), (2, missing)", "${no_column} at 17"),
+            ("VALUES ('a'), (2)", "${no_integer} \"a\" at 9"),
+            ("VALUES (1, 'x'), ('y', 2)", "${no_integer} \"y\" at 19"),
+            ("VALUES (1::int2), ('40000')", "ERROR 22003 value \"40000\" is out of range for type smallint at 20"),
+        ])?
+        std.test.assert_eq_str(
+            "a cast of a parameter",
+            preparing("VALUES (true), (CAST($1 AS int4))", [])?,
+            "${integer} at 17 | idle",
+        )
+    }
+}
+
+test "VALUES has at most 1664 columns" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let row: Vec<str> = Vec.filled(1665, "1")
+        let client = new_client()?
+        let refused = client.ask("VALUES (${std.text.join(row, ",")})")
+        std.test.assert_eq_str("too many", refused, "ERROR 54011 target lists can have at most 1664 entries | idle")
+        row.truncate(1664)
+        assert client.ask("VALUES (${std.text.join(row, ",")})").ends_with("| SELECT 1 | idle")
+    }
+}
+
+test "a parameter in VALUES takes the type of its column" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cases: Vec<(str, Vec<u32>, str)> = [
+            ("VALUES ($1), (2)", [], "parsed | takes 23 | (column1:23/4) | idle"),
+            ("VALUES ($1), ($2)", [], "parsed | takes 25,25 | (column1:25/-1) | idle"),
+            ("VALUES (1::int8), ($1)", [], "parsed | takes 20 | (column1:20/8) | idle"),
+            ("VALUES ($1), ($1::int8)", [], "parsed | takes 20 | (column1:20/8) | idle"),
+            ("VALUES ($1), (2::int8)", [21], "parsed | takes 21 | (column1:20/8) | idle"),
+            ("VALUES ($1, 1), (true, $2)", [], "parsed | takes 16,23 | (column1:16/1,column2:23/4) | idle"),
+            ("VALUES (1), (1/0)", [], "parsed | takes  | (column1:23/4) | idle"),
+        ]
+        for case in cases { std.test.assert_eq_str(case.0, preparing(case.0, case.1)?, case.2) }
+        assert preparing("VALUES ($1), (current_schema)", [])?.starts_with("ERROR 0A000 ")
+        std.test.assert_eq_str(
+            "values",
+            bound("VALUES ($1), (2)", [], [some_text("7")], [])?,
+            "parsed | bound | (column1:23/4) | [7] | [2] | SELECT 2 | idle",
+        )
+    }
+}
+
+test "a constant that cannot be computed fails before any row, anything else in its own row" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let by_zero = "ERROR 22012 division by zero"
+        let late = "VALUES (1), (1 / current_setting('lock_timeout')::int4), (3)"
+        expect_answers([
+            ("VALUES (1), (1/0)", by_zero.clone()),
+            (late.clone(), "(column1:23/4) | [1] | ${by_zero}"),
+        ])?
+        std.test.assert_eq_str("at Bind", bound("VALUES (1), (1/0)", [], [], [])?, "parsed | ${by_zero} | idle")
+        let client = new_client()?
+        std.test.assert_eq_str(
+            "whole",
+            client.talk([parse_as("", late, []), bind_values([], [], []), execute(0), .Sync]),
+            "parsed | bound | [1] | ${by_zero} | idle",
+        )
+        std.test.assert_eq_str(
+            "one by one",
+            client.talk([parse_as("", late, []), bind_values([], [], []), execute(1), execute(1), .Sync]),
+            "parsed | bound | [1] | suspended | ${by_zero} | idle",
+        )
+    }
+}
+
+test "a row of VALUES is computed when it is asked for, and sees what the rows before it set" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let first = "(set_config('application_name', 'a', false))"
+        let third = "(set_config('application_name', 'b', false))"
+        let query = "VALUES ${first}, (current_setting('application_name')), ${third}"
+        let client = new_client()?
+        std.test.assert_eq_str(
+            "two rows",
+            client.talk([parse_as("", query, []), bind_values([], [], []), execute(2)]),
+            "parsed | bound | [a] | [a] | suspended",
+        )
+        std.test.assert_eq_str("after two rows", client.backend.settings.show("application_name")?.value, "a")
+        std.test.assert_eq_str("the third", client.talk([execute(1)]), "[b] | suspended")
+        std.test.assert_eq_str("after all rows", client.backend.settings.show("application_name")?.value, "b")
+        std.test.assert_eq_str("nothing left", client.talk([execute(1), .Sync]), "SELECT 0 | idle")
+    }
+}
+
+test "a notice comes before the row that caused it" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let long = "a".repeat(70)
+        let cut = "a".repeat(63)
+        let notice = "NOTICE 42622 identifier \"${long}\" will be truncated to \"${cut}\""
+        let config = "set_config('application_name', '${long}', false)"
+        expect_answers([
+            (
+                "VALUES ('x'), (${config}), ('y')",
+                "(column1:25/-1) | [x] | ${notice} | [${cut}] | [y] | SELECT 3",
+            ),
+            (
+                "VALUES (1), (${config}::int4)",
+                "(column1:23/4) | [1] | ${notice} | ERROR 22P02 invalid input syntax for type integer: \"${cut}\"",
+            ),
+        ])?
+    }
+}
+
+priv const LATE_DIVISION: str = "1 / current_setting('lock_timeout')::int4"
+
+priv struct DrawnRow {
+    sql: str
+    shown: str
+    fails: bool
+}
+
+priv fn draw_row(mut t: std.Tape, mut name: str) -> DrawnRow {
+    let number = t.int_span(-9, 9)
+    let (first, first_shown): (str, str) = match t.pick(8) {
+        0 | 1 | 2 => ("${number}", "${number}"),
+        3 | 4 => ("'${number}'", "${number}"),
+        5 | 6 => ("NULL", "NULL"),
+        _ => (LATE_DIVISION.clone(), ""),
+    }
+    let second = match t.pick(3) {
+        0 => {
+            name = "n${number}"
+            "set_config('application_name', '${name}', false)"
+        },
+        _ => "current_setting('application_name')",
+    }
+    DrawnRow { sql: "(${first}, ${second})", shown: "[${first_shown},${name}]", fails: first_shown.is_empty() }
+}
+
+priv fn expected_portions(rows: Vec<DrawnRow>, limits: Vec<i32>) -> str {
+    let said: Vec<str> = ["parsed", "bound"]
+    let at: u64 = 0
+    for limit in limits {
+        let sent: u64 = 0
+        while at < rows.len() && (limit == 0 || sent < limit.to_u64()) {
+            if rows[at].fails { return "${std.text.join(said, " | ")} | ERROR 22012 division by zero | idle" }
+            said.push(rows[at].shown.clone())
+            at += 1
+            sent += 1
+        }
+        said.push(if limit > 0 && sent == limit.to_u64() { "suspended" } else { "SELECT ${sent}" })
+    }
+    "${std.text.join(said, " | ")} | idle"
+}
+
+priv fn portions(rows: Vec<DrawnRow>, limits: Vec<i32>) -> str needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let query = "VALUES ${std.text.join(rows.map({ row => row.sql.clone() }), ", ")}"
+    let messages: Vec<wire.ClientMessage> = [parse_as("", query, []), bind_values([], [], [])]
+    for limit in limits { messages.push(execute(limit)) }
+    messages.push(.Sync)
+    let client = new_client()?
+    client.talk(messages)
+}
+
+test "the rows of VALUES are the same in portions of any size" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["several portions", "an error behind a row", "a setting for a later portion", "nothing left"] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "portions of VALUES", seed: 314, trials: 500) { mut t =>
+            let rows: Vec<DrawnRow> = []
+            let name: str = ""
+            for _ in 0..1 + t.pick(6) { rows.push(draw_row(mut t, mut name)) }
+            let limits: Vec<i32> = []
+            for _ in 0..1 + t.pick(5) { limits.push(t.pick(4).to_i32()) }
+            let wanted = expected_portions(rows, limits)
+            t.show("wanted", wanted.clone())
+            let _ = reached.sometimes("several portions", wanted.contains("suspended | ["))
+            let _ = reached.sometimes("an error behind a row", wanted.contains("] | ERROR"))
+            let _ = reached.sometimes("a setting for a later portion", wanted.contains("suspended | [") && !name.is_empty())
+            let _ = reached.sometimes("nothing left", wanted.contains("SELECT 0"))
+            (portions(rows, limits) ?? "no client") == wanted
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn expected_kind(kinds: Vec<ValueType>) -> ValueType {
+    let known = kinds.filter({ kind => !(kind is .Unknown) })
+    if known.is_empty() { return .Text }
+    if is_integer(known[0]) {
+        for kind in [ValueType.Int8, ValueType.Int4] {
+            if known.contains(kind) { return kind }
+        }
+        return .Int2
+    }
+    if !(known[0] is .Text) && known.contains(.Name) { .Name } else { known[0] }
+}
+
+test "integers meet in the widest type, and strings in name unless text comes first" {
+    let strings: [ValueType; 4] = [ValueType.Unknown, ValueType.Text, ValueType.Varchar, ValueType.Name]
+    let integers: [ValueType; 4] = [ValueType.Unknown, ValueType.Int2, ValueType.Int4, ValueType.Int8]
+    verify.property(name: "common type", seed: 315, trials: 1000) { mut t =>
+        let is_text = t.bool()
+        let kinds: Vec<ValueType> = []
+        for _ in 0..1 + t.pick(4) { kinds.push(if is_text { strings[t.pick(4)] } else { integers[t.pick(4)] }) }
+        let rows: Vec<Vec<Typed>> = []
+        for kind in kinds { rows.push([computed(.Null, kind)]) }
+        match try common_kind(rows, 0) {
+            .Ok(kind) => kind == expected_kind(kinds),
+            .Err(_) => false,
+        }
+    }
+}
+
+priv const OUTSIDE: [str; 67] = [
     "CREATE TABLE t (a int4)",
     "DROP TABLE t",
     "INSERT INTO t VALUES (1)",
@@ -307,7 +581,12 @@ priv const OUTSIDE: [str; 62] = [
     "SELECT a FROM t",
     "SELECT 1 FROM t",
     "TABLE t",
-    "VALUES (1)",
+    "VALUES (1) ORDER BY 1",
+    "VALUES (1) LIMIT 1",
+    "VALUES (DEFAULT)",
+    "SELECT column1 FROM (VALUES (1)) v",
+    "VALUES (pg_sleep(0)), (pg_sleep(0))",
+    "VALUES ('a'), (pg_sleep(0)::text)",
     "SAVEPOINT a",
     "RELEASE SAVEPOINT a",
     "ROLLBACK TO SAVEPOINT a",
@@ -833,14 +1112,204 @@ test "a cancel ends a pg_sleep in both protocols" {
     }
 }
 
-test "a function call is refused, and function 0 does not exist" {
+priv fn call_function_message(
+    function: u32,
+    formats: Vec<i16>,
+    arguments: Vec<Option<Vec<u8>>>,
+    result_format: i16,
+) -> wire.ClientMessage {
+    .FunctionCall { function, argument_formats: formats.clone(), arguments: arguments.clone(), result_format }
+}
+
+test "a function call answers with its value or with PostgreSQL's error, which has no context" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let wrong_count = "ERROR 08P01 function call message contains"
+        let no_format = "ERROR 22023 unsupported format code: 2"
+        let not_utf8 = "ERROR 22021 invalid byte sequence for encoding \"UTF8\": 0xff"
+        let cases: Vec<(u32, Vec<i16>, Vec<Option<Vec<u8>>>, i16, str)> = [
+            (177, [], [some_text("1"), some_text("2")], 0, "gives 3"),
+            (177, [], [some_text("1"), .None], 0, "gives NULL"),
+            (177, [], [.None, some_text("2")], 2, "gives NULL"),
+            (154, [], [some_text("1"), some_text("0")], 0, "ERROR 22012 division by zero"),
+            (177, [], [some_text("2147483647"), some_text("1")], 0, "ERROR 22003 integer out of range"),
+            (177, [], [some_text("1"), some_text("x")], 0, "ERROR 22P02 invalid input syntax for type integer: \"x\""),
+            (177, [], [some_text("1"), .Some([0xff])], 0, not_utf8),
+            (177, [], [some_text("1")], 0, "${wrong_count} 1 arguments but function requires 2"),
+            (177, [1, 0, 0], [some_text("1"), some_text("2")], 0, "${wrong_count} 3 argument formats but 2 arguments"),
+            (177, [1, 0], [.Some([0, 0, 1]), some_text("2")], 0, "ERROR 08P01 insufficient data left in message"),
+            (
+                177,
+                [0, 1],
+                [some_text("1"), .Some([0, 0, 0, 0, 1])],
+                0,
+                "ERROR 22P03 incorrect binary data format in function argument 2",
+            ),
+            (177, [2], [.None, some_text("2")], 0, no_format.clone()),
+            (177, [], [some_text("1"), some_text("2")], 2, no_format),
+        ]
+        for (function, formats, arguments, result_format, answer) in cases {
+            let client = new_client()?
+            let call = call_function_message(function, formats, arguments, result_format)
+            std.test.assert_eq_str(answer, client.talk([call]), "${answer} | idle")
+        }
+    }
+}
+
+test "function 0 does not exist, and any other that Tenax does not have is refused by its number" {
     provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
         let client = new_client()?
-        let none: wire.ClientMessage = .FunctionCall { function: 0, argument_formats: [], arguments: [], result_format: 0 }
-        let some: wire.ClientMessage = .FunctionCall { function: 177, argument_formats: [], arguments: [], result_format: 0 }
-        std.test.assert_eq_str("none", client.talk([none]), "ERROR 42883 function with OID 0 does not exist | idle")
-        assert client.talk([some]).starts_with("ERROR 0A000 ")
+        std.test.assert_eq_str(
+            "none",
+            client.talk([call_function_message(0, [], [], 0)]),
+            "ERROR 42883 function with OID 0 does not exist | idle",
+        )
+        for function in [1u32, 1282, 4_000_000_000] {
+            std.test.assert_eq_str(
+                "${function}",
+                client.talk([call_function_message(function, [], [], 0)]),
+                "ERROR 0A000 the function with OID ${function} is not supported yet | idle",
+            )
+        }
     }
+}
+
+test "a function call counts as a query of its transaction" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let client = new_client()?
+        let call = call_function_message(177, [], [some_text("1"), some_text("2")], 0)
+        assert client.ask("BEGIN") == "BEGIN | open"
+        assert client.talk([call]) == "gives 3 | open"
+        std.test.assert_eq_str(
+            "too late",
+            client.ask("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+            "ERROR 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query | failed",
+        )
+    }
+}
+
+priv struct FunctionFamily {
+    left: ValueType
+    right: ValueType
+    numbers: Vec<u32>
+}
+
+priv const OPERATORS_IN_ORDER: [str; 5] = ["+", "-", "*", "/", "%"]
+
+priv fn function_families() -> Vec<FunctionFamily> {
+    [
+        FunctionFamily { left: .Int2, right: .Int2, numbers: [176, 180, 152, 153, 155] },
+        FunctionFamily { left: .Int4, right: .Int4, numbers: [177, 181, 141, 154, 156] },
+        FunctionFamily { left: .Int8, right: .Int8, numbers: [463, 464, 465, 466, 945] },
+        FunctionFamily { left: .Int2, right: .Int4, numbers: [178, 182, 170, 172] },
+        FunctionFamily { left: .Int4, right: .Int2, numbers: [179, 183, 171, 173] },
+        FunctionFamily { left: .Int8, right: .Int2, numbers: [837, 838, 839, 840] },
+        FunctionFamily { left: .Int2, right: .Int8, numbers: [841, 942, 943, 948] },
+        FunctionFamily { left: .Int8, right: .Int4, numbers: [1274, 1275, 1276, 1277] },
+        FunctionFamily { left: .Int4, right: .Int8, numbers: [1278, 1279, 1280, 1281] },
+    ]
+}
+
+priv fn function_answer(
+    function: u32,
+    formats: Vec<i16>,
+    arguments: Vec<Option<Vec<u8>>>,
+    result_format: i16,
+) -> wire.Event needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    let work: wire.Work = .CallFunction {
+        function,
+        argument_formats: formats.clone(),
+        arguments: arguments.clone(),
+        result_format,
+    }
+    let answer = client.backend.run(work, false)
+    answer.events[0].clone()
+}
+
+test "each function number stands for its operation on its two types, with a result as wide as the wider one" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let results: [i64; 5] = [9, 5, 14, 3, 1]
+        let count: u64 = 0
+        for family in function_families() {
+            let left = integer_size(family.left)
+            let right = integer_size(family.right)
+            for at in 0..family.numbers.len() {
+                let number = family.numbers[at]
+                let arguments: Vec<Option<Vec<u8>>> = [.Some(big_endian(7, left)), .Some(big_endian(2, right))]
+                let wanted: wire.Event = .Returned(.Some(big_endian(results[at], std.num.max(left, right))))
+                std.test.assert_msg(function_answer(number, [1], arguments, 1)? == wanted, "function ${number}")
+                count += 1
+            }
+        }
+        assert count == INTEGER_FUNCTIONS.len()
+    }
+}
+
+priv fn operator_answer(
+    query: str,
+    types: Vec<u32>,
+    formats: Vec<i16>,
+    arguments: Vec<Option<Vec<u8>>>,
+    result_format: i16,
+) -> wire.Event needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let client = new_client()?
+    let binding: wire.Work = .Bind {
+        name: [],
+        portal: 0,
+        statement: 0,
+        parameter_formats: formats.clone(),
+        parameters: arguments.clone(),
+        result_formats: [result_format],
+    }
+    let _ = client.backend.run(.Parse { query: query.clone() }, false)
+    let _ = client.backend.run(.Prepare { statement: 0, types: types.clone() }, false)
+    let planned = client.backend.run(binding, false)
+    if !(planned.events[0] is .Bound) { return planned.events[0].clone() }
+    let answer = client.backend.run(.RunPortal { portal: 0, max_rows: 0 }, false)
+    if answer.events[0] is .Row(values) { return .Returned(values[0].clone()) }
+    answer.events[0].clone()
+}
+
+priv fn draw_argument(mut t: std.Tape, kind: ValueType, format: i16) -> Option<Vec<u8>> {
+    if t.pick(12) == 11 { return .None }
+    let number = draw_integer(mut t, kind)
+    if format == 1 { .Some(big_endian(number, integer_size(kind))) } else { some_text("${number}") }
+}
+
+priv fn agrees_with_its_operator(
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+) -> bool needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let families = function_families()
+    let family = t.pick(families.len())
+    let left = families[family].left
+    let right = families[family].right
+    let operation = t.pick(families[family].numbers.len())
+    let formats: Vec<i16> = [if t.bool() { 1 } else { 0 }, if t.bool() { 1 } else { 0 }]
+    let first = draw_argument(mut t, left, formats[0])
+    let second = draw_argument(mut t, right, formats[1])
+    let arguments: Vec<Option<Vec<u8>>> = [first, second]
+    let result_format: i16 = if t.bool() { 1 } else { 0 }
+    let query = "SELECT $1 ${OPERATORS_IN_ORDER[operation]} $2"
+    let types: Vec<u32> = [facts_of(left).oid, facts_of(right).oid]
+    let called = function_answer(families[family].numbers[operation], formats, arguments, result_format)?
+    let _ = reached.sometimes("NULL", called is .Returned(.None))
+    let _ = reached.sometimes("a number", called is .Returned(.Some(_)))
+    let sqlstate: str = if called is .Failed(report) { report.sqlstate.clone() } else { "" }
+    let _ = reached.sometimes("out of range", sqlstate == "22003")
+    let _ = reached.sometimes("division by zero", sqlstate == "22012")
+    called == operator_answer(query, types, formats, arguments, result_format)?
+}
+
+test "a function call gives what the operator gives, in every format" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["NULL", "a number", "out of range", "division by zero"] { reached.expect(.Sometimes, goal) }
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(name: "functions and operators", seed: 316, trials: 1500) { mut t =>
+            agrees_with_its_operator(mut t, mut reached) ?? false
+        }
+    }
+    reached.assert_all()
 }
 
 priv struct Sample {
@@ -993,6 +1462,12 @@ test "one statement builds at most as many bytes with repeat as its limit allows
             ("${folded}${run}", "${two} | [${most},${versions}] | ${done}"),
             ("SELECT repeat(current_setting('server_version'), 251)", "${one} | ${refused}"),
             ("SELECT ${run}, ${run}", "${two} | ${refused}"),
+            (
+                "VALUES (repeat('a', 600)), (repeat('a', 400))",
+                "(column1:25/-1) | [${most}] | [${rest}] | SELECT 2 | idle",
+            ),
+            ("VALUES (repeat('a', 600)), (repeat('a', 401))", refused.clone()),
+            ("VALUES (${run}), (${run})", "(column1:25/-1) | [${versions}] | ${refused}"),
             ("SELECT repeat('a', 1073741819)", refused.clone()),
             ("SELECT repeat('a', 1073741820)", "ERROR 54000 requested length too large | idle"),
         ])
@@ -1004,6 +1479,12 @@ test "one statement builds at most as many bytes with repeat as its limit allows
             "the next Bind",
             client.talk([parse, fitting, execute(0), .Sync]),
             "parsed | bound | [${all}] | ${done}",
+        )
+        let rows = parse_as("", "VALUES (${run}), (${run})", [])
+        std.test.assert_eq_str(
+            "each run alone",
+            client.talk([rows, bind_values([], [], []), execute(1), execute(1), .Sync]),
+            "parsed | bound | [${versions}] | suspended | [${versions}] | suspended | idle",
         )
     }
 }
@@ -1079,7 +1560,7 @@ test "repeat gives the copies of any text, or says why it cannot" {
     reached.assert_all()
 }
 
-priv const QUERIES: [str; 32] = [
+priv const QUERIES: [str; 37] = [
     "",
     "SELECT 1",
     "SELECT 1, 'a', true",
@@ -1112,6 +1593,11 @@ priv const QUERIES: [str; 32] = [
     "SELECT 1; BEGIN; SELECT 1/0",
     "SELECT repeat('ab', 2)",
     "SELECT repeat($1, $2)",
+    "VALUES (1), (2), (3)",
+    "VALUES ($1), (2)",
+    "VALUES (1), (1 / current_setting('lock_timeout')::int4)",
+    "VALUES (1), (2, 3)",
+    "VALUES (pg_sleep(0.001))",
 ]
 
 priv fn draw_given(mut t: std.Tape) -> Option<Vec<u8>> {
@@ -1124,13 +1610,23 @@ priv fn draw_given(mut t: std.Tape) -> Option<Vec<u8>> {
     }
 }
 
+priv fn draw_function_call(mut t: std.Tape) -> wire.ClientMessage {
+    let functions: [u32; 4] = [0, 1, 177, 154]
+    let formats: [i16; 4] = [0, 0, 1, 2]
+    let function = functions[t.pick(4)]
+    let arguments: Vec<Option<Vec<u8>>> = []
+    for _ in 0..1 + t.pick(3) { arguments.push(draw_given(mut t)) }
+    let argument_format = formats[t.pick(4)]
+    call_function_message(function, [argument_format], arguments, formats[t.pick(4)])
+}
+
 priv fn draw_client_message(mut t: std.Tape) -> wire.ClientMessage {
     let names: [str; 3] = ["", "", "a"]
     let name = names[t.pick(3)].clone()
     let formats: [i16; 4] = [0, 0, 1, 2]
     match t.pick(12) {
-        0 | 1 | 2 => .Query(QUERIES[t.pick(32)].clone()),
-        3 | 4 => .Parse { name, query: QUERIES[t.pick(32)].clone(), types: if t.pick(5) == 4 { [23] } else { [] } },
+        0 | 1 | 2 => .Query(QUERIES[t.pick(37)].clone()),
+        3 | 4 => .Parse { name, query: QUERIES[t.pick(37)].clone(), types: if t.pick(5) == 4 { [23] } else { [] } },
         5 | 6 => {
             let parameters: Vec<Option<Vec<u8>>> = []
             for _ in 0..t.pick(3) { parameters.push(draw_given(mut t)) }
@@ -1140,11 +1636,7 @@ priv fn draw_client_message(mut t: std.Tape) -> wire.ClientMessage {
         },
         7 | 8 => .Execute { portal: name, max_rows: t.pick(3).to_i32() },
         9 => .Describe { target: if t.bool() { .Portal } else { .Statement }, name },
-        10 => if t.bool() {
-            .Close { target: .Statement, name }
-        } else {
-            .FunctionCall { function: 0, argument_formats: [], arguments: [], result_format: 0 }
-        },
+        10 => if t.bool() { .Close { target: .Statement, name } } else { draw_function_call(mut t) },
         _ => .Sync,
     }
 }
@@ -1153,8 +1645,10 @@ priv fn answers_everything(mut t: std.Tape, mut reached: verify.ReachTracker) ->
     let client = new_client()?
     for _ in 0..1 + t.pick(25) {
         client.cancels = t.pick(3) == 2
-        let _ = client.talk([draw_client_message(mut t)])
+        let answer = client.talk([draw_client_message(mut t)])
         if client.is_broken { return false }
+        let _ = reached.sometimes("an error behind a row", answer.contains("] | ERROR"))
+        let _ = reached.sometimes("a function's value", answer.contains("gives "))
         let _ = reached.sometimes("a pause", !client.pauses.is_empty())
         let _ = reached.sometimes("a failed block", client.session.status() is .Failed)
         let _ = reached.sometimes("a row", client.said.any({ said => said.starts_with("[") }))
@@ -1165,7 +1659,9 @@ priv fn answers_everything(mut t: std.Tape, mut reached: verify.ReachTracker) ->
 
 test "whatever a client sends, the session accepts every event and each work has one result" {
     let reached = verify.ReachTracker.new()
-    for goal in ["a pause", "a failed block", "a row"] { reached.expect(.Sometimes, goal) }
+    for goal in ["a pause", "a failed block", "a row", "an error behind a row", "a function's value"] {
+        reached.expect(.Sometimes, goal)
+    }
     provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
         verify.property(name: "backend and session", seed: 312, trials: 1000) { mut t =>
             answers_everything(mut t, mut reached) ?? false

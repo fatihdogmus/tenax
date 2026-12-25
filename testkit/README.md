@@ -2,11 +2,12 @@
 
 Measures how close a server is to PostgreSQL 18.6, by running PostgreSQL's own regression tests
 against it. It also runs tests of overlapping transactions: PostgreSQL's isolation tests and the
-[Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message.
+[Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message, and
+[real drivers](#real-drivers) test it as applications use it.
 
 ## Set up
 
-You need Linux on x86-64, [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer, `make`,
+You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer, `make`,
 `curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [parser-ffi/README.md](../parser-ffi/README.md) says.
@@ -155,7 +156,7 @@ time there. `tenax_wire.toml` lists the scripts that do not pass completely yet,
 
 - a script that is not listed fails,
 - a listed script passes more or fewer steps than the list says, or passes completely,
-- a listed script does not exist, or has no reason.
+- a listed script does not exist, or has no reason or no milestone.
 
 So after a change that makes more steps pass, take the new number from the failure and write it into the list, or remove the entry.
 
@@ -181,16 +182,25 @@ or worse, or if the program does not end with exit code 0 after `SIGTERM`. With 
 
 ### Scripts from the session model
 
-The session model (`session_model*.blood`) says what a server answers to each message in each state. The files `testkit/wire/session_*.wire` take
-every step of its small models, so that PostgreSQL can judge the model. A test compares every recorded reply with the model's. Never edit these files
-by hand. After you change the model, write and record them again:
+The session model (`session_model*.blood`) says what a server answers to each message in each state. It has five small models. The files
+`testkit/wire/session_*.wire` take every step of them, so that PostgreSQL can judge the model:
+
+| Files | Steps | Tables |
+|---|---|---|
+| `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds` | All that need no table | None |
+| `session_strings_deferred`, `session_blocks_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
+
+Of the 3,262 steps of the models, 2,960 need no table, 301 do, and one is in no file, because PostgreSQL [loses a commit](../docs/postgres-compatibility.md#the-session)
+there. The files have more steps than that, because the way to a new step often repeats old ones.
+
+A test compares every recorded reply with the model's. Never edit these files by hand. After you change the model, write and record them again:
 
 1. `blood build testkit.main -o testkit/out/testkit`
 2. `testkit/out/testkit session-scripts`
 3. `testkit/out/testkit record-wire testkit/wire/session_*.wire`
 4. `blood test`. The first reply that differs from the model's is shown with its file, line and messages.
 
-Recording all five takes more than 20 minutes: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
+Recording all seven takes more than 20 minutes: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
 server skips after an error. Replaying them takes a few seconds.
 
 ### The format
@@ -236,6 +246,46 @@ message. Each is a step of its own, because the proof cannot be computed before 
 
 Everything else is compared, byte for byte.
 
+## Real drivers
+
+Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
+Each does the same list of things and prints what its driver gave it. The command runs every program against PostgreSQL 18.6 and then against
+`tenax`, and fails unless both outputs are the same byte for byte.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle psql
+docker compose build drivers
+testkit/out/testkit drivers --tenax testkit/out/tenax
+testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
+```
+
+It takes less than a minute. The programs and their drivers are in the image `tenax-drivers:1`, so nothing is installed on your computer. After a change
+in `testkit/drivers/`, build the image again.
+
+| File in `testkit/out/drivers/` | Contents |
+|---|---|
+| `<name>.postgresql.txt`, `<name>.tenax.txt` | What the program printed against each server |
+| `<name>.diff` | The difference between them, empty if there is none |
+
+Every program prints the same 22 sections: five about the login, then simple queries, several statements in one text, parameters, `NULL`, a statement
+that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, isolation levels, application name, time
+zone, cancel, query timeout and a second connection. A program that leaves one out, prints one twice or empty, ends early or writes to standard error
+counts as failed, also if it does so against both servers.
+
+To run one program alone, against any server on this computer: `docker compose run --rm drivers /drivers/psql 127.0.0.1 15418`.
+
+The programs use only what Tenax has. When a milestone adds something that drivers use, add it to the programs. Left out so far:
+
+| Left out | Because the driver then sends | Comes in |
+|---|---|---|
+| psycopg: `rollback()` after it has prepared a statement by itself | `DEALLOCATE ALL` | Milestone 5 |
+| JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
+| JDBC with `autosave`, nested `transaction()` in psycopg and tokio-postgres | `SAVEPOINT` | Milestone 3 |
+| tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
+| psql: `\d`, `\gdesc` | Queries on the catalog, `format_type` | Milestone 5 |
+
 ## Load test
 
 The load test shows how `tenax` behaves with far too many clients, and with clients that misbehave.
@@ -258,11 +308,13 @@ fails if a value is out of its bound.
 | `overload` | 400 clients send more statements than the server may run or queue, while 20 others use transactions | Statements that are too many get error 53000 quickly, the rest keep their rate, `COMMIT` is never refused, and the rate comes back afterwards |
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
+| `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
 
-With `--small` there are about a twentieth of the clients, the times are short and the bounds are loose. It is for slow shared machines, and CI runs it.
+With `--small` there are about a twentieth of the clients, the times are short and the bounds are loose. The messages of `large` stay as large, but there
+are fewer. It is for slow shared machines, and CI runs it.
 The large test belongs [before each milestone gate](../docs/workflow.md#ci). The numbers of clients, the times and the bounds are in `load_plan.blood`,
 one set for each size.
 
@@ -290,6 +342,16 @@ if the server holds more than the limit in `load_plan.blood`, and it stops as a 
 - No script sends `GSSENCRequest`. The oracle is built with GSSAPI, so it answers `G` and then expects GSSAPI data, and a server that answers
   `N` cannot be compared with it.
 
+**Real drivers** (`drivers.blood`, `drivers/`)
+
+- PostgreSQL's output is not stored. Both servers are asked in the same run, so a new version of a driver needs no new recording.
+- The list of sections is in `drivers.blood`. Without it, a program that stops at the same place on both servers would pass.
+- The programs print no process numbers, no times and not the text of `version()`, because these differ on purpose. They write `PORT` instead of the
+  port of an error message.
+- `libpq` and `psycopg` also print the messages that went over the connection (`PQtrace`), for parameters, pipelines and prepared statements.
+- The containers use this computer's network, because Tenax and the oracle listen on `127.0.0.1` only.
+- A program that takes longer than 90 seconds is stopped, and its container is removed.
+
 **Load test** (`load*.blood`, `tenax_process.blood`)
 
 - One task drives all clients with non-blocking sockets. A task for each client would measure the test tool, not the server.
@@ -298,10 +360,18 @@ if the server holds more than the limit in `load_plan.blood`, and it stops as a 
 - In `overload`, a client waits 10 ms after an answer and 50 ms after a refusal. Clients that ask again at once would take every place in the queue
   that becomes free, and no other client would ever get in.
 - The test client cannot see that the server closed a connection while unread data waits. So `slow` counts the server's open files.
-- The server's log is read all the time, because a server whose log is not read stops.
+- The server's log is read all the time, because a server whose log is not read drops lines.
+- In `large`, the test tool makes a message before it starts to measure, and sends the same bytes again. After each 1 MiB, or one call that sends more, it
+  looks at the other client. This keeps its own work small, but that work is still part of the measured time.
 
 **Scripts from the session model** (`session_scripts.blood`)
 
+- Steps that need tables have scripts of their own, so that a server without tables can pass all the others. Only one statement of the model needs
+  tables: an `INSERT` that breaks a deferred foreign key, because the model needs a commit that fails.
+- A `_deferred` script is there for the steps that the script without tables cannot take. It repeats other steps only on the way to one of these.
+- `VALUES (1), (1 / current_setting('lock_timeout')::int4)` sends a row and then fails. The setting is 0, but PostgreSQL does not know that when it plans
+  the statement. With `1 / 0` it would fail before the first row.
+- `SET lock_timeout = 0` changes nothing. It stands for the statements that return no rows.
 - A step ends only where the model says that the server answers `ReadyForQuery` or closes the connection, so the recorder does not stop in the middle of an
   answer. Where messages are still unanswered and the walk has to leave the connection, it sends `Sync` first.
 - Before `Terminate`, a `Flush` is sent if replies may still be waiting in the server, because a server that ends need not send them.
@@ -371,9 +441,10 @@ if the server holds more than the limit in `load_plan.blood`, and it stops as a 
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
 - `hermitage/`: the Hermitage scenarios.
 - `wire/`: our own wire scripts.
-- `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, and why.
+- `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.
+- `drivers/`: the programs that use real drivers, and the image for them.
 - `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`. `oracle/scram.sh` adds the logins with a password.
 
 To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
-checksums in `oracle/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in
+checksums in `oracle/Dockerfile`, `drivers/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in
 `wire_run.blood` and `wire_tenax.blood`, record all wire scripts again, read what changed in them, and run `testkit/out/testkit list-vendored`.

@@ -56,7 +56,7 @@ priv fn ends_ready(heard: [u8]) -> bool {
     heard.len() >= 6 && std.bytes.starts_with(heard[heard.len() - 6..heard.len()], b"Z\0\0\0\x05")
 }
 
-priv fn visit(ports: std.sync.Channel<u16>, stops: std.sync.Channel<std.sys.Signal>) -> Visit
+priv fn visit(queries: Vec<str>, ports: std.sync.Channel<u16>, stops: std.sync.Channel<std.sys.Signal>) -> Visit
     needs { std.sys.Net, std.sys.Clock }
 {
     let port = ports.recv_timeout(SECOND).ok() ?? 0
@@ -66,12 +66,14 @@ priv fn visit(ports: std.sync.Channel<u16>, stops: std.sync.Channel<std.sys.Sign
         defer std.sys.Net.close_quiet(move client)
         std.sys.Net.set_nonblocking(client, true)?
         std.sys.Net.send(client, startup_for("postgres"))?
-        let login = answer_from(client)
-        std.sys.Net.send(client, query_bytes("SELECT 1"))?
-        let answer = answer_from(client)
+        let answers: Vec<str> = [answer_from(client)]
+        for query in queries {
+            std.sys.Net.send(client, query_bytes(query))?
+            answers.push(answer_from(client))
+        }
         let _ = stops.try_send(.Term)
         std.sys.Net.send(client, command_bytes(.Terminate))?
-        "$login / $answer"
+        std.text.join(answers, " / ")
     } catch {
         std.sys.IoError { kind, .. } => "failed: $kind",
     }
@@ -87,7 +89,7 @@ test "a client logs in, runs a statement and the asked server ends with its read
                 let stops = std.sync.Channel.unbounded<std.sys.Signal>()
                 defer std.sync.Channel.release(move stops)
                 scope {
-                    let client = fork { visit(ports, stops) }
+                    let client = fork { visit(["SELECT 1"], ports, stops) }
                     let ending = provide { PortsTold(ports), StopsFrom(stops), WallAtZero } {
                         try serve_live(live_start(2))
                     }
@@ -100,6 +102,170 @@ test "a client logs in, runs a statement and the asked server ends with its read
                     std.test.assert_msg(written.lines()[0].contains("\"event\":\"ready\""), written)
                     std.test.assert_msg(written.contains(ports_told), written)
                 }
+            }
+        }
+    }
+}
+
+test "statement_timeout ends a sleeping statement of a real client, and the next one is answered" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let ports = std.sync.Channel.unbounded<u16>()
+                defer std.sync.Channel.release(move ports)
+                let stops = std.sync.Channel.unbounded<std.sys.Signal>()
+                defer std.sync.Channel.release(move stops)
+                scope {
+                    let client = fork {
+                        visit(["SET statement_timeout = 200", "SELECT pg_sleep(60)", "SELECT 1"], ports, stops)
+                    }
+                    let ending = provide { PortsTold(ports), StopsFrom(stops) } { try serve_live(live_start(2)) }
+                    let visited = client.join_ok()
+                    std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
+                    let wanted = "SET | ready I / columns | ${TIMED_OUT} | ready I / ${ONE_ROW}"
+                    std.test.assert_msg(visited.heard.ends_with(" / ${wanted}"), visited.heard)
+                    let written = std.sys.Stdio.Capture.stderr_text()?
+                    std.test.assert_msg(written.contains("57014"), written)
+                }
+            }
+        }
+    }
+}
+
+priv struct Exit {
+    status: u8
+    written: str
+}
+
+priv layer ExitsTold(exits: std.sync.Channel<Exit>, over: std.sync.Channel<u8>): std.sys.Process
+    needs { std.sys.Process, std.sys.Stdio.CaptureControl }
+{
+    fn exit(code: u8) {
+        let written = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes())
+        let _ = exits.try_send(Exit { status: code, written })
+        over.close()
+    }
+    ..
+}
+
+priv struct Shutdown {
+    ending: Option<Ending>
+    exits: Vec<Exit>
+    heard: str
+}
+
+priv fn stay_to_the_end(
+    query: str,
+    signals: u64,
+    ports: std.sync.Channel<u16>,
+    stops: std.sync.Channel<std.sys.Signal>,
+    over: std.sync.Channel<u8>,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let port = ports.recv_timeout(SECOND).ok() ?? 0
+    let health_port = ports.recv_timeout(SECOND).ok() ?? 0
+    try {
+        let client = dialed(port)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, startup_for("postgres"))?
+        let _ = hear_until(client, .Ready)
+        std.sys.Net.send(client, query_bytes(query))?
+        let heard = std.text.from_utf8_lossy(hear_until(client, .AnyBytes))
+        for _ in 0..signals {
+            let _ = stops.try_send(.Term)
+            let _ = refuses(health_port)
+        }
+        let _ = over.recv_timeout(5 * SECOND)
+        heard
+    } catch {
+        std.sys.IoError { kind, .. } => "failed: $kind",
+    }
+}
+
+priv fn shut_down_with(
+    move start: LiveStart,
+    query: str,
+    signals: u64,
+    over: std.sync.Channel<u8>,
+) -> Shutdown
+    needs {
+        Directory, parser_ffi.SqlParser, parser_ffi.OsCalls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks,
+    }
+{
+    let ports = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move ports)
+    let stops = std.sync.Channel.unbounded<std.sys.Signal>()
+    defer std.sync.Channel.release(move stops)
+    let exits = std.sync.Channel.unbounded<Exit>()
+    defer std.sync.Channel.release(move exits)
+    scope {
+        let client = fork { stay_to_the_end(query, signals, ports, stops, over) }
+        let ending = provide { PortsTold(ports), StopsFrom(stops), ExitsTold(exits, over) } {
+            try serve_live(move start)
+        }
+        over.close()
+        let heard = client.join_ok()
+        let told: Vec<Exit> = []
+        let _ = exits.drain(mut told)
+        Shutdown { ending: ending.ok(), exits: told, heard }
+    }
+}
+
+priv fn assert_cut_off(shutdown: Shutdown, ending: Ending) needs { std.test.Asserts } {
+    std.test.assert_eq("ending", shutdown.ending, .Some(ending))
+    std.test.assert_msg(shutdown.exits.len() == 1, "the program ends ${shutdown.exits.len()} times")
+    std.test.assert_eq("exit code", shutdown.exits[0].status, 1)
+    let last_line = "\"event\":\"stopped\",\"server\":1,\"left\":1}\n"
+    std.test.assert_msg(shutdown.exits[0].written.ends_with(last_line), shutdown.exits[0].written)
+}
+
+test "a client that does not take its last bytes is cut off, with exit code 1 after the last log line" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let over = std.sync.Channel.unbounded<u8>()
+                defer std.sync.Channel.release(move over)
+                let start = live_start(2)
+                start.server.limits.result_buffer = 65_536
+                start.server.limits.shutdown_timeout = 50 * MILLISECOND
+                start.server.sizes.time_for_last_words = 50 * MILLISECOND
+                let shutdown = shut_down_with(move start, "SELECT repeat('x', 15000000)", 1, over)
+                assert_cut_off(shutdown, .TimedOut)
+            }
+        }
+    }
+}
+
+test "a second signal ends the program while a statement runs, with exit code 1 after the last log line" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let over = std.sync.Channel.unbounded<u8>()
+                defer std.sync.Channel.release(move over)
+                let query = "SELECT repeat('x', 100000); SELECT pg_sleep(60)"
+                let shutdown = shut_down_with(live_start(2), query, 2, over)
+                assert_cut_off(shutdown, .Forced)
+            }
+        }
+    }
+}
+
+test "while nobody reads the log, clients are served and a shutdown in time ends with exit code 0" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let over = std.sync.Channel.unbounded<u8>()
+                defer std.sync.Channel.release(move over)
+                let start = live_start(2)
+                start.server.sizes.waiting_log_lines = 1
+                let before = std.sys.Clock.now()
+                let shutdown = provide { HeldStderr(over) } { shut_down_with(move start, "SELECT 1", 1, over) }
+                let took = std.sys.Clock.now() - before
+                std.test.assert_msg(shutdown.heard.contains("SELECT 1"), shutdown.heard)
+                std.test.assert_eq("ending", shutdown.ending, .Some(Ending.Finished))
+                std.test.assert_eq("exit codes", shutdown.exits.map({ exit => exit.status }), [0])
+                std.test.assert_msg(took < 3 * SECOND, "the shutdown takes ${took} ns")
             }
         }
     }

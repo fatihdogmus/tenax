@@ -2,8 +2,8 @@
 
 Where the project stands. Update this after every merge.
 
-**Milestone 0 is done, and Milestone 1 has begun.** On 25 December 2026 the owner approved Milestones 1 and 2 together. Work stops before
-Milestone 3. The program `tenax` serves many clients, but only with statements that need no storage.
+**Milestone 0 is done. Milestone 1 is done except for one exit criterion, which needs tables.** On 25 December 2026 the owner approved Milestones 1
+and 2 together. Work stops before Milestone 3. The program `tenax` serves many clients, but only with statements that need no storage.
 
 ## Regression tests
 
@@ -36,10 +36,10 @@ The [wire scripts](../testkit/README.md#wire-scripts) have one too, also against
 
 | Scripts | Files | Steps |
 |---|---|---|
-| CockroachDB's, recorded anew, and our own | 63 of 63 (39 and 24) | 3783 of 3783 |
+| CockroachDB's, recorded anew, and our own | 68 of 68 (39 and 29) | 4051 of 4051 |
 
-Tenax itself passes 20 of the 63 scripts and 931 of the 3783 steps, the same [in memory and over a socket](../testkit/README.md#scripts-against-tenax). The other
-43 need something that does not exist yet, mostly tables. `testkit/tenax_wire.toml` gives the reason for each.
+Tenax itself passes 28 of the 68 scripts and 3160 of the 4051 steps, the same [in memory and over a socket](../testkit/README.md#scripts-against-tenax). The other
+40 need something that does not exist yet, mostly tables. `testkit/tenax_wire.toml` gives the reason and the milestone for each.
 
 `testkit self-test` runs 12 small regression tests, 10 small isolation tests and 13 small wire scripts, most of them wrong on purpose, with and
 without a server: 0 surprises.
@@ -65,12 +65,26 @@ Every run in CI attaches its scoreboard.
 | The model of the session, and PostgreSQL's verdict on it | Done |
 | Login with `trust` and SCRAM-SHA-256 (`tenax-wire`) | Done as a plain function |
 | PostgreSQL's 405 settings (`tenax-settings`) | Done, without savepoints. Settings that mean nothing to Tenax are checked and kept |
-| Parser (`tenax-parser`) | Done for transactions, settings and `SELECT` without `FROM`. Everything else gets `0A000` |
+| Parser (`tenax-parser`) | Done for transactions, settings, `SELECT` without `FROM` and plain `VALUES`. Everything else gets `0A000` |
 | One client's connection, and answers to statements that need no storage (`tenax-server`) | Done |
 | The program `tenax` around it: sockets, queue, limits, cancel, shutdown, health check and log ([server.md](server.md)) | Done, without TLS. A cancel request for another server is dropped until Milestone 2 |
-| Its [simulation](testing.md#the-simulated-server) | Done: 35 goals, all reached in the 400 runs of each `blood test`, and more than 300,000 other runs without a problem |
+| Its [simulation](testing.md#the-simulated-server) | Done: 37 goals, all reached in the 400 runs of each `blood test`. With 35 of them, more than 300,000 other runs had no problem |
 | Load test | Done, numbers [below](#load-test) |
-| Real drivers | Open |
+| [Real drivers](../testkit/README.md#real-drivers) | Done: `psql`, `libpq`, `psycopg`, JDBC and `tokio-postgres` print the same with Tenax as with PostgreSQL 18.6, in 22 sections each |
+| arm64 | A workflow that is started by hand. It has never run |
+
+| Exit criterion | State |
+|---|---|
+| Five drivers connect and execute simple and extended queries | Done |
+| JDBC reports the isolation level | Done: `READ COMMITTED` on a new connection, and each of the four levels after it was set |
+| 5,000 idle connections | Done |
+| Far more statements than the server can run | Done |
+| 1,000 clients that never read | Done |
+| The session machine and cancel requests are proved | Done |
+| Every step of the session model, with PostgreSQL, the model and Tenax | **Open until Milestone 5.** Tenax passes 2,960 of the 3,262 steps. Another 301 need a deferred foreign key, and one is a commit that PostgreSQL loses |
+| Broken and hostile messages, and 5,000 unfinished logins | Done |
+| Framing and fragmentation tests with replay tokens | Done |
+| Wire scripts that need only constant queries | Done. None of them is in `testkit/tenax_wire.toml`, which also names the scripts that come close |
 
 What the model covers:
 
@@ -88,13 +102,14 @@ The [large load test](../testkit/README.md#load-test) of 25 December 2026, with 
 
 | Scenario | Result |
 |---|---|
-| 5,000 idle connections | 11.8 kB of memory for each. A new client logs in and gets its answer in 0.6 ms, at worst 1.7 ms |
-| 5,000 unfinished logins | 20 clients: 20,919 statements per second before, 20,092 with them. A cancel request took 0.7 ms |
-| 420 clients for 8 running statements | 379 finished statements per second before, 385 in the storm, 377 after it. 148,804 refused with `53000`, in 0.1 ms, at worst 4.3 ms. None of 396 `COMMIT`s refused, the slowest took 1.4 ms |
-| 1,000 clients that never read 20 MB each | 20 other clients: 21,526 statements per second before, 3,990 while the answers are made (11,175 in a second run), 19,195 while nobody reads them. All 1,000 closed after 13.7 s, with a write timeout of 10 s. At most 3.2 GB of memory |
-| Nested statements of 64 MiB | An error for each, no crash. At most 6.9 GB of memory and 10.9 s |
+| 5,000 idle connections | 11.9 kB of memory for each. A new client logs in and gets its answer in 0.7 ms, at worst 1.3 ms |
+| 5,000 unfinished logins | 20 clients: 20,029 statements per second before, 19,620 with them. A cancel request took 0.8 ms |
+| 420 clients for 8 running statements | 377 finished statements per second before, 383 in the storm, 375 after it. 148,795 refused with `53000`, in 0.1 ms, at worst 9.0 ms. None of 378 `COMMIT`s refused, the slowest took 4.0 ms |
+| 1,000 clients that never read 20 MB each | 20 other clients: 18,970 statements per second before, 9,723 while the answers are made (between 3,333 and 11,392 in other runs), 19,883 while nobody reads them. All 1,000 closed after 12.4 s, with a write timeout of 10 s. At most 3.2 GB of memory |
+| Nested statements of 64 MiB | An error for each, no crash. At most 6.8 GB of memory and 10.3 s |
+| 25 messages of 64 MiB, one after the other | Another client waits at most 31.6 ms for its `SELECT 1`, with half of them at 0.3 ms. At most 405 MB of memory |
 
-The last one shows a gap: the memory of the parser [has no limit yet](server.md#limits).
+The nested statements show a gap: the memory of the parser [has no limit yet](server.md#limits).
 
 ## Waiting for the owner
 

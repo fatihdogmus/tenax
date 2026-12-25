@@ -7,24 +7,40 @@ the same change.
 
 | What | Version | Pinned by | Where |
 |---|---|---|---|
-| Blood | 0.0.22 | release archive, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` | `workspace.blood`, `.github/workflows/ci.yaml`, `AGENTS.md` (skill) |
+| Blood | 0.0.22 | release archive for x86-64, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` | `workspace.blood`, `.github/workflows/ci.yaml`, `AGENTS.md` (skill) |
+| Blood for arm64 | 0.0.22 | release archive, SHA-256 `2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468` | `.github/workflows/arm64.yaml` |
 | Blood packages `pg` (with `tls`), `toml`, `verify` | tag `v0.0.22` | commit `0d07ddcf89721ce27cff19f8a346029fc0f28937` | `package.lock` |
-| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/psql.blood` |
-| PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile` |
+| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/psql.blood` |
+| PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
 | PostgreSQL isolation suite | 18.6 | one SHA-256 for each file | `third_party/postgres-isolation.sha256` |
 | Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
-| libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml` |
+| libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |
 
 PostgreSQL and libpg_query move together, because the parser must have the grammar of the server
 ([ADR-0075](decisions/0075-postgresql-18-6.md)). FoundationDB marks 8.0.1 as a pre-release.
 
+## Drivers for tests
+
+They are only in the image of the [driver tests](../testkit/README.md#real-drivers), never in Tenax. All pins are in `testkit/drivers/Dockerfile`, except
+those of the Rust crates.
+
+| What | Version | Pinned by | Licence |
+|---|---|---|---|
+| `psql` and `libpq` | 18.6 | the PostgreSQL image above | PostgreSQL License |
+| PostgreSQL JDBC driver | 42.7.15 | `postgresql-42.7.15.jar`, SHA-256 `9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881` | BSD 2-Clause |
+| `psycopg` | 3.3.11 | wheel, SHA-256 `df7bcaeacddfe33dd05bf8d83b1ea575af3a1f79346f6a675f5f78d32eccc94e` | LGPL 3.0 only |
+| `tokio-postgres` | 0.7.19 | checksum in `testkit/drivers/tokio/Cargo.lock` | MIT or Apache 2.0 |
+| `tokio`, `futures-util` | 1.55.0, 0.3.34 | checksums in `testkit/drivers/tokio/Cargo.lock`, which also pins everything they need. All of it may be used under MIT or Apache 2.0, a few parts together with Unicode 3.0 | MIT; MIT or Apache 2.0 |
+| Rust | 1.100.1 | image `rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e` | Only builds |
+| Java (Eclipse Temurin) | 25.0.5.1+2 | image `eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1` | GPL 2 with Classpath Exception |
+
 ## CI
 
 | What | Version | Pinned by |
 |---|---|---|
-| Runner | `ubuntu-24.04` | name; GitHub updates its contents |
+| Runner | `ubuntu-24.04`, and `ubuntu-24.04-arm` for arm64 | name; GitHub updates its contents |
 | `actions/checkout` | v7.0.1 | commit `3d3c42e5aac5ba805825da76410c181273ba90b1` |
 | `actions/cache` | v6.1.0 | commit `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
 | `actions/upload-artifact` | v7.0.2 | commit `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
@@ -35,6 +51,7 @@ PostgreSQL and libpg_query move together, because the parser must have the gramm
   Compose 5.8.1.
 - The PostgreSQL image adds a compiler from Debian to build the regression suite's helper library and `isolationtester`. The server and `psql` are not
   built from source.
+- The image of the drivers adds Debian's Python 3.13, and a compiler for the `libpq` program.
 
 ## Used once
 

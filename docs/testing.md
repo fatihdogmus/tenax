@@ -144,7 +144,7 @@ Because PostgreSQL's own regression suite only validates single-node SQL behavio
 
 | Layer | What It Proves | Tooling & Phase |
 |---|---|---|
-| 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. Also scripted exchanges of protocol messages, answered by PostgreSQL 18. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
+| 1. **Algebraic, Codec & Wire PBT** | Key/row codec order preservation, chunking, `@budget` zero-alloc/zero-copy, hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`), ICU sort keys, PG wire & FDB 8.0 RPC framing, text-vs-binary round-trips. Also scripted exchanges of protocol messages, and [five real drivers](../testkit/README.md#real-drivers), both judged by PostgreSQL 18. | `std.Tape` shrinking + `bt1_` replay tokens (Ph. 1+) |
 | 2. **Stateful Conformance & Model PBT** | `SimKvStore` ↔ real FDB 8.0 equivalence; `tenax-fdb-wire` ↔ `tenax-fdb-ffi` equivalence; `tenax-txn` + write buffer ↔ naive reference DB. | `std.Tape` stateful command generators (Ph. 1+; Ph. 2 M10) |
 | 3. **Finite-State Model Checking** | Exhaustive state-space verification of wire sessions, the marker-vs-GC protocol, sequence epochs, and the F1 online DDL state machine. | Blood `pkg/verify` (Ph. 1+) |
 | 4. **Metamorphic Planner PBT** | Physical plan choice never alters results (`SeqScan ≡ IndexScan ≡ IndexOnlyScan ≡ HashSaltedScan ≡ CostPlan`), plus SQLancer TLP & NoREC properties. | `std.Tape` schema/query generator (Ph. 1 M5+) |

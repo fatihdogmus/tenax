@@ -77,6 +77,8 @@ The number of tasks is fixed when the server starts. It never grows with the num
 
 One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task only remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 
+The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that waits or sleeps. A statement task looks at it before each piece of work, because a statement that is computing cannot be interrupted. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
+
 A socket event names its client by a number that is never used twice. An event that was reported before its client left therefore finds nobody. The session number of a client that left is free again only at the end of the turn.
 
 A statement task keeps a connection as long as one answer continues, but at most about 10 milliseconds beyond the statement that is running, and only until the answer has reached `tenax.result_buffer`. Then it gives the connection back. It never goes on with the next request, and a task that ends a transaction without a place never goes on with the statement behind it.
@@ -91,7 +93,7 @@ The watching task does check passwords. A SCRAM check on the server costs only t
 4. **Waiting.** It has something to run and stands in the queue. It costs no task.
 5. **Running.** It is with a statement task.
 6. **Sleeping.** `pg_sleep` keeps its place in the limit of running statements, but no task.
-7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more.
+7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 
 While a connection waits, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 
@@ -114,6 +116,7 @@ While a connection waits, runs or sleeps, the server still notices when its clie
 | `tenax.max_running_statements` | 64 | Statements wait. |
 | `tenax.max_waiting_statements` | 1000 | `53000` |
 | `tenax.queue_timeout` | 1 s | `53000` |
+| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it. |
 | `tenax.result_buffer` | 16 MiB | The server stops making the answer until the client has taken enough of it. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
@@ -121,10 +124,18 @@ While a connection waits, runs or sleeps, the server still notices when its clie
 | `tenax.shutdown_timeout` | 5 s | What still runs is cancelled. |
 | `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout` | 0 | 0 means the value of the operating system. |
 
+The clock of `statement_timeout` follows PostgreSQL's:
+
+* Each statement of a simple query has its own time. It starts with the value that holds at that moment, so a `SET` earlier in the same string counts. The time to parse the string belongs to the first statement.
+* In the extended protocol it starts with the first `Parse`, `Bind`, `Describe` or `Execute`, and stops when an `Execute` has returned its last row, and at `Sync`. It goes on while the client is silent. If it runs out then, the error comes with the next message, and that message is not done.
+* A function call has a time too.
+* The time in the queue counts. `COMMIT` and `ROLLBACK` have no limit.
+
 Messages have limits that are not settings:
 
 * A message of more than 64 MiB is thrown away like one that finds no memory, and its statement fails with `53200`.
 * The server reads at most 8 KiB from a client in one turn. Only a message that has its memory is read faster, 64 KiB at a time.
+* The watching task reads messages, so a large one must not hold up the other clients: each pass over 64 MiB takes 8 to 13 ms. The text of a `Query` or `Parse` is therefore checked and put together while it arrives, and a value that fills more than half of the read buffer takes the buffer over instead of being copied. Freeing a lot of memory in one piece stops every thread that needs memory, about 0.1 ms per MiB, also when a statement task does it.
 * A client that has begun a message larger than 16 KiB must send something every 60 seconds. If it does not, it is disconnected without a word, because the memory for the message is kept for it.
 
 **The memory of the parser has no limit yet.** While a statement is parsed, it can take about 110 times the size of its text (`1+1+1+...`), and a text of many small statements about 180 times. One client that is logged in can so take several GB for a moment. The budget for the memory of a statement comes in Milestone 3. Until then, whoever may log in must be trusted this far.
