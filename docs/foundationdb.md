@@ -61,7 +61,8 @@ Records: [ADR-0057](decisions/0057-one-read-queue-per-statement.md), [ADR-0061](
 
 What FoundationDB 8.0.1 does although one would not expect it. `SimKvStore` does the same, and `testkit store` compares it.
 
-* **A read conflict that comes after the write is dropped.** `add_conflict(.Read)` does nothing for keys that the transaction has already set or cleared, and a read of them does not count either. So add the conflict **before** the write if nobody else may change the key. After `Add` or `ByteMax` it does count.
+* **A read conflict that comes after the write is dropped.** `add_conflict(.Read)` does nothing for keys that the transaction has already set or cleared, also with `SetVersionstampedValue`, and a read of a set or cleared key does not count either. So add the conflict **before** the write if nobody else may change the key. After only `Add` or `ByteMax` it does count.
+* **A stamped key brings the read conflict back.** `SetVersionstampedKey` hides every key that it may still become. For those keys the client forgets what the transaction wrote before, so a later `add_conflict(.Read)` counts again. The writes themselves are kept.
 * **A read of an inverted range returns no rows,** without an error. `clear_range` and `add_conflict` fail with 2005. A `Span` whose `end` is empty is inverted. It does not mean "no upper end".
 * **A key that is too long is not always an error.** Only writing it fails, with 2102. Reading it finds nothing, and clearing it does nothing.
 * **A read without any limit fails first.** 2210 comes even before the error of an earlier refused write, and does not stop the transaction.

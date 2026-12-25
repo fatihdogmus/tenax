@@ -191,11 +191,38 @@ priv fn note_script_goals(mut reached: verify.ReachTracker, refusals: u64, whole
     let _ = reached.sometimes(SCRIPT_GOALS[8], is_welcome && whole.is_closed)
 }
 
+priv fn draw_failing_block(mut t: std.Tape) -> Script {
+    let flights: Vec<Vec<u8>> = [
+        startup_for("postgres"),
+        query_bytes("BEGIN; SELECT 1/0"),
+        query_bytes("SELECT 1"),
+        query_bytes("ROLLBACK; SELECT pg_sleep(1)"),
+        draw_commands(mut t),
+    ]
+    Script { refusals: 0, flights }
+}
+
+priv fn wrong_password_script() -> Script needs { Directory, parser_ffi.SqlParser } {
+    let caller = new_caller()
+    let flights: Vec<Vec<u8>> = [startup_for("scram_user"), sasl_start()]
+    for flight in flights { let _ = caller.say(flight) }
+    flights.push(sasl_proof("wrong", last_body(caller.heard, 0)))
+    Script { refusals: 0, flights }
+}
+
+priv fn draw_script_with_a_purpose(mut t: std.Tape) -> Script needs { Directory, parser_ffi.SqlParser } {
+    match t.pick(16) {
+        12 | 13 => draw_failing_block(mut t),
+        14 => wrong_password_script(),
+        _ => draw_script(mut t),
+    }
+}
+
 priv fn pieces_do_not_matter(
     mut t: std.Tape,
     mut reached: verify.ReachTracker,
 ) -> bool needs { Directory, parser_ffi.SqlParser } {
-    let script = draw_script(mut t)
+    let script = draw_script_with_a_purpose(mut t)
     let pieces: Vec<Vec<u8>> = []
     for flight in script.flights { pieces.append_move(cut_into_pieces(mut t, flight)) }
     let .Some(whole) = play_pieces(script.flights) else { return false }
@@ -218,7 +245,7 @@ test "the same bytes get the same answer however they are cut, and none to a sta
     reached.assert_all()
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 priv enum Disruption {
     Cancel
     Shutdown
@@ -245,29 +272,80 @@ priv fn Connection.disrupt(mut c: Connection, by: Disruption) {
     }
 }
 
+priv const ONLY_THE_COMMIT: str = "without a client only a commit that was under way is left to do"
+priv const COMMIT_IS_FINISHED: str = "a commit that was under way is finished, also without a client"
+priv const MOST_SHOWN_BYTES: u64 = 1_000
+
+priv enum Happening {
+    Arrived(Vec<u8>)
+    Disrupted(Disruption)
+    Took(Step)
+}
+
 priv struct Watched {
     connection: Connection
     waiting: Step
     is_lost: bool
-    is_broken: bool
+    owes_commit: bool
     has_passed_on: bool
+    broken: Option<str>
+    story: Vec<Happening>
+}
+
+priv fn new_watched() -> Watched {
+    Watched {
+        connection: new_connection(),
+        waiting: .Receive,
+        is_lost: false,
+        owes_commit: false,
+        has_passed_on: false,
+        broken: .None,
+        story: [],
+    }
+}
+
+priv fn Watched.push(mut w: Watched, bytes: [u8]) {
+    w.story.push(.Arrived(bytes.to_vec()))
+    w.connection.push(bytes)
+}
+
+priv fn Watched.disrupt(mut w: Watched, by: Disruption) {
+    w.story.push(.Disrupted(by))
+    if by is .Loss {
+        w.is_lost = true
+        w.owes_commit = sim_only_commits(w.connection)
+    }
+    w.connection.disrupt(by)
+}
+
+priv fn Watched.expect(mut w: Watched, holds: bool, rule: str) {
+    if !holds && w.broken is .None { w.broken = .Some(rule.clone()) }
+}
+
+priv fn Watched.rule_broken_by(w: Watched, step: Step) -> Option<str> {
+    let is_owed = w.owes_commit && step is .Run(.TransactionEnd)
+    match step {
+        .Close => if w.owes_commit { .Some(COMMIT_IS_FINISHED.clone()) } else { .None },
+        _ if w.waiting is .Close => .Some("nothing follows a Close"),
+        .Cancel { .. } => if w.has_passed_on { .Some("a cancel request is passed on once") } else { .None },
+        _ if w.is_lost && !is_owed => .Some(ONLY_THE_COMMIT.clone()),
+        .Send(bytes) if bytes.is_empty() => .Some("a Send has bytes"),
+        _ => .None,
+    }
 }
 
 priv fn Watched.step(mut w: Watched) -> bool needs { Directory, parser_ffi.SqlParser } {
     let step = w.connection.next()
-    let is_closed = w.waiting is .Close
+    w.story.push(.Took(step.clone()))
+    if w.broken is .None { w.broken = w.rule_broken_by(step) }
     match step {
-        .Send(bytes) => {
-            if bytes.is_empty() || w.is_lost || is_closed { w.is_broken = true }
-            return true
-        },
+        .Send(_) => return true,
         .Cancel { .. } => {
-            if is_closed || w.has_passed_on { w.is_broken = true }
             w.has_passed_on = true
             return true
         },
         .Run(_) => {
-            if is_closed || w.is_lost { w.is_broken = true }
+            w.owes_commit = false
             w.connection.run()
             return true
         },
@@ -275,8 +353,7 @@ priv fn Watched.step(mut w: Watched) -> bool needs { Directory, parser_ffi.SqlPa
             w.connection.answer_reservation(true)
             return true
         },
-        .Receive | .Pause(_) => if is_closed || w.is_lost { w.is_broken = true },
-        .Close => (),
+        .Receive | .Pause(_) | .Close => (),
     }
     w.waiting = step
     false
@@ -284,12 +361,89 @@ priv fn Watched.step(mut w: Watched) -> bool needs { Directory, parser_ffi.SqlPa
 
 priv fn Watched.go_on(mut w: Watched) needs { Directory, parser_ffi.SqlParser } {
     for _ in 0..MOST_STEPS {
-        if !w.step() || w.is_broken { return }
+        if !w.step() || w.broken is .Some(_) { return }
     }
-    w.is_broken = true
+    w.expect(false, "a connection comes to a wait or a close")
 }
 
-priv const DISRUPTION_GOALS: [str; 9] = [
+priv fn readable(bytes: [u8]) -> str {
+    let text = "${bytes.len()} bytes: "
+    for byte in bytes[..std.num.min(bytes.len(), MOST_SHOWN_BYTES)] {
+        text.push_byte(if byte >= 32 && byte <= 126 { byte } else { '.' })
+    }
+    text
+}
+
+priv fn shown_step(step: Step) -> str {
+    match step {
+        .Send(bytes) => "Send ${readable(bytes)}",
+        .Receive => "Receive",
+        .Reserve(size) => "Reserve ${size}",
+        .Run(need) => "Run ${need}",
+        .Pause(time) => "Pause ${time}",
+        .Cancel { process, .. } => "Cancel ${process}",
+        .Close => "Close",
+    }
+}
+
+priv fn shown_happening(happening: Happening) -> str {
+    match happening {
+        .Arrived(bytes) => "a piece arrives, ${readable(bytes)}",
+        .Disrupted(by) => "${by}",
+        .Took(step) => "  ${shown_step(step)}",
+    }
+}
+
+priv fn Watched.verdict(w: Watched) -> str { if w.broken is .Some(rule) { rule.clone() } else { "no rule is broken" } }
+
+priv fn Watched.explain(w: Watched, mut t: std.Tape, flights: Vec<Vec<u8>>) {
+    let script = flights.map({ flight => readable(flight) })
+    let story = w.story.map({ happening => shown_happening(happening) })
+    t.show("broken rule", w.verdict())
+    t.show("script", "\n${std.text.join(script, "\n")}\n")
+    t.show("story", "\n${std.text.join(story, "\n")}\n")
+}
+
+priv fn watched_session() -> Watched needs { Directory, parser_ffi.SqlParser } {
+    let watched = new_watched()
+    watched.push(startup_for("postgres"))
+    watched.go_on()
+    watched.push(query_bytes("SELECT 1"))
+    watched
+}
+
+priv fn watched_commit() -> Watched needs { Directory, parser_ffi.SqlParser } {
+    let watched = watched_session()
+    while !sim_only_commits(watched.connection) && watched.step() {}
+    watched
+}
+
+test "a client lost during a commit leaves only that commit to do, and a connection that does more or less is caught" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let right = watched_commit()
+        right.disrupt(.Loss)
+        right.go_on()
+        std.test.assert_eq_str("the commit runs", right.verdict(), "no rule is broken")
+        assert right.waiting is .Close
+        let begins_work = watched_session()
+        begins_work.is_lost = true
+        begins_work.go_on()
+        std.test.assert_eq_str("other work runs", begins_work.verdict(), ONLY_THE_COMMIT)
+        let answers = watched_commit()
+        answers.is_lost = true
+        answers.owes_commit = true
+        answers.go_on()
+        std.test.assert_eq_str("the commit is answered", answers.verdict(), ONLY_THE_COMMIT)
+        assert !answers.owes_commit
+        let gives_up = watched_commit()
+        gives_up.disrupt(.Loss)
+        gives_up.connection.refuse_work(server_error("53000", "no room"))
+        gives_up.go_on()
+        std.test.assert_eq_str("the commit is dropped", gives_up.verdict(), COMMIT_IS_FINISHED)
+    }
+}
+
+priv const DISRUPTION_GOALS: [str; 10] = [
     "a cancel in a pause",
     "a shutdown in a pause",
     "a client lost in a pause",
@@ -299,6 +453,7 @@ priv const DISRUPTION_GOALS: [str; 9] = [
     "a client lost between two sends",
     "a disruption after the end",
     "a cancel request",
+    "a client lost during a commit",
 ]
 
 priv fn note_disruption(
@@ -307,6 +462,7 @@ priv fn note_disruption(
     is_sending: bool,
     waiting: Step,
     is_welcome: bool,
+    is_committing: bool,
 ) {
     let is_paused = !is_sending && waiting is .Pause(_)
     let _ = reached.sometimes(DISRUPTION_GOALS[0], is_paused && by is .Cancel)
@@ -317,47 +473,153 @@ priv fn note_disruption(
     let _ = reached.sometimes(DISRUPTION_GOALS[5], is_sending && by is .Shutdown)
     let _ = reached.sometimes(DISRUPTION_GOALS[6], is_sending && by is .Loss)
     let _ = reached.sometimes(DISRUPTION_GOALS[7], waiting is .Close)
+    let _ = reached.sometimes(DISRUPTION_GOALS[9], is_committing && by is .Loss)
+}
+
+priv fn Watched.disrupt_and_note(mut w: Watched, mut reached: verify.ReachTracker, by: Disruption, is_sending: bool) {
+    let is_welcome = !w.connection.told_secret().is_empty()
+    let is_committing = sim_only_commits(w.connection)
+    note_disruption(mut reached, by, is_sending, w.waiting, is_welcome, is_committing)
+    w.disrupt(by)
+}
+
+priv fn Watched.ends_in_a_close(
+    mut w: Watched,
+    mut t: std.Tape,
+    flights: Vec<Vec<u8>>,
+) -> bool needs { Directory, parser_ffi.SqlParser } {
+    w.go_on()
+    let last = w.waiting.clone()
+    w.go_on()
+    let stays = w.waiting == last
+    w.expect(stays, "a connection at rest stays at rest")
+    w.disrupt(.Shutdown)
+    w.go_on()
+    let is_closed = w.waiting is .Close
+    w.expect(is_closed, "a shutdown closes the connection")
+    if w.broken is .Some(_) { w.explain(mut t, flights) }
+    w.broken is .None
 }
 
 priv fn ends_well(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool needs { Directory, parser_ffi.SqlParser } {
-    let watched = Watched {
-        connection: new_connection(),
-        waiting: .Receive,
-        is_lost: false,
-        is_broken: false,
-        has_passed_on: false,
-    }
+    let watched = new_watched()
     let script = draw_script(mut t)
     if t.pick(10) == 9 { script.flights = [first_packet(80_877_102, b"\x00\x00\x12\x67abcd")] }
     for flight in script.flights {
         for piece in cut_into_pieces(mut t, flight) {
-            watched.connection.push(piece)
+            watched.push(piece)
             let is_sending = false
             if t.pick(3) == 0 { is_sending = watched.step() } else { watched.go_on() }
             if t.pick(6) == 5 || (watched.waiting is .Pause(_) && t.bool()) {
                 let by = DISRUPTIONS[t.pick(5)]
-                let is_welcome = !watched.connection.told_secret().is_empty()
-                note_disruption(mut reached, by, is_sending, watched.waiting, is_welcome)
-                watched.connection.disrupt(by)
-                if by is .Loss { watched.is_lost = true }
+                watched.disrupt_and_note(mut reached, by, is_sending)
             }
         }
     }
     let _ = reached.sometimes(DISRUPTION_GOALS[8], watched.has_passed_on)
-    watched.go_on()
-    let last = watched.waiting.clone()
-    watched.go_on()
-    if watched.waiting != last { return false }
-    watched.connection.shut_down()
-    watched.go_on()
-    watched.waiting is .Close && !watched.is_broken
+    watched.ends_in_a_close(mut t, script.flights)
+}
+
+@derive(Copy)
+priv enum Place {
+    Pause
+    LongAnswer
+    Commit
+}
+
+priv const PLACES: [Place; 5] = [Place.Pause, Place.Pause, Place.Commit, Place.Commit, Place.LongAnswer]
+priv const ORDINARY_QUERIES: [str; 5] = ["SELECT 1", "BEGIN", "COMMIT", "SHOW work_mem", "SET application_name = 'a'"]
+priv const MOST_PLACES: u64 = 8
+
+priv fn draw_query_for(mut t: std.Tape, place: Place) -> str {
+    let queries: [str; 2] = match place {
+        .Pause => ["SELECT pg_sleep(1)", "SELECT 1; SELECT pg_sleep(1); SELECT 1"],
+        .LongAnswer => ["SHOW ALL; SHOW ALL", "SHOW ALL; SELECT 1"],
+        .Commit => ["SELECT 1; COMMIT", "BEGIN; SELECT 1; COMMIT; SELECT 2"],
+    }
+    queries[t.pick(2)].clone()
+}
+
+priv fn Watched.goes_to(mut w: Watched, mut t: std.Tape, place: Place) -> bool needs { Directory, parser_ffi.SqlParser } {
+    match place {
+        .Pause => {
+            w.go_on()
+            false
+        },
+        .LongAnswer => {
+            let is_sending = false
+            for _ in 0..1 + t.pick(3) { is_sending = w.step() }
+            is_sending
+        },
+        .Commit => {
+            while !sim_only_commits(w.connection) && w.step() {}
+            sim_only_commits(w.connection)
+        },
+    }
+}
+
+priv fn Watched.disrupted_at_a_place(
+    mut w: Watched,
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+) -> Disruption needs { Directory, parser_ffi.SqlParser } {
+    if t.pick(3) == 2 {
+        w.push(query_bytes(ORDINARY_QUERIES[t.pick(5)]))
+        w.go_on()
+    }
+    let place = PLACES[t.pick(5)]
+    w.push(query_bytes(draw_query_for(mut t, place)))
+    let is_sending = w.goes_to(mut t, place)
+    let by = DISRUPTIONS[t.pick(5)]
+    w.disrupt_and_note(mut reached, by, is_sending)
+    by
+}
+
+priv fn ends_well_when_disrupted_at_places(
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+) -> bool needs { Directory, parser_ffi.SqlParser } {
+    let watched = new_watched()
+    if t.pick(10) == 9 {
+        watched.push(first_packet(80_877_102, b"\x00\x00\x12\x67abcd"))
+        watched.go_on()
+        let _ = reached.sometimes(DISRUPTION_GOALS[8], watched.has_passed_on)
+    } else {
+        watched.push(startup_for("postgres"))
+        watched.go_on()
+        for _ in 0..MOST_PLACES {
+            let by = watched.disrupted_at_a_place(mut t, mut reached)
+            if by is .Shutdown | .Loss { break }
+            watched.go_on()
+            if watched.waiting is .Pause(_) {
+                watched.disrupt(.Resume)
+                watched.go_on()
+            }
+            watched.push(query_bytes("ROLLBACK"))
+            watched.go_on()
+        }
+    }
+    watched.ends_in_a_close(mut t, [])
+}
+
+priv fn disrupted_tokens() -> Vec<str> {
+    [
+        "bt1_21_disrupted connections_13290064471625130408_0_0_0_0_0_0_0_1_6_16_0_0_0_0_16_19_0_18_0_0_0_0_19_0_1_4_0_0_0_0_0_0_0_0_0_0_7_0_0_0_11_0_0_0_10_0_0_0_0_0_0_1_0_1_5_4_0_0_1_3",
+        "bt1_21_disrupted connections_9013262597418148626_0_0_0_0_0_0_0_1_4_18_19_0_0_0_0_0_0_0_0_0_0_0_0_0_3_1_0_0_11_0_0_5_0_0_0_0_3_0_0_0_0_0_0_0_0_0_0_3_0_3_3_0_2_7_1_0_0_1_0_19_0_0_0_2_1_0_0_0_1_5_4_0_2_1_3_0_0_0_0_0_0_0_0_0_0_0_0_0",
+        "bt1_21_disrupted connections_6654544412362996697_2_2_0_9_8_0_1_1_7_0_2_0_2_0_1_0_0_1_0_0_6_1_0_0_3_12_2_11_16_0_2_0_7_1_0_0_1_3_0_18_6_0_1_11_1_0_0_3_6_0_4_3_2_3_0_0_0_9_0_1_10_0_2_0_3_1_0_0_1_0_9_1_1_20_5_3_50_48_15_8_0_1_3_1_3_2_1_2_3_1_0_3_33_31_14_12_8_7_0_0_5_0_2_4_0_3_2_1_1_4_2_3_1_3_1_4_2_1_0_0_5_3_1_5_0_0_0_0_0",
+    ]
 }
 
 test "any bytes in any pieces, whatever happens between them, end in a wait or a close" {
     let reached = verify.ReachTracker.new()
     for goal in DISRUPTION_GOALS { reached.expect(.Sometimes, goal) }
     provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
-        verify.property(name: "disrupted connections", seed: 332, trials: 800) { mut t => ends_well(mut t, mut reached) }
+        verify.property(name: "disrupted connections", seed: 332, trials: 600, regress: disrupted_tokens()) { mut t =>
+            ends_well(mut t, mut reached)
+        }
+        verify.property(name: "connections disrupted at chosen places", seed: 334, trials: 400) { mut t =>
+            ends_well_when_disrupted_at_places(mut t, mut reached)
+        }
     }
     reached.assert_all()
 }
