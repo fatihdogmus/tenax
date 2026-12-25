@@ -1,0 +1,400 @@
+namespace catalog
+
+priv const MIRROR_ALONE_SEED: u64 = 910_000
+priv const MIRROR_TOGETHER_SEED: u64 = 920_000
+priv const MIRROR_MISTAKE_SEED: u64 = 930_000
+priv const MIRROR_TRIALS: u64 = 120
+priv const MIRROR_MISTAKE_TRIALS: u64 = 10
+priv const MIRROR_SHRINKS: u64 = 40
+priv const MIRROR_DUE_MS: u64 = 1_000
+priv const MIRROR_PASS_MS: i64 = 1_100
+priv const MIRROR_MOST_COMMANDS: u64 = 3
+
+priv const MIRROR_NESTED: str = "a command ran inside another"
+priv const MIRROR_CODE: str = "a schema change was refused with its code"
+priv const MIRROR_COMMITTED: str = "a schema change was committed"
+priv const MIRROR_REFUSED: str = "a commit was refused because of the other transaction"
+priv const MIRROR_MOVED: str = "a renewal moved a transaction with own schema changes past one of the other"
+
+priv const MIRROR_ALONE_GOALS: [str; 7] = [
+    MIRROR_BACK_AGAIN, MIRROR_BOUND_AGAIN, MIRROR_KEPT, MIRROR_VIEW_BACK, MIRROR_NESTED, MIRROR_CODE, MIRROR_COMMITTED,
+]
+priv const MIRROR_TOGETHER_GOALS: [str; 3] = [MIRROR_COMMITTED, MIRROR_REFUSED, MIRROR_MOVED]
+
+priv fn mirror_key(at: u64) -> Vec<u8> { std.bytes.of_str("a row $at") }
+
+priv fn mirror_compare(mut c: TxnCatalog, mut t: txn.ActiveTxn, wanted: MirrorState, given: Vec<u32>) -> str
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    c.refresh(mut t)?
+    let seen = plain_seen(c)
+    let listed = plain_listed(wanted.objects)
+    if seen != listed { return "the names show $seen, not $listed" }
+    for oid in given {
+        let found = plain_by_oid(c, oid)
+        let expected: Option<PlainObject> = if plain_at(wanted.objects, oid) is .Some(at) {
+            .Some(wanted.objects[at].clone())
+        } else {
+            .None
+        }
+        if found != expected { return "OID $oid shows $found, not $expected" }
+        let undeclared = new_uses()
+        let indexes = c.indexes_of(oid, mut undeclared)
+        let own = plain_indexes(wanted.objects, oid)
+        if indexes != own { return "$oid has the indexes $indexes, not $own" }
+    }
+    for at in 0..MIRROR_ROWS {
+        let stored = txn_value_unrecorded(mut t, mirror_key(at))?
+        let row = if wanted.rows[at] is .Some(number) { "$number" } else { "" }
+        let held = if stored is .Some(bytes) { std.bytes.to_str(bytes) ?? "damaged" } else { "" }
+        if held != row { return "row $at holds '$held', not '$row'" }
+    }
+    ""
+}
+
+priv fn mirror_check(mut c: TxnCatalog, mut t: txn.ActiveTxn, mut m: MirrorCase, who: u64)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match (try mirror_compare(mut c, mut t, m.txns[who].state, m.given)) {
+        .Ok(problem) => if !problem.is_empty() { mirror_blame(mut m, "transaction $who: $problem") },
+        .Err(error) => mirror_blame(mut m, "transaction $who could not look: $error"),
+    }
+}
+
+priv fn mirror_check_fresh(renewals: txn.Renewals, mut m: MirrorCase) needs { storage.KvStore, std.sys.Clock } {
+    let opened = try CatalogCache.open(FIRST_USER_OID, CatalogSettings {})
+    if move opened is .Ok(cache) {
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = TxnCatalog.open(cache)
+        let looked = try mirror_compare(mut c, mut t, m.newest, m.given)
+        c.close()
+        t.roll_back()
+        cache.release()
+        match looked {
+            .Ok(problem) => if !problem.is_empty() { mirror_blame(mut m, "a fresh catalog: $problem") },
+            .Err(error) => mirror_blame(mut m, "a fresh catalog could not look: $error"),
+        }
+    } else {
+        mirror_blame(mut m, "a fresh catalog could not be loaded")
+    }
+}
+
+priv fn mirror_do_change(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource, mut m: MirrorCase, who: u64, deed: CatDeed)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let wanted = plain_effect(m.txns[who].state.objects, deed).code.clone()
+    let savepoint = t.savepoint()
+    match (try cat_do(mut c, mut t, oids, deed)) {
+        .Ok(_) => {
+            if !wanted.is_empty() { mirror_blame(mut m, "$deed was done, not refused with $wanted") }
+            let made = plain_made(m.txns[who].state.objects, plain_seen(c), deed)
+            if m.given.contains(made) { mirror_blame(mut m, "the OID $made was given out twice") }
+            if made != 0 { m.given.push(made) }
+            mirror_note(mut m, who, .Deed { deed: deed.clone(), made })
+        },
+        .Err(error) => {
+            let code = error.sqlstate()
+            if code != wanted { mirror_blame(mut m, "$deed ended with '$code', not '$wanted'") }
+            c.rollback_to(mut t, savepoint)
+            mirror_reach(mut m, MIRROR_CODE, true)
+        },
+    }
+    t.release(savepoint)
+}
+
+priv fn mirror_do_put(mut t: txn.ActiveTxn, mut m: MirrorCase, who: u64, key: u64, is_clear: bool)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    m.next_value += 1
+    let value: Option<u64> = if is_clear { .None } else { .Some(m.next_value) }
+    let running = m.txns[who].running.len()
+    let marks = m.txns[who].marks.len()
+    let innermost: Option<u32> = if running > 0 { .Some(m.txns[who].running[running - 1]) } else { .None }
+    let is_older = innermost is .Some(number) && marks > 0 && number < m.txns[who].marks[marks - 1].number
+    let own = if is_older { t.begin_command() } else { innermost ?? t.begin_command() }
+    let change: txn.Written = if value is .Some(number) { .Set(std.bytes.of_str("$number")) } else { .Clear }
+    if (try t.write(own, mirror_key(key), move change)) is .Err(error) { mirror_blame(mut m, "a write ended with $error") }
+    if innermost != .Some(own) { t.end_command(own) }
+    mirror_note(mut m, who, .Row { key, value })
+}
+
+priv fn mirror_do(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource, mut m: MirrorCase, who: u64, act: MirrorAct)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match act {
+        .Nest => if m.txns[who].running.len() < MIRROR_MOST_COMMANDS {
+            m.txns[who].running.push(t.begin_command())
+            let running = m.txns[who].running.len()
+            mirror_reach(mut m, MIRROR_NESTED, running > 1)
+        },
+        .Unnest => {
+            let running = m.txns[who].running.len()
+            if running > 0 {
+                t.end_command(m.txns[who].running[running - 1])
+                m.txns[who].running.truncate(running - 1)
+            }
+        },
+        .Savepoint => mirror_mark(mut m, who, t.savepoint()),
+        .RollbackTo(back) => if mirror_chosen_mark(m, who, back) is .Some(mark) {
+            c.rollback_to(mut t, m.txns[who].marks[mark].number)
+            mirror_note_rollback(mut m, who, mark)
+            mirror_go_back(mut m, who, mark)
+        },
+        .Release(back) => if mirror_chosen_mark(m, who, back) is .Some(mark) {
+            t.release(m.txns[who].marks[mark].number)
+            m.txns[who].marks.truncate(mark)
+        },
+        .Change(deed) => mirror_do_change(mut c, mut t, oids, mut m, who, deed),
+        .Put { key, is_clear } => mirror_do_put(mut t, mut m, who, key, is_clear),
+        .Look(path) => {
+            let found = try c.look_up(mut t, { held, mut uses => cat_relation_oid(held, path, mut uses) })
+            let state = m.txns[who].state.objects.clone()
+            let wanted: Option<u32> = if plain_relation(state, path) is .Some(at) { .Some(state[at].oid) } else { .None }
+            let is_right = if found is .Ok(oid) { oid == wanted } else { false }
+            if !is_right { mirror_blame(mut m, "$path was looked up as $found, not $wanted") }
+        },
+        .Renew | .Finish { .. } => (),
+    }
+}
+
+priv fn mirror_take_version(mut t: txn.ActiveTxn, mut m: MirrorCase, who: u64) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let before = m.txns[who].version
+    match (try t.open_view()) {
+        .Ok(version) => {
+            m.txns[who].version = version
+            version != before
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn mirror_finish(move t: txn.ActiveTxn, mut m: MirrorCase, who: u64, commits: bool)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    if commits {
+        let count = m.txns[who].log.len()
+        let may_be_refused = m.landed > m.txns[who].landed
+        let end = cat_finish(move t, .Ok(()))
+        if end == "committed" {
+            let has_deed = m.txns[who].log.any({ logged => logged is .Deed { .. } })
+            mirror_reach(mut m, MIRROR_COMMITTED, has_deed)
+            m.newest = mirror_replayed(mut m, who, count)
+            if count > 0 { m.landed += 1 }
+        } else if end != "40001" || !may_be_refused {
+            mirror_blame(mut m, "the commit of transaction $who ended with $end")
+        }
+        mirror_reach(mut m, MIRROR_REFUSED, end == "40001")
+    } else {
+        t.roll_back()
+    }
+    m.txns[who] = MirrorTxn { state: m.newest.clone() }
+}
+
+priv fn mirror_renew(mut txns: Vec<txn.ActiveTxn>, renewals: txn.Renewals, settings: txn.TxnSettings, mut m: MirrorCase) -> Vec<u64>
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    cat_sleep(MIRROR_PASS_MS)
+    let _ = renewals.renew_due(settings)
+    let lost: Vec<u64> = []
+    for who in 0..txns.len() {
+        if !m.txns[who].has_view { continue }
+        let may_be_refused = m.landed > m.txns[who].landed
+        if mirror_take_version(mut txns[who], mut m, who) {
+            let has_deed = m.txns[who].log.any({ logged => logged is .Deed { .. } })
+            mirror_reach(mut m, MIRROR_MOVED, may_be_refused && has_deed)
+            mirror_rebase(mut m, who)
+        } else {
+            if !may_be_refused { mirror_blame(mut m, "transaction $who was not renewed, and nothing had changed") }
+            lost.push(who)
+        }
+    }
+    lost
+}
+
+priv fn mirror_play(
+    cache: CatalogCache,
+    renewals: txn.Renewals,
+    oids: OidSource,
+    settings: txn.TxnSettings,
+    start: MirrorState,
+    players: u64,
+    steps: Vec<MirrorStep>,
+    mistake: MirrorMistake,
+) -> MirrorCase
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let given: Vec<u32> = []
+    for one in start.objects { given.push(one.oid) }
+    let m = MirrorCase { newest: start.clone(), txns: [], mistake, given }
+    let txns = Vec.new_linear<txn.ActiveTxn>()
+    let catalogs = Vec.new_linear<TxnCatalog>()
+    for _ in 0..players {
+        m.txns.push(MirrorTxn { state: start.clone() })
+        txns.push_linear(txn.ActiveTxn.begin(renewals, settings))
+        catalogs.push_linear(TxnCatalog.open(cache))
+    }
+    for at in 0..steps.len() {
+        let step = steps[at].clone()
+        let ending: Vec<u64> = []
+        let commits = step.act is .Finish { commits: true }
+        if step.act is .Renew {
+            ending = mirror_renew(mut txns, renewals, settings, mut m)
+        } else if step.act is .Finish { .. } {
+            ending.push(step.who)
+        } else {
+            mirror_begin(mut m, step.who)
+            mirror_do(mut catalogs[step.who], mut txns[step.who], oids, mut m, step.who, step.act)
+        }
+        for who in ending {
+            let old = std.mem.replace<txn.ActiveTxn>(mut txns[who], txn.ActiveTxn.begin(renewals, settings))
+            mirror_finish(move old, mut m, who, commits)
+            let left = std.mem.replace<TxnCatalog>(mut catalogs[who], TxnCatalog.open(cache))
+            left.close()
+        }
+        if !ending.is_empty() { mirror_check_fresh(renewals, mut m) }
+        for who in 0..players {
+            if !m.txns[who].has_view || !m.problem.is_empty() { continue }
+            mirror_check(mut catalogs[who], mut txns[who], mut m, who)
+            let _ = mirror_take_version(mut txns[who], mut m, who)
+        }
+        if !m.problem.is_empty() { break }
+    }
+    for left in move catalogs { left.close() }
+    for left in move txns { left.roll_back() }
+    m
+}
+
+priv fn mirror_open(renewals: txn.Renewals, players: u64, steps: Vec<MirrorStep>, mistake: MirrorMistake) -> MirrorCase
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error }
+{
+    let cache = CatalogCache.open(FIRST_USER_OID, CatalogSettings {})?
+    defer CatalogCache.release(move cache)
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let c = TxnCatalog.open(cache)
+    let objects = base_state(plain_seen(c))
+    c.close()
+    let start = MirrorState { objects, rows: Vec.filled(MIRROR_ROWS, Option<u64>.None) }
+    let settings = txn.TxnSettings { renew_after_ms: MIRROR_DUE_MS, helpers_at_once: 1, ..txn.TxnSettings {} }
+    mirror_play(cache, renewals, oids, settings, start, players, steps, mistake)
+}
+
+priv fn mirror_run(base: storage.Rows, players: u64, steps: Vec<MirrorStep>, mistake: MirrorMistake) -> MirrorCase
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, storage.KvError, storage.CommitError }
+{
+    let limits = storage.SimLimits { idle_batch_ns: 1_000_000, first_version: BASE_FIRST_VERSION }
+    let world = storage.sim_world(limits, storage.SimPlan {})
+    defer Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { storage.SimKvStore(world, 0) } {
+        base_copy(base)?
+        mirror_open(renewals, players, steps, mistake)?
+    }
+}
+
+priv fn mirror_agrees(
+    mut tape: std.Tape,
+    base: storage.Rows,
+    scenes: [MirrorScene],
+    players: u64,
+    goals: Vec<str>,
+    mut counts: Vec<u64>,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let steps = mirror_draw_steps(mut tape, scenes, players)
+    let ran: Option<MirrorCase> = try mirror_run(base, players, steps, .Nothing)
+    let problem = if ran is .Some(m) { m.problem.clone() } else { "the world could not begin" }
+    if ran is .Some(m) {
+        for at in 0..goals.len() {
+            if m.goals.contains(goals[at]) { counts[at] += 1 }
+        }
+    }
+    if !problem.is_empty() {
+        tape.show("problem", problem)
+        tape.show("steps", steps)
+    }
+    problem.is_empty()
+}
+
+priv fn check_all_reached(goals: Vec<str>, counts: Vec<u64>) needs { std.test.Asserts } {
+    let missing: Vec<str> = []
+    for at in 0..goals.len() {
+        if counts[at] == 0 { missing.push(goals[at].clone()) }
+    }
+    std.test.assert_eq_str("goals never reached", std.text.join(missing, ", "), "")
+}
+
+priv fn check_mirror_finds(mistake: MirrorMistake, scene: MirrorScene)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { Error }
+{
+    let base = base_rows()?
+    let counts: Vec<u64> = [0]
+    verify.property(name: "mirror mistakes", seed: MIRROR_MISTAKE_SEED, trials: MIRROR_MISTAKE_TRIALS) { mut tape =>
+        let steps = mirror_draw_steps(mut tape, [scene], 1)
+        let ran: Option<MirrorCase> = try mirror_run(base, 1, steps, mistake)
+        if ran is .Some(m) && !m.problem.is_empty() { counts[0] += 1 }
+        true
+    }
+    check_all_reached(["$mistake is found"], counts)
+}
+
+test "a transaction sees its own schema changes, and after a rollback what a copy of the whole state says" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let base = base_rows()?
+        let goals: Vec<str> = []
+        for goal in MIRROR_KINDS { goals.push(goal.clone()) }
+        for goal in MIRROR_ALONE_GOALS { goals.push(goal.clone()) }
+        let counts: Vec<u64> = Vec.filled(goals.len(), 0)
+        verify.property(
+            name: "mirror alone",
+            seed: MIRROR_ALONE_SEED,
+            trials: MIRROR_TRIALS,
+            shrink_replays: MIRROR_SHRINKS,
+        ) { mut tape => mirror_agrees(mut tape, base, MIRROR_ALONE, 1, goals, mut counts) }
+        check_all_reached(goals, counts)
+    }
+}
+
+test "of two transactions that alternate each sees its own schema changes on the state of its snapshot" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let base = base_rows()?
+        let goals: Vec<str> = []
+        for goal in MIRROR_TOGETHER_GOALS { goals.push(goal.clone()) }
+        let counts: Vec<u64> = Vec.filled(goals.len(), 0)
+        verify.property(
+            name: "mirror together",
+            seed: MIRROR_TOGETHER_SEED,
+            trials: MIRROR_TRIALS,
+            shrink_replays: MIRROR_SHRINKS,
+        ) { mut tape => mirror_agrees(mut tape, base, MIRROR_TOGETHER, 2, goals, mut counts) }
+        check_all_reached(goals, counts)
+    }
+}
+
+test "the comparison finds a rollback that forgets to bring a dropped object back" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        check_mirror_finds(.RollbackForgetsDropped, .BringsBack)?
+    }
+}
+
+test "the comparison finds a rollback that keeps an index from after the savepoint" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        check_mirror_finds(.RollbackKeepsIndex, .TakesIndexBack)?
+    }
+}

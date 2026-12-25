@@ -14,7 +14,9 @@ Link it as an archive built by its own Makefile, and convert its JSON tree by ha
 
 Record: [ADR-0008](decisions/0008-postgresql-catalog-data.md)
 
-At build time, ingest `src/include/catalog/*.dat` from the pinned PostgreSQL 18 source (types, functions, operators, casts, aggregates, operator classes) to bootstrap `pg_catalog` and drive `tenax-binder`. Register Blood built-in implementations by PostgreSQL OID. Calling an unimplemented OID must raise a clear `FEATURE_NOT_SUPPORTED` (`0A000`) error naming the OID, never a silent wrong result.
+PostgreSQL's own files describe its types, functions, operators, casts, aggregates and operator classes. They bootstrap `pg_catalog` and drive `tenax-binder`. They are vendored in `third_party/postgres-catalog/`, and `testkit catalog-data` turns them into the rows of `tenax-catalog` in `pkg/catalog/data/boot_rows.blood`, as `genbki.pl` turns them into PostgreSQL's bootstrap data. `testkit catalog` compares those rows with PostgreSQL. What `initdb` adds or changes after its bootstrap is not in them, and each such difference is listed in `testkit/tables/catalog_differences.blood`.
+
+Register Blood built-in implementations by PostgreSQL OID. Calling an unimplemented OID must raise a clear `FEATURE_NOT_SUPPORTED` (`0A000`) error naming the OID, never a silent wrong result.
 
 ## Versions
 

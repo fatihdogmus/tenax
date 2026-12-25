@@ -1,0 +1,247 @@
+namespace catalog
+
+priv const WHOLE_TABLES: [u32; 6] = [PG_NAMESPACE, PG_CLASS, PG_ATTRIBUTE, PG_INDEX, PG_REWRITE, TENAX_LAYOUT]
+priv const RELATION_TABLES: [u32; 5] = [PG_CLASS, PG_ATTRIBUTE, PG_INDEX, PG_REWRITE, TENAX_LAYOUT]
+
+priv struct TableReads {
+    tables: Vec<u32> = []
+    reads: Vec<SpanRead> = []
+}
+
+priv fn reload_catalog(database: u32, base: Catalog, version: i64, settings: CatalogSettings) -> Option<Catalog>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = catalog_patience(settings)
+    loop {
+        let tx = begin_store(settings, .Some(version))?
+        let read = try read_changes(tx, database, base, settings)
+        storage.KvStore.cancel(move tx)
+        match move read {
+            .Ok(found) => {
+                let .Some(parts) = found else { return .None }
+                let kept = kept_versions(base, parts.loads)
+                return .Some(put_together(move kept, parts))
+            },
+            .Err(error) => pause_store(until, error)?,
+        }
+    }
+}
+
+priv fn first_catalog(database: u32, settings: CatalogSettings) -> Catalog
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let parts = first_parts(database, settings)?
+    let nothing = Vec.new_linear<Shared<ObjectVersion>>()
+    let base = put_together(move nothing, parts)
+    errdefer Catalog.release(move base)
+    let caught_up = catch_up(database, base, parts.version, settings)?
+    base.release()
+    caught_up
+}
+
+priv fn first_parts(database: u32, settings: CatalogSettings) -> CatalogParts
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until: Option<u64> = .None
+    loop {
+        let stamps = first_stamps(database, settings)?
+        let whole = TableReads {}
+        for table in WHOLE_TABLES { add_read(mut whole, database, table, []) }
+        add_read(mut whole, database, PG_DEPEND, [PG_REWRITE])
+        let (version, transactions) = read_whole(mut whole, settings)?
+        let assembled = try assemble_reads(database, whole)
+        match move assembled {
+            .Ok(found) => {
+                let Assembled { objects, broken } = move found
+                return CatalogParts { metadata: .None, version, stamps, loaded: objects, doubted: broken }
+            },
+            .Err(error) => { until = .Some(pause_torn(until, transactions, error, settings)?) },
+        }
+    }
+}
+
+priv fn assemble_reads(database: u32, whole: TableReads) -> Assembled fails { Error } {
+    let set = new_row_set()
+    add_table_reads(mut set, database, whole)?
+    assemble(set)
+}
+
+priv fn pause_torn(until: Option<u64>, transactions: u64, error: Error, settings: CatalogSettings) -> u64
+    needs { std.sys.Clock }
+    fails { Error }
+{
+    let last = until ?? catalog_patience(settings)
+    let may_be_torn = transactions > 1 && error is .Txn(.Damaged(_))
+    if !may_be_torn || std.sys.Clock.now() >= last { fail error.clone() }
+    std.sys.Clock.sleep(std.time.millis(STORE_PAUSE_MS))
+    last
+}
+
+priv fn catch_up(database: u32, base: Catalog, version: i64, settings: CatalogSettings) -> Catalog
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let at = version
+    loop {
+        if reload_catalog(database, base, at, settings)? is .Some(found) { return move found }
+        if std.tasks.scope_cancelled() { fail Error.Txn(.Cancelled) }
+        let fresh = begin_store(settings, .None)?
+        at = fresh.version
+        storage.KvStore.cancel(move fresh)
+    }
+}
+
+priv fn first_stamps(database: u32, settings: CatalogSettings) -> Vec<KeyStamp>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = catalog_patience(settings)
+    loop {
+        let tx = begin_store(settings, .None)?
+        let read = try read_opening(tx, database, settings)
+        storage.KvStore.cancel(move tx)
+        match read {
+            .Ok(.Some(stamps)) => return stamps.clone(),
+            .Ok(.None) => pause_store(until, store_error(STORE_TIMED_OUT))?,
+            .Err(error) => pause_store(until, error)?,
+        }
+    }
+}
+
+priv fn read_opening(tx: storage.Transaction, database: u32, settings: CatalogSettings) -> Option<Vec<KeyStamp>>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let .Some(values) = read_values(tx, [storage.format_version_key()], true)? else { return .None }
+    check_format(database, values[0])?
+    let reads: Vec<SpanRead> = [
+        SpanRead { rest: row_span(database, PG_DATABASE, [database]) },
+        SpanRead { rest: storage.schema_keys_span(database) },
+    ]
+    let is_whole = read_spans(tx, mut reads, settings)?
+    if !is_whole { return .None }
+    let rows = found_rows(database, PG_DATABASE, reads[0].rows)?
+    if rows.is_empty() { fail Error.NoDatabase(database) }
+    let row = database_of(rows[0])?
+    if row.connection_limit == UNUSABLE_DATABASE { fail Error.UnusableDatabase(row.name) }
+    .Some(key_stamps(reads[1].rows, database)?)
+}
+
+priv fn read_whole(mut whole: TableReads, settings: CatalogSettings) -> (i64, u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = catalog_patience(settings)
+    let transactions: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { fail Error.Txn(.Cancelled) }
+        let tx = begin_store(settings, .None)?
+        transactions += 1
+        let version = tx.version
+        let read = try read_spans(tx, mut whole.reads, settings)
+        storage.KvStore.cancel(move tx)
+        match read {
+            .Ok(is_whole) => {
+                if is_whole { return (version, transactions) }
+                until = catalog_patience(settings)
+            },
+            .Err(error) => pause_store(until, error)?,
+        }
+    }
+}
+
+priv fn read_changes(tx: storage.Transaction, database: u32, base: Catalog, settings: CatalogSettings) -> Option<CatalogParts>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let keys: Vec<Vec<u8>> = [storage.METADATA_VERSION_KEY.to_vec(), storage.format_version_key()]
+    let .Some(values) = read_values(tx, keys, true)? else { return .None }
+    check_format(database, values[1])?
+    let listed: Vec<SpanRead> = [SpanRead { rest: storage.schema_keys_span(database) }]
+    let is_listed = read_spans(tx, mut listed, settings)?
+    if !is_listed { return .None }
+    let stamps = key_stamps(listed[0].rows, database)?
+    let loads = base.data.with({ data => wanted_loads(data, stamps) })
+    let .Some(set) = read_objects(tx, database, loads, settings)? else { return .None }
+    let Assembled { objects, broken } = assemble(set)
+    if !broken.is_empty() { fail damaged("the catalog rows of relation ${broken[0].oid} do not fit together") }
+    .Some(CatalogParts { metadata: values[0].clone(), version: tx.version, stamps, loads, loaded: objects })
+}
+
+priv fn wanted_loads(data: CatalogData, stamps: Vec<KeyStamp>) -> Vec<ObjectLoad> {
+    let loads = plan_reload(data.stamps, stamps)
+    for doubt in data.doubted {
+        if loads.any({ load => load.oid == doubt.oid }) { continue }
+        loads.push(ObjectLoad { oid: doubt.oid, class: doubt.class, stamp: stamp_in(stamps, doubt.oid) })
+    }
+    loads
+}
+
+priv fn read_objects(tx: storage.Transaction, database: u32, loads: Vec<ObjectLoad>, settings: CatalogSettings) -> Option<RowSet>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let rows = TableReads {}
+    for load in loads {
+        match load.class {
+            .Schema => add_read(mut rows, database, PG_NAMESPACE, [load.oid]),
+            .Relation => {
+                for table in RELATION_TABLES { add_read(mut rows, database, table, [load.oid]) }
+            },
+        }
+    }
+    let has_rows = read_spans(tx, mut rows.reads, settings)?
+    if !has_rows { return .None }
+    let set = new_row_set()
+    add_table_reads(mut set, database, rows)?
+    let uses = TableReads {}
+    for rule in set.rules.values_view() { add_read(mut uses, database, PG_DEPEND, [PG_REWRITE, rule.oid]) }
+    let has_uses = read_spans(tx, mut uses.reads, settings)?
+    if !has_uses { return .None }
+    add_table_reads(mut set, database, uses)?
+    .Some(set)
+}
+
+priv fn add_read(mut to: TableReads, database: u32, table: u32, first_columns: Vec<u32>) {
+    to.tables.push(table)
+    to.reads.push(SpanRead { rest: row_span(database, table, first_columns) })
+}
+
+priv fn add_table_reads(mut set: RowSet, database: u32, from: TableReads) fails { Error } {
+    for at in 0..from.tables.len() {
+        let rows = found_rows(database, from.tables[at], from.reads[at].rows)?
+        add_rows(mut set, from.tables[at], rows) catch { types.Damaged { reason } => fail damaged(reason) }
+    }
+}
+
+priv fn key_stamps(rows: storage.Rows, database: u32) -> Vec<KeyStamp> fails { Error } {
+    read_key_stamps(rows, database) catch { types.Damaged { reason } => fail damaged(reason) }
+}
+
+priv fn database_of(found: FoundRow) -> DatabaseRow fails { Error } {
+    read_database(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+}
+
+priv fn check_format(database: u32, value: Option<Vec<u8>>) fails { Error } {
+    match value {
+        .Some(stored) => check_format_value(stored)?,
+        .None => fail Error.NoDatabase(database),
+    }
+}
+
+priv fn check_format_for_writing(value: Option<Vec<u8>>) fails { Error } {
+    match value {
+        .Some(stored) => check_format_value(stored)?,
+        .None => fail damaged("the cluster has no format version"),
+    }
+}
+
+priv fn check_format_value(stored: Vec<u8>) fails { Error } {
+    storage.check_format_version(stored) catch {
+        types.Damaged { reason } => fail damaged(reason),
+        storage.UnknownFormat { place, version } => fail Error.UnknownFormat(storage.UnknownFormat { place, version }),
+    }
+}

@@ -1,0 +1,566 @@
+namespace txn
+
+priv const STAMP_KEY_COUNT: u64 = 4
+priv const STAMP_TAKEN_BACK: str = "a rollback took back a stamp"
+priv const STAMP_KEPT_OLDER: str = "a rollback kept an older stamp of the same key"
+priv const STAMP_OUTER_KEPT: str = "a rollback kept a stamp that an outer command made after an inner one"
+
+priv fn stamp_key(at: u64) -> Vec<u8> {
+    match at {
+        0 => [97],
+        1 => [98],
+        2 => [99],
+        _ => [100],
+    }
+}
+
+priv fn stamp_initial(at: u64) -> Vec<u8> {
+    let value: Vec<u8> = b"before-"
+    value.push((48 + at).to_u8())
+    value
+}
+
+priv fn stamp_written_value(at: u64) -> Vec<u8> {
+    let value: Vec<u8> = b"after-"
+    value.push((48 + at).to_u8())
+    value
+}
+
+priv struct StampMark {
+    command: u32
+    key: u64
+    suffix: Vec<u8>
+}
+
+priv struct WriteMark {
+    command: u32
+    key: u64
+    value: Vec<u8>
+}
+
+priv struct StampModel {
+    stamps: Vec<StampMark>
+    writes: Vec<WriteMark>
+    next_value: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum StampScene {
+    StampKey
+    WriteKey
+    RollbackStamp
+    KeepOlder
+    StampAndRelease
+    RollbackWrite
+    OuterAfterInner
+}
+
+priv fn stamp_draw_scene(mut tape: std.Tape) -> StampScene {
+    match tape.pick(7) {
+        0 => .StampKey,
+        1 => .WriteKey,
+        2 => .RollbackStamp,
+        3 => .KeepOlder,
+        4 => .StampAndRelease,
+        5 => .RollbackWrite,
+        _ => .OuterAfterInner,
+    }
+}
+
+priv fn stamp_draw_suffix(mut tape: std.Tape) -> Vec<u8> { tape.bytes(tape.pick(5)) }
+
+priv fn stamp_model_rollback(mut model: StampModel, savepoint: u32, mut reached: verify.ReachTracker) {
+    let removed = false
+    let kept_older = false
+    for at in 0..model.stamps.len() {
+        if model.stamps[at].command >= savepoint {
+            removed = true
+            for other in 0..model.stamps.len() {
+                let is_older = model.stamps[other].key == model.stamps[at].key && model.stamps[other].command < savepoint
+                if is_older { kept_older = true }
+            }
+        }
+    }
+    let _ = reached.sometimes(STAMP_TAKEN_BACK, removed)
+    let _ = reached.sometimes(STAMP_KEPT_OLDER, kept_older)
+    model.stamps.retain({ mark => mark.command < savepoint })
+    model.writes.retain({ mark => mark.command < savepoint })
+}
+
+priv fn stamp_model_suffix(model: StampModel, key: u64) -> Option<Vec<u8>> {
+    let best: u64 = std.u64.MAX
+    for at in 0..model.stamps.len() {
+        let is_better = if best == std.u64.MAX { true } else { model.stamps[at].command < model.stamps[best].command }
+        if model.stamps[at].key == key && is_better { best = at }
+    }
+    if best == std.u64.MAX { .None } else { .Some(model.stamps[best].suffix.clone()) }
+}
+
+priv fn stamp_model_write(model: StampModel, key: u64) -> Option<Vec<u8>> {
+    let value: Option<Vec<u8>> = .None
+    for at in 0..model.writes.len() {
+        if model.writes[at].key == key { value = .Some(model.writes[at].value.clone()) }
+    }
+    value
+}
+
+priv fn stamp_expected(
+    model: StampModel,
+    key: u64,
+    initial: [u8],
+    stamp: [u8; 10],
+) -> Vec<u8> {
+    if stamp_model_suffix(model, key) is .Some(suffix) {
+        let expected: Vec<u8> = []
+        expected.push_bytes(stamp)
+        expected.push_bytes(suffix)
+        return expected
+    }
+    if stamp_model_write(model, key) is .Some(value) { return value }
+    initial.to_vec()
+}
+
+priv fn stamp_play_scene(
+    mut tape: std.Tape,
+    mut t: ActiveTxn,
+    mut model: StampModel,
+    stamp_keys: u64,
+    scene: StampScene,
+    mut reached: verify.ReachTracker,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    match scene {
+        .StampKey => {
+            let key_at = tape.pick(stamp_keys)
+            let suffix = stamp_draw_suffix(mut tape)
+            let command = t.begin_command()
+            t.stamp(command, stamp_key(key_at), suffix)?
+            t.end_command(command)
+            model.stamps.push(StampMark { command, key: key_at, suffix: move suffix })
+        },
+        .WriteKey => {
+            let key_at = stamp_keys + tape.pick(STAMP_KEY_COUNT - stamp_keys)
+            let value = stamp_written_value(model.next_value)
+            model.next_value += 1
+            let command = t.begin_command()
+            t.write(command, stamp_key(key_at), .Set(value.clone()))?
+            t.end_command(command)
+            model.writes.push(WriteMark { command, key: key_at, value: move value })
+        },
+        .RollbackStamp => {
+            let savepoint = t.savepoint()
+            let key_at = tape.pick(stamp_keys)
+            let suffix = stamp_draw_suffix(mut tape)
+            let command = t.begin_command()
+            t.stamp(command, stamp_key(key_at), suffix)?
+            t.end_command(command)
+            model.stamps.push(StampMark { command, key: key_at, suffix: move suffix })
+            stamp_model_rollback(mut model, savepoint, mut reached)
+            t.rollback_to(savepoint)
+        },
+        .KeepOlder => {
+            let key_at = tape.pick(stamp_keys)
+            let old_suffix = stamp_draw_suffix(mut tape)
+            let first = t.begin_command()
+            t.stamp(first, stamp_key(key_at), old_suffix)?
+            t.end_command(first)
+            model.stamps.push(StampMark { command: first, key: key_at, suffix: move old_suffix })
+            let savepoint = t.savepoint()
+            let new_suffix = stamp_draw_suffix(mut tape)
+            let second = t.begin_command()
+            t.stamp(second, stamp_key(key_at), new_suffix)?
+            t.end_command(second)
+            model.stamps.push(StampMark { command: second, key: key_at, suffix: move new_suffix })
+            stamp_model_rollback(mut model, savepoint, mut reached)
+            t.rollback_to(savepoint)
+        },
+        .StampAndRelease => {
+            let savepoint = t.savepoint()
+            let key_at = tape.pick(stamp_keys)
+            let suffix = stamp_draw_suffix(mut tape)
+            let command = t.begin_command()
+            t.stamp(command, stamp_key(key_at), suffix)?
+            t.end_command(command)
+            model.stamps.push(StampMark { command, key: key_at, suffix: move suffix })
+            t.release(savepoint)
+        },
+        .RollbackWrite => {
+            let savepoint = t.savepoint()
+            let key_at = stamp_keys + tape.pick(STAMP_KEY_COUNT - stamp_keys)
+            let value = stamp_written_value(model.next_value)
+            model.next_value += 1
+            let command = t.begin_command()
+            t.write(command, stamp_key(key_at), .Set(value.clone()))?
+            t.end_command(command)
+            model.writes.push(WriteMark { command, key: key_at, value: move value })
+            stamp_model_rollback(mut model, savepoint, mut reached)
+            t.rollback_to(savepoint)
+        },
+        .OuterAfterInner => {
+            let key_at = tape.pick(stamp_keys)
+            let outer = t.begin_command()
+            let savepoint = t.savepoint()
+            let inner_suffix = stamp_draw_suffix(mut tape)
+            let inner = t.begin_command()
+            t.stamp(inner, stamp_key(key_at), inner_suffix)?
+            t.end_command(inner)
+            model.stamps.push(StampMark { command: inner, key: key_at, suffix: move inner_suffix })
+            let outer_suffix = stamp_draw_suffix(mut tape)
+            t.stamp(outer, stamp_key(key_at), outer_suffix)?
+            model.stamps.push(StampMark { command: outer, key: key_at, suffix: move outer_suffix })
+            t.rollback_to(savepoint)
+            t.end_command(outer)
+            stamp_model_rollback(mut model, savepoint, mut reached)
+            let kept_outer = model.stamps.any({ mark => mark.key == key_at && mark.command == outer })
+            let _ = reached.sometimes(STAMP_OUTER_KEPT, kept_outer)
+        },
+    }
+}
+
+priv fn stamp_commit_stamp(move end: CommitEnd) -> Option<[u8; 10]> {
+    match move end {
+        .Committed(.Some(commit)) => .Some(commit.stamp),
+        .Committed(.None) => .None,
+        .Refused(error) => {
+            let _ = error.sqlstate()
+            Option.None
+        },
+        .Unknown(token) => {
+            let CommitUnknownToken { marker: _, bucket: _ } = move token
+            Option.None
+        },
+    }
+}
+
+priv fn stamp_history_case(mut tape: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error, storage.KvError, storage.CommitError }
+{
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        for at in 0..STAMP_KEY_COUNT { live_put(stamp_key(at), stamp_initial(at))? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let model = StampModel { stamps: [], writes: [], next_value: 0 }
+        let stamp_keys = 1 + tape.pick(3)
+        for _ in 0..3 + tape.pick(4) {
+            let scene = stamp_draw_scene(mut tape)
+            stamp_play_scene(mut tape, mut t, mut model, stamp_keys, scene, mut reached)?
+        }
+        match stamp_commit_stamp(t.commit()) {
+            .Some(stamp) => {
+                let all_right = true
+                for at in 0..STAMP_KEY_COUNT {
+                    let expected = stamp_expected(model, at, stamp_initial(at), stamp)
+                    if live_stored(world, stamp_key(at)) != .Some(expected) { all_right = false }
+                }
+                all_right
+            },
+            .None => false,
+        }
+    }
+}
+
+test "stamps follow the commands, savepoints, rollbacks and releases of a history" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, STAMP_TAKEN_BACK)
+    reached.expect(.Sometimes, STAMP_KEPT_OLDER)
+    reached.expect(.Sometimes, STAMP_OUTER_KEPT)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        verify.property(name: "stamp histories", seed: 620, trials: 1_000) { mut t =>
+            stamp_history_case(mut t, mut reached) ?? false
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn stamp_alone(renewals: Renewals, key: [u8], suffix: [u8]) -> Option<[u8; 10]>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    let command = t.begin_command()
+    t.stamp(command, key, suffix)?
+    t.end_command(command)
+    stamp_commit_stamp(t.commit())
+}
+
+priv fn stamp_ends_right(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    key: [u8],
+    stamp: Option<[u8; 10]>,
+    suffix: [u8],
+) -> bool {
+    let .Some(bytes) = stamp else { return false }
+    let expected = bytes.to_vec()
+    expected.push_bytes(suffix)
+    live_stored(world, key) == .Some(expected)
+}
+
+test "the metadata version key holds the stamp of the commit" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let stamp = stamp_alone(renewals, storage.METADATA_VERSION_KEY, [])?
+        assert stamp_ends_right(world, storage.METADATA_VERSION_KEY, stamp, [])
+        let reader = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move reader)
+        assert live_get(mut reader, storage.METADATA_VERSION_KEY)? == live_stored(world, storage.METADATA_VERSION_KEY)
+        reader.roll_back()
+        assert live_commits(world) == 1
+    }
+}
+
+test "a read of a key that another transaction stamps is refused, and one that did not commits" {
+    for read_before in [true, false] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let one = ActiveTxn.begin(renewals, TxnSettings {})
+            errdefer ActiveTxn.roll_back(move one)
+            if read_before { let _ = live_get(mut one, "k")? }
+            assert stamp_alone(renewals, "k", "s")? is .Some(_)
+            live_write(mut one, "z", "1")?
+            std.test.assert_eq_str("$read_before", live_end(move one), if read_before { "40001" } else { "committed" })
+            let wanted: Option<Vec<u8>> = if read_before { .None } else { .Some(b"1") }
+            assert live_stored(world, "z") == wanted
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StampUse { GetThenStamp, StampThenGet, DeclareThenStamp, StampThenDeclare, OnlyStamp }
+
+priv fn stamp_with_use(mut t: ActiveTxn, how: StampUse) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let version = t.open_view()?
+    let spans: Vec<storage.Span> = [key_span("k")]
+    if how is .GetThenStamp { let _ = live_get(mut t, "k")? }
+    if how is .DeclareThenStamp { assert t.declare_reads_at(spans, version)? }
+    let command = t.begin_command()
+    t.stamp(command, "k", "s")?
+    t.end_command(command)
+    if how is .StampThenGet { let _ = live_get(mut t, "k")? }
+    if how is .StampThenDeclare { assert t.declare_reads_at(spans, version)? }
+}
+
+test "who uses a key and stamps it, in either order, is refused if a rival stamped it meanwhile" {
+    for how in [StampUse.GetThenStamp, .StampThenGet, .DeclareThenStamp, .StampThenDeclare, .OnlyStamp] {
+        for has_rival in [true, false] {
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let renewals = Renewals.new()
+            defer Renewals.release(move renewals)
+            provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+                live_put("k", "old")?
+                let t = ActiveTxn.begin(renewals, TxnSettings {})
+                errdefer ActiveTxn.roll_back(move t)
+                stamp_with_use(mut t, how)?
+                if has_rival { assert stamp_alone(renewals, "k", "s")? is .Some(_) }
+                let is_refused = has_rival && !(how is .OnlyStamp)
+                std.test.assert_eq_str("$how, rival $has_rival", live_end(move t), if is_refused { "40001" } else { "committed" })
+            }
+        }
+    }
+}
+
+test "a read started before its key is stamped still reads the old value" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("k", "old")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let read = t.start_get("k", .Latest)?
+        let command = t.begin_command()
+        t.stamp(command, "k", "tail")?
+        t.end_command(command)
+        let old = t.take_value(read)?
+        assert old == .Some(b"old")
+        assert stamp_ends_right(world, "k", stamp_commit_stamp(t.commit()), "tail")
+    }
+}
+
+priv struct StampSizeNote {
+    counted: u64 = 0
+    stored: u64 = 0
+}
+
+priv layer StampSizeAtCommit(note: std.sync.Shared<std.sync.Mutex<StampSizeNote>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        storage.KvStore.start_read(tx, 0, .Size)
+        if storage.KvStore.wait_answer(tx) is .Some(answer) {
+            if answer.found is .Size(bytes) { note.with_mutex { mut seen => seen.stored = bytes } }
+        }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv fn stamp_size_draw_key(mut tape: std.Tape, base: u8) -> Vec<u8> {
+    Vec.filled(1 + tape.pick(20), base + tape.pick(3).to_u8())
+}
+
+priv fn stamp_size_step(mut t: ActiveTxn, mut tape: std.Tape)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    match tape.pick(8) {
+        0 => { let _ = live_get(mut t, stamp_size_draw_key(mut tape, 97))? },
+        1 => t.lock(stamp_size_draw_key(mut tape, 103), .Update)?,
+        2 => t.lock(stamp_size_draw_key(mut tape, 103), .Share)?,
+        3 => {
+            let key = stamp_size_draw_key(mut tape, 100)
+            let command = t.begin_command()
+            t.write(command, key, .Clear)?
+            t.end_command(command)
+        },
+        4 => {
+            let key = stamp_size_draw_key(mut tape, 100)
+            let savepoint = t.savepoint()
+            live_write(mut t, key, "gone")?
+            t.rollback_to(savepoint)
+        },
+        5 => {
+            let key = stamp_size_draw_key(mut tape, 100)
+            let value = tape.bytes(tape.pick(30))
+            let command = t.begin_command()
+            t.write(command, key, .Set(value))?
+            t.end_command(command)
+        },
+        6 => {
+            let key = stamp_size_draw_key(mut tape, 106)
+            let suffix = tape.bytes(tape.pick(8))
+            let command = t.begin_command()
+            t.stamp(command, key, suffix)?
+            t.end_command(command)
+        },
+        _ => {
+            let key = stamp_size_draw_key(mut tape, 106)
+            let suffix = tape.bytes(tape.pick(8))
+            let savepoint = t.savepoint()
+            let command = t.begin_command()
+            t.stamp(command, key, suffix)?
+            t.end_command(command)
+            t.rollback_to(savepoint)
+        },
+    }
+}
+
+priv fn stamp_size_counts_enough(mut tape: std.Tape, note: std.sync.Shared<std.sync.Mutex<StampSizeNote>>) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    let first_key = stamp_size_draw_key(mut tape, 106)
+    let first_suffix = tape.bytes(tape.pick(8))
+    let first_command = t.begin_command()
+    t.stamp(first_command, first_key, first_suffix)?
+    t.end_command(first_command)
+    for _ in 0..tape.pick(12) { stamp_size_step(mut t, mut tape)? }
+    let counted = counted_bytes(t)
+    note.with_mutex { mut seen => seen.counted = counted }
+    let end = live_end(move t)
+    end == "committed" || end == "nothing sent"
+}
+
+priv fn stamp_size_case(mut tape: std.Tape) -> bool needs { storage.KvStore, std.sys.Clock } {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let note = std.sync.Shared.new_mutex<StampSizeNote>(StampSizeNote {})
+    defer std.sync.Shared.release_mutex(move note)
+    let has_ended = provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), StampSizeAtCommit(note) } {
+        stamp_size_counts_enough(mut tape, note) ?? false
+    }
+    let (counted, stored) = note.with_mutex { mut seen => (seen.counted, seen.stored) }
+    has_ended && counted >= stored
+}
+
+test "what a transaction counts is never less than what the store counts with stamps" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        verify.property(name: "stamp sizes", seed: 621, trials: 400) { mut t => stamp_size_case(mut t) }
+    }
+}
+
+priv fn stamp_fill(settings: TxnSettings, key: [u8], suffix: [u8]) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, settings)
+    let command = t.begin_command()
+    match (try t.stamp(command, key, suffix)) {
+        .Ok(_) => {
+            t.end_command(command)
+            live_end(move t)
+        },
+        .Err(error) => {
+            let code = error.sqlstate()
+            t.roll_back()
+            code
+        },
+    }
+}
+
+test "a stamp that goes over the size limit fails with 54000" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let suffix: Vec<u8> = b"suffix"
+        let operand = stamp_operand(suffix)
+        let cost = marker_cost() + key_span_bytes(storage.format_version_key()) + set_bytes("k", operand)
+        let fits = TxnSettings { limits: TxnLimits { bytes: cost }, ..TxnSettings {} }
+        std.test.assert_eq_str("fits", stamp_fill(fits, "k", suffix), "committed")
+        let too_big = TxnSettings { limits: TxnLimits { bytes: cost - 1 }, ..TxnSettings {} }
+        std.test.assert_eq_str("too big", stamp_fill(too_big, "k", suffix), "54000")
+    }
+}
+
+test "latest_command names the command that wrote a key last" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        assert t.latest_command("missing") is .None
+        let first = t.begin_command()
+        t.write(first, "a", .Set(b"one"))?
+        t.end_command(first)
+        assert t.latest_command("a") == .Some(first)
+        let savepoint = t.savepoint()
+        let second = t.begin_command()
+        t.write(second, "a", .Set(b"two"))?
+        t.end_command(second)
+        assert t.latest_command("a") == .Some(second)
+        t.rollback_to(savepoint)
+        assert t.latest_command("a") == .Some(first)
+        let point = t.savepoint()
+        let third = t.begin_command()
+        t.write(third, "c", .Set(b"three"))?
+        t.end_command(third)
+        assert t.latest_command("c") == .Some(third)
+        t.rollback_to(point)
+        assert t.latest_command("c") is .None
+        assert t.latest_command("a") == .Some(first)
+        t.roll_back()
+    }
+}

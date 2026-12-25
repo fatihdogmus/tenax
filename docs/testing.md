@@ -101,6 +101,26 @@ The simulation has no judge of its own. It records what every transaction did an
 
 For more seeds, name the first one and their number: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test pkg/txn/simulation/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Tokens may not repeat a failure exactly ([why](#simulation-generated-input-and-model-checking)).
 
+### The tests of the catalog
+
+The package `tenax-catalog` has two kinds of test for transactions that overlap. Both use one plain model of schemas, tables, indexes and views, which also says what each schema change affects. The model follows [catalog.md](catalog.md#which-transactions-a-schema-change-aborts), not the code.
+
+| Test | What it does | What it finds |
+|---|---|---|
+| Stateful comparison | Runs a random history of commands, savepoints, schema changes, row writes and renewals on one transaction, or on two that alternate. The model copies its whole state at each savepoint. After every step all lookups must agree. | A rollback that forgets or keeps too much, a wrong refusal, and a catalog that differs from a fresh one after the commit. |
+| Simulation | Runs a few simulated servers in the interpreter, each with its cache, its OIDs and a renewer. Writers and schema changes meet on few objects. | Races between schema changes, writers, reloads and renewals on several servers. |
+
+Beside each table the simulation keeps an ordinary row that says what the last schema change made of it. Whoever looks the table up also reads that row at its snapshot. **The catalog and the row must always agree,** because a transaction uses the catalog of its own read version. The judge checks these rules too:
+
+* **A writer that landed used nothing that another had changed** between the version at which it declared the use and its own landing.
+* **Every `40001` has a cause:** after the first snapshot of the transaction, another one landed and changed an object, a name or a dependency that it had used. Any other failure needs a fault in the plan.
+* **The entries fit together:** both sides of every dependency exist, every relation has its schema, its columns and its layout, every index its table, every view its rule, and no two objects share a name.
+* **An updated cache equals a freshly loaded catalog** of the same version.
+* **The landed schema changes, one after the other, give the catalog at the end,** and no OID is given out twice.
+* **After the faults** every session can look something up, change the schema and write.
+
+Some tests put a mistake into the session or into the model, and require it to be found. For more seeds, use the command of the section above with `pkg/catalog/simulation/catalog_seeds_tests.blood`.
+
 ## Comparison modes
 
 Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)

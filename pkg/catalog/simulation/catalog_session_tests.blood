@@ -1,0 +1,349 @@
+namespace catalog
+
+priv const CATSIM_LAST_TRIES: u64 = 10
+priv const CATSIM_TRIES: u64 = 3
+priv const CATSIM_POLL_NS: i64 = 500_000
+priv const CATSIM_MOST_POLLS: u64 = 4_000
+priv const CATSIM_COMPARISONS: u64 = 3
+priv const CATSIM_RESOLVE_MS: u64 = 500
+priv const CATSIM_FAULTS_END_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum CatsimMistake { Nothing, DropFromCatalog, NewestCatalog, Undeclared }
+
+@derive(Eq, Show)
+priv enum CatsimDo {
+    Open
+    Reopen
+    Look(str)
+    Write
+    Change(CatDeed)
+    Toggle(str)
+    Tell(u64)
+    Await(u64)
+    Pause(i64)
+}
+
+priv linear struct CatsimServer {
+    cache: CatalogCache
+    oids: OidSource
+    renewals: txn.Renewals
+}
+
+priv struct CatsimLog {
+    attempts: Vec<CatsimAttempt> = []
+    sent: Vec<Vec<u64>>
+    told: Vec<u64> = []
+    problems: Vec<str> = []
+    done: u64 = 0
+    waits: u64 = 0
+    compared: u64 = 0
+    loaded_again: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct CatsimShown {
+    metadata: Option<Vec<u8>>
+    shown: str
+}
+
+priv layer CatsimSent(log: Shared<Mutex<CatsimLog>>, session: u64): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        log.with_mutex { mut held => held.sent[session].push(id) }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv layer CatsimWaits(log: Shared<Mutex<CatsimLog>>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        if d.ns == std.time.millis(SHELF_LOOK_MS).ns { log.with_mutex { mut held => held.waits += 1 } }
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv layer CatsimRandom(seed: u64): std.sys.Random {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> {
+        let call = calls.with_mutex { mut count =>
+            count += 1
+            count
+        }
+        std.rand.stream_bytes(seed + call, n)
+    }
+}
+
+priv fn catsim_open_server(settings: CatalogSettings) -> CatsimServer needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let cache = CatalogCache.open(FIRST_USER_OID, settings)?
+    CatsimServer { cache: move cache, oids: OidSource.new(), renewals: txn.Renewals.new() }
+}
+
+priv fn catsim_close_server(move server: CatsimServer) {
+    let CatsimServer { cache, oids, renewals } = move server
+    cache.release()
+    oids.release()
+    renewals.release()
+}
+
+priv fn catsim_landed(world: Shared<Mutex<storage.SimWorld>>) -> u64 { world.with_mutex { mut w => w.counts().commits } }
+
+priv fn catsim_blame(log: Shared<Mutex<CatsimLog>>, problem: str) {
+    if !problem.is_empty() { log.with_mutex { mut held => held.problems.push(problem.clone()) } }
+}
+
+priv fn catsim_await(log: Shared<Mutex<CatsimLog>>, flag: u64) needs { std.sys.Clock } {
+    for _ in 0..CATSIM_MOST_POLLS {
+        if log.with_mutex({ mut held => held.told.contains(flag) }) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: CATSIM_POLL_NS })
+    }
+}
+
+priv fn catsim_find(c: TxnCatalog, path: str, mut uses: Uses) -> Vec<PlainObject> {
+    if cat_relation_oid(c, path, mut uses) is .Some(oid) {
+        for index in c.indexes_of(oid, mut uses) {
+            let held = c.object(index, mut uses)
+            if move held is .Some(version) { Shared.release<ObjectVersion>(move version) }
+        }
+    }
+    plain_seen(c)
+}
+
+priv fn catsim_touches(state: Vec<PlainObject>, path: str) -> Vec<PlainTouch> {
+    let touches = plain_look(state, path)
+    if plain_relation(state, path) is .Some(at) {
+        for index in plain_indexes(state, state[at].oid) { plain_touch(mut touches, .Object(index)) }
+    }
+    touches
+}
+
+priv fn catsim_newest(cache: CatalogCache) -> Vec<PlainObject> {
+    let newest = TxnCatalog.open(cache)
+    let state = plain_seen(newest)
+    newest.close()
+    state
+}
+
+priv fn catsim_look(mut c: TxnCatalog, mut t: txn.ActiveTxn, mut own: CatsimAttempt, path: str, landed: u64, mistake: CatsimMistake) -> str
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let state: Vec<PlainObject> = match mistake {
+        .NewestCatalog => catsim_newest(c.cache),
+        .Undeclared => {
+            c.refresh(mut t)?
+            plain_seen(c)
+        },
+        .Nothing | .DropFromCatalog => c.look_up(mut t, { held, mut uses => catsim_find(held, path, mut uses) })?,
+    }
+    let since = if mistake is .NewestCatalog { own.began } else { c.version }
+    let touches = catsim_touches(state, path)
+    for touch in touches { own.uses.push(CatsimUse { touch: touch.clone(), since }) }
+    own.looks.push(CatsimLook { touches, since, landed })
+    let (schema, name) = plain_split(path)
+    let .Some(at) = plain_named(state, 0, schema) else { return "" }
+    let place = BesidePlace { schema: state[at].oid, name }
+    let shown = plain_shown(state, place)
+    let beside = beside_read(mut t, place)?
+    if shown == beside { return "" }
+    "$CATSIM_BESIDE: session ${own.session} at version $since saw '$shown' as $path, and beside it '$beside'"
+}
+
+priv fn catsim_careless_drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, path: str) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let command = t.begin_command()
+    let target = cat_relation(mut c, mut t, path)?
+    let fallen: Vec<Fallen> = []
+    for oid in plain_fallen(plain_seen(c), target) {
+        fallen.push(Fallen { class: .Relation, oid, on: target, is_silent: false })
+    }
+    fallen.reverse()
+    let plan = settled(c.look_up(mut t, { held, mut uses => try plan_drop(held, fallen, mut uses) })?)?
+    let writer = writer_of(c, command)
+    for object in plan.objects { remove_object(mut c, mut t, writer, object)? }
+    stamp_metadata(mut t, writer)?
+    t.end_command(command)
+}
+
+priv fn catsim_do_deed(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource, deed: CatDeed, mistake: CatsimMistake)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if mistake is .DropFromCatalog && deed is .DropRelation { name, .. } { return catsim_careless_drop(mut c, mut t, name)? }
+    let _ = cat_do(mut c, mut t, oids, deed)?
+}
+
+priv fn catsim_is_refusal(code: str) -> bool { code.starts_with("42") || code == "3F000" || code == "2BP01" }
+
+priv fn catsim_change(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    mut own: CatsimAttempt,
+    deed: CatDeed,
+    mistake: CatsimMistake,
+) -> str needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    c.refresh(mut t)?
+    let since = c.version
+    let before = plain_seen(c)
+    let effect = plain_effect(before, deed)
+    let savepoint = t.savepoint()
+    let did = try catsim_do_deed(mut c, mut t, oids, deed, mistake)
+    let code = if did is .Err(error) { error.sqlstate() } else { "" }
+    let has_failed = !code.is_empty() && !catsim_is_refusal(code)
+    let is_vague = has_failed || c.version != since
+    if is_vague {
+        own.is_vague = true
+    } else {
+        for touch in effect.uses { own.uses.push(CatsimUse { touch: touch.clone(), since }) }
+    }
+    if has_failed {
+        settled(move did)?
+        return ""
+    }
+    if code.is_empty() {
+        let seen = plain_seen(c)
+        own.done.push(CatsimDone { deed: deed.clone(), made: plain_made(before, seen, deed) })
+        for place in beside_changed(before, seen) { catsim_tell_beside(mut c, mut t, place)? }
+    } else {
+        own.refusals.push(CatsimRefusal { deed: deed.clone(), code: code.clone() })
+        c.rollback_to(mut t, savepoint)
+    }
+    t.release(savepoint)
+    if is_vague || code == effect.code { return "" }
+    "$CATSIM_WRONG_CODE: session ${own.session} did $deed and was told '$code', not '${effect.code}'"
+}
+
+priv fn catsim_tell_beside(mut c: TxnCatalog, mut t: txn.ActiveTxn, place: BesidePlace)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let state = c.look_up(mut t, { held, mut uses =>
+        let _ = cat_oid(held, relation_name(place.schema, place.name), mut uses)
+        plain_seen(held)
+    })?
+    beside_put(mut t, place, plain_shown(state, place))?
+}
+
+priv fn catsim_reopen(mut c: TxnCatalog) -> i64 {
+    let fresh = TxnCatalog.open(c.cache)
+    let newest = fresh.version
+    let before = std.mem.replace<TxnCatalog>(mut c, move fresh)
+    before.close()
+    newest
+}
+
+priv fn catsim_step(
+    world: Shared<Mutex<storage.SimWorld>>,
+    log: Shared<Mutex<CatsimLog>>,
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    mut own: CatsimAttempt,
+    step: CatsimDo,
+    mistake: CatsimMistake,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    match step {
+        .Tell(flag) => return log.with_mutex({ mut held => held.told.push(flag) }),
+        .Await(flag) => return catsim_await(log, flag),
+        .Pause(ms) => return cat_sleep(ms),
+        _ => (),
+    }
+    let version = view_version(mut t)?
+    if own.began == 0 { own.began = version }
+    let problem: str = match step {
+        .Look(path) => {
+            let found = catsim_look(mut c, mut t, mut own, path, catsim_landed(world), mistake)?
+            let is_again = c.cache.settings.kept_catalogs == 1 && c.base.version() < own.reopened_at
+            if is_again { log.with_mutex { mut held => held.loaded_again += 1 } }
+            found
+        },
+        .Change(deed) => catsim_change(mut c, mut t, oids, mut own, deed, mistake)?,
+        .Toggle(name) => {
+            c.refresh(mut t)?
+            let is_there = plain_named(plain_seen(c), PUBLIC_SCHEMA, name) is .Some(_)
+            let deed = if is_there { rival_drop(name) } else { rival_table(name) }
+            catsim_change(mut c, mut t, oids, mut own, deed, mistake)?
+        },
+        .Write => {
+            beside_write(mut t, std.bytes.of_str("a row of ${own.session}"), .Set([1]))?
+            own.has_written = true
+            ""
+        },
+        .Reopen => {
+            own.reopened_at = catsim_reopen(mut c)
+            ""
+        },
+        _ => "",
+    }
+    catsim_blame(log, problem)
+    own.last_version = view_version(mut t)?
+}
+
+priv fn catsim_settle(move end: txn.CommitEnd, settings: txn.TxnSettings) -> CatsimEnd needs { storage.KvStore, std.sys.Clock } {
+    match move end {
+        .Committed(.Some(_)) => .Committed,
+        .Committed(.None) => .NothingSent,
+        .Refused(error) => if error is .Serialization { .Refused } else { .Failed },
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + CATSIM_RESOLVE_MS * CATALOG_MILLISECOND
+            match (try token.resolve(settings, until)) {
+                .Ok(resolution) => if resolution is .Committed { .SettledCommitted } else { .SettledNot },
+                .Err(error) => if error is .CommitUnknown { .Unresolved } else { .Failed },
+            }
+        },
+    }
+}
+
+priv fn catsim_shown(c: Catalog) -> CatsimShown {
+    CatsimShown { metadata: c.data.with({ data => data.metadata.clone() }), shown: c.describe() }
+}
+
+priv fn catsim_updated(cache: CatalogCache) -> CatsimShown needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = TxnCatalog.open(cache)
+    let refreshed = try c.refresh(mut t)
+    let shown = catsim_shown(c.base)
+    c.close()
+    t.roll_back()
+    settled(move refreshed)?
+    shown
+}
+
+priv fn catsim_fresh() -> CatsimShown needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let cache = CatalogCache.open(FIRST_USER_OID, CatalogSettings {})?
+    let newest = cache.newest()
+    let shown = catsim_shown(newest)
+    newest.release()
+    cache.release()
+    shown
+}
+
+priv fn catsim_compare(cache: CatalogCache) -> Option<str> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    for _ in 0..CATSIM_COMPARISONS {
+        let updated = catsim_updated(cache)?
+        let fresh = catsim_fresh()?
+        if updated == fresh { return .Some("") }
+        if updated.metadata == fresh.metadata {
+            return .Some(catsim_unlike(updated, fresh))
+        }
+    }
+    .None
+}
+
+priv fn catsim_unlike(updated: CatsimShown, fresh: CatsimShown) -> str {
+    "$CATSIM_CACHE: it holds\n${updated.shown}\nand a fresh one\n${fresh.shown}"
+}
+
+priv fn catsim_check_change(log: Shared<Mutex<CatsimLog>>, cache: CatalogCache, has_faults: bool) needs { storage.KvStore, std.sys.Clock } {
+    match (try catsim_compare(cache)) {
+        .Ok(.Some(problem)) => {
+            log.with_mutex { mut held => held.compared += 1 }
+            catsim_blame(log, problem)
+        },
+        .Ok(.None) => (),
+        .Err(error) => if !has_faults { catsim_blame(log, "$CATSIM_CACHE: it could not be loaded: $error") },
+    }
+}

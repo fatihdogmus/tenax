@@ -1,0 +1,183 @@
+namespace catalog
+
+pub linear struct TxnCatalog {
+    priv cache: CatalogCache
+    priv base: Catalog
+    priv version: i64
+    priv own: Vec<OwnVersion>
+}
+
+priv struct OwnVersion {
+    command: u32
+    oid: u32
+    version: Option<Shared<ObjectVersion>>
+}
+
+pub fn schema_name(name: str) -> ObjectName { ObjectName { schema: 0, kind: SCHEMA_NAME_KIND, name: name.clone() } }
+
+pub fn relation_name(schema: u32, name: str) -> ObjectName {
+    ObjectName { schema, kind: RELATION_NAME_KIND, name: name.clone() }
+}
+
+pub fn TxnCatalog.open(cache: CatalogCache) -> TxnCatalog {
+    let base = cache.newest()
+    let version = base.version()
+    TxnCatalog { cache: cache.share(), base: move base, version, own: Vec.new_linear<OwnVersion>() }
+}
+
+pub fn TxnCatalog.close(move c: TxnCatalog) {
+    let TxnCatalog { cache, base, own, .. } = move c
+    cache.release()
+    base.release()
+    for entry in move own { release_own(move entry) }
+}
+
+pub fn TxnCatalog.database(c: TxnCatalog) -> u32 { c.cache.database }
+
+pub fn TxnCatalog.refresh(mut c: TxnCatalog, mut t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    loop {
+        let version = view_version(mut t)?
+        let metadata = txn_value_unrecorded(mut t, storage.METADATA_VERSION_KEY)?
+        if view_version(mut t)? != version { continue }
+        if has_metadata(c.base, metadata) {
+            c.version = version
+            return
+        }
+        if take_catalog(c.cache, version, metadata)? is .Some(found) {
+            let before = std.mem.replace<Catalog>(mut c.base, move found)
+            before.release()
+            c.version = version
+            return
+        }
+        let _ = txn_value_unrecorded(mut t, storage.format_version_key())?
+    }
+}
+
+pub fn TxnCatalog.look_up<T>(mut c: TxnCatalog, mut t: txn.ActiveTxn, find: (TxnCatalog, mut Uses) -> T) -> T
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    loop {
+        c.refresh(mut t)?
+        let uses = new_uses()
+        let found = find(c, mut uses)
+        if declare_uses(c, mut t, uses)? { return found }
+    }
+}
+
+pub fn TxnCatalog.named(c: TxnCatalog, name: ObjectName, mut uses: Uses) -> Option<Shared<ObjectVersion>> {
+    use_name(mut uses, name)
+    let .Some(oid) = current_name(c, name) else { return .None }
+    c.object(oid, mut uses)
+}
+
+pub fn TxnCatalog.object(c: TxnCatalog, oid: u32, mut uses: Uses) -> Option<Shared<ObjectVersion>> {
+    use_with_parts(c, oid, mut uses)
+    current_object(c, oid)
+}
+
+pub fn TxnCatalog.indexes_of(c: TxnCatalog, table: u32, mut uses: Uses) -> Vec<u32> {
+    let _ = use_object(mut uses, table)
+    let indexes = c.base.indexes_of(table)
+    indexes.retain({ index => own_place(c, index) is .None })
+    for at in 0..c.own.len() {
+        if own_index_table(c.own[at]) != .Some(table) { continue }
+        if own_place(c, c.own[at].oid) == .Some(at) { indexes.push(c.own[at].oid) }
+    }
+    indexes.sort()
+    indexes
+}
+
+pub fn TxnCatalog.rollback_to(mut c: TxnCatalog, mut t: txn.ActiveTxn, savepoint: u32) {
+    t.rollback_to(savepoint)
+    let kept = Vec.new_linear<OwnVersion>()
+    let before = std.mem.replace<Vec<OwnVersion>>(mut c.own, Vec.new_linear<OwnVersion>())
+    for entry in move before {
+        if entry.command >= savepoint { release_own(move entry) } else { kept.push_linear(move entry) }
+    }
+    let empty = std.mem.replace<Vec<OwnVersion>>(mut c.own, move kept)
+    for entry in move empty { release_own(move entry) }
+}
+
+pub fn TxnCatalog.describe(c: TxnCatalog) -> str {
+    let lines: Vec<str> = [c.base.describe()]
+    for at in 0..c.own.len() {
+        let version = if c.own[at].version is .Some(own) { own.with({ held => "$held" }) } else { "dropped" }
+        lines.push("own ${c.own[at].oid} since command ${c.own[at].command}: $version")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn put_own(mut c: TxnCatalog, command: u32, oid: u32, content: Option<Content>) {
+    let version: Option<Shared<ObjectVersion>> = match content {
+        .Some(own) => .Some(Shared.new<ObjectVersion>(ObjectVersion { oid, stamp: .Own, content: own.clone() })),
+        .None => .None,
+    }
+    c.own.push_linear(OwnVersion { command, oid, version: move version })
+}
+
+priv fn view_version(mut t: txn.ActiveTxn) -> i64 needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    t.open_view() catch { error => fail Error.Txn(move error) }
+}
+
+priv fn declare_uses(c: TxnCatalog, mut t: txn.ActiveTxn, uses: Uses) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let spans = spans_of_uses(uses, c.cache.database)
+    t.declare_reads_at(spans, c.version) catch { error => fail Error.Txn(move error) }
+}
+
+priv fn use_with_parts(c: TxnCatalog, oid: u32, mut uses: Uses) {
+    if !use_object(mut uses, oid) { return }
+    for used in parts_of(c, oid) { use_with_parts(c, used, mut uses) }
+}
+
+priv fn parts_of(c: TxnCatalog, oid: u32) -> Vec<u32> {
+    match move current_object(c, oid) {
+        .Some(version) => {
+            let parts = version.with({ held => used_relations(held) })
+            Shared.release<ObjectVersion>(move version)
+            parts
+        },
+        .None => [],
+    }
+}
+
+priv fn current_object(c: TxnCatalog, oid: u32) -> Option<Shared<ObjectVersion>> {
+    let .Some(at) = own_place(c, oid) else { return c.base.object(oid) }
+    if c.own[at].version is .Some(own) { .Some(own.share()) } else { .None }
+}
+
+priv fn current_name(c: TxnCatalog, name: ObjectName) -> Option<u32> {
+    for at in 0..c.own.len() {
+        if has_name(c.own[at], name) && own_place(c, c.own[at].oid) == .Some(at) { return .Some(c.own[at].oid) }
+    }
+    let .Some(oid) = c.base.named(name) else { return .None }
+    if own_place(c, oid) is .Some(_) { .None } else { .Some(oid) }
+}
+
+priv fn own_place(c: TxnCatalog, oid: u32) -> Option<u64> {
+    let at = c.own.len()
+    while at > 0 {
+        at -= 1
+        if c.own[at].oid == oid { return .Some(at) }
+    }
+    .None
+}
+
+priv fn has_name(entry: OwnVersion, name: ObjectName) -> bool {
+    if entry.version is .Some(own) { own.with({ held => held.name() == name }) } else { false }
+}
+
+priv fn own_index_table(entry: OwnVersion) -> Option<u32> {
+    if entry.version is .Some(own) { own.with({ held => index_table(held) }) } else { .None }
+}
+
+priv fn release_own(move entry: OwnVersion) {
+    let OwnVersion { version, .. } = move entry
+    if move version is .Some(own) { Shared.release<ObjectVersion>(move own) }
+}

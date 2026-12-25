@@ -26,7 +26,7 @@ unique index:      (db, "t", table_oid, index_id, idx_cols...)                  
                    (if any indexed column is NULL, append pk_cols so NULLs never collide)
 gin index (Ph. 3): (db, "t", table_oid, index_id, column_no, category [, extracted_key], pk_cols...) -> empty / posting metadata
 catalog:           (db, "c", catalog_table_oid, key_cols...)                       -> versioned row payload
-schema key:        (db, "v", "o", object_oid)                                      -> versionstamp of the last DDL on the object
+schema key:        (db, "v", "o", object_oid)                                      -> versionstamp of the last DDL on the object, and its class
 name key:          (db, "v", "n", namespace_oid, kind, name)                       -> versionstamp of the last DDL that bound or freed the name
 reference key:     (db, "r", table_oid, index_id, idx_cols...)                     -> never stored, only used in conflict ranges
 children key:      (db, "k", constraint_oid, referenced_cols...)                   -> never stored, only used in conflict ranges
@@ -84,7 +84,7 @@ This is how a value lies in a row. It is the binary format in which PostgreSQL s
 | Oid | `oid` and the `reg*` types | `u32` |
 | Float4, Float8 | `float4`, `float8` | The 4 or 8 bytes of IEEE 754 |
 | Numeric | `numeric` | `u16` number of digits, `i16` weight, `u16` sign, `u16` display scale, then each digit as `u16`. A digit is 0 to 9999, and the first one counts 10000 to the power of the weight. Sign: `0000` positive, `4000` negative, `c000` `NaN`, `d000` infinity, `f000` minus infinity. The first and the last digit are never 0. Zero has no digits, weight 0 and sign `0000`. `NaN` is `0000 0000 c000 0000`, and the infinities have the scale `0020` |
-| Text | `text`, `varchar`, `name` | The bytes of the text, in UTF-8 |
+| Text | `text`, `varchar`, `name`, `"char"`, `pg_node_tree` | The bytes of the text, in UTF-8. `"char"` is always one byte |
 | Char | `char(n)` | The same, with its padding |
 | Bytea | `bytea` | The bytes |
 | Date | `date` | `i32`, days since 2000-01-01. The largest and the smallest number are the infinities |
@@ -133,8 +133,9 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Entry of an ordinary index | database, `"t"`, `u32` table, `u32` index, the index columns, the key columns of the row |
 | Entry of a unique index | database, `"t"`, `u32` table, `u32` index, the index columns, and the key columns of the row if one of the index columns is `NULL` |
 | Row of a catalog table | database, `"c"`, `u32` table, the key columns |
+| Entry of the reference index of `pg_depend` | database, `"c"`, `u32` 2674, `refclassid`, `refobjid`, `refobjsubid`, `classid`, `objid`, `objsubid`, `deptype` |
 | Schema key | database, `"v"`, `"o"`, `u32` object |
-| Name key | database, `"v"`, `"n"`, `u32` namespace, `u8` kind, the name as text in a key without a mark |
+| Name key | database, `"v"`, `"n"`, `u32` namespace, `u8` kind, the name as text in a key without a mark. Kind 1 is a schema, whose namespace is 0. Kind 2 is a relation: a table, an index or a view |
 | Reference key | database, `"r"`, `u32` table, `u32` index, the index columns |
 | Children key | database, `"k"`, `u32` constraint, the referenced columns as the parent's index encodes them |
 | Sequence | database, `"s"`, `u32` sequence |
@@ -207,6 +208,26 @@ The value of a marker is one byte: `01` if the transaction committed, `00` if it
 ### The format version of the cluster
 
 The value is a `u32`. The only version so far is 1.
+
+### The catalog
+
+A row of a catalog table is a row like any other. Its key columns are those of PostgreSQL's primary key, except:
+
+* **`pg_depend`** is keyed by all of its seven columns, because PostgreSQL has no unique key there.
+* **`pg_rewrite`** is keyed by `ev_class` and `rulename`, so that the rules of a relation lie together.
+
+No secondary index of the catalog is stored but one: the reference index of `pg_depend`, which finds the dependents of an object. Its entries are rows with the same seven columns, the referenced side first.
+
+Two tables belong to Tenax alone, and `pg_class` does not list them:
+
+| Table | OID | Columns |
+|---|---|---|
+| `tenax_layout` | 9990 | `oid` of a table or index, which is the key, and its [layout](#a-layout) as `bytea` |
+| `tenax_counter` | 9991, a table of the cluster | The number of the counter as `int4`, which is the key, and its next value as `int8`. Counter 1 gives out OIDs |
+
+### Schema and name keys
+
+The value of a schema key is the versionstamp of 10 bytes and the `u32` OID of the catalog table that describes the object: 1259 for a relation, 2615 for a schema. The value of a name key is the versionstamp alone. What a missing key means is in [catalog.md](catalog.md#the-catalog-and-its-cache).
 
 ## Changing a stored format
 

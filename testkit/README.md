@@ -49,6 +49,8 @@ The commands use this cluster of `compose.yaml` and the library of step 2. No op
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
+| `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
+| `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -526,6 +528,16 @@ testkit/out/testkit unicode-tables
 The command refuses a file whose SHA-256 is not the one in `unicode_tables.blood`. To move to another version of Unicode or PostgreSQL, change the
 checksums there and in [VERSIONS.md](../docs/VERSIONS.md). Take the version of Unicode that PostgreSQL uses.
 
+## Catalog data
+
+`pkg/catalog/data/boot_rows.blood` is generated, so never edit it by hand. `catalog-data` makes it from `third_party/postgres-catalog/`, and
+`blood test` fails if it is not what the command writes.
+
+`catalog` creates the database `tenax_catalog` (or `--database`) from `template1`, reads each table that Tenax has rows for, compares every value
+byte by byte, and drops the database again. It prints one line for each table. It fails on a difference that `catalog_differences.blood` does not name,
+on a row that only Tenax has, and on a reason that no difference is left for. The options `--host`, `--port` and `--user` name the server, as
+seen from this computer.
+
 ## Why it works this way
 
 **Running wire scripts** (`wire_message.blood`, `wire_script.blood`, `wire_names.blood`, `wire_scram.blood`, `wire_run.blood`, `wire_net.blood`)
@@ -663,6 +675,8 @@ checksums there and in [VERSIONS.md](../docs/VERSIONS.md). Take the version of U
 - `drivers/`: the programs that use real drivers, and the image for them.
 - `oracle/Dockerfile`: the PostgreSQL image, with the helper library, locales and `isolationtester`. `oracle/scram.sh` adds the logins with a password.
 
-To move to another PostgreSQL version, replace `third_party/postgres-regress/` and `third_party/postgres-isolation/`, change the version and
-checksums in `oracle/Dockerfile`, `drivers/Dockerfile` and `psql.blood`. PostgreSQL's `COPYRIGHT` file belongs into both directories. Then change the version in
-`wire_run.blood` and `wire_tenax.blood`, record all wire scripts again, read what changed in them, and run `testkit/out/testkit list-vendored`.
+To move to another PostgreSQL version, replace `third_party/postgres-regress/`, `third_party/postgres-isolation/` and
+`third_party/postgres-catalog/`, change the version and checksums in `oracle/Dockerfile`, `drivers/Dockerfile` and `psql.blood`. PostgreSQL's
+`COPYRIGHT` file belongs into each of these directories. Then change the version in `wire_run.blood` and `wire_tenax.blood`, record all wire scripts
+again, read what changed in them, run `testkit/out/testkit catalog-data` and `testkit/out/testkit catalog`, and run
+`testkit/out/testkit list-vendored`.

@@ -1,0 +1,163 @@
+namespace catalog
+
+priv layer CatMeter(log: Shared<Mutex<CatBytes>>): storage.KvStore needs { storage.KvStore } {
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        let is_marker = std.bytes.starts_with(key, b"sys\0m\0")
+        let bytes = if is_marker { 0 } else { key.len() + value.len() }
+        log.with_mutex { mut held => held.running += bytes }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        log.with_mutex { mut held =>
+            held.sizes.push(held.running)
+            held.running = 0
+        }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv struct CatBytes {
+    running: u64 = 0
+    sizes: Vec<u64> = []
+}
+
+priv fn cat_is_plain(rows: storage.Rows, at: u64) -> bool { !std.bytes.starts_with(rows.key(at), b"sys\0m\0") }
+
+priv fn cat_without_markers(rows: storage.Rows) -> storage.Rows {
+    let plain = storage.Rows {}
+    for at in 0..rows.len() {
+        if cat_is_plain(rows, at) { plain.push(rows.key(at), rows.value(at)) }
+    }
+    plain
+}
+
+test "a cluster is started once, also if two servers start it together" {
+    for has_rival in [false, true] {
+        let world = cat_world([])
+        defer Shared.release_mutex(move world)
+        let calls = Shared.new_mutex<u64>(0)
+        defer Shared.release_mutex(move calls)
+        let turn: u64 = if has_rival { 1 } else { 1_000 }
+        provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+            provide { CatBetween(calls, .Commit, turn, .Start) } { start_cluster(CAT_BOOT, CatalogSettings {})? }
+            let first = cat_without_markers(cat_contents(world))
+            start_cluster(CAT_BOOT, CatalogSettings {})?
+            assert cat_without_markers(cat_contents(world)) == first
+            assert cat_rows(world, 0, PG_AUTHID)?.len() == 1
+            assert cat_rows(world, 0, TENAX_COUNTER)? == [counter_row(FIRST_USER_OID.to_i64())]
+            let refused: u64 = if has_rival { 1 } else { 0 }
+            assert world.with_mutex({ mut w => w.counts().conflicts }) == refused
+        }
+    }
+}
+
+test "a database is written in several transactions, none larger than asked" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let log = Shared.new_mutex<CatBytes>(CatBytes {})
+    defer Shared.release_mutex(move log)
+    let settings = CatalogSettings { bootstrap_bytes: 400, ..CatalogSettings {} }
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        start_cluster(CAT_BOOT, settings)?
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let _ = oids.take(settings)?
+        let small = provide { CatMeter(log) } { create_database("small", CAT_BOOT, oids, settings)? }
+        let large = create_database("large", CAT_BOOT, oids, CatalogSettings {})?
+        let sizes = log.with_mutex { mut held => held.sizes.clone() }
+        assert sizes.len() > 4
+        for size in sizes { assert size > 0 && size <= settings.bootstrap_bytes }
+        std.test.assert_eq_str("both catalogs", cat_loaded(small)?, cat_loaded(large)?)
+        assert cat_rows(world, small, PG_ATTRIBUTE)?.len() == 7
+        assert cat_rows(world, small, TENAX_LAYOUT)?.len() == CAT_BOOT.len()
+    }
+}
+
+test "a bootstrap that stops after any commit leaves no usable database, and the next try makes one" {
+    let settings = CatalogSettings { bootstrap_bytes: 400, ..CatalogSettings {} }
+    let stop: u64 = 0
+    let has_finished = false
+    while !has_finished {
+        let world = cat_world([])
+        defer Shared.release_mutex(move world)
+        let calls = Shared.new_mutex<u64>(0)
+        defer Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+            start_cluster(CAT_BOOT, settings)?
+            let oids = OidSource.new()
+            defer OidSource.release(move oids)
+            let first = oids.take(settings)? + 1
+            let tried = provide { CatStops(calls, stop) } { try create_database("one", CAT_BOOT, oids, settings) }
+            let opened = cat_open_code(first)
+            if tried is .Ok(_) {
+                has_finished = true
+                std.test.assert_eq_str("a whole database", opened, "fine")
+            } else {
+                std.test.assert_eq_str("after $stop commits", opened, if stop == 0 { "3D000" } else { "55000" })
+                let second = create_database("one", CAT_BOOT, oids, settings)?
+                assert second != first
+                std.test.assert_eq_str("the unfinished one", cat_open_code(first), "3D000")
+                std.test.assert_eq_str("the second try", cat_open_code(second), "fine")
+                assert cat_rows(world, second, PG_DATABASE)?.len() == 1
+            }
+        }
+        stop += 1
+    }
+    assert stop > 4
+}
+
+test "a database name is used once, and of two who create it together one wins" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let calls = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move calls)
+    let settings = CatalogSettings {}
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        start_cluster(CAT_BOOT, settings)?
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let _ = oids.take(settings)?
+        let lost = provide { CatBetween(calls, .Commit, 2, .Create("one")) } {
+            try create_database("one", CAT_BOOT, oids, settings)
+        }
+        assert lost is .Err(.DuplicateDatabase(_))
+        let again = try create_database("one", CAT_BOOT, oids, settings)
+        assert again is .Err(.DuplicateDatabase(_))
+        let rows = cat_rows(world, 0, PG_DATABASE)?
+        assert rows.len() == 1
+        assert read_database(rows[0])?.connection_limit == USABLE_DATABASE
+        std.test.assert_eq_str("the winner", cat_open_code(rows[0].oid(0)?), "fine")
+    }
+}
+
+test "an unknown format version refuses to open, refuses transactions, and aborts an older write" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let older = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        errdefer txn.ActiveTxn.roll_back(move older)
+        let command = older.begin_command()
+        older.write(command, "a row", .Set([1]))?
+        std.test.assert_eq_str("raising", format_raised(), "committed")
+        std.test.assert_eq_str("the older write", cat_finish(move older, .Ok(())), "40001")
+        std.test.assert_eq_str("opening", cat_open_code(database), "XX000")
+        for _ in 0..2 {
+            std.test.assert_eq_str("a transaction", cat_change(cache, oids, [.CreateSchema("s")]), "XX000")
+        }
+    }
+}
+
+priv fn cat_open_code(database: u32) -> str needs { storage.KvStore, std.sys.Clock } {
+    match (try cat_loaded(database)) {
+        .Ok(_) => "fine",
+        .Err(error) => error.sqlstate(),
+    }
+}

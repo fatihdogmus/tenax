@@ -190,12 +190,15 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every
 | Read a key | `start_get`, then `take_value`. Several reads can be on their way at once |
 | Scan a range | `start_scan`, `next_rows` for each portion, `stop_read` at the end |
 | Read what is recorded differently | `take_value_declaring` and `next_rows_declaring`: a function says which ranges to record for this result |
+| Depend on what was looked up in a copy of an older version | `open_view`, `declare_reads_at` |
 | Read and write rows of any size | `start_row`, `take_row`, `write_row`, `delete_row` |
+| Write the versionstamp of the commit into a key | `stamp` |
 | Lock | `lock`, `declare_read`, `declare_written` |
 | Savepoints | `savepoint`, `rollback_to`, `release` |
 | Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |
 | Sweep old markers | `sweep_markers`. Every server calls it [regularly](server.md#tasks) |
 
+* **A version for declared reads.** `declare_reads_at` takes the read version the caller's copy came from. A renewal between the lookup and the declaration checked nothing about those keys, so the call returns `false` and the caller must look again.
 * **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
 * **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, and `XX001` for damaged data.
 * **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

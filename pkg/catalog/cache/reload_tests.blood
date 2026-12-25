@@ -1,0 +1,260 @@
+namespace catalog
+
+priv const RELOAD_KINDS: [str; 8] = [
+    "schema created", "table created", "index created", "view created", "relation renamed", "schema renamed",
+    "relation dropped", "schema dropped",
+]
+priv const RELOAD_CASCADED: str = "a view fell with its table"
+priv const RELOAD_REFUSED: str = "a drop was refused"
+
+priv layer CatCounting(found: Shared<Mutex<u64>>): storage.KvStore needs { storage.KvStore } {
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        let count: u64 = if answer is .Some(given) { cat_found(given.found) } else { 0 }
+        found.with_mutex { mut sum => sum += count }
+        answer
+    }
+    ..
+}
+
+priv layer CatFailingReload(failures: Shared<Mutex<u64>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let fails_now = options.at is .Some(_) && failures.with_mutex({ mut left => cat_takes_one(mut left) })
+        if fails_now { fail storage.KvError { code: CAT_REFUSED_FOR_GOOD } }
+        storage.KvStore.begin(options)?
+    }
+    ..
+}
+
+priv fn cat_takes_one(mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    true
+}
+
+priv fn cat_found(found: storage.Found) -> u64 {
+    match found {
+        .Value(.Some(_)) => 1,
+        .Rows { rows, .. } => rows.len(),
+        _ => 0,
+    }
+}
+
+priv fn reload_pick(mut t: std.Tape, names: Vec<str>) -> str { names[t.pick(names.len())].clone() }
+
+priv fn reload_draw_deeds(mut t: std.Tape) -> Vec<CatDeed> {
+    let tables: Vec<str> = ["t0", "t1", "s0.t2"]
+    let kinds: Vec<u64> = [0, 1, 2, 3, 4]
+    for i in 1..kinds.len() {
+        let j = t.pick(i + 1)
+        kinds.swap(i, j)
+    }
+    let deeds: Vec<CatDeed> = [
+        .CreateSchema("s0"),
+        .CreateTable { schema: "public", name: "t0", key: [1] },
+        .CreateTable { schema: "public", name: "t1", key: [] },
+        .CreateTable { schema: "s0", name: "t2", key: [2, 1] },
+        .CreateView { name: "v0", over: ["t0"] },
+        .CreateIndex { table: "t0", name: "i0" },
+    ]
+    for kind in kinds {
+        match kind {
+            0 => deeds.push(.CreateIndex { table: reload_pick(mut t, tables), name: "i1" }),
+            1 => deeds.push(.CreateView { name: "v1", over: [reload_pick(mut t, tables), "v0"] }),
+            2 => deeds.push(.RenameRelation { name: reload_pick(mut t, ["v0", "i0", "t1"]), to: "renamed" }),
+            3 => deeds.push(.DropRelation { name: "t0", behavior: .Restrict }),
+            _ => deeds.push(.CreateSchema("s1")),
+        }
+    }
+    deeds.push(.RenameSchema { name: "s0", to: "s2" })
+    if t.bool() {
+        deeds.push(.DropRelation { name: "t0", behavior: .Cascade })
+        deeds.push(.DropSchema { name: "s2", behavior: .Cascade })
+    } else {
+        deeds.push(.DropSchema { name: "s2", behavior: .Cascade })
+        deeds.push(.DropRelation { name: "t0", behavior: .Cascade })
+    }
+    deeds.push(.CreateTable { schema: "public", name: "t0", key: [] })
+    deeds
+}
+
+priv fn reload_kind(deed: CatDeed) -> u64 {
+    match deed {
+        .CreateSchema(_) => 0,
+        .CreateTable { .. } | .CreateTyped(_) => 1,
+        .CreateIndex { .. } => 2,
+        .CreateView { .. } => 3,
+        .RenameRelation { .. } => 4,
+        .RenameSchema { .. } => 5,
+        .DropRelation { .. } => 6,
+        .DropSchema { .. } => 7,
+    }
+}
+
+priv fn reload_follows(mut tape: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let deeds = reload_draw_deeds(mut tape)
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let held = provide { storage.SimKvStore(world, 0) } { try reload_keeps_up(deeds, mut reached) }
+    held is .Ok(true)
+}
+
+priv fn reload_keeps_up(deeds: Vec<CatDeed>, mut reached: verify.ReachTracker) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let cache = CatalogCache.open(database, CatalogSettings {})?
+    defer CatalogCache.release(move cache)
+    for deed in deeds {
+        let before = cat_reloaded(cache)?
+        let end = cat_change(cache, oids, [deed.clone()])
+        let after = cat_reloaded(cache)?
+        if after != cat_loaded(database)? { return false }
+        if (end == "committed") == (before == after) { return false }
+        let _ = reached.sometimes(RELOAD_KINDS[reload_kind(deed)], end == "committed")
+        let _ = reached.sometimes(RELOAD_REFUSED, end == "2BP01")
+        let has_fallen = before.contains("view v0") && !after.contains("view v0")
+        let _ = reached.sometimes(RELOAD_CASCADED, has_fallen)
+    }
+    true
+}
+
+test "after every schema change the reloaded catalog is the one that a fresh load gives" {
+    let reached = verify.ReachTracker.new()
+    for goal in RELOAD_KINDS { reached.expect(.Sometimes, goal) }
+    reached.expect(.Sometimes, RELOAD_CASCADED)
+    reached.expect(.Sometimes, RELOAD_REFUSED)
+    let outer = cat_world([])
+    defer Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "reloads keep up", seed: 43_000, trials: 20, shrink_replays: 0) { mut tape =>
+            reload_follows(mut tape, mut reached)
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn reload_cost(cache: CatalogCache, found: Shared<Mutex<u64>>) -> (u64, str)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let now = begin_store(CatalogSettings {}, .None)?
+    let version = now.version
+    storage.KvStore.cancel(move now)
+    let base = cache.newest()
+    let loaded = provide { CatCounting(found) } { try reload_catalog(cache.database, base, version, CatalogSettings {}) }
+    base.release()
+    let count = found.with_mutex { mut sum => std.mem.replace<u64>(mut sum, 0) }
+    match move loaded {
+        .Ok(.Some(fresh)) => (count, cat_shown(move fresh)),
+        .Ok(.None) => (count, "too old"),
+        .Err(error) => fail error,
+    }
+}
+
+test "a reload reads the schema keys, two version keys and the rows of what changed, and nothing else" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let found = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move found)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let other = create_database("two", CAT_BOOT, oids, CatalogSettings {})?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let elsewhere = CatalogCache.open(other, CatalogSettings {})?
+        defer CatalogCache.release(move elsewhere)
+        let first: Vec<CatDeed> = [.CreateSchema("s"), .CreateTable { schema: "s", name: "old", key: [1] }]
+        std.test.assert_eq_str("two objects", cat_change(cache, oids, first), "committed")
+        let _ = cat_reloaded(cache)?
+        let one: Vec<CatDeed> = [.CreateTable { schema: "public", name: "t", key: [1] }]
+        std.test.assert_eq_str("one table", cat_change(cache, oids, one), "committed")
+        let (after_table, shown) = reload_cost(cache, found)?
+        let schema_keys: u64 = 3
+        let version_keys: u64 = 2
+        let rows_of_table = 1 + cat_columns().len() + 1
+        assert after_table == schema_keys + version_keys + rows_of_table
+        std.test.assert_eq_str("what it gave", shown, cat_loaded(database)?)
+        std.test.assert_eq_str("the other database", cat_change(elsewhere, oids, one), "committed")
+        let _ = cat_reloaded(cache)?
+        std.test.assert_eq_str("the other database again", cat_change(elsewhere, oids, [.CreateSchema("x")]), "committed")
+        let (after_other, _) = reload_cost(cache, found)?
+        assert after_other == schema_keys + version_keys
+    }
+}
+
+test "a first load is whole although the schema changes and its version gets too old in the middle" {
+    let turns: Vec<u64> = [2, 8, 12, 16, 20]
+    for turn in turns {
+        let world = cat_world([])
+        defer Shared.release_mutex(move world)
+        let calls = Shared.new_mutex<u64>(0)
+        defer Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+            let oids = OidSource.new()
+            defer OidSource.release(move oids)
+            let database = cat_database(oids)?
+            let cache = CatalogCache.open(database, CatalogSettings {})?
+            let first: Vec<CatDeed> = [
+                .CreateTable { schema: "public", name: "t", key: [1] }, .CreateView { name: "v", over: ["t"] },
+                .CreateTable { schema: "public", name: "gone", key: [1] },
+            ]
+            let made = cat_change(cache, oids, first)
+            cache.release()
+            std.test.assert_eq_str("the first objects", made, "committed")
+            let deeds: Vec<CatDeed> = [
+                .RenameRelation { name: "t", to: "u" }, .CreateIndex { table: "u", name: "i" },
+                .DropRelation { name: "gone", behavior: .Restrict }, .CreateView { name: "w", over: ["v"] },
+            ]
+            let settings = CatalogSettings { page_bytes: 1, ..CatalogSettings {} }
+            let loaded = provide { CatBetween(calls, .Answer, turn, .ChangeLate { database, deeds }) } {
+                try first_catalog(database, settings)
+            }
+            let shown = match move loaded {
+                .Ok(first) => cat_shown(move first),
+                .Err(error) => fail error,
+            }
+            assert calls.with_mutex({ mut count => count }) >= turn
+            std.test.assert_eq_str("a change at answer $turn", shown, cat_loaded(database)?)
+            assert shown.contains("view w") && !shown.contains("gone")
+        }
+    }
+}
+
+priv fn cat_shown(move c: Catalog) -> str {
+    let shown = c.describe()
+    c.release()
+    shown
+}
+
+test "a failed reload gives its place back, and whoever waits too long for one is told" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let failures = Shared.new_mutex<u64>(1)
+    defer Shared.release_mutex(move failures)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let settings = CatalogSettings { reload_wait_ms: 50, ..CatalogSettings {} }
+        let cache = CatalogCache.open(database, settings)?
+        defer CatalogCache.release(move cache)
+        std.test.assert_eq_str("a change", cat_change(cache, oids, [.CreateSchema("s")]), "committed")
+        let failed = provide { CatFailingReload(failures) } { try cat_reloaded(cache) }
+        assert failed is .Err(.Txn(.Store(_)))
+        cache.shelf.with_mutex { mut shelf => shelf.is_loading = true }
+        let before = std.sys.Clock.now()
+        let waited = try cat_reloaded(cache)
+        assert waited is .Err(.ReloadTimeout)
+        assert std.sys.Clock.now() - before >= 50 * CATALOG_MILLISECOND
+        cache.shelf.with_mutex { mut shelf => shelf.is_loading = false }
+        std.test.assert_eq_str("afterwards", cat_reloaded(cache)?, cat_loaded(database)?)
+    }
+}

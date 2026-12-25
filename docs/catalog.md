@@ -20,9 +20,12 @@ All catalog tables are stored in FDB.
   * They also re-bind when the transaction's own catalog overlay changes, through DDL or `ROLLBACK TO SAVEPOINT`. Uncommitted DDL does not move `metadataVersion`.
   * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL. The error also carries the routine name `RevalidateCachedQuery`, on this error only. pgJDBC and Rails prepare the statement again only if they see it.
 * **Reloading.** When `metadataVersion` has moved, the server reads the range of [schema keys](storage.md#key-layout), `(db, "v", "o")`, at the transaction's read version, and loads only the objects whose versionstamp differs from the cached one. If the rows of such an object are gone, it was dropped and leaves the cache.
+  * An object without a schema key is as it was when the database was created. The key of a dropped object stays, so that its next reader sees the drop.
+  * It works in both directions: an older transaction gets the older catalog back, also if the server has already forgotten it.
   * The range is read as a snapshot, without a conflict range. Otherwise every schema change would abort every transaction that had to reload.
-  * One reload runs at a time per server, and other transactions wait for it.
-  * Only the start of a server loads the whole catalog. That may take several FDB transactions, so it repeats what changed in the meantime in the same way.
+  * One reload runs at a time per server, and other transactions wait for it, but not without end.
+  * Only the start of a server loads the whole catalog. That may take several FDB transactions, so it repeats what changed in the meantime in the same way. If it took more than one and the rows do not fit together, a schema change may have come between two pieces of a row, so it begins again for a limited time. With only one transaction the rows are damaged (`XX001`).
+  * A reload also reads the [format version](storage.md#changing-a-stored-format). A server that does not know it refuses every further transaction. Every transaction that creates a database or reserves OIDs reads it too, with a conflict range, because no reload comes before it.
   * If reading the range becomes too slow for very large catalogs, a log of changes ordered by versionstamp replaces it (Milestone 9).
 
 ## Which transactions a schema change aborts
@@ -31,11 +34,38 @@ Records: [ADR-0024](decisions/0024-schema-changes-abort-only-users.md), [ADR-005
 
 A conflict range on the single global key would abort every running write transaction on every DDL anywhere in the cluster, which PostgreSQL's parallel regression schedule would trigger constantly. So every object and every name has a [key of its own](storage.md#key-layout).
 
-* The binder records every object a statement used and every name it looked up, **including names that were not found**. `tenax-txn` adds read-conflict ranges on the matching schema and name keys. It does not need to read those keys.
+* The binder records every object a statement used and every name it looked up, **including names that were not found**. `tenax-txn` adds read-conflict ranges on the matching schema and name keys. It does not need to read those keys. It is told which version the catalog had: if the snapshot was renewed between the lookup and this moment, nothing has checked those keys in between, and the lookup must be repeated.
+* **A schema change also declares every object and name that it changes itself.** Otherwise two transactions could both rename one table.
 * Every DDL transaction writes the schema and name keys of everything it creates, changes or drops, and bumps `\xff/metadataVersion`, all with atomic versionstamp mutations in the same FDB transaction as its catalog mutations. If it commits first, exactly the write transactions that depended on those objects or names abort with `40001`, and none can write stale-schema rows.
 * "Changes" means every object whose cached form is different afterwards, also one that is only affected indirectly. Otherwise [reloading](#the-catalog-and-its-cache) would miss it.
 * Dependencies count as uses: a statement on a table also depends on that table's indexes, constraints, and any views, types or functions it was bound through.
 * **A schema change that is refused because of dependents reads them from FDB,** not from the cache, with a read-conflict range on the `pg_depend` entries of its object. Otherwise a `CREATE VIEW` that commits just before a `DROP TABLE` would leave a view without its table. The same holds for "is this table empty" and "does this schema contain anything".
+
+## Creating a cluster and a database
+
+* **The cluster** is started in one transaction: the format version, the counter for OIDs and the shared catalog tables. Two servers may try it at once, and starting again changes nothing.
+* **OIDs** come in blocks from one counter for the whole cluster, in a short transaction of their own, beginning with 16384. A block that is not used up is lost. No OID is given out twice.
+* **A new database** does not fit into one transaction. Its row in `pg_database` is written first, with `datconnlimit` -2, which PostgreSQL also uses for a database that is not whole. Then come the rows of its catalog, in several transactions, and at last the limit becomes -1. A database with -2 cannot be opened. Creating the name again replaces it by a new one with another OID.
+
+## Using `tenax-catalog`
+
+A server has one `CatalogCache` for each database that it serves, and one `OidSource`. Its sessions `share` both. Every SQL transaction has a `TxnCatalog` beside its `ActiveTxn`.
+
+| To | Call |
+|---|---|
+| Begin a cluster or a database | `start_cluster`, `create_database` |
+| Load the catalog of a database | `CatalogCache.open`, `share`, `release` |
+| Give out OIDs | `OidSource.new`, `share`, `release` |
+| Begin and end with a transaction | `TxnCatalog.open`, `close` |
+| Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
+| Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_schema`, `drop_relation`, `drop_schema`, each with the number of its command |
+| Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn` |
+| Raise the format version | `raise_format_version` |
+
+* **Every lookup is declared as a use by `look_up`.** What it returns holds until the next `look_up` or `refresh`. An object is an unchangeable version that the caller releases.
+* **Limits.** As in PostgreSQL, a table or view has at most 1,600 columns, and an index or primary key at most 32, included ones counted (`54011`).
+* **Errors.** `Error.sqlstate` gives PostgreSQL's code. The binder writes the message from the names in the error.
+* **Settings.** `CatalogSettings` holds every time and size, so tests can change them.
 
 ## Online schema changes
 

@@ -1,0 +1,182 @@
+namespace txn
+
+priv const DECLARED_DUE_MS: i64 = 2_600
+
+priv fn declared_sleep(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn declared_renew(renewals: Renewals, rounds: u64) -> u64
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let moved: u64 = 0
+    for _ in 0..rounds {
+        declared_sleep(DECLARED_DUE_MS)
+        moved += renewals.renew_due(TxnSettings {})
+    }
+    moved
+}
+
+priv fn declared_result(mut t: ActiveTxn, spans: [storage.Span], version: i64) -> str
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match (try t.declare_reads_at(spans, version)) {
+        .Ok(recorded) => if recorded { "true" } else { "false" },
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+priv layer DeclaredSettlingClock(
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    helper: Helper,
+    version: i64,
+    sleeps: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.Test.reading().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        sleeps.with_mutex { mut count => count += 1 }
+        let sent_at = std.sys.Clock.Test.reading()
+        let helper_id = helper.id
+        let next_version = version
+        let _ = cell.with_mutex { mut c =>
+            cell_ends_renewal(mut c, helper_id, .Committed(next_version), sent_at)
+        }
+        std.sys.Clock.Test.advance(d)
+    }
+}
+
+test "open_view returns the version at which reads happen" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "one")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let first = t.open_view()?
+        assert t.open_view()? == first
+        live_put("a", "two")?
+        assert live_get(mut t, "a")? == .Some(b"one")
+        assert t.open_view()? == first
+        t.roll_back()
+    }
+}
+
+test "open_view returns the new version after a renewal" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("a", "one")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let first = t.open_view()?
+        live_put("a", "two")?
+        assert declared_renew(renewals, 1) == 1
+        let second = t.open_view()?
+        assert second > first
+        assert live_get(mut t, "a")? == .Some(b"two")
+        assert t.open_view()? == second
+        std.test.assert_eq_str("the end", live_end(move t), "nothing sent")
+    }
+}
+
+test "reads declared at the current version record every span" {
+    let targets: Vec<str> = ["k", "m", "other"]
+    for at in 0..targets.len() {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let probe = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+            let version = probe.version
+            storage.KvStore.cancel(move probe)
+            let t = ActiveTxn.begin(renewals, TxnSettings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let spans: Vec<storage.Span> = [key_span("k"), key_span("m")]
+            std.test.assert_eq_str("declared", declared_result(mut t, spans, version), "true")
+            live_put(targets[at], "new")?
+            live_write(mut t, "z", "1")?
+            let wanted = if at < 2 { "40001" } else { "committed" }
+            std.test.assert_eq_str("the end", live_end(move t), wanted)
+            let wanted_z: Option<Vec<u8>> = if at < 2 { .None } else { .Some(b"1") }
+            assert live_stored(world, "z") == wanted_z
+        }
+    }
+}
+
+test "reads declared at a version before a renewal are not recorded" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("k", "old")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let old_version = t.open_view()?
+        assert declared_renew(renewals, 1) == 1
+        let new_version = t.open_view()?
+        assert new_version > old_version
+        let spans: Vec<storage.Span> = [key_span("k")]
+        std.test.assert_eq_str("the old version", declared_result(mut t, spans, old_version), "false")
+        live_put("k", "new")?
+        live_write(mut t, "z", "1")?
+        std.test.assert_eq_str("the end", live_end(move t), "committed")
+        assert live_stored(world, "z") == .Some(b"1")
+    }
+}
+
+test "a declaration waits for a helper that is out and answers for the new version" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("k", "old")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let old_version = t.open_view()?
+        let started = t.cell.with_mutex { mut cell => cell_starts_renewal(mut cell) }
+        let .Some(StartedRenewal { helper, reads }) = started else { fail Error.Cancelled }
+        let _ = reads
+        let sleeps = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move sleeps)
+        let brought = old_version + 10
+        let spans: Vec<storage.Span> = [key_span("k")]
+        let outcome = provide { DeclaredSettlingClock(t.cell, helper, brought, sleeps) } {
+            declared_result(mut t, spans, old_version)
+        }
+        std.test.assert_eq_str("the old version", outcome, "false")
+        assert sleeps.with_mutex({ mut count => count }) > 0
+        assert t.open_view()? == brought - 1
+        std.test.assert_eq_str("the new version", declared_result(mut t, spans, brought - 1), "true")
+        live_put("k", "new")?
+        live_write(mut t, "z", "1")?
+        std.test.assert_eq_str("the end", live_end(move t), "40001")
+        assert live_stored(world, "z") is .None
+    }
+}
+
+test "a lost transaction cannot declare reads" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("a", "one")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let version = t.open_view()?
+        let _ = live_get(mut t, "a")?
+        live_write(mut t, "b", "1")?
+        live_put("a", "2")?
+        assert declared_renew(renewals, 1) == 0
+        let spans: Vec<storage.Span> = [key_span("c")]
+        std.test.assert_eq_str("a lost transaction", declared_result(mut t, spans, version), "40001")
+        std.test.assert_eq_str("the end", live_end(move t), "40001")
+    }
+}
