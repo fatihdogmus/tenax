@@ -25,13 +25,13 @@ libpg_query.
   needs. Two statements that differ only below that have the same fingerprint.
 - The operating system calls (`setsockopt`, `getrlimit`, `setrlimit`, and `getsockopt` for the tests) are here because
   Blood gives raw system calls only to a package that declares `ffi`, and
-  [ADR-0042](../docs/decisions/0042-three-ffi-packages.md) allows no further one.
+  [ADR-0042](../../docs/decisions/0042-three-ffi-packages.md) allows no further one.
 - The calls are written for Linux. `TCP_KEEPIDLE` and `TCP_USER_TIMEOUT` do not exist on every system.
 - The constants in `os_calls.blood` come from the kernel's headers, which x86_64 and arm64 share: `SO_KEEPALIVE` and
   `RLIMIT_NOFILE` from `asm-generic`, the `TCP_*` numbers from `linux/tcp.h`. `struct rlimit` holds two 64-bit numbers
   on both.
 
-Build the library once before you build or test anything. Run this in `parser-ffi/`. It needs
+Build the library once before you build or test anything. Run this in `pkg/parser-ffi/`. It needs
 `curl`, `make` and Clang.
 
 ```sh
@@ -44,4 +44,4 @@ make --directory libpg_query --jobs="$(nproc)" build
 ```
 
 It uses the library's own Makefile, because Blood cannot pass `-fwrapv`, which the code needs
-([ADR-0002](../docs/decisions/0002-parser-linking.md)). Git ignores the result.
+([ADR-0002](../../docs/decisions/0002-parser-linking.md)). Git ignores the result.

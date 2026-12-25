@@ -10,8 +10,8 @@ against it. It also runs tests of overlapping transactions: PostgreSQL's isolati
 You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer, `make`,
 `curl`, `diff` and Docker with Compose. Run everything from the root of the repository.
 
-1. Build `libpg_query` once, as [parser-ffi/README.md](../parser-ffi/README.md) says.
-2. Download FoundationDB's client once, as [fdb-ffi/README.md](../fdb-ffi/README.md#the-library) says.
+1. Build `libpg_query` once, as [pkg/parser-ffi/README.md](../pkg/parser-ffi/README.md) says.
+2. Download FoundationDB's client once, as [pkg/fdb-ffi/README.md](../pkg/fdb-ffi/README.md#the-library) says.
 3. Download the Blood packages in `package.lock`: `blood pkg fetch`
 4. Build the runner: `blood build testkit.main -o testkit/out/testkit`
 5. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
@@ -35,7 +35,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 | `testkit/out/testkit audit` | Lists the features each test needs, in `docs/audit/regression-features.md` |
 | `testkit/out/testkit audit join` | Shows them for one test, with line numbers |
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
-| `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `settings/table.blood` |
+| `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 
@@ -260,7 +260,7 @@ testkit/out/testkit order
 testkit/out/testkit order --seed 7 --values 500
 ```
 
-It draws difficult values with the generator in `types/draw.blood`: 2,000 for each type and each of the four forms (`ASC` or `DESC`, `NULLS
+It draws difficult values with the generator in `pkg/types/draw.blood`: 2,000 for each type and each of the four forms (`ASC` or `DESC`, `NULLS
 FIRST` or `LAST`), and 200 lists of 2 to 4 columns. PostgreSQL gets them in the binary format, sorts them, and sends them back. The command then
 checks three things:
 
@@ -397,7 +397,7 @@ testkit/out/testkit store --replay bt1_...
 ```
 
 It needs a running cluster (`--cluster`) and FoundationDB's client library (`--library`), which
-[fdb-ffi/README.md](../fdb-ffi/README.md) says how to download. It opens up to 1,300 files, so raise the limit first if it is lower (`ulimit -n 4096`). Use a cluster for tests only: every key from `\xfetenax/` on may be deleted. The
+[pkg/fdb-ffi/README.md](../pkg/fdb-ffi/README.md) says how to download. It opens up to 1,300 files, so raise the limit first if it is lower (`ulimit -n 4096`). Use a cluster for tests only: every key from `\xfetenax/` on may be deleted. The
 command deletes what it wrote, except the cluster's metadata version. Do not start two runs at the same time.
 
 | Part | What happens | What must hold |
@@ -470,9 +470,9 @@ testkit/out/testkit prove --mistakes
 
 | Model | What it proves | Real code it drives |
 |---|---|---|
-| `model_renewal*.blood` | [Renewing the snapshot](../docs/transactions.md#renewing-the-snapshot), with lost answers, late helpers and shared commit versions | `txn/snapshot.blood` |
-| `model_marker*.blood` | [Unknown commits](../docs/transactions.md#unknown-commits): the marker, the fence and the sweeper, wherever the original commit lands | `txn/marker.blood` |
-| `model_foreign_key*.blood` | [Foreign keys](../docs/transactions.md#foreign-keys): no child without its parent, every answer fits the order of the commits, and nobody is refused without a reason | `txn/foreign_key.blood` |
+| `model_renewal*.blood` | [Renewing the snapshot](../docs/transactions.md#renewing-the-snapshot), with lost answers, late helpers and shared commit versions | `pkg/txn/reads/snapshot.blood` |
+| `model_marker*.blood` | [Unknown commits](../docs/transactions.md#unknown-commits): the marker, the fence and the sweeper, wherever the original commit lands | `pkg/txn/commit/marker.blood` |
+| `model_foreign_key*.blood` | [Foreign keys](../docs/transactions.md#foreign-keys): no child without its parent, every answer fits the order of the commits, and nobody is refused without a reason | `pkg/txn/foreign_key.blood` |
 
 - The command prints one line for each configuration: `PROVED` with the number of states and steps, or the shortest run that breaks a rule. It also
   counts the states of situations that must occur, and fails if one never does. A run that reaches its limit of states counts as not proven.
@@ -482,7 +482,7 @@ testkit/out/testkit prove --mistakes
 
 ## Unicode tables
 
-`types/nfkc_table.blood` and `wire/saslprep_table.blood` are generated, so never edit them by hand. To make them again, download their three
+`pkg/types/nfkc_table.blood` and `pkg/wire/login/saslprep_table.blood` are generated, so never edit them by hand. To make them again, download their three
 sources and run the command:
 
 ```
@@ -621,6 +621,8 @@ checksums there and in [VERSIONS.md](../docs/VERSIONS.md). Take the version of U
 
 ## Files to know
 
+- Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
+  `passwords/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.

@@ -2,7 +2,7 @@
 
 A real FoundationDB cluster behind `storage.KvStore`, through FoundationDB's own C client `libfdb_c` 8.0.1 with API
 version 800. What the store promises is in
-[docs/foundationdb.md](../docs/foundationdb.md#the-capability-kvstore). The only C code is `shim.c`.
+[docs/foundationdb.md](../../docs/foundationdb.md#the-capability-kvstore). The only C code is `shim.c`.
 
 ```blood
 provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb_ffi.FdbSizes {}) } { .. }
@@ -66,7 +66,7 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
 
 ## The library
 
-Download the client and its headers once before you build or test anything. Run this in `fdb-ffi/`, on x86-64 or arm64.
+Download the client and its headers once before you build or test anything. Run this in `pkg/fdb-ffi/`, on x86-64 or arm64.
 It needs `curl` and Clang.
 
 ```sh
@@ -83,10 +83,10 @@ mv "libfdb_c.$(uname -m).so" libfdb_c/libfdb_c.so
 
 `fdb_c_types.h` comes from the source, because the archive with the headers lacks it. Git ignores the result.
 
-The tests of this package need the library but no cluster. `store_client_problems` in `testkit/store_client.blood`
+The tests of this package need the library but no cluster. `store_client_problems` in `testkit/store/store_client.blood`
 checks a store on a real cluster. It holds 408 transactions open, so it needs `FdbSizes { open_transactions: 416 }` or
 more, and a limit of at least 2,048 open files.
 
-After a change to `shim.c`, also run `ASAN_OPTIONS=detect_leaks=0 blood test fdb-ffi --asan`. With leak detection it always fails, because `libfdb_c`
+After a change to `shim.c`, also run `ASAN_OPTIONS=detect_leaks=0 blood test pkg/fdb-ffi --asan`. With leak detection it always fails, because `libfdb_c`
 frees little of its own memory when it stops. `--tsan` always fails too: it cannot see how `libfdb_c` hands a future to its own thread, so it calls each
 first use of an entry in `on_ready` a race with the `calloc` that made it.

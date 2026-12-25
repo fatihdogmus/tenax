@@ -35,7 +35,7 @@ For the result:
 We chose **the archive and the JSON tree, converted by hand**, because both work today without known errors. In the converter every kind of
 node lists the fields it accepts. Anything else is an error that names the construct.
 
-The details are in [postgres-compatibility.md](../postgres-compatibility.md) and [parser-ffi/README.md](../../parser-ffi/README.md).
+The details are in [postgres-compatibility.md](../postgres-compatibility.md) and [pkg/parser-ffi/README.md](../../pkg/parser-ffi/README.md).
 
 ### Consequences
 

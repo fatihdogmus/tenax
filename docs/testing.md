@@ -54,7 +54,7 @@ DST and PBT are architectural primitives across the entire workspace, not option
 
 ### The simulated server
 
-The files `server/simulation*_tests.blood` test the loop of the program `tenax` ([server.md](server.md#simulation)). `Server.turn` runs unchanged on one fiber. Sockets, clock, statement tasks, log and random bytes are simulated, and up to eight clients talk to it.
+The files in `pkg/server/simulation/` test the loop of the program `tenax` ([server.md](server.md#simulation)). `Server.turn` runs unchanged on one fiber. Sockets, clock, statement tasks, log and random bytes are simulated, and up to eight clients talk to it.
 
 * **The tape decides everything:** the limits, what each client does, every delay, how many bytes a read or a write moves, and the order of what the server is told. So a token repeats a run exactly.
 * **The clients are good and bad:** they work, sleep, read slowly or not at all, vanish, stay silent, or send cancel requests. Signals come at any moment.
@@ -65,7 +65,7 @@ The files `server/simulation*_tests.blood` test the loop of the program `tenax` 
 
 ### The simulated store
 
-`SimKvStore` in `storage/sim_*.blood` is FoundationDB in memory, for tests. All servers of a simulation share one `SimWorld`, and each has a layer with its own server number. Everything follows from the limits, the plan and the clock, so the same plan gives the same events, whatever order the tasks run in.
+`SimKvStore` in `pkg/storage/sim/` is FoundationDB in memory, for tests. All servers of a simulation share one `SimWorld`, and each has a layer with its own server number. Everything follows from the limits, the plan and the clock, so the same plan gives the same events, whatever order the tasks run in.
 
 * **`SimLimits`** holds FoundationDB's limits and all delays. The defaults are the real limits. A test can make them small.
 * **`SimPlan`** holds the faults, and `SimPlan.draw` takes them from the tape. A test can also write them down: request number 3 of server 1 is slow, or waits until request number 5 of server 0 has happened (`Held`), or commit number 2 of server 0 fails in a certain way (`FailedCommit`). An empty plan has no faults.
@@ -95,7 +95,7 @@ The judge of the simulation compares every attempt with the order in which commi
 * **An attempt that did not land must see every commit that somebody was told of before it began.** Its reads must fit one state that existed from then until it ended, but not in the middle of commits that share a version.
 * **`08007` and a failed attempt need a fault in the plan that explains them** (a skewed clock or a shared commit version alone does not count). `08007` is always a permitted answer for a client, so without this rule a resolver that always gives up would pass.
 
-For more seeds, name the first one and their number: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test txn/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Tokens may not repeat a failure exactly ([why](#simulation-generated-input-and-model-checking)).
+For more seeds, name the first one and their number: `BLOOD_TEST_TIMEOUT_MS=1200000 blood test pkg/txn/simulation/simulation_tests.blood --seeds 100:100`. With `--seeds`, set `BLOOD_TEST_TIMEOUT_MS`, because `--timeout` then needs the form TEST=SEC. Tokens may not repeat a failure exactly ([why](#simulation-generated-input-and-model-checking)).
 
 ## Comparison modes
 

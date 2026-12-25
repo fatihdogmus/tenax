@@ -39,7 +39,7 @@ Tenax first uses FoundationDB's C client, and later one written in Blood.
 
 Records: [ADR-0057](decisions/0057-one-read-queue-per-statement.md), [ADR-0061](decisions/0061-renew-the-snapshot.md), [ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)
 
-`storage/kv.blood` declares what Tenax asks of a store. `tenax-fdb-ffi` provides it with a real cluster, `SimKvStore` in memory. Both follow these rules, and `testkit store` [compares them](../testkit/README.md#the-simulated-store-against-foundationdb).
+`pkg/storage/kv/kv.blood` declares what Tenax asks of a store. `tenax-fdb-ffi` provides it with a real cluster, `SimKvStore` in memory. Both follow these rules, and `testkit store` [compares them](../testkit/README.md#the-simulated-store-against-foundationdb).
 
 * **A transaction is a `linear` value.** `begin` makes it, and `commit` or `cancel` uses it up, also when they fail. So nothing can be done with a transaction whose commit is under way or over. Only a store may call `Transaction.open` and `Transaction.close`, and the same two of `Watcher`. They are public because Blood lets no other package make or take apart a `linear` value.
 * **`begin` fetches the read version,** or takes the one it is given in `at`. A given version is not checked before the first read or the commit. FoundationDB's client refuses to read at a version older than the oldest one its process has fetched itself, with 1007. So a process must have begun one transaction without `at` before it can use `at`.

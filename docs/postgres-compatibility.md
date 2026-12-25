@@ -62,7 +62,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 ## Settings
 
-* `settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand.
+* `pkg/settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand.
 * A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
 * Of the timeouts, `statement_timeout` works ([server.md](server.md#limits)). `lock_timeout`, `transaction_timeout` and `idle_in_transaction_session_timeout` are accepted and have no effect yet.
 * Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).

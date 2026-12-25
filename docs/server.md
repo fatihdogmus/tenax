@@ -169,7 +169,7 @@ One line of JSON for each event, on standard error:
 * The start, the start of a shutdown, and the end.
 * Refusals, counted: at most one line in a second for each kind. The first one is written at once. Those after it are written with the next refusal of the same kind after that second, or when the server ends.
 
-A line never holds the text of a statement, its parameters, a message, a password or a secret. The types in `server/server_log.blood` have no field for them, and a test in `server/live_secrets_tests.blood` sends a secret on every path and searches the log for it. A new path for text from a client belongs into that test. The fingerprint comes from `libpg_query` and does not contain constants.
+A line never holds the text of a statement, its parameters, a message, a password or a secret. The types in `pkg/server/log/server_log.blood` have no field for them, and a test in `pkg/server/live/live_secrets_tests.blood` sends a secret on every path and searches the log for it. A new path for text from a client belongs into that test. The fingerprint comes from `libpg_query` and does not contain constants.
 
 Writing never blocks a statement. If the log task cannot keep up, lines are dropped and counted, and a later line says how many.
 

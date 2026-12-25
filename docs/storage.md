@@ -216,7 +216,7 @@ During an upgrade, old and new servers share one database. If the new one writes
 * Everything Tenax stores has a versioned format: rows, keys, markers, sequences and schema jobs. A server that meets a version it does not know stops with an error and never guesses.
 * The cluster has one format version, at `("sys", "format")`. Servers keep it with the cached catalog, and raising it bumps `\xff/metadataVersion`. Every write transaction adds a read-conflict range on it, so raising it also aborts writes of servers that have not noticed yet. Neither costs a read.
 * A new server keeps writing the old format until every server is upgraded and the version is raised.
-* The repository keeps example bytes of every format in `storage/format_examples_tests.blood`, those of markers in `txn/marker_tests.blood`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
+* The repository keeps example bytes of every format in `pkg/storage/layout/format_examples_tests.blood`, those of markers in `pkg/txn/commit/marker_tests.blood`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
 * Until the first release, the owner may decide to throw old data away instead.
 
 ## Index families
