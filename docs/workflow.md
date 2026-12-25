@@ -21,7 +21,12 @@ How work is split, checked, committed and approved, and the rules for CI.
 * **Owner decisions:** Work stops at the end of every milestone until the owner approves. Accepted [decision records](decisions/README.md) are locked: only the owner accepts, replaces or rejects one, and nothing may be built on a proposed one. Ledger entries, tier changes and dependency changes always need the owner too. The [weekly Blood upgrade](choices.md#weekly-blood-upgrade) is the one exception.
 * **Weekly Blood upgrade:** A separate change that updates the `toolchain` pin in `workspace.blood`, `docs/VERSIONS.md`, and the vendored skill with its version in `AGENTS.md`, then runs every gate. If anything fails and cannot be adapted, keep the old pin and write the problem into [blood-problems.md](blood-problems.md). This is also the time to try the known problems there again. Nothing is reported upstream without the owner's permission.
 * **Sweeps of the whole codebase:** The `swarm-review` skill sends many cheap reviewers through the code and reports only what was verified. It is useful before a milestone gate, when enough new code has built up. Its reports stay out of the repository.
-* **Concurrency lanes:** `tenax-builtins`, `tenax-types`, and Milestone 6 / Milestone 13 regression climbs parallelize cleanly across agents. `tenax-storage`, `tenax-txn`, `tenax-catalog`, and `tenax-binder` are shared foundations and must be modified serially.
+* **Lanes:** The [plan](plan/README.md#what-can-run-at-the-same-time) says which parts may run at the same time. At most three lanes, because the main session reads every change in full.
+  * `tenax-types`, `tenax-builtins`, `testkit` and the regression climbs of Milestones 6 and 13.4 split well between agents. `tenax-storage`, `tenax-txn` and `tenax-catalog` are shared foundations: only one lane at a time changes each of them.
+  * In the binder, planner and executor, each statement, operator and join has a file of its own, so that two lanes meet only in short lists.
+  * A change to an interface that another lane uses goes to `main` first, alone and small.
+  * Lanes give their work to `main` in small finished pieces and take over `main` often. A piece that waits long meets more conflicts.
+  * Load tests, benchmarks and fault tests on a real cluster run one at a time on the development machine.
 
 ## CI
 

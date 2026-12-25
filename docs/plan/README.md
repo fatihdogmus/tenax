@@ -79,6 +79,64 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [14.3](milestone-14.3.md) | Backup, restore, upgrades | |
 | [14.4](milestone-14.4.md) | Certification of v1.0 | |
 
+## What can run at the same time
+
+A part starts as soon as what it needs is on `main`, not when the part with the number before it is done. The work inside "already before" touches no package that others change, so it fills a free lane.
+
+| Part | Needs | Already before |
+|---|---|---|
+| 3.1 | 2 | |
+| 3.2 | 3.1 | In `testkit`: the stricter isolation rule, and the replay on PostgreSQL |
+| 3.3 | 3.1 for the binder | After 2: types, functions and time zones as libraries, and the measurements |
+| 3.4 | 3.1. `test_setup` needs 3.3, chunked `COPY` needs 3.2 | The text formats of `COPY`, the helper functions |
+| 4.1 | 2 | |
+| 4.2 | 3.2, 4.1 | The harness that splits networks and kills processes |
+| 4.3 | 3.2, 4.1 | The benchmark runner |
+| 5.1 | 3.3, 4 | |
+| 5.2 | 3.3, 4. The join through an index needs 5.1 | |
+| 5.3 | 5.1. Its generated tests need 5.2 | What the proof still leaves out |
+| 5.4 | 3.2. One criterion needs `ALTER TABLE` of 3.4 | The model of sequences |
+| 5.5 | 5.2 and 5.4 for `\d` and the driver metadata | After 3.3: arrays and JSON as libraries. After 3.2: advisory locks |
+| 5.6 | 5.1 to 5.5 | Recording the applications on PostgreSQL |
+| 6 | 5.6 | The tool that breaks the code on purpose |
+| 7.1, 7.2 | 5.6 | The tests of the applications, run on PostgreSQL |
+| 7.3 | 6, 7.1, 7.2 | |
+| 8 | 5.6 | The proof of its states |
+| 9 | 5.6. Hash buckets need 8 | |
+| 10.1 | 2 | |
+| 10.2 | 2. Its last criterion needs 4.2 | |
+| 11.1 | 5.6 | |
+| 11.2 | 5.6. Functions that return arrays need 11.1 | The language of `jsonpath` |
+| 11.3 | 5.6. GIN needs 8, 11.1 and 11.2 | Full-text search as a library |
+| 11.4 | 5.6, and the owner's choice | |
+| 12.1 | 5.6 | The parser of `PL/pgSQL` |
+| 12.2 | 5.6. Triggers need 12.1 | |
+| 12.3 | 5.6 | |
+| 12.4 | 5.6. Partitions need 8 and 12.2 | |
+| 13.1 | 5.6 | |
+| 13.2 | 5.6. Objects made by users need 12.1 | Its types as libraries |
+| 13.3 | 5.6. The cost of hash buckets needs 9 | |
+| 13.4 | 11, 12, 13.1 to 13.3 | |
+| 14.1 | 4.1. Its tests of rights need 13.1 | |
+| 14.2 | 4.2 | |
+| 14.3 | 5.6 | |
+| 14.4 | everything | |
+
+**Phase 1 in three lanes.** The first lane is the longest chain: whatever delays it delays everything, so it always gets a free worker first.
+
+| Round | Lane 1 | Lane 2 | Lane 3 |
+|---|---|---|---|
+| 1 | 3.1 | 3.3, libraries and measurements | 4.1 |
+| 2 | 3.2 | 3.3, the binder | 3.4 |
+| 3 | 4.2 | 4.3 | 5.4 |
+| 4 | 5.1 | 5.2 | 5.5, arrays, JSON and advisory locks |
+| 5 | 5.3 | 5.5, the rest | 10.1 |
+| 6 | 5.6 | 10.1 | 8, its proof |
+| 7 | 7.1 | 7.2 | 6 |
+| 8 | 7.3 | | |
+
+A round is not a gate: a lane that is done goes on. Milestone 4 stays before indexes and joins, as [chosen](../choices.md#real-clusters-early). 7.3 runs alone, because other work would spoil its numbers. How lanes stay out of each other's way is in [workflow.md](../workflow.md#working-agreement).
+
 ## What is not built
 
 * **Never (Tier C, PostgreSQL's physical storage):** heap tuple identifiers (`ctid`), page counts of `VACUUM` and visibility maps, tablespaces, replica identity, two-phase commit (`PREPARE TRANSACTION`), lock-wait isolation tests, and matching the text of PostgreSQL's `EXPLAIN` plans.

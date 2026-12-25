@@ -11,4 +11,4 @@ Four parts:
 | [12.3](milestone-12.3.md) | Window functions and grouping sets | Running totals, rankings and reports |
 | [12.4](milestone-12.4.md) | Inheritance and partitioning | Large tables can be cut into parts, and three more applications run |
 
-12.2 needs the functions of 12.1, and 12.4 needs the triggers of 12.2. 12.3 needs none of them and can run beside them.
+All four can [begin together](README.md#what-can-run-at-the-same-time). Two things wait: triggers need the functions of 12.1, and partitions need the triggers of 12.2 and Milestone 8.

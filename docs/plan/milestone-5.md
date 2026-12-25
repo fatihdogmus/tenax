@@ -2,7 +2,7 @@
 
 [Back to the plan](README.md)
 
-Everything that makes Tenax a relational database and not only a set of tables. Six parts, one after the other:
+Everything that makes Tenax a relational database and not only a set of tables. Six parts, of which several [run beside each other](README.md#what-can-run-at-the-same-time):
 
 | Part | What it builds | Afterwards |
 |---|---|---|
@@ -13,7 +13,8 @@ Everything that makes Tenax a relational database and not only a set of tables. 
 | [5.5](milestone-5.5.md) | What real applications need: some of arrays, stored JSON, driver metadata, advisory locks | JDBC, `\d` and ORMs find their way around |
 | [5.6](milestone-5.6.md) | Everything together: recorded applications and the main benchmarks | It is known which statements of five real applications still fail |
 
-* **Indexes come first,** because foreign keys and most joins are only usable with them.
-* **Queries come before constraints,** because the generated tests of constraints change data through `WITH`, `UPDATE ... FROM` and subqueries.
+* **Indexes and queries begin together.** Only the join through an index waits for 5.1.
+* **Constraints come after both,** because foreign keys need indexes to be usable, and their generated tests change data through `WITH`, `UPDATE ... FROM` and subqueries.
+* **Sequences and views need neither,** so 5.4 can come first.
 * **The core files** of PostgreSQL's suite each touch several parts. So a part counts only the statements that need nothing later, and 5.6 counts them all.
 * **[Borrowed scenarios](../testing.md#borrowed-scenarios) and isolation specs** are adopted in the first part that has what they need. The parts name the ones they expect.

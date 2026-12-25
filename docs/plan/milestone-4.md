@@ -2,7 +2,7 @@
 
 [Back to the plan](README.md)
 
-Executed early so distributed failure semantics are hardened before complex relational execution lands ([why](../choices.md#real-clusters-early)). Three parts, one after the other:
+Executed early so distributed failure semantics are hardened before complex relational execution lands ([why](../choices.md#real-clusters-early)). Three parts. 4.1 needs nothing of Milestone 3 and runs beside it, and 4.2 and 4.3 [run beside each other](README.md#what-can-run-at-the-same-time):
 
 | Part | What it builds | Afterwards |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 [Back to the plan](README.md)
 
-The end of Phase 1: programs that nobody wrote for Tenax run on it, unmodified. Three parts, one after the other:
+The end of Phase 1: programs that nobody wrote for Tenax run on it, unmodified. Three parts. 7.1 and 7.2 run beside each other and beside [Milestone 6](milestone-6.md):
 
 | Part | What it does | Afterwards |
 |---|---|---|

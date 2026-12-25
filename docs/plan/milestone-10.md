@@ -2,7 +2,7 @@
 
 [Back to the plan](README.md)
 
-**Runs as a parallel track.** It depends only on the `KvStore` interface and the Milestone 4 suites, so it may start after Milestone 4 and run alongside Phases 2 and 3. No Phase 3 milestone waits for it except [Milestone 14.4](milestone-14.4.md).
+**Runs as a parallel track.** It depends only on the `KvStore` interface, so it can start any time after Milestone 2 when a lane is free. Only the last criterion of 10.2 needs the suites of Milestone 4. No Phase 3 milestone waits for it except [Milestone 14.4](milestone-14.4.md).
 
 | Part | What it builds | Afterwards |
 |---|---|---|

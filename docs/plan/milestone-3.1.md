@@ -4,6 +4,12 @@
 
 The thinnest complete path through all packages: a statement is bound, planned, run and committed. It has few types and no transactions of several statements, but nothing in it is thrown away later.
 
+**Everything after it waits for this part,** so it stays small and is cut for work side by side:
+
+1. First only the data that passes between the packages: the bound statement, the plan, a batch of rows, and how a function is found by its OID.
+2. Then at the same time: the binder, the planner and executor (tested with plans written by hand), schema changes, and the connection to the server.
+3. Each statement and each operator gets a file of its own, because [later lanes](README.md#what-can-run-at-the-same-time) add theirs at the same time.
+
 * **Binder (`tenax-binder`):** names of schemas, tables and columns, `search_path`, and the choice of operators, functions and casts by the rows of PostgreSQL's catalog. It records [every object and name a statement used](../catalog.md#which-transactions-a-schema-change-aborts), also names that were not found.
 * **Planner and executor:** point lookups by primary key, ranges of the primary key, and full scans, as a closed enum of pull-based operators over `std.mem.Arena` ([execution.md](../execution.md)). A `WHERE` on the first key columns becomes a range, and `ORDER BY` on the key needs no sort.
 * **The [read queue](../execution.md#the-read-queue)** for all reads of a statement ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
