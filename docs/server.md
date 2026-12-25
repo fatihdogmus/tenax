@@ -63,7 +63,7 @@ The made up salts come from all verifiers of the file, so servers with the same 
 
 ### `tenax user`
 
-It reads one line from standard input as the password, in UTF-8 and at most 1024 bytes, and prints one line for the file. At a terminal it asks for the password and does not show what is typed. The password is used as it is, without SASLprep ([PostgreSQL compatibility](postgres-compatibility.md)).
+It reads one line from standard input as the password, in UTF-8 and at most 1024 bytes, and prints one line for the file. At a terminal it asks for the password and does not show what is typed. Characters outside ASCII are normalized as in PostgreSQL ([SASLprep](postgres-compatibility.md#the-login)).
 
 ## Tasks
 

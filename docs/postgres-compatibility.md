@@ -58,6 +58,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 * An unknown user, a user without a password and a wrong password look the same at every step: the unknown user gets a made-up salt that never changes.
 * `Login.handle` accepts the answer to a look-up also after the login has ended, because the client may have gone meanwhile.
 * A passed deadline closes the connection without a message, as in PostgreSQL.
+* A new password goes through SASLprep (`wire.saslprep`) before it is hashed, so that different spellings of the same text are one password. A password that SASLprep refuses is hashed as it is. PostgreSQL looks for forbidden characters before it normalizes the text, although the standard says after, and Tenax does the same.
 
 ## Settings
 
@@ -84,7 +85,6 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A start-up message with a broken layout and a wrong value for `replication`** gets the error about its layout. PostgreSQL looks at the value first.
 * **Replication connections** are refused with `0A000`.
 * **`GSSENCRequest`** is always answered with `N`.
-* **Passwords are taken as they are.** PostgreSQL first normalizes characters outside ASCII (SASLprep) when it stores a password. A client does so too, so such a password may not work in Tenax.
 * **`version()`** returns `PostgreSQL 18.6 (Tenax)`.
 * **A client that closes its sending side** counts as gone. PostgreSQL first answers what it has already read.
 * **No connections are kept for superusers** (`superuser_reserved_connections`).

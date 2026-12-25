@@ -35,6 +35,8 @@ PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must
 | `testkit/out/testkit audit join` | Shows them for one test, with line numbers |
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `settings/table.blood` |
+| `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
+| `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
@@ -274,6 +276,36 @@ The command creates the database `tenax_order` (or `--database`) and drops it at
 was killed or crashed, drop the database yourself before the next run. It connects to the database `postgres` to do this. The options
 `--host`, `--port` and `--user` name the server, as seen from this computer.
 
+## Passwords
+
+`passwords` checks that Tenax prepares a password with SASLprep and hashes it as PostgreSQL 18.6 does.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit passwords --tenax testkit/out/tenax
+testkit/out/testkit passwords --seed 7 --passwords 500
+testkit/out/testkit passwords --every
+```
+
+It compares NFKC of every code point, of each composite written in parts, of every combining mark next to one mark of every class, and of 5,000 drawn
+strings. Then PostgreSQL and Tenax make a verifier of 4,000 drawn passwords with the same salt. With `--every`, which takes minutes, each code point is
+also put into three passwords, which show the SASLprep tables that hold it. With `--tenax`, `tenax user` makes five users and `psql` logs in to the
+program, with another spelling of each password that SASLprep accepts.
+
+It prints the first ten differences and one line for each part. It succeeds only if there is no difference, every part compared something, and
+PostgreSQL normalized some drawn passwords, refused some that NFKC changes and got some that are not UTF-8. To see a difference again, use the same
+`--seed` and `--passwords`.
+
+It creates the database `tenax_passwords` (or `--database`) as `order` creates its own. The passwords go to a role that is never committed.
+
+What it cannot see:
+
+- Without `--every`, and so in CI, a wrong entry of a SASLprep table is found only if a drawn password holds that code point.
+- A mistake that needs a longer or rarer combination than the drawn ones.
+- How other clients than `psql` prepare a password.
+
 ## Real drivers
 
 Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
@@ -400,6 +432,22 @@ What is not compared, or never tried, is one list in `store_compare.blood`, whic
 
 Watches, cancelled scopes, batch priority and commits with an unknown outcome are not part of the scripts. The part `client` tries the first two on
 FoundationDB, and the tests of `tenax-storage` on the simulated store.
+
+## Unicode tables
+
+`types/nfkc_table.blood` and `wire/saslprep_table.blood` are generated, so never edit them by hand. To make them again, download their three
+sources and run the command:
+
+```
+curl --fail --location --create-dirs --output-dir testkit/out/unicode --remote-name-all \
+  https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt \
+  https://www.unicode.org/Public/16.0.0/ucd/CompositionExclusions.txt \
+  https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/common/saslprep.c
+testkit/out/testkit unicode-tables
+```
+
+The command refuses a file whose SHA-256 is not the one in `unicode_tables.blood`. To move to another version of Unicode or PostgreSQL, change the
+checksums there and in [VERSIONS.md](../docs/VERSIONS.md). Take the version of Unicode that PostgreSQL uses.
 
 ## Why it works this way
 

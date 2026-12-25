@@ -14,6 +14,8 @@ the same change.
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
 | PostgreSQL isolation suite | 18.6 | one SHA-256 for each file | `third_party/postgres-isolation.sha256` |
+| PostgreSQL, `src/common/saslprep.c` | 18.6 | SHA-256 `a47ab6c21ce2a2ae4b8027108bf340d7a714d940d152774d2b9cc3fad31af998` | `testkit/unicode_tables.blood` |
+| Unicode data | 16.0.0, as in PostgreSQL 18.6 | SHA-256 of `UnicodeData.txt` `ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f`, and of `CompositionExclusions.txt` `89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee` | `testkit/unicode_tables.blood` |
 | Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
 | libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `parser-ffi/libpg_query.sha256`, `parser-ffi/README.md`, `.github/workflows/ci.yaml`, `.github/workflows/arm64.yaml` |
 | FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml` |

@@ -79,10 +79,10 @@ A statement passes through the packages roughly in this order: `tenax-wire`, `te
 | `tenax-fdb-ffi` | Declares `ffi` | Scope 1: Thin (~1k–2k LOC) C FFI wrapper around `libfdb_c` (FDB 8.0.1+, API version 800), bridging FDB future callbacks into Blood's structured task runtime. Kept permanently as a config fallback and differential oracle. |
 | `tenax-fdb-sim` | Declares `ffi` | Phase 2 (Milestone 10): C shim and `KvStore`, clock and random layers that run Tenax inside FDB's own simulator. Built only as a shared library that `fdbserver` loads; nothing depends on it. |
 | `tenax-fdb-wire` | Pure Blood | Scope 2 (Phase 2): Pure-Blood FDB 8.0.x wire protocol client (~8k–15k LOC) over `needs { Net, Clock, Tasks }`, architecturally inspired by `libfdb_c` and `fdbgo` with binary RPC framing derived from FDB 8.0.x. |
-| `tenax-wire` | Pure Blood | Native PostgreSQL v3 wire protocol, SCRAM-SHA-256 & TLS auth, session state machine, portals, prepared statements. |
+| `tenax-wire` | Pure Blood | Native PostgreSQL v3 wire protocol, SCRAM-SHA-256 & TLS auth, SASLprep for passwords, session state machine, portals, prepared statements. |
 | `tenax-parser` | Pure Blood | Pure Blood AST definitions and conversion from `tenax-parser-ffi`. |
 | `tenax-settings` | Pure Blood | PostgreSQL's settings (`SET`, `SHOW`, `RESET`): their table, the check of each value, and what a transaction does to them. |
-| `tenax-types` | Pure Blood | Datum representation, text/binary I/O, casts, comparisons, hashing, `numeric`, date/time, a small part of arrays, `json` and `jsonb` as stored values, and in Phase 3 all of arrays and JSON, and ICU collations. |
+| `tenax-types` | Pure Blood | Datum representation, text/binary I/O, casts, comparisons, hashing, `numeric`, date/time, Unicode normalization (NFKC), a small part of arrays, `json` and `jsonb` as stored values, and in Phase 3 all of arrays and JSON, and ICU collations. |
 | `tenax-builtins` | Pure Blood | Built-in functions, operators, aggregates, and window functions keyed by PostgreSQL OID. |
 | `tenax-catalog` | Pure Blood | Catalog model, build-time `*.dat` bootstrap, `pg_catalog`/`information_schema` tables, `metadataVersion` cache, transaction-local DDL overlay, Phase 2 F1 schema state machine. |
 | `tenax-binder` | Pure Blood | Name resolution, overload resolution, implicit coercion, view expansion, Phase 3 `PL/pgSQL` & trigger binding. |
