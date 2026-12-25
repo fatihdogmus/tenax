@@ -69,6 +69,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
 | `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
+| `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
@@ -375,6 +376,35 @@ compared. To see a difference again, use the same `--seed` and `--values`.
 The command creates the database `tenax_order` (or `--database`) and drops it at the end. It does not drop a database that was there before. If a run
 was killed or crashed, drop the database yourself before the next run. It connects to the database `postgres` to do this. The options
 `--host`, `--port` and `--user` name the server, as seen from this computer.
+
+## Reading and writing values
+
+`types` checks that Tenax reads and writes values, applies modifiers and reports errors as PostgreSQL 18.6 does.
+
+```
+blood build testkit.main -o testkit/out/testkit
+docker compose up --build --detach --wait oracle psql
+testkit/out/testkit types
+testkit/out/testkit types --seed 7 --values 500
+```
+
+It draws right, nearly right and wrong input with `pkg/types/io/draw_text.blood`, 2,000 values for each type and part, and gives each one to
+PostgreSQL and to `pkg/types`:
+
+- **Text in:** a text and a modifier, such as that of `numeric(5,2)`.
+- **Text out:** a value, with every `extra_float_digits` for floats and both forms of `bytea_output` for `bytea`.
+- **Binary in:** bytes as a parameter, or as an element of an array.
+- **Fitting:** a value of `varchar`, `bpchar` or `numeric` cast to a modifier, as an assignment or an explicit cast.
+- **Modifiers:** the numbers in parentheses, and how the type is then written.
+
+Both must give the same bytes or text, or refuse with the same SQLSTATE, message, `DETAIL` and `HINT`. The command prints the first ten differences,
+one line for each part, and a total. It succeeds only if there is no difference, and PostgreSQL accepted some input in every part and refused some
+wherever it can. To see a difference again, use the same `--seed` and `--values`.
+
+It creates the database `tenax_types` (or `--database`) as `order` creates its own.
+
+It cannot see a modifier on binary input, which PostgreSQL applies only in `COPY` and in rows, nor the errors of a function called through the
+protocol. The property tests in `pkg/types/io` cover the first.
 
 ## Passwords
 
