@@ -52,6 +52,7 @@ A planted mistake that only a real server can show gets a branch of its own, whi
 `.github/workflows/nightly.yaml` runs the large sizes every night on `main`, or by hand with `gh workflow run nightly.yaml --ref main`.
 
 * The number of the run is the seed, so every night draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again.
+* All Blood tests run again [with new seeds](testing.md#new-seeds-every-night). If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
 * A failure found at night gets a regression test like any other bug. Do not start the run again until it passes.
 
 ### Before each milestone gate

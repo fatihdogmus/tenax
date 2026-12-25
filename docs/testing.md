@@ -75,7 +75,13 @@ The files in `pkg/server/simulation/` test the loop of the program `tenax` ([ser
 * **What is simpler than in FoundationDB:** Versions grow evenly with the time. Data has one copy, so a read never waits for a storage server that lags behind. Two transactions of one server do not share a watch or a read version. After a recovery, old versions can still be read. There is no batch priority and no limit on the speed of commits.
 * **In the interpreter** a cancelled scope is invisible ([why](blood-problems.md#reported)), so a simulation there must cancel reads with `stop_read` or `cancel`.
 
-**Seeds must be far apart.** Trial number *i* of `verify.check` and `verify.property` uses the seed plus *i*. So two campaigns with the seeds 1 and 2 run nearly the same trials. A program that runs several campaigns gives each a range of its own, as `store_first_seed` does.
+### New seeds every night
+
+A push runs every test with the seed that stands in its file. The [nightly run](workflow.md#the-nightly-run) gives each one a new seed: [`testkit night`](../testkit/README.md#new-seeds) writes other numbers into the test files, runs `blood test`, and puts the files back. Blood's own `--seeds` cannot do this, because it skips every test that does not take a seed as a parameter, and still succeeds.
+
+* **Write the seed where the night can change it:** as a plain integer in the call (`seed: 7`), or as a constant with a name that ends in `_SEED`. The same holds for `trials:` and `_TRIALS`. `testkit/night_tests.blood` fails on every push if a test has no seed, or one that the night cannot reach, and says what to write instead.
+* **A goal must be reached with any seed,** not only with the one in the file. If a night misses one, make the case more frequent in the generator, or run more trials. Never remove the goal. `testkit night --share 5` runs a fifth of the trials, which shows quickly which goals have little room.
+* **Only a test that repeats one known failure keeps its seed.** `KEPT_SEEDS` in `testkit/night.blood` lists these tests with their reasons.
 
 ### The tests of transactions
 

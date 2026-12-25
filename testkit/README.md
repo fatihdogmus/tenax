@@ -457,6 +457,20 @@ The judge demands:
 
 `--small` runs a part of the scripts. A failure prints the events and the order of the steps. `blood test` runs every order of programs of up to two acts on the simulated store alone.
 
+## New seeds
+
+`blood test` runs every property test with the seed in its file. This command runs them with [other seeds](../docs/testing.md#new-seeds-every-night), and needs no server:
+
+```
+testkit/out/testkit night --seed 7
+testkit/out/testkit night --seed 7 pkg/txn/simulation/simulation_tests.blood
+testkit/out/testkit night --seed 7 --share 5
+```
+
+- The same number and the same files give the same seeds, so a failure of the nightly run is repeated with the number from its log, on the same commit.
+- `--share 5` runs a fifth of the trials. Tests that compare a count with a fixed number then fail too, which means nothing.
+- The command writes the seeds into the test files and puts the files back at the end, also after Ctrl-C. Do not edit test files while it runs. If it was killed, the next run refuses to start and names the files that still hold such seeds, and so does `blood test`.
+
 ## Proofs
 
 Some protocols between transactions are proven: `pkg/verify` visits every state that a small model can reach, and checks the rules in each of them.
