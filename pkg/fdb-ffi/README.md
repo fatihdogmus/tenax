@@ -33,7 +33,9 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
   answer that was already taken only makes the task look once more.
 - An open transaction uses up to three descriptors: the bell, the `epoll` of its poller, and one that Blood opens when a
   task waits inside a scope. 400 open transactions need about 1,200, which is more than the usual soft limit of 1,024.
-  All of them are closed when the transaction ends. If there are none left, `begin` and `open_watcher` fail with -2.
+  When the transaction ends, its `inbox` is emptied and kept with its descriptors for the next one, because opening and
+  closing them costs more than a read. At most `MOST_SPARE` are kept, and only those whose callbacks have all come. All
+  others are closed. If there are no descriptors left, `begin` and `open_watcher` fail with -2.
 - `FdbSizes.open_transactions` limits the transactions, not the watchers.
 - A transaction and a watcher are each used by one task at a time. Other tasks may call `watch` for a watcher that a
   task is waiting on.
@@ -41,7 +43,7 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
 ## Lifetimes
 
 - The `id` of a `Transaction` or a `Watcher` is the address of its `inbox`. Both are `linear`, so nothing can use the
-  address after it was closed.
+  address after it was closed. The next transaction may get the same address.
 - The `inbox` counts the callbacks that are still to come. FoundationDB calls each one exactly once, also for a future
   that was destroyed. The memory is freed by whoever comes last: `close`, or the last callback.
 - A read that is no longer wanted is marked as dropped under the lock, and then its future is destroyed. Its callback
