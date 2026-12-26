@@ -118,6 +118,95 @@ test "a backward scan goes over its ranges from the last to the first" {
     }
 }
 
+priv fn ranges_of_ids(ids: Vec<i32>) -> Vec<storage.Span> {
+    [storage.Span { begin: table_key(id), end: table_key(id + 1) } for id in ids]
+}
+
+priv fn scan_of_ranges(ids: Vec<i32>) -> plan.Operator {
+    scan_over(ranges_of_ids(ids), [plan.TableColumn { number: 1, column: 1, type: INT4_TYPE }])
+}
+
+priv fn rows_up_to(count: i32) -> Vec<TableRow> { [TableRow { id } for id: i32 in 0..count] }
+
+test "a scan of many ranges has several reads under way, up to a limit, and gives the rows in order" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let ids: Vec<i32> = [at for at: i32 in 0..60]
+        let forwards = scan_of_ranges(ids)
+        let wanted = std.text.join(["$id" for id in ids], " ")
+        let backwards_ids: Vec<str> = ["${59 - id}" for id in ids]
+        let cases: Vec<(str, plan.Operator, str)> = [
+            ("forwards", forwards.clone(), wanted),
+            ("backwards", backward_scan(forwards), std.text.join(backwards_ids, " ")),
+        ]
+        for (label, operator, rows) in cases {
+            let seen = travel(DrawnCase { operator: operator.clone(), table: rows_up_to(60) }, .Whole)
+            std.test.assert_eq_str(label, shown_end(seen), rows)
+            std.test.assert_eq("$label: reads", seen.used.reads, 60)
+            std.test.assert_eq("$label: at the same time", seen.used.most_open, Sizes {}.reads_at_once)
+        }
+    }
+}
+
+test "a scan of many ranges reads no more of them than rows are asked for, and more once rows are missing" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let there = scan_of_ranges([at for at: i32 in 0..60])
+        for count in [1i64, 3] {
+            let seen = travel(DrawnCase { operator: limited(there.clone(), count), table: rows_up_to(60) }, .Whole)
+            std.test.assert_eq("rows of LIMIT $count", seen.end.rows.len(), count.to_u64())
+            std.test.assert_eq("reads of LIMIT $count", seen.used.reads, count.to_u64())
+        }
+        let mostly_missing = scan_of_ranges([at for at: i32 in -59..1])
+        let late = travel(DrawnCase { operator: limited(mostly_missing, 1), table: rows_up_to(1) }, .Whole)
+        std.test.assert_eq_str("the last of 60", shown_end(late), "0")
+        std.test.assert_eq("reads at the same time for the last of 60", late.used.most_open, Sizes {}.reads_at_once)
+        let one_missing = scan_of_ranges([at for at: i32 in -1..10])
+        let early = travel(DrawnCase { operator: limited(one_missing, 1), table: rows_up_to(10) }, .Whole)
+        std.test.assert_eq_str("the first row, with reads still ahead that are stopped", shown_end(early), "0")
+        std.test.assert_eq("reads for the first row behind a missing one", early.used.reads, 3)
+        let dropping = filtered(there, call_of(IS_NOT_ZERO, [call_of(DIVIDE, [column_of(1), number_of(59)], INT4_TYPE)], BOOL_TYPE))
+        let filtering = travel(DrawnCase { operator: limited(dropping, 1), table: rows_up_to(60) }, .Whole)
+        std.test.assert_eq_str("the only row that a filter keeps", shown_end(filtering), "59")
+        assert filtering.used.most_open > 1
+    }
+}
+
+priv fn read_ids(ids: Vec<i32>, most: i64, renewals: txn.Renewals, changed: i32) -> str
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let reader = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    errdefer txn.ActiveTxn.roll_back(move reader)
+    let _ = run_statement(limited(scan_of_ranges(ids), most), Sizes {}, mut reader)?
+    let _ = run_statement(inserting(int_table(), given_rows([1, 2, 3], [int_row(1_000 + changed)])), Sizes {}, mut reader)?
+    let writer = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    errdefer txn.ActiveTxn.roll_back(move writer)
+    let _ = run_statement(inserting(int_table(), given_rows([1, 2, 3], [int_row(changed)])), Sizes {}, mut writer)?
+    let written = commit_word(move writer)
+    let read = commit_word(move reader)
+    if written == "committed" { read } else { "the writer: $written" }
+}
+
+test "a scan of several ranges conflicts with a new row in one of them, and with none between them or behind its last row" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, storage.SimKvStore(world, 0) } {
+        put_rows(inserting(int_table(), given_rows([1, 2, 3], [int_row(10), int_row(20)])), renewals)?
+        let ids: Vec<i32> = [10, 20, 30, 40]
+        std.test.assert_eq_str("between two ranges", read_ids(ids, 100, renewals, 15)?, "committed")
+        std.test.assert_eq_str("behind the last range", read_ids(ids, 100, renewals, 50)?, "committed")
+        std.test.assert_eq_str("in a range without a row", read_ids(ids, 100, renewals, 30)?, "40001")
+        std.test.assert_eq_str("read ahead and not needed", read_ids([5, 10, 25], 1, renewals, 25)?, "committed")
+        std.test.assert_eq_str("read ahead and needed", read_ids([5, 10, 26], 100, renewals, 26)?, "40001")
+        std.test.assert_eq_str("before the only row", read_ids([5, 10, 27], 1, renewals, 5)?, "40001")
+    }
+}
+
 test "a backward scan gives a row in several pieces whole, also one of its own" {
     let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
     defer std.sync.Shared.release_mutex(move world)

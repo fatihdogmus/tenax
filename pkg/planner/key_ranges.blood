@@ -4,7 +4,7 @@ namespace planner
 priv struct KeyRanges {
     ranges: Vec<storage.Span>
     filtering: Filtering
-    fixed: u64 = 0
+    fixed: Vec<u64> = []
 }
 
 @derive(Copy)
@@ -14,44 +14,26 @@ priv enum KeyValue {
     AboveAll
 }
 
-@derive(Copy)
-priv struct KeyCondition {
-    key_part: u64
-    comparison: builtins.ComparisonFunction
-    value: KeyValue
+priv enum KeyCheck {
+    OneOf(Vec<types.Value>)
+    Bound { comparison: builtins.ComparisonFunction, value: KeyValue }
 }
 
-priv struct ChosenConditions {
-    equal: Vec<u64> = []
-    lower: Option<u64> = .None
-    upper: Option<u64> = .None
+priv struct KeyCondition {
+    key_part: u64
+    check: KeyCheck
 }
 
 priv fn key_ranges(table: plan.TableSource, filtering: Filtering, parameters: plan.ValueList) -> KeyRanges {
-    let whole = KeyRanges { ranges: [whole_table_range(table.place)], filtering: filtering.clone() }
-    let .Checks(condition) = filtering else { return whole }
+    let whole = whole_table_range(table.place)
+    let .Checks(condition) = filtering else { return KeyRanges { ranges: [whole], filtering: filtering.clone() } }
     let parts: Vec<plan.Expression> = if condition is .And { parts, .. } { parts.clone() } else { [condition.clone()] }
     let found: Vec<Option<KeyCondition>> = []
     for at in 0..parts.len() { found.push(key_condition(table, parts[at], parameters)) }
-    let chosen = chosen_conditions(table.layout.parts.len(), found)
-    let used = chosen.places()
-    if used.is_empty() { return whole }
+    let walk = walk_key(table.layout.parts.len(), found, whole.begin.len())
+    let used = places_used(walk)
     if used.any({ place => holds_for_nothing(found[place]) }) { return nothing_to_read() }
-
-    let equal: Vec<types.Value> = []
-    for place in chosen.equal {
-        if bound_at(found, .Some(place)) is .Some(bound) { equal.push(bound.value) }
-    }
-    let interval: Option<storage.ScanInterval> = if chosen.lower is .None && chosen.upper is .None {
-        .None
-    } else {
-        .Some(storage.ScanInterval {
-            lower: bound_at(found, chosen.lower),
-            upper: bound_at(found, chosen.upper),
-        })
-    }
-    let wanted = storage.ScanCondition { equal, interval }
-    let ranges = storage.row_spans(table.place, table.layout, wanted, storage.FormatLimits {})
+    let ranges = spans_of_walk(walk, table, found)
     if ranges.is_empty() { return nothing_to_read() }
     let kept: Vec<plan.Expression> = []
     for place in 0..parts.len() {
@@ -62,7 +44,7 @@ priv fn key_ranges(table: plan.TableSource, filtering: Filtering, parameters: pl
     } else {
         .Checks(junction_result(Junction { deciding: false, kept }, condition.place()))
     }
-    KeyRanges { ranges, filtering: rest, fixed: chosen.equal.len() }
+    KeyRanges { ranges, filtering: rest, fixed: walk.fixed.clone() }
 }
 
 priv fn whole_table_range(place: storage.RowPlace) -> storage.Span {
@@ -73,7 +55,29 @@ priv fn whole_table_range(place: storage.RowPlace) -> storage.Span {
 
 priv fn nothing_to_read() -> KeyRanges { KeyRanges { ranges: [], filtering: .KeepsNone } }
 
+priv fn holds_for_nothing(found: Option<KeyCondition>) -> bool {
+    let .Some(condition) = found else { return false }
+    match condition.check {
+        .OneOf(values) => values.is_empty(),
+        .Bound { comparison, value } => match (comparison, value) {
+            (_, .Held(_)) => false,
+            (.Less, .AboveAll) | (.LessOrEqual, .AboveAll) => false,
+            (.Greater, .BelowAll) | (.GreaterOrEqual, .BelowAll) => false,
+            _ => true,
+        },
+    }
+}
+
 priv fn key_condition(
+    table: plan.TableSource,
+    part: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<KeyCondition> from { part, parameters } {
+    if part is .InList(_) { return key_list(table, part, parameters) }
+    key_comparison(table, part, parameters)
+}
+
+priv fn key_comparison(
     table: plan.TableSource,
     part: plan.Expression,
     parameters: plan.ValueList,
@@ -84,10 +88,58 @@ priv fn key_condition(
     let is_turned = is_known_value(call.arguments[0])
     let column_at: u64 = if is_turned { 1 } else { 0 }
     let .Some(key_part) = key_part_of(table, call.arguments[column_at]) else { return .None }
-    let .Some(known) = known_value(call.arguments[1 - column_at], parameters) else { return .None }
-    let type = call.arguments[1 - column_at].result_type()
-    let .Some(value) = key_value(table.layout.parts[key_part].kind, type, known) else { return .None }
-    Option.Some(KeyCondition { key_part, comparison: if is_turned { turned(comparison) } else { comparison }, value })
+    let kind = table.layout.parts[key_part].kind
+    let .Some(value) = known_key_value(kind, call.arguments[1 - column_at], parameters) else { return .None }
+    if comparison is .Equal {
+        let values: Vec<types.Value> = []
+        if value is .Held(held) && can_be_in_key(held) { values.push(held) }
+        return .Some(KeyCondition { key_part, check: .OneOf(values) })
+    }
+    let check: KeyCheck = .Bound { comparison: if is_turned { turned(comparison) } else { comparison }, value }
+    Option.Some(KeyCondition { key_part, check })
+}
+
+priv fn key_list(
+    table: plan.TableSource,
+    part: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<KeyCondition> from { part, parameters } {
+    let .InList(list) = part else { return .None }
+    if list.is_negated || !(builtins.comparison_of(list.function.oid) is .Some(.Equal)) { return .None }
+    let .Some(key_part) = key_part_of(table, list.operand) else { return .None }
+    let storage.KeyPart { kind, order, .. } = table.layout.parts[key_part]
+    let given: Vec<types.Value> = []
+    for at in 0..list.items.len() {
+        let .Some(value) = known_key_value(kind, list.items[at], parameters) else { return .None }
+        if value is .Held(held) && can_be_in_key(held) { given.push(held) }
+    }
+    given.sort_by({ one, other => if order.descending { other.compare(one) } else { one.compare(other) } })
+    let values: Vec<types.Value> = []
+    for at in 0..given.len() {
+        let value = given[at]
+        if at == 0 || !(given[at - 1].compare(value) is .Equal) { values.push(value) }
+    }
+    Option.Some(KeyCondition { key_part, check: .OneOf(values) })
+}
+
+priv fn can_be_in_key(value: types.Value) -> bool {
+    match value {
+        .Null => false,
+        .Text(bytes) | .Bytea(bytes) => bytes.len() <= storage.FormatLimits {}.key_bytes,
+        .Bool(_) | .Int2(_) | .Int4(_) | .Int8(_) | .Oid(_) | .Float4(_) | .Float8(_) | .Numeric(_) | .Char(_)
+        | .Date(_) | .Time(_) | .TimeTz(_) | .Timestamp(_) | .Interval(_) | .Uuid(_) => true,
+    }
+}
+
+priv fn known_key_value(
+    kind: types.Kind,
+    expression: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<KeyValue> from { expression, parameters } {
+    if is_null_constant(expression) { return .Some(.Held(.Null)) }
+    let .Some(known) = known_value(expression, parameters) else { return .None }
+    if known is .Null { return .Some(.Held(.Null)) }
+    key_value(kind, expression.result_type(), known)
 }
 
 priv fn known_value(
@@ -145,58 +197,4 @@ priv fn turned(comparison: builtins.ComparisonFunction) -> builtins.ComparisonFu
         .Greater => .Less,
         .GreaterOrEqual => .LessOrEqual,
     }
-}
-
-priv fn chosen_conditions(key_parts: u64, found: Vec<Option<KeyCondition>>) -> ChosenConditions {
-    let chosen = ChosenConditions {}
-    for key_part in 0..key_parts {
-        if first_with(found, key_part, [.Equal]) is .Some(place) {
-            chosen.equal.push(place)
-            continue
-        }
-        chosen.lower = first_with(found, key_part, [.Greater, .GreaterOrEqual])
-        chosen.upper = first_with(found, key_part, [.Less, .LessOrEqual])
-        break
-    }
-    chosen
-}
-
-priv fn first_with(
-    found: Vec<Option<KeyCondition>>,
-    key_part: u64,
-    wanted: [builtins.ComparisonFunction],
-) -> Option<u64> {
-    for place in 0..found.len() {
-        let .Some(condition) = found[place] else { continue }
-        if condition.key_part == key_part && wanted.any({ one => one == condition.comparison }) { return .Some(place) }
-    }
-    Option.None
-}
-
-priv fn ChosenConditions.places(chosen: ChosenConditions) -> Vec<u64> {
-    let places = chosen.equal.clone()
-    if chosen.lower is .Some(place) { places.push(place) }
-    if chosen.upper is .Some(place) { places.push(place) }
-    places
-}
-
-priv fn holds_for_nothing(found: Option<KeyCondition>) -> bool {
-    let .Some(condition) = found else { return false }
-    match (condition.comparison, condition.value) {
-        (_, .Held(_)) => false,
-        (.Less, .AboveAll) | (.LessOrEqual, .AboveAll) => false,
-        (.Greater, .BelowAll) | (.GreaterOrEqual, .BelowAll) => false,
-        _ => true,
-    }
-}
-
-priv fn bound_at(
-    found: Vec<Option<KeyCondition>>,
-    place: Option<u64>,
-) -> Option<storage.ScanBound> from found {
-    let .Some(at) = place else { return .None }
-    let .Some(condition) = found[at] else { return .None }
-    let .Held(value) = condition.value else { return .None }
-    let is_inclusive = condition.comparison is .LessOrEqual | .GreaterOrEqual
-    Option.Some(storage.ScanBound { value, is_inclusive })
 }

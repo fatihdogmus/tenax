@@ -69,9 +69,12 @@ Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writ
 
 ### Reading by primary key
 
-* **A comparison of a key column with a constant becomes a range of keys** if it cannot fail and compares as the key is sorted. It then leaves the filter. The range covers the leading key columns that are compared with `=`, and a lower and an upper bound on the next one.
+* **A comparison of a key column with a constant becomes a range of keys** if it cannot fail and compares as the key is sorted. It then leaves the filter. The range covers the leading key columns that are compared with `=` or `IN`, and a lower and an upper bound on the next one.
+* **`IN` becomes one range for each different value,** in the order of the key, and `a IN (1, 2) AND b IN (3, 4)` becomes four. `NULL` and values that no key can hold give no range. Nothing between two ranges is read, so nothing there can cause a conflict.
+* **The ranges of a statement have a limit in bytes, not in number,** because FoundationDB refuses a transaction whose conflict ranges are too large, and long keys fill it sooner than short ones. The limit leaves most of that room to the rest of the transaction. A list beyond it is read as one range from its smallest to its largest value and stays in the filter. Then a write to any key in between is a conflict too.
+* **A scan of many ranges reads several of them at the same time,** but no more than it still needs rows. It doubles that number, up to a fixed limit, when ranges turn out to be empty or more rows are asked for. A range that was read ahead and not needed causes no conflict.
 * A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
-* **An `ORDER BY` that the key already gives needs no sort.** A key column fixed by `=` may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
+* **An `ORDER BY` that the key already gives needs no sort.** A key column fixed to one value may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
 * `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
 
 ### Expressions that can fail
@@ -81,7 +84,7 @@ Record: [ADR-0073](decisions/0073-the-planner-causes-no-errors.md)
 `CAST(val AS int)` fails on `'42.1'`. If the planner computes it before a join, it can fail on a row that the join would have removed. The *plain plan* of a query does the joins first, then `WHERE`, then the rest. **No other plan may fail where the plain plan succeeds.**
 
 * An expression *can fail* unless all its functions are marked `proleakproof` in the catalog. Only one that cannot fail, and is not volatile, may move to where it sees more rows, such as below a join or out of a `CASE`.
-* Within one `WHERE`, the conditions that cannot fail run first. The others follow in the order in which they were written.
+* Within one `WHERE`, the conditions that cannot fail run first. The others follow in the order in which they were written. The first one that is false or NULL ends the row, so a later one cannot fail for it. An `AND` deeper inside an expression goes on after NULL, as in PostgreSQL.
 * An expression whose value nobody needs is not computed, unless it is volatile. So Tenax may succeed where PostgreSQL fails.
 * **Constants follow PostgreSQL,** which computes them while planning. `CASE WHEN x > 0 THEN x ELSE 1/0 END` fails even if `x` is always positive, but `CASE WHEN 1=0 THEN 1/0 ELSE 1 END` does not, because that branch can never be reached.
 * **A long parameter is stored once per statement,** however often the statement uses it. Parameters of a type with variable length stay parameters in the plan, and the executor compares them where they lie. Otherwise one parameter of 1 MB that is used 6,400 times fills the memory of the server. For key ranges and the order of a scan they count as constants.
