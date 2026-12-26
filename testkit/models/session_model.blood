@@ -15,17 +15,20 @@ pub enum SessionPortal {
     Missing
     Blank
     Live { statement: SessionStatement, taken: u64 }
-    Finished
+    Spent { statement: SessionStatement }
     Dead { has_rows: bool }
 }
 
 @derive(Copy, Eq, Hash)
 pub struct SessionState {
     pub block: SessionBlock
-    pub doomed: bool
+    pub doomed: Option<u64>
     pub skipping: bool
     pub prepared: [SessionPrepared; 3]
     pub portals: [SessionPortal; 3]
+    pub portal_depths: [u64; 3]
+    pub savepoints: [u64; 3]
+    pub depth: u64
 }
 
 @derive(Eq, Hash)
@@ -34,12 +37,14 @@ pub struct SessionAction { pub messages: Vec<SessionMessage> }
 pub struct SessionModel {
     pub title: str
     pub offers: Vec<SessionAction>
+    pub most_savepoints: u64 = 2
 }
 
 pub struct SessionReaction {
     pub state: SessionState
     pub replies: Vec<str>
     pub refused: bool
+    pub deepest: u64 = 0
 }
 
 @derive(Copy)
@@ -47,35 +52,128 @@ priv enum SessionFetch { Refused, Suspended, Completed }
 
 const NO_STATEMENTS: [SessionPrepared; 3] = [.Missing, .Missing, .Missing]
 const NO_PORTALS: [SessionPortal; 3] = [.Missing, .Missing, .Missing]
+const MOST_SAVEPOINTS: u64 = 3
 
 priv fn first_session() -> SessionState {
-    SessionState { block: .Idle, doomed: false, skipping: false, prepared: NO_STATEMENTS, portals: NO_PORTALS }
+    SessionState {
+        block: .Idle,
+        doomed: .None,
+        skipping: false,
+        prepared: NO_STATEMENTS,
+        portals: NO_PORTALS,
+        portal_depths: [0, 0, 0],
+        savepoints: [0, 0, 0],
+        depth: 0,
+    }
 }
 
 priv fn closed_session() -> SessionState { SessionState { block: .Closed, ..first_session() } }
 
 priv fn without_transaction(s: SessionState, block: SessionBlock) -> SessionState {
-    SessionState { block, doomed: false, portals: NO_PORTALS, ..s }
+    SessionState { block, prepared: s.prepared, skipping: s.skipping, ..first_session() }
+}
+
+priv fn put_portal(mut s: SessionState, slot: u64, portal: SessionPortal) {
+    s.portals[slot] = portal
+    s.portal_depths[slot] = if portal is .Missing { 0 } else { s.depth }
 }
 
 priv fn dead_portal(portal: SessionPortal) -> SessionPortal {
     match portal {
-        .Live { statement, .. } => .Dead(returns_rows(statement)),
-        .Finished => .Dead(false),
+        .Live { statement, .. } | .Spent { statement } => .Dead(returns_rows(statement)),
         _ => portal,
     }
+}
+
+priv fn doom_outside(s: SessionState, depth: u64) -> Option<u64> {
+    if s.doomed is .Some(doomed) && doomed < depth { .Some(doomed) } else { .None }
 }
 
 priv fn after_error(s: SessionState) -> SessionState {
     match s.block {
         .Idle | .Failed | .Closed => s,
         .Open => {
-            let failed = SessionState { block: .Failed, doomed: false, ..s }
-            for slot in 0..SESSION_NAMES { failed.portals[slot] = dead_portal(s.portals[slot]) }
+            let failed = SessionState { block: .Failed, doomed: doom_outside(s, s.depth), ..s }
+            for slot in 0..SESSION_NAMES {
+                if s.portal_depths[slot] == s.depth { failed.portals[slot] = dead_portal(s.portals[slot]) }
+            }
             failed
         },
         _ => without_transaction(s, .Idle),
     }
+}
+
+priv fn cut_savepoints(mut s: SessionState, depth: u64) {
+    for i in depth..MOST_SAVEPOINTS { s.savepoints[i] = 0 }
+    s.depth = depth
+}
+
+priv fn undo_to(mut s: SessionState, savepoint: u64) {
+    for slot in 0..SESSION_NAMES {
+        if s.portal_depths[slot] > savepoint { put_portal(mut s, slot, .Missing) }
+    }
+    s.doomed = doom_outside(s, savepoint + 1)
+    cut_savepoints(mut s, savepoint + 1)
+    s.block = .Open
+}
+
+priv fn merge_into(mut s: SessionState, savepoint: u64) {
+    for slot in 0..SESSION_NAMES { s.portal_depths[slot] = std.num.min(s.portal_depths[slot], savepoint) }
+    if s.doomed is .Some(doomed) { s.doomed = .Some(std.num.min(doomed, savepoint)) }
+    cut_savepoints(mut s, savepoint)
+}
+
+priv fn savepoint_named(s: SessionState, name: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.depth {
+        if s.savepoints[i] == name { found = .Some(i) }
+    }
+    found
+}
+
+priv fn warn_of_unused_portals(mut r: SessionReaction) {
+    if r.state.block != .Failed { return }
+    for slot in 0..SESSION_NAMES {
+        let is_bound_after_failure = r.state.portals[slot] is .Live { .. } && r.state.portal_depths[slot] == r.state.depth
+        if is_bound_after_failure {
+            r.replies.push(server_warning("01000", "skipping cleanup for portal \\\"${PORTAL_NAMES[slot]}\\\""))
+        }
+    }
+}
+
+priv fn use_savepoint(mut r: SessionReaction, statement: SessionStatement) -> bool {
+    let (command, name) = match statement {
+        .Savepoint(name) => ("SAVEPOINT", name),
+        .RollbackTo(name) => ("ROLLBACK TO SAVEPOINT", name),
+        .Release(name) => ("RELEASE SAVEPOINT", name),
+        _ => return false,
+    }
+    if !(r.state.block is .Open | .Failed) {
+        refuse(mut r, outside_block_error(command))
+        return false
+    }
+    if statement is .Savepoint(_) {
+        r.deepest = std.num.max(r.deepest, r.state.depth + 1)
+        if r.state.depth < MOST_SAVEPOINTS {
+            r.state.savepoints[r.state.depth] = name
+            r.state.depth += 1
+        }
+        r.replies.push(command_complete("SAVEPOINT"))
+        return true
+    }
+    let .Some(savepoint) = savepoint_named(r.state, name) else {
+        refuse(mut r, no_savepoint_error(name))
+        return false
+    }
+    if statement is .RollbackTo(_) {
+        warn_of_unused_portals(mut r)
+        undo_to(mut r.state, savepoint)
+        r.replies.push(command_complete("ROLLBACK"))
+    } else {
+        merge_into(mut r.state, savepoint)
+        r.replies.push(command_complete("RELEASE"))
+    }
+    true
 }
 
 priv fn refuse(mut r: SessionReaction, error: str) {
@@ -94,7 +192,7 @@ priv fn start_command(mut r: SessionReaction) {
 }
 
 priv fn commit_transaction(mut r: SessionReaction, next: SessionBlock) -> bool {
-    if r.state.doomed {
+    if r.state.doomed is .Some(_) {
         r.state = without_transaction(r.state, .Idle)
         refuse(mut r, orphan_error())
         return false
@@ -114,6 +212,7 @@ priv fn finish_command(mut r: SessionReaction) -> bool {
 }
 
 priv fn control_transaction(mut r: SessionReaction, statement: SessionStatement) -> bool {
+    if uses_savepoint(statement) { return use_savepoint(mut r, statement) }
     let block = r.state.block
     let in_block = block is .Open | .Failed
     if statement is .Begin {
@@ -131,6 +230,7 @@ priv fn control_transaction(mut r: SessionReaction, statement: SessionStatement)
     if !in_block { r.replies.push(server_warning("25P01", "there is no transaction in progress")) }
     let next: SessionBlock = if chains { .Open } else { .Idle }
     if !commits || block == .Failed {
+        warn_of_unused_portals(mut r)
         r.state = without_transaction(r.state, next)
         r.replies.push(command_complete("ROLLBACK"))
         return true
@@ -149,13 +249,13 @@ priv fn fetch_rows(mut r: SessionReaction, statement: SessionStatement, taken: u
         refuse(mut r, division_error())
         return .Refused
     }
-    if statement is .InsertOrphan { r.state.doomed = true }
+    if statement is .InsertOrphan && r.state.doomed is .None { r.state.doomed = .Some(r.state.depth) }
     if to_the_end { .Completed } else { .Suspended }
 }
 
 priv fn answer_statement(mut r: SessionReaction, statements: Vec<SessionStatement>, at: u64) -> bool {
     let statement = statements[at]
-    if r.state.block == .Failed && !ends_transaction(statement) {
+    if r.state.block == .Failed && !leaves_failure(statement) {
         refuse(mut r, aborted_error())
         return false
     }
@@ -170,13 +270,18 @@ priv fn answer_statement(mut r: SessionReaction, statements: Vec<SessionStatemen
         return false
     }
     if controls_transaction(statement) {
-        r.state.portals[0] = .Missing
-        return control_transaction(mut r, statement)
+        put_portal(mut r.state, 0, .Spent { statement })
+        if !control_transaction(mut r, statement) {
+            r.state.portals[0] = dead_portal(r.state.portals[0])
+            return false
+        }
+        put_portal(mut r.state, 0, .Missing)
+        return true
     }
-    r.state.portals[0] = .Live { statement, taken: 0 }
+    put_portal(mut r.state, 0, .Spent { statement })
     if columns_returned(statement) is .Some(columns) { r.replies.push(columns) }
     if fetch_rows(mut r, statement, 0, 0) is .Refused { return false }
-    r.state.portals[0] = .Missing
+    put_portal(mut r.state, 0, .Missing)
     if at + 1 == statements.len() {
         if statements.len() > 1 && r.state.block == .Implicit { r.state.block = .Started }
         if !finish_command(mut r) { return false }
@@ -215,7 +320,7 @@ priv fn answer_parse(mut r: SessionReaction, slot: u64, statements: Vec<SessionS
     }
     let prepared: SessionPrepared = if statements.len() == 0 { .Empty } else { .Holds(statements[0]) }
     if prepared is .Holds(statement) {
-        if r.state.block == .Failed && !ends_transaction(statement) {
+        if r.state.block == .Failed && !leaves_failure(statement) {
             refuse(mut r, aborted_error())
             return
         }
@@ -245,7 +350,7 @@ priv fn answer_bind(mut r: SessionReaction, portal: u64, from_slot: u64, paramet
         refuse(mut r, server_error("08P01", "bind message supplies $parameters parameters, but prepared statement \\\"$name\\\" requires $wanted"))
         return
     }
-    let may_run = prepared is .Holds(statement) && ends_transaction(statement)
+    let may_run = prepared is .Holds(statement) && leaves_failure(statement)
     if r.state.block == .Failed && !may_run {
         refuse(mut r, aborted_error())
         return
@@ -254,12 +359,12 @@ priv fn answer_bind(mut r: SessionReaction, portal: u64, from_slot: u64, paramet
         refuse(mut r, server_error("42P03", "cursor \\\"${PORTAL_NAMES[portal]}\\\" already exists"))
         return
     }
-    r.state.portals[portal] = .Blank
+    put_portal(mut r.state, portal, .Blank)
     if prepared is .Holds(.FailPlanning) {
         refuse(mut r, division_error())
         return
     }
-    if prepared is .Holds(statement) { r.state.portals[portal] = .Live { statement, taken: 0 } }
+    if prepared is .Holds(statement) { put_portal(mut r.state, portal, .Live { statement, taken: 0 }) }
     r.replies.push("BindComplete")
 }
 
@@ -286,7 +391,10 @@ priv fn answer_describe_portal(mut r: SessionReaction, slot: u64) {
     match portal {
         .Missing => refuse(mut r, no_portal_error(slot)),
         .Dead(true) => refuse(mut r, aborted_error()),
-        .Live { statement, .. } => r.replies.push(columns_returned(statement) ?? "NoData"),
+        .Live { statement, .. } | .Spent { statement } => {
+            let is_hidden = r.state.block == .Failed && returns_rows(statement)
+            if is_hidden { refuse(mut r, aborted_error()) } else { r.replies.push(columns_returned(statement) ?? "NoData") }
+        },
         _ => r.replies.push("NoData"),
     }
 }
@@ -302,14 +410,21 @@ priv fn answer_execute(mut r: SessionReaction, slot: u64, limit: u64) {
         return
     }
     start_command(mut r)
-    let .Live { statement, taken } = portal else {
-        let used_up = server_error("55000", "portal \\\"${PORTAL_NAMES[slot]}\\\" cannot be run")
-        let error = if r.state.block == .Failed { aborted_error() } else { used_up }
-        refuse(mut r, error)
+    let may_run = match portal {
+        .Live { statement, .. } | .Spent { statement } => r.state.block != .Failed || leaves_failure(statement),
+        _ => false,
+    }
+    if !may_run {
+        refuse(mut r, aborted_error())
         return
     }
+    let .Live { statement, taken } = portal else {
+        refuse(mut r, server_error("55000", "portal \\\"${PORTAL_NAMES[slot]}\\\" cannot be run"))
+        return
+    }
+    r.state.portals[slot] = .Spent { statement }
     if controls_transaction(statement) {
-        if control_transaction(mut r, statement) && statement is .Begin { r.state.portals[slot] = .Finished }
+        let _ = control_transaction(mut r, statement)
         return
     }
     let rows = rows_returned(statement).len()
@@ -320,7 +435,7 @@ priv fn answer_execute(mut r: SessionReaction, slot: u64, limit: u64) {
             r.replies.push("PortalSuspended")
         },
         .Completed => {
-            r.state.portals[slot] = if returns_rows(statement) { .Live { statement, taken: rows } } else { .Finished }
+            if returns_rows(statement) { r.state.portals[slot] = .Live { statement, taken: rows } }
             r.replies.push(statement_complete(statement, rows - taken))
         },
     }
@@ -377,7 +492,7 @@ priv fn react(s: SessionState, message: SessionMessage) -> SessionReaction {
             r.replies.push("CloseComplete")
         },
         .ClosePortal(slot) => {
-            r.state.portals[slot] = .Missing
+            put_portal(mut r.state, slot, .Missing)
             r.replies.push("CloseComplete")
         },
         .Execute { portal, limit } => answer_execute(mut r, portal, limit),
@@ -402,6 +517,7 @@ priv fn react_to_all(s: SessionState, a: SessionAction) -> SessionReaction {
         let one = react(all.state, message)
         all.state = one.state
         all.refused = one.refused
+        all.deepest = std.num.max(all.deepest, one.deepest)
         all.replies.append_move(move one.replies)
     }
     all
@@ -436,24 +552,32 @@ pub fn SessionModel.postgresql_loses_the_commit(_m: SessionModel, s: SessionStat
     false
 }
 
-priv fn is_impossible_portal(block: SessionBlock, portal: SessionPortal) -> bool {
-    match portal {
-        .Missing => false,
-        .Blank => block is .Idle | .Closed,
-        .Live { statement, .. } => block is .Idle | .Closed || block == .Failed && !ends_transaction(statement),
-        .Finished => block is .Idle | .Closed | .Failed,
-        .Dead(_) => block != .Failed,
+priv fn is_impossible_portal(s: SessionState, slot: u64) -> bool {
+    let has_none = s.block is .Idle | .Closed
+    let is_outside = s.portal_depths[slot] < s.depth
+    match s.portals[slot] {
+        .Missing => s.portal_depths[slot] != 0,
+        .Blank => has_none,
+        .Live { statement, .. } | .Spent { statement } => {
+            has_none || s.block == .Failed && !is_outside && !leaves_failure(statement)
+        },
+        .Dead(_) => s.block != .Failed || is_outside,
     }
 }
 
 priv fn broken_session_rules(s: SessionState) -> Vec<str> {
     let broken: Vec<str> = []
     if s.block is .Idle | .Closed && s.portals != NO_PORTALS { broken.push("a portal ends with its transaction") }
-    for portal in s.portals {
-        if is_impossible_portal(s.block, portal) { broken.push("a portal fits its transaction") }
+    for slot in 0..SESSION_NAMES {
+        if is_impossible_portal(s, slot) { broken.push("a portal fits its transaction") }
+        if s.portal_depths[slot] > s.depth { broken.push("a portal is no deeper than its transaction") }
     }
     if s.skipping && !(s.block is .Idle | .Failed) { broken.push("only an error starts to skip") }
-    if s.doomed && !(s.block is .Pipelined | .Implicit | .Paused | .Open) { broken.push("only an open transaction is doomed") }
+    if s.doomed is .Some(doomed) {
+        let may_be_doomed = s.block is .Pipelined | .Implicit | .Paused | .Open || s.block == .Failed && doomed < s.depth
+        if !may_be_doomed { broken.push("only an open transaction is doomed") }
+    }
+    if s.depth > 0 && !(s.block is .Open | .Failed) { broken.push("only a block has savepoints") }
     if s.block == .Closed && s != closed_session() { broken.push("a closed session keeps nothing") }
     broken
 }
@@ -463,7 +587,9 @@ impl verify.Model<SessionState, SessionAction> for SessionModel {
 
     fn actions(m: Self, s: SessionState, mut out: Vec<SessionAction>) {
         if s.block == .Closed { return }
-        for action in m.offers { out.push(action.clone()) }
+        for action in m.offers {
+            if react_to_all(s, action).deepest <= m.most_savepoints { out.push(action.clone()) }
+        }
     }
 
     fn step(_m: Self, s: SessionState, a: SessionAction) -> Option<SessionState> {

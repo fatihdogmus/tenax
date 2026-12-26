@@ -22,16 +22,23 @@ priv enum MemoryStep {
     Begin
     Commit
     Rollback
+    ManySavepoints
+    PreparedSavepoints
+    RollbackTo
+    Release
 }
 
-priv const MEMORY_STEPS: [MemoryStep; 15] = [
+priv const MEMORY_STEPS: [MemoryStep; 19] = [
     .LongText, .LargeSort, .LargeRows, .LargeParameter, .NamedStatement, .CloseStatement, .OpenPortal, .FetchPortal,
-    .LargeWrite, .SleepAndWake, .SleepAndCancel, .Fail, .Begin, .Commit, .Rollback,
+    .LargeWrite, .SleepAndWake, .SleepAndCancel, .Fail, .Begin, .Commit, .Rollback, .ManySavepoints, .PreparedSavepoints,
+    .RollbackTo, .Release,
 ]
 
-priv const WHOLE_STORY: [MemoryStep; 17] = [
+priv const WHOLE_STORY: [MemoryStep; 27] = [
     .LongText, .LargeSort, .LargeParameter, .SleepAndWake, .NamedStatement, .Begin, .OpenPortal, .LargeWrite,
     .FetchPortal, .LargeRows, .Commit, .Begin, .LargeWrite, .SleepAndCancel, .Rollback, .CloseStatement, .Fail,
+    .Begin, .ManySavepoints, .LargeWrite, .PreparedSavepoints, .LargeWrite, .Fail, .RollbackTo, .LargeWrite, .Release,
+    .Commit,
 ]
 
 priv struct MemoryTally {
@@ -62,6 +69,20 @@ priv fn seen_tally(tally: std.sync.Shared<std.sync.Mutex<MemoryTally>>) -> Memor
 }
 
 priv fn many_columns(count: u64) -> str { "SELECT 1${std.text.repeat(",1", count)}" }
+
+priv const MANY_SAVEPOINTS: u64 = 600
+
+priv fn many_savepoints() -> str { std.text.join(Vec.filled<str>(MANY_SAVEPOINTS, "SAVEPOINT s"), "; ") }
+
+priv fn prepared_savepoints() -> Vec<u8> {
+    let messages: Vec<wire.ClientMessage> = [parse_as("", "SAVEPOINT s", [])]
+    for _ in 0..MANY_SAVEPOINTS {
+        messages.push(bind_named("", "", []))
+        messages.push(.Execute { portal: "", max_rows: 0 })
+    }
+    messages.push(.Sync)
+    extended_bytes(messages)
+}
 
 priv fn extended_bytes(messages: Vec<wire.ClientMessage>) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -114,6 +135,10 @@ priv fn memory_step_bytes(step: MemoryStep) -> Vec<u8> {
         .Begin => query_bytes("BEGIN"),
         .Commit => query_bytes("COMMIT"),
         .Rollback => query_bytes("ROLLBACK"),
+        .ManySavepoints => query_bytes(many_savepoints()),
+        .PreparedSavepoints => prepared_savepoints(),
+        .RollbackTo => query_bytes("ROLLBACK TO s"),
+        .Release => query_bytes("RELEASE s"),
     }
 }
 
@@ -132,7 +157,7 @@ priv fn counted_again(b: Backend) -> u64 {
     let bytes: u64 = 0
     for prepared in b.statements { bytes += prepared.bytes }
     for portal in b.portals { bytes += portal_bytes(portal) }
-    bytes + b.memory.transaction
+    bytes + b.memory.transaction + b.savepoints.len() * SAVEPOINT_BYTES
 }
 
 priv fn counted_by(c: Caller) -> u64 {
@@ -327,6 +352,107 @@ test "a sort reserves for every row that it holds, not only for those that it re
             let wanted = whole_portions(SELECT_TYPES.len() * 40_000)
             std.test.assert_msg(most >= wanted, "$most of $wanted bytes were reserved")
             caller.connection.lose_client()
+        }
+    }
+}
+
+priv fn left_open_by(mut c: Caller) -> str needs { Databases, storage.KvStore } {
+    let .Some(served) = std.mem.take(mut c.connection.served) else { return "no session" }
+    let awake = served.backend.wake_transaction()
+    let left = txn.left_open(awake.t)
+    served.backend.rest_transaction(move awake)
+    c.connection.served = .Some(served)
+    left
+}
+
+test "a failure behind a savepoint and a forgotten portal leave no open read and no running command" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            let caller = logged_in()
+            assert caller.say(query_bytes("BEGIN; SELECT oid FROM pg_type; SAVEPOINT s")).ends_with("SAVEPOINT | ready T")
+            for step in [MemoryStep.LargeRows, .LargeSort] {
+                tally.with_mutex { mut t => t.refuses_at = t.asked + 1 }
+                let answer = caller.say(memory_step_bytes(step))
+                std.test.assert_msg(answer.contains(REFUSED_MEMORY), "$step: $answer")
+                std.test.assert_eq_str("$step", left_open_by(mut caller), "0 reads and 0 commands")
+                assert caller.say(query_bytes("ROLLBACK TO s")) == "ROLLBACK | ready T"
+            }
+            let rows = "VALUES (1), (2), (1 / current_setting('lock_timeout')::int4)"
+            for (sent, wanted) in [(1i32, "0 reads and 1 commands"), (0, "0 reads and 0 commands")] {
+                let _ = caller.say(extended_bytes([
+                    parse_as("", rows, []), bind_named("half", "", []), .Execute { portal: "half", max_rows: sent }, .Sync,
+                ]))
+                std.test.assert_eq_str("half read with $sent", left_open_by(mut caller), wanted)
+                assert caller.say(query_bytes("ROLLBACK TO s")) == "ROLLBACK | ready T"
+                std.test.assert_eq_str("forgotten after $sent", left_open_by(mut caller), "0 reads and 0 commands")
+            }
+            let _ = caller.say(extended_bytes([
+                parse_as("", rows, []), bind_named("half", "", []), .Execute { portal: "half", max_rows: 1 },
+                .Close { target: .Portal, name: "half" }, .Sync,
+            ]))
+            std.test.assert_eq_str("closed", left_open_by(mut caller), "0 reads and 0 commands")
+            caller.connection.lose_client()
+            let _ = caller.answer()
+        }
+    }
+}
+
+test "an error gives back at once what was written behind the innermost savepoint, and nothing older" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            let caller = logged_in()
+            let _ = caller.say(query_bytes("BEGIN"))
+            assert write_large(mut caller)
+            let _ = caller.say(query_bytes("SAVEPOINT s"))
+            let before = counted_by(caller)
+            assert before > LARGE_VALUE
+            assert write_large(mut caller)
+            assert counted_by(caller) >= before + LARGE_VALUE
+            assert caller.say(query_bytes("SELECT 1/0")).ends_with("ready E")
+            std.test.assert_eq("after the error", counted_by(caller), before)
+            caller.connection.lose_client()
+            let _ = caller.answer()
+        }
+    }
+}
+
+test "however many savepoints are open, whatever leaves them needs no memory" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            for command in ["ROLLBACK TO s", "RELEASE s", "ROLLBACK", "COMMIT"] {
+                for is_simple in [true, false] {
+                    for more in 0..60u64 {
+                        let caller = logged_in()
+                        let _ = caller.say(query_bytes("BEGIN; ${many_savepoints()}"))
+                        for _ in 0..more * 8 { let _ = caller.say(query_bytes("SAVEPOINT t")) }
+                        let asked = seen_tally(tally).asked
+                        let answer = caller.say(if is_simple { query_bytes(command) } else { prepared_and_run(command) })
+                        std.test.assert_msg(!answer.contains("ERROR"), "$command: $answer")
+                        std.test.assert_eq("asked for $command beside $more", seen_tally(tally).asked, asked)
+                        caller.connection.lose_client()
+                        let _ = caller.answer()
+                    }
+                }
+            }
+            std.test.assert_eq("held at the end", seen_tally(tally).held, 0)
         }
     }
 }

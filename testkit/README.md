@@ -292,13 +292,13 @@ or worse, or if the program does not end with exit code 0 after `SIGTERM`. With 
 
 ### Scripts from the session model
 
-The session model (`session_model*.blood`) says what a server answers to each message in each state. It has five small models. The files
+The session model (`session_model*.blood`) says what a server answers to each message in each state. It has several small models. The files
 `testkit/wire/session_*.wire` take every step of them, so that PostgreSQL can judge the model:
 
 | Files | Steps | Tables |
 |---|---|---|
-| `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds` | All that need no table | None |
-| `session_strings_deferred`, `session_blocks_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
+| `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds`, `session_savepoints`, `session_savepoint_messages`, `session_savepoint_portals`, `session_savepoint_commands` | All that need no table | None |
+| `session_strings_deferred`, `session_blocks_deferred`, `session_savepoints_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
 
 One step of the models is in no file, because PostgreSQL [loses a commit](../docs/postgres-compatibility.md#the-session) there. The files have more steps than that, because the way to a new step often repeats old ones.
 
@@ -309,8 +309,8 @@ A test compares every recorded reply with the model's. Never edit these files by
 3. `testkit/out/testkit record-wire testkit/wire/session_*.wire`
 4. `blood test`. The first reply that differs from the model's is shown with its file, line and messages.
 
-Recording all seven takes more than 20 minutes: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
-server skips after an error. Replaying them takes a few seconds.
+Recording them all takes more than an hour: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
+server skips after an error. Never record two files at the same time, because all scripts share one database. Replaying them takes a few seconds.
 
 ### The format
 
@@ -510,7 +510,7 @@ testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps. The same seed and number
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to nine steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
 too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.

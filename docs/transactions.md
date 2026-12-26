@@ -161,7 +161,8 @@ All mutations wait inside the SQL node, in an ordered in-memory map. Each write 
 * **Checks** see the latest write, also one of their own command: unique keys, `ON CONFLICT`, and foreign keys. Unique keys are checked when the row is written, foreign keys after all rows of the command.
 * **Changing a row** starts from its latest version. If the command itself wrote that version, the row is skipped, and `ON CONFLICT DO UPDATE` and `MERGE` fail with `21000`. If a later command wrote it, as a trigger can, the statement fails with `27000`.
 * **A savepoint is a value of the counter.** `ROLLBACK TO SAVEPOINT` drops the writes with that number or a higher one, **but never read-conflict ranges:** the client has already seen those values and may act on them, so forgetting the reads would allow wrong results. Row locks and other write-conflict ranges stay too, which can only cause a needless `40001`.
-* An older version of a key stays in the buffer as long as a running query or a savepoint can need it.
+* An older version of a key stays in the buffer as long as a running query or a savepoint can need it. It counts for the [memory of the server](server.md#the-memory-of-statements), but not for the [limit of 9,000,000 bytes](#limits-and-copy), because it is never sent.
+* **Whoever stops using a command number ends it,** also after an error and when a portal is dropped. Behind a savepoint the transaction lives on, so a number or a read left open would hold old versions until it ends.
 
 ## Unknown commits
 
@@ -214,7 +215,7 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. A sta
 | Read and write rows of any size | `start_row`, `take_row`, `write_row`, `delete_row` |
 | Write the versionstamp of the commit into a key | `stamp` |
 | Lock | `lock`, `declare_read`, `declare_written` |
-| Savepoints | `savepoint`, `rollback_to`, `release` |
+| Savepoints | `savepoint`, `rollback_to`, `release`. A `RestingTxn` has them too |
 | Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |
 | Sweep old markers | `sweep_markers`. Every server calls it [regularly](server.md#tasks) |
 

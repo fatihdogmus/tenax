@@ -192,7 +192,9 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 
 * **A statement borrows both** with `Backend.borrow_transaction`, and gives them back with `return_transaction`. The first one that asks begins them. **A statement never commits.** The session does, with work of its own at `COMMIT` or at the end of an implicit transaction, and this work is never interrupted.
 * **Between two statements the transaction rests.** It then has no transaction open in FoundationDB. What stays is data: its version, what it has read and what it has written. The snapshot task goes on renewing it. So a client that is idle inside a block costs no place, no task and no FoundationDB transaction, only memory.
-* **It is kept in a table of the server,** `OpenTransactions`, and the connection knows only its place there. A failed statement, `ROLLBACK` and every end of the session give it up at once, without a call to FoundationDB.
+* **It is kept in a table of the server,** `OpenTransactions`, and the connection knows only its place there. A failed statement without a savepoint, `ROLLBACK` and every end of the session give it up at once, without a call to FoundationDB.
+* **With a savepoint, an error gives nothing up.** It undoes at once what was written, set and changed in the catalog behind the innermost savepoint. `ROLLBACK TO` then goes on from there or from an older savepoint.
+* **`SAVEPOINT`, `ROLLBACK TO` and `RELEASE` start no work.** The session answers them itself on the watching task, so they need no place, begin no transaction in FoundationDB and have no `statement_timeout`. They must therefore stay cheap however many savepoints, portals and settings a session has. An undo passes over all keys that the transaction has written, but only if something was written since the savepoint.
 * **An unknown end of the commit** is [settled](transactions.md#unknown-commits) before the client gets an answer. If that fails, the client gets `08007` and the connection is closed.
 
 ## The statement queue
@@ -248,8 +250,8 @@ All clocks follow PostgreSQL's. That of `statement_timeout`:
 That of `transaction_timeout`:
 
 * It starts with the first work of a transaction, also with a `Parse`, and again after `COMMIT` and `ROLLBACK` with `AND CHAIN`. It goes on while statements wait, run or sleep, and while the client is silent or slow to take its answer.
-* It stops when the commit begins, so a commit that was sent is never reported as timed out. It also stops at every error: a failed block has only the idle limit.
-* A `SET` inside the transaction starts it if none runs, and stops it with 0. Any other new value counts from the next transaction on.
+* It stops when the commit begins, so a commit that was sent is never reported as timed out. It also stops at every error: a failed block has only the idle limit, and `ROLLBACK TO` does not start it again.
+* A `SET` inside the transaction starts it if none runs, and stops it with 0. Any other new value counts from the next transaction on. `ROLLBACK TO` brings the old value back, but neither starts nor stops the clock. A clock that runs out while the value is 0 ends nothing.
 
 Those of the two idle limits:
 
@@ -270,14 +272,15 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | The statement while it runs, and as long as it is prepared | The same amount. |
 | A portal | Half of that, its parameters, and the rows that it has read and not sent |
 | A running statement | The rows it has made, and all that its [operators](execution.md#executor) hold, such as a sort |
-| An open transaction, also while its client is idle | What it has written, and which keys it has read |
+| An open transaction, also while its client is idle | What it has written, which keys it has read, and the older versions that a savepoint can bring back |
+| A savepoint | 256 bytes |
 | A statement that sleeps in `pg_sleep` | All it had reserved |
 
 * **Memory is reserved in portions of 64 KiB,** and each session is rounded down. So small statements never ask, and an idle session can hold up to 64 KiB that nobody counts.
 * **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts.
-* **`COMMIT` and `ROLLBACK` never need memory,** so a client can always give back what its transaction holds.
+* **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
-* **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the pages that a scan has asked for ahead, the values of settings, and the catalog.
+* **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the pages that a scan has asked for ahead, the values of settings, also those that a savepoint can bring back, and the catalog.
 * `work_mem` and PostgreSQL's other settings for memory can be set and shown, but limit nothing.
 
 ## Cancel requests
