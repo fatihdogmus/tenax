@@ -23,6 +23,7 @@ priv enum StatefulAct {
     RollbackTo(u64)
     Release(u64)
     Write { key: u64, is_clear: bool, is_outer: bool }
+    ClearRange { low: u64, high: u64, is_outer: bool }
     OpenKey { key: u64, is_check: bool }
     OpenScan { low: u64, high: u64, is_reverse: bool, is_check: bool }
     Advance { back: u64, most: u64 }
@@ -52,22 +53,23 @@ priv enum StatefulScene {
     StuckReader
     LostWriter
     OwnRows
+    Cleared
     Expiry
     Locks
     LockLetGo
 }
 
-priv const STATEFUL_WRITES: [StatefulScene; 7] = [
-    .RolledBackRead, .OwnWrite, .BackAgain, .Nested, .EmptyRange, .FixedSight, .OwnRows,
+priv const STATEFUL_WRITES: [StatefulScene; 8] = [
+    .RolledBackRead, .OwnWrite, .BackAgain, .Nested, .EmptyRange, .FixedSight, .OwnRows, .Cleared,
 ]
 
 priv const STATEFUL_TIMES: [StatefulScene; 6] = [
     .RenewedScan, .StuckReader, .LostWriter, .Expiry, .Locks, .LockLetGo,
 ]
 
-priv const STATEFUL_ALL: [StatefulScene; 13] = [
-    .RolledBackRead, .OwnWrite, .BackAgain, .Nested, .EmptyRange, .FixedSight, .OwnRows, .RenewedScan, .StuckReader,
-    .LostWriter, .Expiry, .Locks, .LockLetGo,
+priv const STATEFUL_ALL: [StatefulScene; 14] = [
+    .RolledBackRead, .OwnWrite, .BackAgain, .Nested, .EmptyRange, .FixedSight, .OwnRows, .Cleared, .RenewedScan,
+    .StuckReader, .LostWriter, .Expiry, .Locks, .LockLetGo,
 ]
 
 priv const STATEFUL_BACK_AGAIN: str = "a rollback brought an older value back"
@@ -89,11 +91,16 @@ priv const STATEFUL_REFUSED: str = "a commit was refused at the end"
 priv const STATEFUL_OWN_EDGE: str = "a portion ended at a row that only the transaction itself has"
 priv const STATEFUL_OWN_EDGE_BACKWARDS: str = "a portion backwards ended at a row that only the transaction itself has"
 priv const STATEFUL_LOCK_LET_GO: str = "a commit was refused only because of a lock that was rolled back"
+priv const STATEFUL_AFTER_CLEAR_SCAN: str = "a row written after a range clear was shown by a scan"
+priv const STATEFUL_ROLLBACK_RANGE: str = "a rollback brought back rows that a range clear had hidden"
+priv const STATEFUL_ASSUMED_SCAN: str = "a scan that was open when its range clear was rolled back went on"
+priv const STATEFUL_COMMITTED_RANGE: str = "a transaction committed a range clear and a later write inside it"
 
-priv const STATEFUL_WRITE_GOALS: [str; 11] = [
+priv const STATEFUL_WRITE_GOALS: [str; 15] = [
     STATEFUL_BACK_AGAIN, STATEFUL_ROLLED_BACK_READ, STATEFUL_CHAIN, STATEFUL_CHECK_SEES_MORE, STATEFUL_NESTED,
     STATEFUL_EMPTY_RANGE, STATEFUL_BACKWARDS, STATEFUL_COMMITTED, STATEFUL_NOTHING_SENT, STATEFUL_OWN_EDGE,
-    STATEFUL_OWN_EDGE_BACKWARDS,
+    STATEFUL_OWN_EDGE_BACKWARDS, STATEFUL_AFTER_CLEAR_SCAN, STATEFUL_ROLLBACK_RANGE, STATEFUL_ASSUMED_SCAN,
+    STATEFUL_COMMITTED_RANGE,
 ]
 
 priv const STATEFUL_TIME_GOALS: [str; 8] = [
@@ -137,7 +144,7 @@ priv fn stateful_in_span(span: storage.Span, key: u64) -> bool {
 
 priv fn stateful_draw_act(mut tape: std.Tape) -> StatefulAct {
     let key = tape.pick(STATEFUL_KEYS)
-    match tape.pick(14) {
+    match tape.pick(15) {
         0 => .Advance { back: tape.pick(3), most: 1 + tape.pick(3) },
         1 => .OpenKey { key, is_check: tape.bool() },
         2 => .OpenScan {
@@ -156,6 +163,11 @@ priv fn stateful_draw_act(mut tape: std.Tape) -> StatefulAct {
         10 => .Other { key, is_clear: tape.pick(4) == 3 },
         11 => .Renew,
         12 => .Pass(1),
+        13 => .ClearRange {
+            low: key,
+            high: key + tape.pick(STATEFUL_KEYS + 1 - key),
+            is_outer: tape.bool(),
+        },
         _ => .Stop(tape.pick(3)),
     }
 }
@@ -210,6 +222,12 @@ priv fn stateful_scene_acts(mut tape: std.Tape, scene: StatefulScene) -> Vec<Sta
         ],
         .Locks => [finish, .Lock { key, strength: if tape.bool() { .Share } else { .Update } }, write_other],
         .OwnRows => stateful_own_rows_acts(mut tape, is_reverse),
+        .Cleared => [
+            finish, write, .Savepoint, .ClearRange { low: 0, high: STATEFUL_KEYS, is_outer: false },
+            .OpenScan { low: 0, high: STATEFUL_KEYS, is_reverse, is_check: true }, back, next,
+            .ClearRange { low: 0, high: STATEFUL_KEYS, is_outer: false }, write,
+            .OpenScan { low: 0, high: STATEFUL_KEYS, is_reverse, is_check: true }, next, finish,
+        ],
         .LockLetGo => {
             let look: StatefulAct = match tape.pick(3) {
                 0 => check,
@@ -316,8 +334,37 @@ priv fn stateful_do_write(mut t: ActiveTxn, mut c: StatefulCase, who: u64, key: 
         .Err(error) => error.sqlstate(),
     }
     stateful_judge(mut c, "a write", fate, told)
-    let versions = c.txns[who].writes.count({ write => write.key == key })
+    let versions = c.txns[who].writes.count({ write => write.key == key && !write.is_range_clear })
     stateful_reach(mut c, STATEFUL_CHAIN, versions > 1)
+    if is_alone { stateful_do_end(mut t, mut c, who) }
+}
+
+priv fn stateful_do_clear_range(
+    mut t: ActiveTxn,
+    mut c: StatefulCase,
+    who: u64,
+    low: u64,
+    high: u64,
+    is_outer: bool,
+) needs { storage.KvStore, std.sys.Clock }
+{
+    let running = c.txns[who].running.len()
+    let is_alone = running == 0
+    if is_alone { stateful_do_begin(mut t, mut c, who) }
+    let command = c.txns[who].running[if is_alone || is_outer { 0 } else { running - 1 }]
+    let now = std.sys.Clock.now()
+    let fate = stateful_start_writing(mut c.txns[who], c.world, now)
+    if fate is .Fine {
+        for key in low..high {
+            c.txns[who].writes.push(StatefulWrite { command, key, value: .None, is_range_clear: true })
+        }
+    }
+    let span = storage.Span { begin: stateful_key(low), end: stateful_key(high) }
+    let told = match (try t.clear_range(command, span)) {
+        .Ok(_) => "fine",
+        .Err(error) => error.sqlstate(),
+    }
+    stateful_judge(mut c, "a range clear", fate, told)
     if is_alone { stateful_do_end(mut t, mut c, who) }
 }
 
@@ -351,12 +398,27 @@ priv fn stateful_chosen_savepoint(c: StatefulCase, who: u64, back: u64) -> Optio
 priv fn stateful_do_rollback(mut t: ActiveTxn, mut c: StatefulCase, who: u64, back: u64) {
     let .Some(savepoint) = stateful_chosen_savepoint(c, who, back) else { return }
     let before: Vec<Option<StatefulWrite>> = []
-    for key in 0..STATEFUL_KEYS { before.push(stateful_last_write(c.txns[who], key)) }
+    let hidden_by_range: Vec<bool> = []
+    for key in 0..STATEFUL_KEYS {
+        before.push(stateful_last_write(c.txns[who], key))
+        hidden_by_range.push(stateful_is_range_cleared(c.txns[who], key, .Latest))
+    }
     t.rollback_to(savepoint)
     stateful_rollback_to(mut c.txns[who], savepoint)
+    for at in 0..c.txns[who].reads.len() {
+        let read = c.txns[who].reads[at]
+        if read.is_over || !(read.sight is .Latest) { continue }
+        let lost: Vec<u64> = []
+        for key in read.low..read.high {
+            if hidden_by_range[key] && !stateful_is_range_cleared(c.txns[who], key, .Latest) { lost.push(key) }
+        }
+        if lost.len() == read.high - read.low { c.txns[who].reads[at].lost_its_clear = true }
+    }
     for key in 0..STATEFUL_KEYS {
         let after = stateful_last_write(c.txns[who], key)
         stateful_reach(mut c, STATEFUL_BACK_AGAIN, after is .Some(_) && after != before[key])
+        let shown_after = stateful_shown(c.world, c.txns[who], key, .Latest)
+        stateful_reach(mut c, STATEFUL_ROLLBACK_RANGE, hidden_by_range[key] && shown_after is .Some(_))
     }
     let is_lost = c.txns[who].is_lost
     stateful_reach(mut c, STATEFUL_LOST_ROLLBACK, is_lost)
@@ -417,6 +479,7 @@ priv fn stateful_do_advance(mut t: ActiveTxn, mut c: StatefulCase, who: u64, bac
         stateful_do_next(mut t, mut c, who, at, most)
     }
     stateful_judge(mut c, "reading", fate, told)
+    stateful_reach(mut c, STATEFUL_ASSUMED_SCAN, !read.is_key && read.lost_its_clear && told == "fine")
     let is_stuck_reader = c.txns[who].is_stuck && !c.txns[who].has_written
     let was_lost = c.txns[who].is_lost
     stateful_reach(mut c, STATEFUL_READS_ON, is_stuck_reader && told == "fine")
@@ -501,6 +564,24 @@ priv fn stateful_noted_cover(noted: Vec<storage.Span>) -> Vec<bool> {
     covered
 }
 
+priv fn stateful_written_after_range_clear(t: StatefulTxn, key: u64, sight: Sight) -> bool {
+    let saw_clear = false
+    let written_after = false
+    for at in 0..t.writes.len() {
+        let write = t.writes[at]
+        if write.key != key || !stateful_write_seen(t, write, sight) { continue }
+        if write.is_range_clear {
+            saw_clear = true
+            written_after = false
+        } else if write.value is .Some(_) {
+            written_after = saw_clear
+        } else {
+            written_after = false
+        }
+    }
+    written_after
+}
+
 priv fn stateful_check_portion(
     mut c: StatefulCase,
     who: u64,
@@ -530,7 +611,10 @@ priv fn stateful_check_portion(
     if is_silent || portion.rows.len() > most { stateful_blame(mut c, "a portion of ${read} has a wrong size") }
     let seen: Vec<str> = []
     for row in 0..portion.rows.len() {
-        seen.push("${stateful_key_number(portion.rows.key(row))}=${stateful_number(portion.rows.value(row))}")
+        let key_at = stateful_key_number(portion.rows.key(row))
+        seen.push("${key_at}=${stateful_number(portion.rows.value(row))}")
+        stateful_reach(mut c, STATEFUL_AFTER_CLEAR_SCAN,
+            stateful_written_after_range_clear(c.txns[who], key_at, read.sight))
     }
     let wanted: Vec<str> = []
     for key in from..to {
@@ -614,6 +698,22 @@ priv fn stateful_do_other(mut c: StatefulCase, key: u64, is_clear: bool) needs {
     if !(stateful_put(key, value) ?? false) { stateful_blame(mut c, "another client could not commit") }
 }
 
+priv fn stateful_committed_range_write(t: StatefulTxn) -> bool {
+    for at in 0..t.writes.len() {
+        let write = t.writes[at]
+        if write.is_range_clear || write.value is .None { continue }
+        let is_last = true
+        for later in at + 1..t.writes.len() {
+            if t.writes[later].key == write.key { is_last = false }
+        }
+        if !is_last { continue }
+        for before in 0..at {
+            if t.writes[before].key == write.key && t.writes[before].is_range_clear { return true }
+        }
+    }
+    false
+}
+
 priv fn stateful_do_finish(move t: ActiveTxn, mut c: StatefulCase, who: u64, commits: bool)
     needs { storage.KvStore, std.sys.Clock, std.sys.Random }
 {
@@ -629,6 +729,7 @@ priv fn stateful_do_finish(move t: ActiveTxn, mut c: StatefulCase, who: u64, com
         stateful_reach(mut c, STATEFUL_LOCK_LET_GO, falls_by_lock && end == "40001")
         stateful_reach(mut c, STATEFUL_REFUSED, !was_lost && end == "40001")
         stateful_reach(mut c, STATEFUL_COMMITTED, end == "committed")
+        stateful_reach(mut c, STATEFUL_COMMITTED_RANGE, end == "committed" && stateful_committed_range_write(c.txns[who]))
         stateful_reach(mut c, STATEFUL_NOTHING_SENT, end == "nothing sent")
     } else {
         t.roll_back()
@@ -665,6 +766,7 @@ priv fn stateful_do(mut t: ActiveTxn, mut c: StatefulCase, who: u64, act: Statef
             }
         },
         .Write { key, is_clear, is_outer } => stateful_do_write(mut t, mut c, who, key, is_clear, is_outer),
+        .ClearRange { low, high, is_outer } => stateful_do_clear_range(mut t, mut c, who, low, high, is_outer),
         .OpenKey { key, is_check } => stateful_do_open(mut t, mut c, who, key, key + 1, true, false, is_check),
         .OpenScan { low, high, is_reverse, is_check } => {
             stateful_do_open(mut t, mut c, who, low, high, false, is_reverse, is_check)
@@ -835,6 +937,14 @@ test "the comparison finds an empty range that is not recorded" {
     defer std.sync.Shared.release_mutex(move world)
     provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
         check_mistake_is_found(.EmptyRangeForgotten, STATEFUL_WRITES)
+    }
+}
+
+test "the comparison finds a rollback that keeps range clears" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        check_mistake_is_found(.RollbackKeepsRangeClears, STATEFUL_WRITES)
     }
 }
 

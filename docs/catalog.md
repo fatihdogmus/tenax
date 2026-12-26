@@ -61,6 +61,7 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 | Begin and end with a transaction | `TxnCatalog.open`, `close` |
 | Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
 | Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_schema`, `drop`, `drop_relation`, `drop_schema`, each with the number of its command |
+| Empty tables | `truncate`. It changes no catalog row, but counts as a change of each table: who only looked a table up may have written to it. It also declares all their rows as read, so a writer that commits first aborts it |
 | Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn` |
 | Raise the format version | `raise_format_version` |
 
