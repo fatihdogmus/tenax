@@ -17,4 +17,5 @@
 * [ ] The metamorphic planner property holds for partitions: a table that is cut into partitions gives the same rows as one that is not, with and without pruning.
 * [ ] Multi-node Blood DST passes for concurrent `ATTACH`/`DETACH PARTITION` under partitions of the network. No row is ever lost or seen twice.
 * [ ] `std.Tape`-shrunk differential fuzzing covers triggers and partitions too, and runs clean against the oracle.
+* [ ] The entries of `updatable_views` in `testkit/given_up.toml`, which wait for `INHERITS`, are gone.
 * [ ] The tests of Umami and Synapse, and Temporal with its search database, give the same results as on PostgreSQL 18.

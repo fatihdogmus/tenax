@@ -38,7 +38,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -74,6 +74,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
+| `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
@@ -252,7 +253,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
@@ -280,7 +281,7 @@ testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax 
 
 The command starts the program on a free port of `127.0.0.1`, with [a cluster of its own](#a-cluster-for-tenax), and stops both at the end. It needs no PostgreSQL.
 It starts the program with `--login trust`, the databases `wire`, `postgres` and `template1`, and the version and time zone of the
-PostgreSQL that recorded the scripts. The users file has:
+PostgreSQL that recorded the scripts. Tenax cannot drop a database yet, so the schema `public` is dropped and created before each script instead. The users file has:
 
 - `postgres`, a superuser without a password,
 - `scram_user`, with the same verifier as the test, and
@@ -351,6 +352,7 @@ message. Each is a step of its own, because the proof cannot be computed before 
 | The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
 | The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
 | The replies to `login` | Only that it worked. `startup.wire` compares them with `connect` |
+| The order of the rows, if a step is a single `Query` with `FROM` and without `ORDER BY` | The same rows must come, each as often |
 
 Everything else is compared, byte for byte.
 
@@ -506,10 +508,11 @@ blood build server.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
+testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps. The same seed and number
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
 too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.
@@ -519,8 +522,11 @@ For each kind the command prints the script, what Tenax said, and the command th
 | `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece |
 | `failures/<n>.wire` | The small script of each kind, with PostgreSQL's replies |
 
+With `--piece` the same cases are drawn, but only those of one piece are asked and counted. Use it to test one topic in depth.
+
 It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
+The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
 `run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
 
@@ -550,6 +556,37 @@ What it cannot see:
 - Two mistakes of the same kind, such as two different wrong values. The second one shows up when the first is fixed.
 - Sessions that overlap, cancelled statements and large results.
 - How long a query takes, unless it needs more than ten seconds.
+
+## Timeouts
+
+`timeouts` checks `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout`.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle
+testkit/out/testkit timeouts --tenax testkit/out/tenax
+testkit/out/testkit timeouts --tenax testkit/out/tenax --seed 7 --cases 2000
+```
+
+A small model says what a session with these settings hears, and when it is closed. The command draws sessions from a seed and plays each one in real
+time, first against PostgreSQL, which judges the model, and then against Tenax. Without `--tenax` only PostgreSQL judges the model.
+
+A tick is 200 ms. Silences and sleeps are whole ticks, and limits are a whole number of ticks and a half. So a limit never runs out when something else
+happens. A case in which two limits would run out at the same moment is cut short before that. 50 sessions run side by side.
+
+Compared are the ends of commands, errors, `ReadyForQuery` and the end of the connection, which must come within half a tick of the model. Rows and
+notices are not compared. A busy computer can disturb a case, so a case that differs is played again alone and counts only if it differs again. More
+than 5 % of the cases played again is a failure too.
+
+Two differences are not drawn:
+
+- In PostgreSQL `statement_timeout` also ends the `Parse` and `Bind` of a `COMMIT` or `ROLLBACK` whose client is slow. In Tenax
+  [the end of a transaction has no limit](../docs/server.md#time-limits-of-a-session).
+- PostgreSQL sends the answers of an open pipeline early when it adds a warning. Tenax keeps them until `Flush` or `Sync`, because it cannot
+  [retry](../docs/transactions.md#automatic-retry) what it has sent.
+
+`blood test` plays such cases against Tenax's `Connection` with a clock that does not wait (`timeouts/connection_timeouts_tests.blood`).
 
 ## Real drivers
 
@@ -616,6 +653,7 @@ fails if a value is out of its bound. All scenarios of a run share [one cluster]
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
 | `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
+| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error, and what the clients held is free again once they are gone |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
@@ -626,7 +664,7 @@ The large test belongs [before each milestone gate](../docs/workflow.md#ci). The
 one set for each size.
 
 The test needs Linux, because it reads the server's memory and threads from `/proc`. It raises its own limit of open files, and the server
-inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
+inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 8 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
 ## Two servers on one cluster
@@ -714,7 +752,7 @@ round, and `--rounds` makes the run longer.
 | `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
 | `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
 
-The writers use `tenax-txn` directly, since SQL cannot write yet. They move money between accounts and append to lists. The SQL clients only ask for values.
+The writers use `tenax-txn` directly. They move money between accounts and append to lists. The SQL clients only ask for values.
 
 | What is checked | What must hold |
 |---|---|
@@ -1029,7 +1067,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 **Comparing** (`compare.blood`, `run.blood`)
 
 - Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
-  matches its footer.
+  matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
   that is not fed by an ordered query. `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under

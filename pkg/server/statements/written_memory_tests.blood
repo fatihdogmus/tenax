@@ -1,0 +1,189 @@
+namespace server
+
+priv const WIDE_BYTES: u64 = 130_000
+priv const WIDE_ROWS: u64 = 6
+priv const ROOM_FOR_FOUR: u64 = 1_100_000
+
+priv const GREEDY_WRITES: [str; 3] = [
+    "INSERT INTO t (id, n, x) SELECT id + 10, n, x FROM t",
+    "INSERT INTO t (id, n) SELECT id + 10, n FROM t RETURNING repeat('y', 130000)",
+    "DELETE FROM t RETURNING x",
+]
+
+priv fn insert_wide_rows(mut c: Caller) -> bool
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    for id in 1..WIDE_ROWS + 1 {
+        let one = "INSERT INTO t (id, n, x) VALUES ($id, 1, repeat('x', $WIDE_BYTES))"
+        if c.say(query_bytes(one)) != "INSERT 0 1 | ready I" { return false }
+    }
+    true
+}
+
+test "a write reserves for what it writes, for what it returns and for what its sort holds" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            let caller = logged_in()
+            assert insert_wide_rows(mut caller)
+            let sorting = "INSERT INTO t (id, n) SELECT id + 20, n FROM t ORDER BY x, id LIMIT 1"
+            for sql in [sorting, GREEDY_WRITES[0], GREEDY_WRITES[1], GREEDY_WRITES[2]] {
+                assert caller.say(query_bytes("BEGIN")) == "BEGIN | ready T"
+                tally.with_mutex { mut t => t.most_held = 0 }
+                let answer = caller.say(query_bytes(sql))
+                std.test.assert_msg(answer.ends_with(" | ready T") && !answer.contains("ERROR"), "$sql: $answer")
+                let most = seen_tally(tally).most_held
+                std.test.assert_msg(most >= whole_portions(WIDE_ROWS * WIDE_BYTES), "$sql reserved only $most bytes")
+                assert caller.say(query_bytes("ROLLBACK")) == "ROLLBACK | ready I"
+                std.test.assert_eq(sql, seen_tally(tally).held, 0)
+            }
+            caller.connection.lose_client()
+        }
+    }
+}
+
+test "a write of too many bytes ends with 53200, writes nothing, and its session goes on" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let open = OpenDatabases.new(wire_facts()?, ROOM_FOR_FOUR)
+    defer OpenDatabases.release(move open)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        let database = cache.database
+        let is_made = make_written_tables(cache)
+        open.keep("postgres", move cache)
+        assert is_made
+        provide { Databases.Live(open) } {
+            let caller = new_caller()
+            let greeting = caller.say(startup_bytes(0, [("user", "postgres"), ("database", "postgres")]))
+            std.test.assert_msg(greeting.ends_with("ready I"), greeting)
+            assert insert_wide_rows(mut caller)
+            let entries = user_entries(world, database)
+            for sql in GREEDY_WRITES {
+                let alone = caller.say(query_bytes(sql))
+                std.test.assert_msg(alone.starts_with(REFUSED_MEMORY) && alone.ends_with(" | ready I"), "$sql: $alone")
+                std.test.assert_eq("entries after $sql", user_entries(world, database), entries)
+                std.test.assert_eq("held after $sql", open.memory.taken(), 0)
+                assert caller.say(query_bytes("BEGIN; INSERT INTO t (id, n) VALUES (9, 1)")) == "BEGIN | INSERT 0 1 | ready T"
+                let inside = caller.say(query_bytes(sql))
+                std.test.assert_msg(inside.starts_with(REFUSED_MEMORY) && inside.ends_with(" | ready E"), "$sql: $inside")
+                assert caller.say(query_bytes("COMMIT")) == "ROLLBACK | ready I"
+                std.test.assert_eq("entries after the block", user_entries(world, database), entries)
+                std.test.assert_eq("held after the block", open.memory.taken(), 0)
+            }
+            assert caller.say(query_bytes("DELETE FROM t WHERE id = 1")) == "DELETE 1 | ready I"
+            caller.connection.lose_client()
+        }
+    }
+}
+
+priv fn between_writes(kind: str, round: u64) -> Vec<wire.ClientMessage> {
+    let read = "SELECT a FROM k"
+    let named = "p$round"
+    match kind {
+        "bound again" => [parse_as("", read, []), bind_named("", "", [])],
+        "closed" => [parse_as("", read, []), bind_named(named, "", []), .Close { target: .Portal, name: "$named" }],
+        "read" => [parse_as("", read, []), bind_named(named, "", []), .Execute { portal: "$named", max_rows: 0 }],
+        "begun and closed" => [
+            parse_as("", "VALUES (1), (2)", []),
+            bind_named(named, "", []),
+            .Execute { portal: "$named", max_rows: 1 },
+            .Close { target: .Portal, name: "$named" },
+        ],
+        "open" => [parse_as("", read, []), bind_named(named, "", [])],
+        _ => [],
+    }
+}
+
+test "a row that its own transaction deleted takes memory only while an open portal can see it" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            for kind in ["nothing", "bound again", "closed", "read", "begun and closed", "open"] {
+                let caller = logged_in()
+                assert caller.say(query_bytes("BEGIN")) == "BEGIN | ready T"
+                for round in 0..WIDE_ROWS {
+                    let one = "INSERT INTO k VALUES (1, repeat('x', $WIDE_BYTES))"
+                    std.test.assert_eq_str(kind, caller.say(query_bytes(one)), "INSERT 0 1 | ready T")
+                    let messages = between_writes(kind, round)
+                    messages.push(.Sync)
+                    let said = caller.say(extended_bytes(messages))
+                    std.test.assert_msg(said.ends_with("ready T"), "$kind: $said")
+                    std.test.assert_eq_str(kind, caller.say(query_bytes("DELETE FROM k")), "DELETE 1 | ready T")
+                }
+                let held = seen_tally(tally).held
+                if kind == "open" {
+                    std.test.assert_msg(held >= whole_portions(WIDE_ROWS * WIDE_BYTES), "$kind: only $held bytes")
+                    let seen = caller.say(extended_bytes([.Execute { portal: "p0", max_rows: 0 }, .Flush]))
+                    std.test.assert_eq_str("the first portal", seen, "row | SELECT 1")
+                    for round in 0..WIDE_ROWS {
+                        let _ = caller.say(extended_bytes([.Close { target: .Portal, name: "p$round" }, .Flush]))
+                    }
+                    let _ = caller.say(query_bytes("DELETE FROM k"))
+                    held = seen_tally(tally).held
+                }
+                std.test.assert_msg(held < 2 * WIDE_BYTES, "$kind: $held bytes are still held")
+                caller.connection.lose_client()
+            }
+        }
+    }
+}
+
+test "a schema change reserves for what it writes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            let caller = logged_in()
+            let made = caller.say(memory_step_bytes(.MakeTable))
+            std.test.assert_msg(made.ends_with("DROP TABLE | CREATE TABLE | ready I"), made)
+            assert caller.say(query_bytes("BEGIN")) == "BEGIN | ready T"
+            assert caller.say(memory_step_bytes(.DropTable)) == "DROP TABLE | ready T"
+            let held = seen_tally(tally).held
+            std.test.assert_msg(held >= MEMORY_PORTION, "$held bytes are reserved for ${counted_by(caller)}")
+            std.test.assert_eq("counted", held, whole_portions(counted_by(caller)))
+            caller.connection.lose_client()
+        }
+    }
+}
+
+test "a bound portal counts each byte of its parameters once" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            for sql in ["INSERT INTO k VALUES (1, $$1)", "SELECT a FROM k WHERE b = $$1", "SELECT $$1::text"] {
+                let caller = logged_in()
+                let _ = caller.say(extended_bytes([parse_as("kept", sql, []), .Flush]))
+                let counts: Vec<u64> = [counted_by(caller)]
+                for size in [100u64, 100 + LARGE_VALUE] {
+                    let value: Option<Vec<u8>> = .Some(Vec.filled<u8>(size, 'x'))
+                    assert caller.say(extended_bytes([bind_named("p$size", "kept", [value]), .Flush])) == "2"
+                    counts.push(counted_by(caller))
+                }
+                let (first, second) = (counts[1] - counts[0], counts[2] - counts[1])
+                std.test.assert_eq(sql, second - first, LARGE_VALUE)
+                caller.connection.lose_client()
+            }
+        }
+    }
+}

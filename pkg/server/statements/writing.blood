@@ -1,0 +1,107 @@
+namespace server
+
+priv fn is_write(body: parser.StatementBody) -> bool { body is .Insert(_) | .Delete(_) }
+
+priv fn statement_word(operator: plan.Operator) -> str {
+    match operator {
+        .Rows(_) | .Scan(_) => "SELECT",
+        .Filter(filter) => statement_word(filter.below),
+        .Project(project) => statement_word(project.below),
+        .Limit(limit) => statement_word(limit.below),
+        .Sort(sort) => statement_word(sort.below),
+        .InsertRows(_) => "INSERT 0",
+        .DeleteRows(_) => "DELETE",
+    }
+}
+
+priv fn check_writable(s: settings.Settings, command: str) fails { wire.Report } {
+    if s.show("transaction_read_only")?.value == "on" {
+        fail server_error("25006", "cannot execute $command in a read-only transaction")
+    }
+}
+
+priv fn write_at_once(mut b: Backend, statement: parser.Statement) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let events: Vec<wire.Event> = []
+    try { run_write(mut b, statement, mut events)? } catch {
+        report => {
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            events.push(.Failed(report))
+        },
+    }
+    after_pause(mut b, [], events, .Simple, false)
+}
+
+priv fn run_write(mut b: Backend, statement: parser.Statement, mut events: Vec<wire.Event>)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    refresh_context(mut b.context)
+    b.has_queried = true
+    let (portal, rows) = written_portal(mut b, statement)?
+    tell_notices(std.mem.take(mut b.context.notices), mut events)
+    if portal.columns is .Some(shown) { events.push(.Columns(wire_columns(shown, []))) }
+    let sent = send_rows(mut b, portal, mut rows, std.u64.MAX, mut events)?
+    events.push(.Finished { tag: tag_of(portal.body, rows.written ?? sent) })
+}
+
+priv fn written_portal(mut b: Backend, statement: parser.Statement) -> (Portal, PortalRows)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let around = surroundings(b)?
+    let tables = look_up_tables(mut lent, statement.body, around)?
+    let bound_now = bind_statement(statement.body, tables, around, .NotAllowed)?
+    let values = plan.ValueList.new()
+    let operator = plan_statement(mut b, bound_now.body, values)?
+    let columns = bound_now.output.clone()
+    let rows = written_rows(mut b, mut lent, operator, values, columns is .Some(_))?
+    (Portal { fingerprint: .Some(statement.fingerprint), body: .Query(operator), columns, values }, rows)
+}
+
+priv fn start_writing(mut b: Backend, portal: Portal, operator: plan.Operator) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let changed = plan_again(mut b, mut lent, portal)?
+    refresh_context(mut b.context)
+    written_rows(mut b, mut lent, changed ?? operator.clone(), portal.values, portal.columns is .Some(_))?
+}
+
+priv fn written_rows(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    operator: plan.Operator,
+    values: plan.ValueList,
+    returns_rows: bool,
+) -> PortalRows
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let execution = executor.Execution.open(operator, values, executor.Sizes {}, mut lent.t)?
+    check_writable(b.context.settings, statement_word(operator).split(" ")[0])?
+    let most: u64 = if has_volatile_part(operator) { 1 } else { std.u64.MAX }
+    let kept: Vec<KeptBatch> = []
+    let written: u64 = 0
+    let held: u64 = 0
+    let room = b.context.memory_limit
+    while asked_batch(mut execution, mut lent.t, mut b.context, most)? is .Some(batch) {
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) { fail report }
+        written += batch.count()
+        if returns_rows { held += batch.held_bytes() }
+        b.memory.grow(held + execution.held_bytes() + lent.t.held_bytes())?
+        if !returns_rows { continue }
+        let size = answer_bytes(batch)
+        if size > room { fail answer_too_large(b.context.memory_limit) }
+        room -= size
+        kept.push(KeptBatch { notices: [], batch })
+    }
+    kept.reverse()
+    PortalRows { kept, written: if returns_rows { .None } else { .Some(written) } }
+}

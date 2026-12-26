@@ -20,6 +20,7 @@ priv enum SimState {
     Sleeping
     Sending
     Gone
+    Ended
 }
 
 @derive(Copy, Eq, Show)
@@ -35,6 +36,7 @@ priv enum SimStep {
     Ask { statement: SimStatement, is_extended: bool, padding: u64 }
     Hear
     Pause(u64)
+    LookAway(u64)
     Cancel { target: u64, key: SimKey }
     Stray(u64)
     Visit
@@ -130,6 +132,17 @@ priv enum SimGoal {
     LeavingAnswer
     SecondSignalLeaving
     FormatRaisedWhileLeaving
+    LostHolding
+    CancelHolding
+    StopHolding
+    EndsTransaction
+    EndsIdleInTransaction
+    EndsIdleSession
+    EndsWaiting
+    EndsSleeping
+    EndsStoring
+    EndsSlow
+    CommitOutlivesLimit
 }
 
 priv enum SimCueKind {
@@ -161,6 +174,7 @@ priv struct SimRequest {
     size: u64
     start: u64
     end: u64
+    first_end: u64
     sent_at: u64 = 0
     first_round: Option<u64> = .None
     first_at: u64 = 0
@@ -269,8 +283,17 @@ priv struct SimClient {
     is_looking: bool = false
     told_database: Option<DatabaseAnswer> = .None
     came_while_leaving: bool = false
+    has_held: bool = false
     idle_at_signal: bool = false
     asked_leaving: bool = false
+    timeouts: SimTimeouts = SimTimeouts {}
+    kept_timeouts: SimTimeouts = SimTimeouts {}
+    block: SimBlock = SimBlock {}
+    committing: Option<u64> = .None
+    commit_time: u64 = 0
+    ended_at: Option<u64> = .None
+    stuck_at: Option<u64> = .None
+    reads_from: u64 = 0
 }
 
 @derive(Copy)
@@ -305,6 +328,7 @@ priv struct SimJob {
     began: u64 = 0
     asks: Vec<SimInterruption> = []
     told: u64 = 0
+    takes: u64 = 0
 }
 
 @derive(Copy)
@@ -336,6 +360,8 @@ priv struct SimTold {
     late_logins: u64 = 0
     starting: u64 = 0
     unnumbered: u64 = 0
+    silent_endings: u64 = 0
+    other_endings: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -461,16 +487,37 @@ priv fn sim_digest(before: u64, body: [u8]) -> u64 {
     if sim_lists_limit(body) { before } else { before.wrapping_mul(31).wrapping_add(std.hash.fnv1a(body)) }
 }
 
-priv fn sim_lists_limit(body: [u8]) -> bool {
-    body.len() > 6 && std.bytes.starts_with(body[6..], b"statement_timeout\0")
+priv fn sim_row_names(body: [u8], name: str) -> bool {
+    body.len() > 6 && std.bytes.starts_with(body[6..], std.bytes.of_str("${name}\0"))
 }
 
-priv fn sim_lists_limit_as(body: [u8], limit: u64) -> bool {
-    let value = if limit == 0 { "0" } else { "${limit / SIM_MILLISECOND}ms" }
-    let wanted: Vec<u8> = b"statement_timeout\0\0\0".to_vec()
+priv fn sim_lists_limit(body: [u8]) -> bool {
+    if sim_row_names(body, "statement_timeout") { return true }
+    for which in SIM_TIMEOUTS {
+        if sim_row_names(body, sim_timeout_name(which)) { return true }
+    }
+    false
+}
+
+priv fn sim_lists_as(body: [u8], name: str, limit: u64) -> bool {
+    let value = sim_shown_time(limit)
+    let wanted: Vec<u8> = std.bytes.of_str("${name}\0\0\0")
     wanted.push(value.len().to_u8())
     wanted.push_bytes(std.bytes.of_str(value))
     std.bytes.starts_with(body[6..], wanted)
+}
+
+priv fn sim_listed_problem(c: SimClient, body: [u8]) -> str {
+    if sim_row_names(body, "statement_timeout") && !sim_lists_as(body, "statement_timeout", c.limit) {
+        return "is shown another statement_timeout than its own"
+    }
+    for which in SIM_TIMEOUTS {
+        let name = sim_timeout_name(which)
+        if sim_row_names(body, name) && !sim_lists_as(body, name, sim_timeout_of(c.timeouts, which)) {
+            return "is shown another ${name} than its own"
+        }
+    }
+    ""
 }
 
 priv fn sim_listing(facts: std.sync.Shared<catalog.BuiltIns>) -> SimListing {
@@ -535,6 +582,7 @@ priv fn sim_front_ends_transaction(c: SimClient) -> bool {
 priv fn sim_state(c: SimClient) -> SimState {
     if !sim_is_open(c) || c.door is .Health { return .Outside }
     if c.lost_at is .Some(_) { return .Gone }
+    if c.ended_at is .Some(_) { return .Ended }
     if !c.is_welcome { return .LoggingIn }
     if c.has_job { return .Running }
     if c.is_asleep { return .Sleeping }
@@ -612,7 +660,7 @@ priv fn sim_keep_work(mut w: SimWorld, move job: Option<Job>) {
     let delay = sim_delay(mut w)
     w.task = .None
     w.jobs[i].job = job
-    w.jobs[i].at = w.task_clock + delay
+    w.jobs[i].at = w.task_clock + delay + w.jobs[i].takes
 }
 
 priv fn sim_clock(mut w: SimWorld) -> u64 {
@@ -889,7 +937,23 @@ priv fn sim_run_in_time(state: std.sync.Shared<std.sync.Mutex<SimWorld>>, interr
     needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random }
 {
     let key = job.key
-    provide { Interruption.Live(interrupts, key), SimWaitingParser(state, interrupts, key), types.Zones.Drawn } { job.run() }
+    provide { Interruption.Live(interrupts, key), SimWaitingParser(state, interrupts, key), types.Zones.Drawn } {
+        job.run()
+        sim_hold_transaction(state, mut job.connection)
+    }
+}
+
+priv fn sim_hold_transaction(state: std.sync.Shared<std.sync.Mutex<SimWorld>>, mut connection: Connection)
+    needs { Databases, storage.KvStore }
+{
+    let i = sim_owner(connection)
+    let .Some(served) = std.mem.take(mut connection.served) else { return }
+    if served.session.status() is .InTransaction {
+        let awake = served.backend.wake_transaction()
+        served.backend.rest_transaction(move awake)
+        state.with_mutex { mut w => w.clients[i].has_held = true }
+    }
+    connection.served = .Some(served)
 }
 
 priv layer SimSockets(state: std.sync.Shared<std.sync.Mutex<SimWorld>>, interrupts: storage.Interrupts): Sockets
@@ -981,8 +1045,10 @@ priv fn sim_play(move world: SimWorld, facts: std.sync.Shared<catalog.BuiltIns>)
     defer std.sync.Shared.release_mutex(move state)
     let interrupts = storage.Interrupts.new()
     defer storage.Interrupts.release(move interrupts)
+    let own = OpenTransactions.new(txn.TxnSettings {})
+    defer OpenTransactions.release(move own)
     provide {
-        SimTime(state), SimDatabases(state, facts), SimDirectory, SimParser, UnreadStore, SimSockets(state, interrupts),
+        SimTime(state), SimDatabases(state, facts, own), SimDirectory, SimParser, UnreadStore, SimSockets(state, interrupts),
         SimTasks(state, interrupts), SimLog(state), SimChance(state), SimCluster(state),
         types.Zones.Drawn
     } {
@@ -992,7 +1058,8 @@ priv fn sim_play(move world: SimWorld, facts: std.sync.Shared<catalog.BuiltIns>)
             turns += 1
             let ending = server.turn()
             let counts = server.counts()
-            let goes_on = state.with_mutex { mut w => sim_check_turn(mut w, counts, ending) }
+            let held = own.count()
+            let goes_on = state.with_mutex { mut w => sim_check_turn(mut w, counts, ending, held) }
             if !goes_on { break }
         }
         if turns == SIM_MOST_TURNS { state.with_mutex { mut w => sim_fail(mut w, "the server never comes to an end") } }

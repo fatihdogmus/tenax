@@ -12,7 +12,7 @@ priv struct Prepared {
     parameters: Vec<plan.ColumnType>
     columns: Option<Vec<plan.OutputColumn>>
     table_use: Option<TableUse>
-    stands_alone: bool = true
+    bytes: u64 = 0
 }
 
 priv fn no_statement() -> Prepared {
@@ -20,26 +20,30 @@ priv fn no_statement() -> Prepared {
 }
 
 priv fn prepare_statement(mut b: Backend, number: u64, given: Vec<u32>) -> Answer
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
 {
-    let prepared = try { prepared_statement(b, given)? } catch { report => return only(.Failed(report)) }
-    prepared.stands_alone = !b.parsed_alone.is_empty() && b.parsed_alone[0]
+    let ends_transaction = !b.parsed.is_empty() && is_transaction_end(b.parsed[0].body)
+    let tree_bytes = if ends_transaction { 0 } else { b.memory.parsed }
+    let prepared = try {
+        b.memory.grow(tree_bytes)?
+        Prepared { bytes: 2 * tree_bytes, ..prepared_statement(mut b, given)? }
+    } catch { report => return only(.Failed(report)) }
     if prepared.meaning is .Bound(_) { b.has_queried = true }
     let parameters = prepared.parameters.len()
     let returns_rows = prepared.columns is .Some(_)
     while b.statements.len() <= number { b.statements.push(no_statement()) }
-    let _ = std.mem.replace(mut b.statements[number], prepared)
+    b.put_statement(number, prepared)
     only(.Prepared { parameters, returns_rows })
 }
 
-priv fn prepared_statement(b: Backend, given: Vec<u32>) -> Prepared
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+priv fn prepared_statement(mut b: Backend, given: Vec<u32>) -> Prepared
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     if b.parsed.is_empty() { return prepared_nothing(b, given)? }
     let fingerprint: Option<u64> = .Some(b.parsed[0].fingerprint)
     let body = b.parsed[0].body.clone()
-    if is_query(body) { return prepared_query(b, fingerprint, body, given)? }
+    if is_query(body) { return prepared_query(mut b, fingerprint, body, given)? }
     let _ = declared_types(b, given.filter({ oid => !is_undecided(oid) }))?
     if body is .Unsupported(report) { fail report.clone() }
     let parameters = declared_types(b, given)?
@@ -48,7 +52,7 @@ priv fn prepared_statement(b: Backend, given: Vec<u32>) -> Prepared
 }
 
 priv fn prepared_nothing(b: Backend, given: Vec<u32>) -> Prepared
-    needs { Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones }
     fails { wire.Report }
 {
     let decided = given.filter({ oid => !is_undecided(oid) })
@@ -58,23 +62,23 @@ priv fn prepared_nothing(b: Backend, given: Vec<u32>) -> Prepared
 }
 
 priv fn prepared_query(
-    b: Backend,
+    mut b: Backend,
     fingerprint: Option<u64>,
     move body: parser.StatementBody,
     given: Vec<u32>,
 ) -> Prepared
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
-    let around = surroundings(b)?
     let allowed: binder.ParameterTypes = .Given(given.clone())
     if binder.tables_in(body).is_empty() {
-        let bound_now = bind_statement(body, binder.Tables.none(), around, allowed)?
+        let bound_now = bind_statement(body, binder.Tables.none(), surroundings(b)?, allowed)?
         return prepared_from(fingerprint, bound_now, .None)
     }
-    let reading = open_reading(b)?
-    defer close_reading(move reading)
-    let tables = look_up_tables(mut reading, body, around)?
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let around = surroundings(b)?
+    let tables = look_up_tables(mut lent, body, around)?
     let bound_now = bind_statement(body, tables, around, allowed)?
     prepared_from(fingerprint, bound_now, .Some(TableUse { body, tables }))
 }
@@ -88,7 +92,42 @@ priv fn prepared_from(
     Prepared { fingerprint, meaning: .Bound(body), parameters, columns: output, table_use }
 }
 
-priv fn describe_statement(prepared: Prepared) -> Answer needs { Databases } {
+priv fn current_statement(mut b: Backend, number: u64) -> Prepared
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let prepared = b.statements[number].clone()
+    if !b.has_changed_schema { return prepared }
+    let .Some(kept) = prepared.table_use else { return prepared }
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let .Some(newer) = prepared_again(b, mut lent, kept, prepared.parameters, prepared.columns)? else { return prepared }
+    Prepared { fingerprint: prepared.fingerprint, ..newer }
+}
+
+priv fn prepared_again(
+    b: Backend,
+    mut lent: SessionTransaction,
+    kept: TableUse,
+    parameters: Vec<plan.ColumnType>,
+    columns: Option<Vec<plan.OutputColumn>>,
+) -> Option<Prepared>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let tables = look_up_tables(mut lent, kept.body, around)?
+    if tables == kept.tables { return .None }
+    let given: Vec<u32> = [decided.oid for decided in parameters]
+    let bound_now = bind_statement(kept.body, tables, around, .Given(given))?
+    if !has_same_rows(columns, bound_now.output) { fail changed_result_type() }
+    .Some(prepared_from(.None, bound_now, .Some(TableUse { body: kept.body.clone(), tables })))
+}
+
+priv fn describe_statement(mut b: Backend, number: u64) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+{
+    let prepared = try { current_statement(mut b, number)? } catch { report => return only(.Failed(report)) }
     let parameters: Vec<u32> = [decided.oid for decided in prepared.parameters]
     only(.Described { parameters, columns: described(prepared.columns, []) })
 }

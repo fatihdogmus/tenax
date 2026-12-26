@@ -1,0 +1,210 @@
+namespace server
+
+priv const NO_ROWS_OF_T: str = "(id:23/4 with a table) | SELECT 0 | idle"
+
+priv fn bind_same(name: str) -> wire.ClientMessage {
+    .Bind { portal: name.clone(), statement: name.clone(), parameter_formats: [], parameters: [], result_formats: [] }
+}
+
+priv fn execute_named(name: str) -> wire.ClientMessage { .Execute { portal: name.clone(), max_rows: 0 } }
+
+priv fn pipeline_of(queries: Vec<str>) -> Vec<wire.ClientMessage> {
+    let messages: Vec<wire.ClientMessage> = []
+    for query in queries {
+        messages.push(parse_as("", query, []))
+        messages.push(bind_values([], [], []))
+        messages.push(execute(0))
+    }
+    messages.push(.Sync)
+    messages
+}
+
+test "a block sees what it has written, others do not, and its end decides about all of it" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let watcher = select_client(cache.database)?
+            let shown = "(id:23/4 with a table,n:21/2 with a table)"
+            let read = "SELECT id, n FROM t"
+            for end in ["ROLLBACK", "COMMIT"] {
+                expect_talk(mut client, [
+                    ("BEGIN", "BEGIN | open"),
+                    ("INSERT INTO t (id, n) VALUES (1, 10), (2, 20)", "INSERT 0 2 | open"),
+                    ("$read", "$shown | [1,10] | [2,20] | SELECT 2 | open"),
+                    ("DELETE FROM t WHERE id = 1 RETURNING n", "(n:21/2 with a table) | [10] | DELETE 1 | open"),
+                    ("$read", "$shown | [2,20] | SELECT 1 | open"),
+                    ("INSERT INTO t (id, n) SELECT id - 1, n + 1 FROM t", "INSERT 0 1 | open"),
+                    ("DELETE FROM t WHERE id = 1", "DELETE 1 | open"),
+                    ("INSERT INTO t (id, n) VALUES (1, 12)", "INSERT 0 1 | open"),
+                    ("$read", "$shown | [1,12] | [2,20] | SELECT 2 | open"),
+                ])
+                std.test.assert_eq_str("before $end", watcher.ask("SELECT id FROM t"), NO_ROWS_OF_T)
+                std.test.assert_eq("entries before $end", user_entries(world, cache.database), 0)
+                std.test.assert_eq_str(end, client.ask(end), "$end | idle")
+                let left = if end == "COMMIT" { "[1,12] | [2,20] | SELECT 2" } else { "SELECT 0" }
+                std.test.assert_eq_str("after $end", watcher.ask(read), "$shown | $left | idle")
+            }
+        }
+    }
+}
+
+test "statements of one query or one pipeline are written together or not at all" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let first = "INSERT INTO t (id, n) VALUES (1, 1)"
+            let second = "INSERT INTO t (id, n) SELECT id + 1, n FROM t"
+            let taken = "ERROR 23505 duplicate key value violates unique constraint \"t_pkey\" detail Key (id)=(1) already exists."
+            let cases: Vec<(Vec<str>, str, str)> = [
+                (["$first", "$second", "SELECT id FROM t"], "SELECT 2 | idle", "[1] | [2] | SELECT 2 | idle"),
+                (["$first", "$second", "SELECT 1/0"], "ERROR 22012 division by zero | idle", "SELECT 0 | idle"),
+                (["$first", "SELECT 1/0", "$second"], "ERROR 22012 division by zero | idle", "SELECT 0 | idle"),
+                (["$first", "$second", "$first"], "$taken | idle", "SELECT 0 | idle"),
+                (["$first", "COMMIT", "$second", "SELECT 1/0"], "ERROR 22012 division by zero | idle", "[1] | SELECT 1 | idle"),
+                (["$first", "BEGIN", "$second"], "INSERT 0 1 | open", ""),
+            ]
+            for (queries, end, left) in cases {
+                for is_pipeline in [false, true] {
+                    let name = "$queries, is_pipeline = $is_pipeline"
+                    let said = if is_pipeline { client.talk(pipeline_of(queries)) } else { client.ask(std.text.join(queries, "; ")) }
+                    std.test.assert_msg(said.ends_with(end), "$name: $said")
+                    if left.is_empty() {
+                        std.test.assert_eq_str(name, client.ask("ROLLBACK"), "ROLLBACK | idle")
+                        std.test.assert_eq(name, user_entries(world, cache.database), 0)
+                        continue
+                    }
+                    std.test.assert_eq_str(name, client.ask("SELECT id FROM t"), "(id:23/4 with a table) | $left")
+                    let _ = client.ask("DELETE FROM t")
+                }
+            }
+        }
+    }
+}
+
+test "COMMIT is refused if another session changed a row that the block has read, and only then" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let other = select_client(cache.database)?
+            let write = "INSERT INTO k VALUES (1, 'x')"
+            let cases: Vec<(str, str, str, bool)> = [
+                ("SELECT n FROM t WHERE id = 1", "$write", "DELETE FROM t WHERE id = 1", true),
+                ("SELECT n FROM t WHERE id = 1", "$write", "DELETE FROM t WHERE id = 2", false),
+                ("SELECT n FROM t WHERE id = 1", "INSERT INTO t (id, n) VALUES (3, 1)", "DELETE FROM t WHERE id = 2", false),
+                ("SELECT n FROM t WHERE id = 1", "SELECT 1", "DELETE FROM t WHERE id = 1", false),
+                ("SELECT n FROM t WHERE id = 5", "$write", "INSERT INTO t (id, n) VALUES (5, 1)", true),
+                ("SELECT n FROM t WHERE id > 5", "$write", "INSERT INTO t (id, n) VALUES (7, 1)", true),
+                ("SELECT n FROM t WHERE id > 5", "$write", "INSERT INTO t (id, n) VALUES (5, 1)", false),
+                ("SELECT n FROM t", "$write", "DELETE FROM t WHERE id = 2", true),
+                ("DELETE FROM t WHERE id = 1", "SELECT 1", "DELETE FROM t WHERE id = 1", true),
+                ("DELETE FROM t WHERE id = 1", "SELECT 1", "DELETE FROM t WHERE id = 2", false),
+                ("INSERT INTO t (id, n) VALUES (8, 1)", "SELECT 1", "INSERT INTO t (id, n) VALUES (8, 2)", true),
+                ("INSERT INTO t (id, n) VALUES (8, 1)", "SELECT 1", "INSERT INTO t (id, n) VALUES (9, 2)", false),
+                ("$write", "SELECT 1", "INSERT INTO k VALUES (2, 'y')", false),
+            ]
+            for (first, second, foreign, is_refused) in cases {
+                let name = "$first; $second | $foreign"
+                assert client.ask("DELETE FROM t").ends_with(" | idle")
+                assert client.ask("INSERT INTO t (id, n) VALUES (1, 1), (2, 2)") == "INSERT 0 2 | idle"
+                assert client.ask("BEGIN") == "BEGIN | open"
+                assert client.ask(first).ends_with(" | open")
+                assert client.ask(second).ends_with(" | open")
+                std.test.assert_msg(!other.ask(foreign).contains("ERROR"), name)
+                std.test.assert_eq_str(name, client.ask("COMMIT"), if is_refused { "$REFUSED_COMMIT | idle" } else { "COMMIT | idle" })
+            }
+        }
+    }
+}
+
+test "a read-only transaction refuses a write that can be planned, and keeps what was written before" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let no_insert = "ERROR 25006 cannot execute INSERT in a read-only transaction"
+            let no_delete = "ERROR 25006 cannot execute DELETE in a read-only transaction"
+            let by_zero = "ERROR 22012 division by zero"
+            let cases: Vec<(str, str)> = [
+                ("INSERT INTO t (id, n) VALUES (1, 1)", "$no_insert"),
+                ("INSERT INTO t (id, n) VALUES (1, 1) RETURNING id", "$no_insert"),
+                ("INSERT INTO t (id, n) VALUES (1, NULL)", "$no_insert"),
+                ("INSERT INTO t (id, n) SELECT id, n FROM t WHERE false", "$no_insert"),
+                ("INSERT INTO t (id, n) VALUES (1, 1 / 0)", "$by_zero"),
+                ("INSERT INTO t (id, n) VALUES (1, wrong_word)", "ERROR 42703 column \"wrong_word\" does not exist at 34"),
+                ("DELETE FROM t WHERE false", "$no_delete"),
+                ("DELETE FROM t RETURNING n + 1", "$no_delete"),
+                ("DELETE FROM t WHERE 1 / 0 = 1", "$by_zero"),
+            ]
+            for (query, refusal) in cases {
+                std.test.assert_eq_str(query, client.ask("BEGIN READ ONLY"), "BEGIN | open")
+                std.test.assert_eq_str(query, client.ask(query), "$refusal | failed")
+                std.test.assert_eq_str(query, client.ask("ROLLBACK"), "ROLLBACK | idle")
+                let prepared = client.talk([.Query("SET default_transaction_read_only = on"), parse_as("", query, []), bind_values([], [], []), execute(0), .Sync])
+                std.test.assert_msg(prepared.ends_with("$refusal | idle"), "$query: $prepared")
+                assert client.ask("SET default_transaction_read_only = off") == "SET | idle"
+            }
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("INSERT INTO t (id, n) VALUES (1, 1)", "INSERT 0 1 | open"),
+                ("SET TRANSACTION READ ONLY", "SET | open"),
+                ("SELECT id FROM t", "(id:23/4 with a table) | [1] | SELECT 1 | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("DELETE FROM t", "DELETE 1 | idle"),
+            ])
+        }
+    }
+}
+
+test "an open portal gives the rows that were there when it was bound, and a write sees those of its execution" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let read = "SELECT id FROM t"
+            let insert = "INSERT INTO t (id, n) VALUES (1, 1)"
+            let said = client.talk([
+                parse_as("read", read, []), parse_as("write", insert, []), bind_same("read"), bind_same("write"),
+                execute_named("write"), execute_named("read"), parse_as("later", read, []), bind_same("later"),
+                execute_named("later"), .Sync,
+            ])
+            let begun = "parsed | parsed | bound | bound"
+            std.test.assert_eq_str("bound before an INSERT", said, "$begun | INSERT 0 1 | SELECT 0 | parsed | bound | [1] | SELECT 1 | idle")
+            let copy = "INSERT INTO t (id, n) SELECT id + 10, n FROM t"
+            let gone = client.talk([
+                parse_as("all", read, []), parse_as("copy", copy, []), parse_as("empty", "DELETE FROM t WHERE id < 10", []),
+                bind_same("all"), bind_same("empty"), bind_same("copy"),
+                execute_named("copy"), execute_named("empty"), execute_named("all"), .Sync,
+            ])
+            let three = "parsed | parsed | parsed | bound | bound | bound"
+            std.test.assert_eq_str("bound before a DELETE", gone, "$three | INSERT 0 1 | DELETE 1 | [1] | SELECT 1 | idle")
+            let seen = client.talk([
+                parse_as("one", "INSERT INTO t (id, n) VALUES (12, 2)", []), parse_as("two", "INSERT INTO k (a) SELECT id FROM t RETURNING a", []),
+                bind_same("two"), bind_same("one"), execute_named("one"), execute_named("two"), .Sync,
+            ])
+            std.test.assert_eq_str("a write bound before a write", seen, "$begun | INSERT 0 1 | [11] | [12] | INSERT 0 2 | idle")
+        }
+    }
+}

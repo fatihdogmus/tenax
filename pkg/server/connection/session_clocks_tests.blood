@@ -1,0 +1,111 @@
+namespace server
+
+priv const TRANSACTION_OVER: str = "FATAL 25P04 terminating connection due to transaction timeout"
+priv const IDLE_IN_TRANSACTION: str = "FATAL 25P03 terminating connection due to idle-in-transaction timeout"
+priv const IDLE_SESSION: str = "FATAL 57P05 terminating connection due to idle-session timeout"
+
+priv layer SlowParser(time: u64, breaks_off: bool): parser_ffi.SqlParser needs { parser_ffi.SqlParser, Interruption, std.sys.Clock.TestControl } {
+    fn tree(sql: str) -> parser_ffi.Tree fails { parser_ffi.Error } {
+        std.sys.Clock.Test.advance(std.time.nanos(time))
+        if breaks_off && Interruption.cause() is .Some(.TimedOut) {
+            fail parser_ffi.Error { message: TIMED_OUT[12..].clone(), cursor: 0, sqlstate: "57014" }
+        }
+        parser_ffi.SqlParser.tree(sql)?
+    }
+}
+
+priv fn job_of(move connection: Connection) -> Job {
+    Job {
+        key: 1,
+        connection,
+        has_place: true,
+        longest_turn: 60 * SECOND,
+        largest_output: 16_777_216,
+        output: std.bytes.Bytes.new(),
+        ends: [],
+    }
+}
+
+test "the time of an idle client begins when it has taken its answer, and ends with its next message" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, WireDatabase(wire_facts()?), NeverInterrupted, UnreadStore, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let cases: Vec<(str, str, str, str)> = [
+            ("SET idle_session_timeout = 100", "SELECT 0", "SELECT 1", IDLE_SESSION),
+            ("SET idle_in_transaction_session_timeout = 100", "BEGIN", "SELECT 1", IDLE_IN_TRANSACTION),
+            ("SET idle_in_transaction_session_timeout = 100", "BEGIN", "SELECT 1 / 0", IDLE_IN_TRANSACTION),
+        ]
+        for (limit, opening, query, farewell) in cases {
+            let caller = logged_in()
+            let _ = caller.say(piped([.Query(limit.clone()), .Query(opening.clone())]))
+            caller.connection.tell_time(SECOND)
+            std.test.assert_eq("before the answer is taken", caller.connection.silence_deadline(), .None)
+            caller.connection.begin_silence(SECOND)
+            caller.connection.begin_silence(SECOND + 50 * MILLISECOND)
+            std.test.assert_eq("after it", caller.connection.silence_deadline(), .Some(SECOND + 100 * MILLISECOND))
+            caller.connection.tell_time(SECOND + 99 * MILLISECOND)
+            let answer = caller.say(query_bytes(query))
+            std.test.assert_msg(answer.contains("ready "), answer)
+            std.test.assert_eq("after the next message", caller.connection.silence_deadline(), .None)
+            caller.connection.begin_silence(2 * SECOND)
+            caller.connection.tell_time(2 * SECOND + 100 * MILLISECOND)
+            std.test.assert_eq_str("the end", caller.answer(), "${farewell} | closed")
+            std.test.assert_eq("after the end", caller.connection.silence_deadline(), .None)
+        }
+    }
+}
+
+test "a commit that has begun has no deadline, and its client hears how it ended" {
+    provide { Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, WireDatabase(wire_facts()?), NeverInterrupted, UnreadStore, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        for (query, tag) in [("COMMIT", "COMMIT | ready I"), ("COMMIT AND CHAIN", "COMMIT | ready T")] {
+            let caller = logged_in()
+            let _ = caller.say(query_bytes("SET transaction_timeout = 100; BEGIN"))
+            caller.connection.tell_time(SECOND)
+            std.test.assert_eq("in the block", caller.connection.silence_deadline(), .Some(SECOND + 100 * MILLISECOND))
+            caller.connection.push(query_bytes(query))
+            provide { types.Zones.Drawn } {
+                assert caller.connection.next() is .Run(.TransactionEnd)
+                caller.connection.run()
+                assert caller.connection.next() is .Run(.TransactionEnd)
+            }
+            std.test.assert_eq("while it commits", caller.connection.work_deadline(), .None)
+            caller.connection.tell_time(9 * SECOND)
+            std.test.assert_eq_str("the answer", caller.answer(), tag)
+            caller.connection.tell_time(10 * SECOND)
+            let next: Option<u64> = if tag.ends_with("T") { .Some(10 * SECOND + 100 * MILLISECOND) } else { .None }
+            std.test.assert_eq("after it", caller.connection.silence_deadline(), next)
+        }
+    }
+}
+
+test "a statement during which a limit passes ends as the limit that was first says" {
+    provide {
+        Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, WireDatabase(wire_facts()?), UnreadStore,
+        std.sys.Clock.Test, std.sys.Random.Fixed, types.Zones.Drawn
+    } {
+        let cases: Vec<(str, bool, str, str)> = [
+            ("SET transaction_timeout = 100; BEGIN", true, TRANSACTION_OVER, "25P04"),
+            ("SET transaction_timeout = 100; BEGIN", false, TRANSACTION_OVER, "25P04"),
+            ("SET transaction_timeout = 150; SET statement_timeout = 100; BEGIN", true, "${TIMED_OUT} | ready E", "57014"),
+            ("SET transaction_timeout = 100; SET statement_timeout = 150; BEGIN", true, TRANSACTION_OVER, "25P04"),
+            ("SET statement_timeout = 100; BEGIN", true, "${TIMED_OUT} | ready E", "57014"),
+        ]
+        for (opening, breaks_off, wanted, code) in cases {
+            let caller = provide { NeverInterrupted } {
+                let caller = logged_in()
+                let _ = caller.say(query_bytes(opening))
+                caller
+            }
+            let Caller { connection, .. } = move caller
+            connection.tell_time(std.sys.Clock.now())
+            connection.push(piped([.Query("SELECT 1"), .Query("SELECT 2")]))
+            assert connection.next() is .Run(_)
+            let _ = connection.take_ends()
+            let job = job_of(connection)
+            let interrupts = storage.Interrupts.new()
+            defer storage.Interrupts.release(move interrupts)
+            interrupts.enter(1)
+            provide { Interruption.Live(interrupts, 1), SlowParser(200 * MILLISECOND, breaks_off) } { job.run() }
+            std.test.assert_eq_str("${opening} ${breaks_off}", shown_bytes(job.output.view_of(), 0), wanted)
+            std.test.assert_eq_str("the log", std.text.join(job.ends.map({ timed => timed.end.sqlstate.clone() }), " "), code)
+        }
+    }
+}

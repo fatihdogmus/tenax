@@ -17,6 +17,10 @@ Not split into parts, because it is one loop that ends when the numbers are reac
 * **The first ledger entries,** for the eight statements of Tier A that print a plan ([which](../audit/tier-a-dependencies.md#hidden-needs-in-the-other-tier-a-tests)). The owner approves each.
 * **A tool that breaks the code on purpose** ([climbing with agents](../testing.md#climbing-with-agents)), for the third criterion below.
 
+## To decide with the owner
+
+* Whether `cbrt`, `exp`, `ln`, `log10` and `power` on `float8` should match PostgreSQL also in the [last digit](../postgres-compatibility.md#the-session). Two ways are open: call the C library, which touches [ADR-0042](../decisions/0042-three-ffi-packages.md) and ties the results to its version, or translate its functions to Blood, after a look at their licences.
+
 ## Exit criteria
 
 * [ ] 100% of Tier A passes in order-aware mode serially and under PostgreSQL's `parallel_schedule` concurrency, with the ledger empty or owner-approved.

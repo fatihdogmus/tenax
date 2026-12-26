@@ -1,12 +1,18 @@
 namespace parser
 
 priv const DEPTH_LIMIT: u32 = 1_000
+priv const JUNCTION_DEPTH: u32 = 4
+priv const MEMBERSHIP_DEPTH: u32 = 3
 
 priv fn select_body(source: Source, node: std.json.DocNode) -> StatementBody fails { Refusal, wire.Report } {
     let operation = text_of(node, "op")
     if operation != "SETOP_NONE" { fail unsupported(operation.replace("SETOP_", ""), .None) }
-    only(source, node, ["targetList", "fromClause", "valuesLists", "limitOption", "op"])?
-    if node.get("valuesLists") is .Some(lists) { return .Values(rows_of(source, lists)?) }
+    only(source, node, [
+        "targetList", "fromClause", "whereClause", "valuesLists", "sortClause", "limitOffset", "limitCount", "limitOption", "op",
+    ])?
+    if node.get("valuesLists") is .Some(lists) {
+        return .Values { rows: rows_of(source, lists)?, ending: ending_of(source, node)? }
+    }
     let targets: Vec<Target> = []
     if node.get("targetList") is .Some(list) {
         let items = list.elems()
@@ -14,8 +20,13 @@ priv fn select_body(source: Source, node: std.json.DocNode) -> StatementBody fai
             targets.push(target_of(source, item)?)
         }
     }
-    if node.get("fromClause") is .Some(list) { return .SelectFrom { targets, table: table_of(source, list)? } }
-    StatementBody.Select(targets)
+    if node.get("fromClause") is .Some(list) {
+        let table = table_of(source, list)?
+        let filter = optional_expression(source, node, "whereClause")?
+        return .SelectFrom { targets, table, filter, ending: ending_of(source, node)? }
+    }
+    let filter = optional_expression(source, node, "whereClause")?
+    StatementBody.Select { targets, filter, ending: ending_of(source, node)? }
 }
 
 priv fn table_of(source: Source, list: std.json.DocNode) -> TableName fails { Refusal, wire.Report } {
@@ -26,18 +37,27 @@ priv fn table_of(source: Source, list: std.json.DocNode) -> TableName fails { Re
     }
     let .Some((kind, node)) = tagged(item) else { fail unreadable_tree() }
     if kind != "RangeVar" { fail unsupported(construct_of_source(kind), position_in(source, item)) }
+    range_variable(source, node)?
+}
+
+priv fn range_variable(source: Source, node: std.json.DocNode) -> TableName fails { Refusal } {
     only(source, node, ["catalogname", "schemaname", "relname", "inh", "relpersistence", "alias", "location"])?
     if !flag_of(node, "inh") { fail unsupported("ONLY", position_in(source, node)) }
-    let names: Vec<str> = []
-    for part in ["catalogname", "schemaname", "relname"] {
-        if node.get(part) is .Some(_) { names.push(text_of(node, part)) }
-    }
+    let names = relation_names(node)
     let alias: Option<str> = .None
     if node.get("alias") is .Some(given) {
         if given.get("colnames") is .Some(_) { fail unsupported("a list of column aliases", position_in(source, node)) }
         alias = .Some(text_of(given, "aliasname"))
     }
     TableName { names, alias, at: at_of(source, node) }
+}
+
+priv fn relation_names(node: std.json.DocNode) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in ["catalogname", "schemaname", "relname"] {
+        if node.get(part) is .Some(_) { names.push(text_of(node, part)) }
+    }
+    names
 }
 
 priv fn rows_of(source: Source, lists: std.json.DocNode) -> Vec<Vec<Expression>> fails { Refusal, wire.Report } {
@@ -83,16 +103,25 @@ priv fn star_of(source: Source, node: std.json.DocNode) -> Option<Expression> fa
 }
 
 priv fn expression_of(source: Source, node: std.json.DocNode, depth: u32) -> Expression fails { Refusal, wire.Report } {
-    if depth == DEPTH_LIMIT { fail stack_depth_exceeded() }
+    if depth >= DEPTH_LIMIT { fail stack_depth_exceeded() }
     let .Some((kind, body)) = tagged(node) else { fail unreadable_tree() }
+    match kind {
+        "TypeCast" => cast_of(source, body, depth + 1)?,
+        "FuncCall" => call_of(source, body, depth + 1)?,
+        "A_Expr" => operator_of(source, body, depth + 1)?,
+        "BoolExpr" => junction_of(source, body, depth + JUNCTION_DEPTH)?,
+        "NullTest" => null_test_of(source, body, depth + 1)?,
+        "BooleanTest" => truth_test_of(source, body, depth + 1)?,
+        _ => leaf_of(source, kind, body)?,
+    }
+}
+
+priv fn leaf_of(source: Source, kind: str, body: std.json.DocNode) -> Expression fails { Refusal, wire.Report } {
     match kind {
         "A_Const" => constant_of(source, body)?,
         "ParamRef" => parameter_of(source, body)?,
         "ColumnRef" => column_of(source, body)?,
         "SQLValueFunction" => keyword_of(source, body)?,
-        "TypeCast" => cast_of(source, body, depth + 1)?,
-        "FuncCall" => call_of(source, body, depth + 1)?,
-        "A_Expr" => operator_of(source, body, depth + 1)?,
         _ => fail unsupported(construct_of_expression(kind), position_in(source, body)),
     }
 }
@@ -151,6 +180,10 @@ priv fn cast_of(source: Source, node: std.json.DocNode, depth: u32) -> Expressio
 
 priv fn type_name_of(source: Source, node: std.json.DocNode) -> TypeName fails { Refusal, wire.Report } {
     only(source, node, ["names", "typemod", "location"])?
+    named_type(source, node)?
+}
+
+priv fn named_type(source: Source, node: std.json.DocNode) -> TypeName fails { Refusal, wire.Report } {
     TypeName { names: names_of(source, node, "names")?, at: at_of(source, node) }
 }
 
@@ -165,13 +198,111 @@ priv fn call_of(source: Source, node: std.json.DocNode, depth: u32) -> Expressio
 }
 
 priv fn operator_of(source: Source, node: std.json.DocNode, depth: u32) -> Expression fails { Refusal, wire.Report } {
+    let written = written_operator(source, node)?
+    let first = expression_of(source, written.left, depth + written.step)?
+    if written.right.get("List") is .Some(_) {
+        let items = items_of(source, written.right, depth + written.step)?
+        return operator_over_list(written.kind, written.name, first, items, written.at)?
+    }
+    let second = expression_of(source, written.right, depth + written.step)?
+    operator_between(written.kind, written.name, first, second, written.at)
+}
+
+priv fn items_of(source: Source, node: std.json.DocNode, depth: u32) -> Vec<Expression> fails { Refusal, wire.Report } {
+    let list = required(node, "List")?
+    expressions_of(source, required(list, "items")?, depth)?
+}
+
+priv struct WrittenOperator {
+    kind: str
+    name: str
+    left: std.json.DocNode
+    right: std.json.DocNode
+    step: u32
+    at: u32
+}
+
+priv fn written_operator(
+    source: Source,
+    node: std.json.DocNode,
+) -> WrittenOperator from { node } fails { Refusal, wire.Report } {
     let kind = text_of(node, "kind")
-    if kind != "AEXPR_OP" { fail unsupported(construct_of_operator(kind), position_in(source, node)) }
-    only(source, node, ["kind", "name", "lexpr", "rexpr", "location"])?
-    let names = names_of(source, node, "name")?
-    if names.len() != 1 { fail unsupported("OPERATOR with a schema", position_in(source, node)) }
+    let .Some(step) = depth_of_operands(kind) else {
+        fail unsupported(construct_of_operator(kind), position_in(source, node))
+    }
+    only(source, node, ["kind", "name", "lexpr", "rexpr", "rexpr_list_start", "rexpr_list_end", "location"])?
+    let name = operator_name(source, node, "name")?
     if node.get("lexpr") is .None { fail unsupported("a prefix operator", position_in(source, node)) }
-    let left = expression_of(source, required(node, "lexpr")?, depth)?
-    let right = expression_of(source, required(node, "rexpr")?, depth)?
-    Expression.Operator { name: names[0].clone(), left, right, at: at_of(source, node) }
+    let left = required(node, "lexpr")?
+    WrittenOperator { kind, name, left, right: required(node, "rexpr")?, step, at: at_of(source, node) }
+}
+
+priv fn operator_between(kind: str, move name: str, move left: Expression, move right: Expression, at: u32) -> Expression {
+    match kind {
+        "AEXPR_DISTINCT" => .Distinct { left, right, is_negated: false, at },
+        "AEXPR_NOT_DISTINCT" => .Distinct { left, right, is_negated: true, at },
+        _ => .Operator { name, left, right, at },
+    }
+}
+
+priv fn depth_of_operands(kind: str) -> Option<u32> {
+    match kind {
+        "AEXPR_OP" | "AEXPR_LIKE" | "AEXPR_ILIKE" => .Some(0),
+        "AEXPR_IN" | "AEXPR_DISTINCT" | "AEXPR_NOT_DISTINCT" | "AEXPR_BETWEEN" | "AEXPR_NOT_BETWEEN"
+        | "AEXPR_BETWEEN_SYM" | "AEXPR_NOT_BETWEEN_SYM" => .Some(MEMBERSHIP_DEPTH),
+        _ => .None,
+    }
+}
+
+priv fn operator_over_list(
+    kind: str,
+    name: str,
+    move operand: Expression,
+    move items: Vec<Expression>,
+    at: u32,
+) -> Expression fails { wire.Report } {
+    if kind == "AEXPR_IN" { return .InList { operand, items, is_negated: name == "<>", at } }
+    if items.len() != 2 { fail unreadable_tree() }
+    let high = items.pop() catch { NotFound => fail unreadable_tree() }
+    let low = items.pop() catch { NotFound => fail unreadable_tree() }
+    let is_symmetric = kind.ends_with("_SYM")
+    Expression.Between { operand, low, high, is_symmetric, is_negated: kind.starts_with("AEXPR_NOT_"), at }
+}
+
+priv fn operator_name(source: Source, node: std.json.DocNode, key: str) -> str fails { Refusal, wire.Report } {
+    let names = names_of(source, node, key)?
+    if names.len() != 1 { fail unsupported("OPERATOR with a schema", position_in(source, node)) }
+    names[0].clone()
+}
+
+priv fn junction_of(source: Source, node: std.json.DocNode, depth: u32) -> Expression fails { Refusal, wire.Report } {
+    only(source, node, ["boolop", "args", "location"])?
+    let parts = expressions_of(source, required(node, "args")?, depth)?
+    let at = at_of(source, node)
+    match text_of(node, "boolop") {
+        "NOT_EXPR" => Expression.Not { operand: parts[0].clone(), at },
+        operation => Expression.Junction { is_or: operation == "OR_EXPR", parts, at },
+    }
+}
+
+priv fn null_test_of(source: Source, node: std.json.DocNode, depth: u32) -> Expression fails { Refusal, wire.Report } {
+    only(source, node, ["arg", "nulltesttype", "location"])?
+    let operand = expression_of(source, required(node, "arg")?, depth)?
+    let is_negated = text_of(node, "nulltesttype") == "IS_NOT_NULL"
+    Expression.IsNull { operand, is_negated, at: at_of(source, node) }
+}
+
+priv fn truth_test_of(source: Source, node: std.json.DocNode, depth: u32) -> Expression fails { Refusal, wire.Report } {
+    only(source, node, ["arg", "booltesttype", "location"])?
+    let operand = expression_of(source, required(node, "arg")?, depth)?
+    let at = at_of(source, node)
+    match text_of(node, "booltesttype") {
+        "IS_TRUE" => Expression.TruthTest { operand, truth: .Some(true), is_negated: false, at },
+        "IS_NOT_TRUE" => Expression.TruthTest { operand, truth: .Some(true), is_negated: true, at },
+        "IS_FALSE" => Expression.TruthTest { operand, truth: .Some(false), is_negated: false, at },
+        "IS_NOT_FALSE" => Expression.TruthTest { operand, truth: .Some(false), is_negated: true, at },
+        "IS_UNKNOWN" => Expression.TruthTest { operand, truth: .None, is_negated: false, at },
+        "IS_NOT_UNKNOWN" => Expression.TruthTest { operand, truth: .None, is_negated: true, at },
+        _ => fail unreadable_tree(),
+    }
 }

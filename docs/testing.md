@@ -33,7 +33,7 @@ DST and PBT are architectural primitives across the entire workspace, not option
 * **Rare outcomes need a cause.** `08007`, a commit that was fenced, a snapshot that could not be renewed, and a refused statement may appear only if the run contains a fault, a conflict or an overload that explains them. Otherwise the run fails, because a correct answer to a fault that never happened hides a bug. In a run without faults, conflicts and overload none of them may appear.
 * **Goals decide the number of runs.** Count in how many runs a goal was reached, not how often. For *m* goals that a run reaches with a chance of at least *p*, `(ln m + ln(1/e)) / p` fresh runs reach all of them, except with chance *e*. Seeds that never change learn nothing new, so the nightly run draws new ones.
 * **Each run draws its own shape:** mostly few nodes and few keys, sometimes many, and a random subset of the kinds of statements and faults (`swarm_mask`, `swarm_fault_mask`).
-* **Every step fails once.** Short scenarios run again and again: the Nth store operation fails, is slow, or its node stops, once and then from there on. From Milestone 3 the Nth reservation of memory is refused in the same way. Afterwards nothing may be left over: no reserved memory, no open transaction, no read without an answer, and the session answers the next statement.
+* **Every step fails once.** Short scenarios run again and again: the Nth store operation fails, is slow, or its node stops, once and then from there on. The Nth reservation of memory is refused in the same way. Afterwards nothing may be left over: no reserved memory, no open transaction, no read without an answer, and the session answers the next statement.
 * **Every run ends quietly.** The faults stop, and each surviving session must complete a read and a write. A test names the outcomes that a fault may cause, never "any error".
 * **Where it runs:** In Blood 0.0.22, `Tasks.Deterministic` interleaves tasks only in the interpreter (`blood test --engine vm`); natively, its forks run inline. Multi-node DST therefore runs interpreted. [ADR-0003](decisions/0003-simulation-speed.md) says how fast that is.
 * **Limits of the interpreter:** One seed may build at most 64 MiB of memory in total, freed memory included, which was about 2,400 minimal transactions. Prefer many short seeds to a few long ones. A test over the limit is *refused* (exit status 2), not failed: CI must treat that as a failure. The interpreter cannot call C, so simulated workloads start from ASTs or pre-parsed trees, never from SQL text.
@@ -62,6 +62,15 @@ The files in `pkg/server/simulation/` test the loop of the program `tenax` ([ser
 * **It has goals,** and fails if one was never reached. A failure prints its events and a token. Put the token into `regress:`.
 * **Scenarios** tell one exact story for each rule. There every choice of the tape is 0.
 * **What it cannot see:** real sockets, real threads and the C parser. A statement runs in one step there, so two tasks never touch memory at the same time.
+
+### The simulation of sessions
+
+The files `overlapping_*_tests.blood` in the same directory test the [transaction of a session](server.md#the-transaction-of-a-session). A few connections of one server talk to one simulated store at the same time, in the interpreter, beside the task that renews snapshots.
+
+* **The harness reads and writes for the statements,** in the transaction that the session lends to a statement. So overlapping reads and writes do not wait for the SQL that makes them.
+* **The [history checker](#the-history-checker) judges** what each client was told against what landed. Once all clients are gone, no transaction may be open or listed for renewal.
+* **Clients are lost, cancel or are shut down** while a statement waits, while the block rests and during the commit.
+* **Each scene has variants that reach its goals with any seed.** One more test draws the scenes.
 
 ### The simulated store
 

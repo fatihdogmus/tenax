@@ -1,0 +1,190 @@
+namespace server
+
+priv const REFUSED_COMMIT: str = "ERROR 40001 could not serialize access due to concurrent update"
+
+priv fn faulty_world(faults: Vec<storage.SimCommitFault>) -> std.sync.Shared<std.sync.Mutex<storage.SimWorld>> {
+    let planned: Vec<storage.SimFault> = []
+    for commit in 0..faults.len() { planned.push(.FailedCommit { server: 1, commit, how: faults[commit] }) }
+    storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: planned })
+}
+
+priv fn never_resolved() -> Vec<storage.SimCommitFault> {
+    let faults: Vec<storage.SimCommitFault> = [.UnknownAndLost]
+    for _ in 0..1_100 { faults.push(.Refused(1037)) }
+    faults
+}
+
+test "the end of the commit decides what the client is told, and nothing is left of a refused one" {
+    let unknown = "FATAL 08007 transaction resolution unknown detail The transaction may have been committed. The server could not find out in time."
+    let cases: Vec<(str, Vec<storage.SimCommitFault>, str, u64)> = [
+        ("done", [], "INSERT 0 2", 2),
+        ("a conflict", [.Refused(1020)], REFUSED_COMMIT.clone(), 0),
+        ("sent again", [.Refused(1037)], "INSERT 0 2", 2),
+        ("unknown but done", [.UnknownButDone], "INSERT 0 2", 2),
+        ("unknown and lost", [.UnknownAndLost], REFUSED_COMMIT.clone(), 0),
+        ("never resolved", never_resolved(), unknown, 0),
+    ]
+    for (name, faults, wanted, rows) in cases {
+        let world = faulty_world(faults)
+        defer std.sync.Shared.release_mutex(move world)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+            let cache = opened_catalog(writing_boot())?
+            defer catalog.CatalogCache.release(move cache)
+            assert make_written_tables(cache)
+            provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+                let client = select_client(cache.database)?
+                let answer = client.ask("INSERT INTO k VALUES (1, 'x'), (2, 'y')")
+                std.test.assert_eq_str(name, answer, if wanted.starts_with("FATAL") { "$wanted" } else { "$wanted | idle" })
+                std.test.assert_eq(name, user_entries(world, cache.database), rows)
+            }
+        }
+    }
+}
+
+test "a setting made beside a write is undone when the commit fails" {
+    let world = faulty_world([.Refused(1020)])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+            let client = select_client(cache.database)?
+            let write = parse_as("", "INSERT INTO k VALUES (1, 'x')", [])
+            let set = parse_as("", "SET application_name = 'mine'", [])
+            let bind = bind_values([], [], [])
+            for (wanted, name) in [("ERROR", ""), ("idle", "mine")] {
+                let said = client.talk([write.clone(), bind.clone(), execute(0), set.clone(), bind.clone(), execute(0), .Sync])
+                let end = if wanted == "ERROR" { " | $REFUSED_COMMIT | idle" } else { " | SET | idle" }
+                std.test.assert_msg(said.ends_with(end), said)
+                std.test.assert_eq_str("the setting", client.ask("SHOW application_name"), "(application_name:25/-1) | [$name] | SHOW | idle")
+            }
+        }
+    }
+}
+
+test "of two sessions that write the same key, or of a write and a change of its table, only the first commits" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let first = select_client(cache.database)?
+            let second = select_client(cache.database)?
+            let bind = bind_values([], [], [])
+            let insert = parse_as("", "INSERT INTO t (id, n) VALUES (1, 1)", [])
+            std.test.assert_eq_str("held", first.talk([insert.clone(), bind.clone(), execute(0)]), "parsed | bound | INSERT 0 1")
+            std.test.assert_eq_str("another key", second.ask("INSERT INTO t (id, n) VALUES (2, 1)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str("no conflict", first.talk([.Sync]), "idle")
+            let empty = first.talk([parse_as("", "DELETE FROM t", []), bind.clone(), execute(0)])
+            std.test.assert_eq_str("held", empty, "parsed | bound | DELETE 2")
+            std.test.assert_eq_str("a new row", second.ask("INSERT INTO t (id, n) VALUES (3, 1)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str("not seen by the DELETE", first.talk([.Sync]), "$REFUSED_COMMIT | idle")
+            let held = first.talk([parse_as("", "INSERT INTO t (id, n) VALUES (4, 1)", []), bind.clone(), execute(0)])
+            std.test.assert_eq_str("held", held, "parsed | bound | INSERT 0 1")
+            std.test.assert_eq_str("the same key", second.ask("INSERT INTO t (id, n) VALUES (4, 1)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str("a conflict", first.talk([.Sync]), "$REFUSED_COMMIT | idle")
+            let into_k = parse_as("", "INSERT INTO k VALUES (1, 'x')", [])
+            std.test.assert_eq_str("held", first.talk([into_k.clone(), bind.clone(), execute(0)]), "parsed | bound | INSERT 0 1")
+            let third = select_client(cache.database)?
+            assert second.talk([into_k.clone(), bind.clone()]) == "parsed | bound"
+            assert third.talk([into_k, .Sync]) == "parsed | idle"
+            assert index_is_made(cache, "k")
+            std.test.assert_eq_str("the table changed", first.talk([.Sync]), "$REFUSED_COMMIT | idle")
+            std.test.assert_eq_str(
+                "bound before the change",
+                second.talk([execute(0), .Sync]),
+                "INSERT 0 1 | $REFUSED_COMMIT | idle",
+            )
+            std.test.assert_eq_str(
+                "prepared before the change",
+                third.talk([bind, execute(0), .Sync]),
+                "bound | ERROR 0A000 an INSERT into a table with an index is not supported yet at 13 | idle",
+            )
+            assert first.ask("SELECT id FROM t").ends_with("SELECT 4 | idle")
+            assert first.ask("SELECT a FROM k").ends_with("SELECT 0 | idle")
+        }
+    }
+}
+
+test "a write whose Sync comes later than the store keeps its version is refused, unless its snapshot was renewed" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let insert = parse_as("", "INSERT INTO k VALUES (1, 'x')", [])
+            let cases: Vec<(u64, bool, str, u64)> = [
+                (3, false, "idle", 1), (7, false, "$REFUSED_COMMIT | idle", 1), (20, true, "idle", 2),
+            ]
+            for (seconds, renews, end, rows) in cases {
+                let held = client.talk([insert.clone(), bind_values([], [], []), execute(0)])
+                std.test.assert_eq_str("held", held, "parsed | bound | INSERT 0 1")
+                for _ in 0..seconds {
+                    std.sys.Clock.Test.advance(std.time.seconds(1))
+                    if renews { renew_open_transactions() }
+                }
+                std.test.assert_eq_str("after $seconds seconds", client.talk([.Sync]), end)
+                std.test.assert_eq("rows after $seconds seconds", user_entries(world, cache.database), rows)
+            }
+        }
+    }
+}
+
+priv fn renew_open_transactions() needs { Databases, storage.KvStore, std.sys.Clock, std.tasks.Tasks } {
+    let open = Databases.transactions()
+    let _ = open.renewals.renew_due(txn.TxnSettings {})
+    open.release()
+}
+
+priv fn oid_of_table(held: catalog.TxnCatalog, mut uses: catalog.Uses, name: str) -> u32 {
+    let .Some(version) = held.named(catalog.relation_name(catalog.PUBLIC_SCHEMA, name), mut uses) else { return 0 }
+    let oid = version.with({ object => object.oid })
+    std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    oid
+}
+
+priv fn index_is_made(cache: catalog.CatalogCache, name: str) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let made = try {
+        let command = t.begin_command()
+        let table = c.look_up(mut t, { held, mut uses => oid_of_table(held, mut uses, name) })?
+        let columns: Vec<catalog.IndexColumn> = [catalog.IndexColumn { column: 1 }]
+        let wanted = catalog.NewIndex { table, name: "${name}_first", columns }
+        let _ = c.create_index(mut t, oids, command, wanted)?
+        t.end_command(command)
+    }
+    c.close()
+    committed(move t) && made is .Ok(_)
+}
+
+test "a connection whose commit cannot be settled is told so and closed" {
+    let world = faulty_world(never_resolved())
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+            let caller = logged_in()
+            std.test.assert_eq_str("a refusal", caller.say(query_bytes("INSERT INTO nope VALUES (1)")), "ERROR 42P01 relation \"nope\" does not exist | ready I")
+            std.test.assert_eq_str(
+                "the end",
+                caller.say(query_bytes("INSERT INTO k VALUES (1, 'x')")),
+                "FATAL 08007 transaction resolution unknown detail The transaction may have been committed. The server could not find out in time. | closed",
+            )
+        }
+    }
+}

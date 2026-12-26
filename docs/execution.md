@@ -32,6 +32,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 * **An error ends the batch.** It holds the good rows before the error, and then the error. A limit that has enough rows drops it, so the answer is the same as row by row.
 * **A batch without rows is not the end.** The end is said separately. So an operator that finds nothing, or first reads everything, hands on empty batches, and the statement can pause or be cancelled in between.
 * Whoever asks for rows says how many it can use at most. Nothing is computed for rows beyond that.
+* **An operator that keeps rows says how many bytes they take,** in `Execution.held_bytes`. After each batch the server [reserves](server.md#the-memory-of-statements) that much. So such an operator must hand on a batch, even an empty one, for each batch that it takes in.
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 
@@ -43,6 +44,7 @@ Records: [ADR-0020](decisions/0020-write-buffer.md), [ADR-0062](decisions/0062-c
 * **The plan is always read to its end** before the transaction commits. So nothing that could stop early, such as a limit, may stand above a writing operator.
 * **The number of the command belongs to the execution.** It takes the number when it opens the plan. Every scan of the plan reads what earlier commands wrote, so `INSERT INTO t SELECT ... FROM t` never sees its own rows.
 * **The operator checks each row itself,** in PostgreSQL's order: `NOT NULL`, then the keys, then it writes. The key checks see the latest write, also of the same statement.
+* **An operator that changes stored rows learns from the scan where they are:** the key of the row and its number of pieces are two more columns of the scan. So each piece goes, also those that the statement does not read.
 * **If the statement fails or is given up,** closing the execution takes back everything it has written.
 
 `tenax-executor` never calls FDB directly. It goes through the `TxnContext` methods of `tenax-txn`, so that [future/long-transactions.md](future/long-transactions.md) can be added underneath it ([ADR-0040](decisions/0040-long-transactions-later.md)).
@@ -67,6 +69,13 @@ Record: [ADR-0027](decisions/0027-rules-before-costs.md)
 
 Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writing histograms/MCVs into FDB catalog stats tables) and cost-based join/access planning in Phase 3.
 
+### Reading by primary key
+
+* **A comparison of a key column with a constant becomes a range of keys** if it cannot fail and compares as the key is sorted. It then leaves the filter. The range covers the leading key columns that are compared with `=`, and a lower and an upper bound on the next one.
+* A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
+* **An `ORDER BY` that the key already gives needs no sort.** A key column fixed by `=` may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
+* `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
+
 ### Expressions that can fail
 
 Record: [ADR-0073](decisions/0073-the-planner-causes-no-errors.md)
@@ -77,3 +86,5 @@ Record: [ADR-0073](decisions/0073-the-planner-causes-no-errors.md)
 * Within one `WHERE`, the conditions that cannot fail run first. The others follow in the order in which they were written.
 * An expression whose value nobody needs is not computed, unless it is volatile. So Tenax may succeed where PostgreSQL fails.
 * **Constants follow PostgreSQL,** which computes them while planning. `CASE WHEN x > 0 THEN x ELSE 1/0 END` fails even if `x` is always positive, but `CASE WHEN 1=0 THEN 1/0 ELSE 1 END` does not, because that branch can never be reached.
+* **The query of an `INSERT` is merged with the casts to the columns,** as PostgreSQL does it, unless it has a limit, an order or a volatile target. So a constant that does not fit fails even if the query gives no rows, and constants fail in the order of the table's columns. Several rows of `VALUES` are computed in the written order.
+* **A long parameter is stored once per statement,** however often the statement uses it. Parameters of a type with variable length stay parameters in the plan, and the executor compares them where they lie. Otherwise one parameter of 1 MB that is used 6,400 times fills the memory of the server. For key ranges and the order of a scan they count as constants. Where a copy is needed, a row that is being computed and the values that wait inside an expression may each hold as much as one answer, and no more.

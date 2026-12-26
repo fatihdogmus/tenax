@@ -1,0 +1,151 @@
+namespace server
+
+priv const MOST_WAITS: u64 = 100
+
+priv struct Lateness {
+    waits: u64 = 0
+    late_at: u64 = 0
+}
+
+priv layer LateAnswer(lateness: std.sync.Shared<std.sync.Mutex<Lateness>>): storage.KvStore
+    needs { storage.KvStore, std.sys.Clock.TestControl }
+{
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let is_late = lateness.with_mutex { mut held =>
+            held.waits += 1
+            held.waits == held.late_at
+        }
+        if is_late { std.sys.Clock.Test.advance(std.time.nanos(SECOND)) }
+        storage.KvStore.wait_answer(tx)
+    }
+    ..
+}
+
+priv struct TimedWrite {
+    limit: str
+    opening: str
+    write: str
+    done: str
+    left: u64
+}
+
+priv fn timed_writes() -> Vec<TimedWrite> {
+    let copy = "INSERT INTO t (id, n) SELECT id + 10, n FROM t"
+    let block = "; BEGIN; INSERT INTO t (id, n) VALUES (4, 1)"
+    let writes: Vec<TimedWrite> = []
+    for name in ["statement_timeout", "transaction_timeout"] {
+        for (opening, write, done, left) in [
+            ("", "$copy", "INSERT 0 3 | ready I", 6u64),
+            ("", "DELETE FROM t", "DELETE 3 | ready I", 0),
+            ("$block", "$copy", "INSERT 0 4 | ready T", 8),
+            ("$block", "DELETE FROM t", "DELETE 4 | ready T", 0),
+        ] {
+            writes.push(TimedWrite { limit: "$name", opening: "$opening", write: "$write", done: "$done", left })
+        }
+    }
+    writes
+}
+
+priv fn ending_of(given: TimedWrite) -> str {
+    if given.limit == "transaction_timeout" { return "$TRANSACTION_OVER" }
+    if given.opening.is_empty() { "$TIMED_OUT | ready I" } else { "$TIMED_OUT | ready E" }
+}
+
+priv fn run_against_time(mut caller: Caller, interrupts: storage.Interrupts, bytes: Vec<u8>) -> str
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let connection = std.mem.replace(mut caller.connection, new_connection())
+    connection.push(bytes)
+    provide { types.Zones.Drawn, Interruption.Live(interrupts, 1) } {
+        if !(connection.next() is .Run(_)) { return "there is nothing to run" }
+        let job = job_of(connection)
+        job.run()
+        let Job { connection: later, output, .. } = move job
+        caller.connection = later
+        shown_bytes(output.view_of(), 0)
+    }
+}
+
+test "whenever a time limit passes during a write, all of its transaction is stored or nothing" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<TxnCounts>(TxnCounts { begun: 0, ended: 0 })
+    defer std.sync.Shared.release_mutex(move counts)
+    let lateness = std.sync.Shared.new_mutex<Lateness>(Lateness {})
+    defer std.sync.Shared.release_mutex(move lateness)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    interrupts.enter(1)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.Interruptible(interrupts, 1), LateAnswer(lateness), CountedTxns(counts) } {
+            for given in timed_writes() {
+                let ended: u64 = 0
+                let late_at: u64 = 1
+                loop {
+                    let name = "${given.limit}${given.opening}; ${given.write}, late at $late_at"
+                    let caller = logged_in()
+                    assert caller.say(query_bytes("DELETE FROM t; INSERT INTO t (id, n) VALUES (1, 1), (2, 2), (3, 3)")).ends_with("INSERT 0 3 | ready I")
+                    let opened = caller.say(query_bytes("SET ${given.limit} = 100${given.opening}"))
+                    std.test.assert_msg(!opened.contains("ERROR"), "$name: $opened")
+                    lateness.with_mutex { mut held => held = Lateness { late_at } }
+                    let answer = run_against_time(mut caller, interrupts, query_bytes(given.write))
+                    let waits = lateness.with_mutex { mut held =>
+                        held.late_at = 0
+                        held.waits
+                    }
+                    interrupts.start_work(1, std.u64.MAX, false)
+                    let is_done = answer == given.done
+                    if !is_done {
+                        std.test.assert_eq_str(name, answer, ending_of(given))
+                        ended += 1
+                    }
+                    if given.opening.is_empty() || !is_done {
+                        std.test.assert_eq("$name: transactions of the session", sessions_holding() + store_open(counts), 0)
+                    }
+                    if !caller.connection.is_closed && !given.opening.is_empty() {
+                        std.test.assert_eq_str(name, caller.say(query_bytes("COMMIT")), if is_done { "COMMIT | ready I" } else { "ROLLBACK | ready I" })
+                    }
+                    std.test.assert_eq("$name: rows", user_entries(world, cache.database), if is_done { given.left } else { 3 })
+                    std.test.assert_eq("$name: store transactions", store_open(counts), 0)
+                    caller.connection.lose_client()
+                    if waits < late_at { break }
+                    late_at += 1
+                    std.test.assert_msg(late_at < MOST_WAITS, "$name never ends")
+                }
+                std.test.assert_msg(ended > 0, "${given.limit}${given.opening}; ${given.write} was never late")
+            }
+        }
+    }
+}
+
+test "a transaction with writes that is idle for too long is rolled back" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            for (limit, farewell) in [("idle_in_transaction_session_timeout", IDLE_IN_TRANSACTION), ("transaction_timeout", TRANSACTION_OVER)] {
+                let caller = logged_in()
+                let filled = "DELETE FROM t; INSERT INTO t (id, n) VALUES (1, 1), (2, 2)"
+                assert caller.say(query_bytes(filled)).ends_with("INSERT 0 2 | ready I")
+                let _ = caller.say(query_bytes("SET $limit = 100"))
+                let now = std.sys.Clock.now()
+                caller.connection.push(query_bytes("BEGIN; INSERT INTO t (id, n) VALUES (3, 3); DELETE FROM t WHERE id = 1"))
+                caller.connection.tell_time(now)
+                std.test.assert_eq_str(limit, caller.answer(), "BEGIN | INSERT 0 1 | DELETE 1 | ready T")
+                caller.connection.begin_silence(now)
+                caller.connection.tell_time(now)
+                std.test.assert_eq(limit, sessions_holding(), 1)
+                caller.connection.tell_time(now + 100 * MILLISECOND)
+                std.test.assert_eq_str(limit, caller.answer(), "$farewell | closed")
+                std.test.assert_eq(limit, sessions_holding(), 0)
+                std.test.assert_eq(limit, user_entries(world, cache.database), 2)
+            }
+        }
+    }
+}

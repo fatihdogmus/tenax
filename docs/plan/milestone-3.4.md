@@ -21,3 +21,4 @@ What PostgreSQL's test suite needs before most of its files can say anything. `t
 * [ ] Generated histories that mix `ALTER TABLE` with writes, savepoints and rollbacks give the same rows as PostgreSQL 18, also for rows written before the change.
 * [ ] The Tier A files that pass also pass with the smallest internal sizes, and with every autocommit statement forced to retry once. A test covers each rule of the [automatic retry](../transactions.md#automatic-retry). A write with `RETURNING` is repeated while its answer fits into the buffer, and never after a byte has been sent.
 * [ ] Every wire script that `testkit/tenax_wire.toml` lists for Milestone 3 passes completely, and its entry is gone.
+* [ ] The entry of `psql` in `testkit/given_up.toml`, which waits for `COPY`, is gone.
