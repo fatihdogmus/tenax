@@ -252,7 +252,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
@@ -280,7 +280,7 @@ testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax 
 
 The command starts the program on a free port of `127.0.0.1`, with [a cluster of its own](#a-cluster-for-tenax), and stops both at the end. It needs no PostgreSQL.
 It starts the program with `--login trust`, the databases `wire`, `postgres` and `template1`, and the version and time zone of the
-PostgreSQL that recorded the scripts. The users file has:
+PostgreSQL that recorded the scripts. Tenax cannot drop a database yet, so the schema `public` is dropped and created before each script instead. The users file has:
 
 - `postgres`, a superuser without a password,
 - `scram_user`, with the same verifier as the test, and
@@ -351,6 +351,7 @@ message. Each is a step of its own, because the proof cannot be computed before 
 | The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
 | The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
 | The replies to `login` | Only that it worked. `startup.wire` compares them with `connect` |
+| The order of the rows, if a step is a single `Query` with `FROM` and without `ORDER BY` | The same rows must come, each as often |
 
 Everything else is compared, byte for byte.
 
@@ -506,10 +507,11 @@ blood build server.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
+testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps. The same seed and number
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
 too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.
@@ -519,8 +521,11 @@ For each kind the command prints the script, what Tenax said, and the command th
 | `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece |
 | `failures/<n>.wire` | The small script of each kind, with PostgreSQL's replies |
 
+With `--piece` the same cases are drawn, but only those of one piece are asked and counted. Use it to test one topic in depth.
+
 It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
+The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
 `run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
 
@@ -714,7 +719,7 @@ round, and `--rounds` makes the run longer.
 | `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
 | `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
 
-The writers use `tenax-txn` directly, since SQL cannot write yet. They move money between accounts and append to lists. The SQL clients only ask for values.
+The writers use `tenax-txn` directly. They move money between accounts and append to lists. The SQL clients only ask for values.
 
 | What is checked | What must hold |
 |---|---|
@@ -1029,7 +1034,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 **Comparing** (`compare.blood`, `run.blood`)
 
 - Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
-  matches its footer.
+  matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
   that is not fed by an ordered query. `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under

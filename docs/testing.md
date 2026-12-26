@@ -63,6 +63,15 @@ The files in `pkg/server/simulation/` test the loop of the program `tenax` ([ser
 * **Scenarios** tell one exact story for each rule. There every choice of the tape is 0.
 * **What it cannot see:** real sockets, real threads and the C parser. A statement runs in one step there, so two tasks never touch memory at the same time.
 
+### The simulation of sessions
+
+The files `overlapping_*_tests.blood` in the same directory test the [transaction of a session](server.md#the-transaction-of-a-session). A few connections of one server talk to one simulated store at the same time, in the interpreter, beside the task that renews snapshots.
+
+* **The harness reads and writes for the statements,** in the transaction that the session lends to a statement. So overlapping reads and writes do not wait for the SQL that makes them.
+* **The [history checker](#the-history-checker) judges** what each client was told against what landed. Once all clients are gone, no transaction may be open or listed for renewal.
+* **Clients are lost, cancel or are shut down** while a statement waits, while the block rests and during the commit.
+* **Each scene has variants that reach its goals with any seed.** One more test draws the scenes.
+
 ### The simulated store
 
 `SimKvStore` in `pkg/storage/sim/` is FoundationDB in memory, for tests. All servers of a simulation share one `SimWorld`, and each has a layer with its own server number. Everything follows from the limits, the plan and the clock, so the same plan gives the same events, whatever order the tasks run in.

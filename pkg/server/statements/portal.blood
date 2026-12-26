@@ -18,12 +18,30 @@ priv struct Portal {
     values: plan.ValueList
     formats: Vec<i16> = []
     table_binding: Option<TableBinding> = .None
+    command: Option<u32> = .None
     rows: Option<PortalRows> = .None
-    stands_alone: bool = true
+    is_unnamed: bool = false
 }
 
 priv fn no_portal() -> Portal {
     Portal { fingerprint: .None, body: .Empty, columns: .None, values: plan.ValueList.new() }
+}
+
+priv fn Portal.only_reads(portal: Portal) -> bool {
+    portal.body is .Query(operator) && operator.reads_tables() && !operator.writes()
+}
+
+priv fn tables_being_read(b: Backend) -> Vec<binder.FoundTable> {
+    let tables: Vec<binder.FoundTable> = []
+    for portal in b.portals {
+        if !portal.only_reads() { continue }
+        let .Some(binding) = portal.table_binding else { continue }
+        for wanted in binding.table_use.tables.wanted {
+            if wanted is .Some(table) { tables.push(table.clone()) }
+        }
+    }
+    tables.sort_by({ a, b => b.oid.cmp(a.oid) })
+    tables
 }
 
 priv fn bind_portal(
@@ -34,12 +52,13 @@ priv fn bind_portal(
     parameter_formats: Vec<i16>,
     given: Vec<Option<Vec<u8>>>,
     result_formats: Vec<i16>,
-) -> Answer needs { types.Zones } {
-    let prepared = b.statements[statement].clone()
+) -> Answer needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption } {
     let input = b.context.input_settings()
-    let values = try { read_parameters(prepared.parameters, parameter_formats, given, name, input)? } catch {
+    let parameters = b.statements[statement].parameters.clone()
+    let values = try { read_parameters(parameters, parameter_formats, given, name, input)? } catch {
         report => return only(.Failed(report)),
     }
+    let prepared = try { current_statement(mut b, statement)? } catch { report => return only(.Failed(report)) }
     let body = try { portal_body(mut b, prepared.meaning, values)? } catch { report => return only(.Failed(report)) }
     let columns = try { portal_columns(prepared, b.context.settings)? } catch {
         report => return only(.FailedAfterPlanning { report, returns_rows: false }),
@@ -55,12 +74,12 @@ priv fn bind_portal(
         columns,
         values,
         formats: result_formats.clone(),
-        stands_alone: prepared.stands_alone,
+        is_unnamed: name.is_empty(),
     }
     if prepared.table_use is .Some(known) {
-        let parameters = prepared.parameters.clone()
         portal.table_binding = .Some(TableBinding { table_use: known.clone(), parameters })
     }
+    if portal.only_reads() { portal.command = .Some(b.begin_command()) }
     while b.portals.len() <= number { b.portals.push(no_portal()) }
     let _ = std.mem.replace(mut b.portals[number], portal)
     only(.Bound)
@@ -91,9 +110,10 @@ priv fn describe_portal(portal: Portal) -> Answer needs { Databases } {
 }
 
 priv fn run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
     let statement = b.parsed[index].clone()
+    if is_write(statement.body) { return write_at_once(mut b, statement) }
     if !binder.tables_in(statement.body).is_empty() { return query_tables(mut b, statement, in_block) }
     let prepared = try { simple_statement(b, statement)? } catch { report => return only(.Failed(report)) }
     let values = plan.ValueList.new()
@@ -106,12 +126,17 @@ priv fn run_parsed(mut b: Backend, index: u64, in_block: bool) -> Answer
     let first: Vec<wire.Event> = []
     if columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
     let portal = Portal { fingerprint: prepared.fingerprint, body, columns, values }
+    b.forget_unnamed_portal()
     refresh_context(mut b.context)
     advance_portal(mut b, mut portal, 0, in_block, .Simple, first)
 }
 
+priv fn Backend.forget_unnamed_portal(mut b: Backend) {
+    if b.portals.find_index({ portal => portal.is_unnamed }) is .Some(at) { b.forget_portal(at) }
+}
+
 priv fn simple_statement(b: Backend, move statement: parser.Statement) -> Prepared
-    needs { Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones }
     fails { wire.Report }
 {
     let parser.Statement { body, fingerprint, .. } = move statement
@@ -122,7 +147,7 @@ priv fn simple_statement(b: Backend, move statement: parser.Statement) -> Prepar
 }
 
 priv fn query_tables(mut b: Backend, statement: parser.Statement, in_block: bool) -> Answer
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
     let portal = try { read_at_once(mut b, statement)? } catch { report => return only(.Failed(report)) }
     b.has_queried = true
@@ -132,19 +157,18 @@ priv fn query_tables(mut b: Backend, statement: parser.Statement, in_block: bool
 }
 
 priv fn read_at_once(mut b: Backend, statement: parser.Statement) -> Portal
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
     let around = surroundings(b)?
-    let reading = open_reading(b)?
-    defer close_reading(move reading)
-    let tables = look_up_tables(mut reading, statement.body, around)?
-    check_shared_reads(b, tables)?
+    let tables = look_up_tables(mut lent, statement.body, around)?
     let bound_now = bind_statement(statement.body, tables, around, .NotAllowed)?
     let values = plan.ValueList.new()
     let operator = plan_statement(mut b, bound_now.body, values)?
     refresh_context(mut b.context)
-    let rows = PortalRows { kept: kept_batches(operator, values, mut b.context, mut reading.t) }
+    let rows = PortalRows { kept: kept_batches(operator, values, .None, mut b.context, mut lent.t) }
     Portal {
         fingerprint: .Some(statement.fingerprint),
         body: .Query(operator),
@@ -155,7 +179,7 @@ priv fn read_at_once(mut b: Backend, statement: parser.Statement) -> Portal
 }
 
 priv fn run_portal(mut b: Backend, number: u64, max_rows: i32, in_block: bool) -> Answer
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
     let portal = std.mem.replace(mut b.portals[number], no_portal())
     refresh_context(mut b.context)

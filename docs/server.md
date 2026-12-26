@@ -19,7 +19,7 @@ tenax user NAME [--superuser] [--iterations 4096]
 
 Several servers may start at the same time, also on an empty cluster. If the cluster does not answer, the server waits for it and does not end. It writes nothing before the first step has succeeded.
 
-If two servers create the same database, one of them is first, and the other one waits until that database is complete. If its creator dies halfway, another server that needs the database makes it again, after the same unfinished one has been there for 20 seconds on its own clock.
+If two servers create the same database, one of them is first, and the other one uses that database. If a creator dies halfway, nobody sees [what it wrote](catalog.md), and another server that needs the database makes it at once.
 
 Every value is checked once at the start. A bad one ends the program with exit code 1 and one line on standard error. A command line that cannot be read ends it with exit code 2. After a [shutdown](#shutdown), the exit code is 0 if it finished in time, and 1 otherwise. It is also 1 if the server ended because of an [unknown format](#an-unknown-stored-format).
 
@@ -103,7 +103,7 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
 | **Catalog task** | 1 | Checks or writes the stored format at the start, creates and opens the databases of `--database`, and later looks up [databases](#databases) that a client names. |
-| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all statements that run for long. |
+| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all transactions that stay open for long, also while their client is idle. |
 
 Only the last five wait for FoundationDB on behalf of the server. All but the snapshot task tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
@@ -156,7 +156,7 @@ The databases of the cluster are the rows of `pg_database`. The server keeps the
 |---|---|
 | A usable database | its session, and the database stays open |
 | No such database | `3D000 database "..." does not exist` |
-| A database that is not complete | `55000 cannot connect to invalid database "..."` |
+| A database with `datconnlimit` -2, which PostgreSQL gives to one that is half dropped | `55000 cannot connect to invalid database "..."` |
 | No answer from FoundationDB in a few seconds | `58030 could not look up database "..." in FoundationDB` |
 | 256 look-ups wait already | `53300 sorry, too many clients already` |
 
@@ -186,13 +186,14 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 
 While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 
-## Statements that must be alone
+## The transaction of a session
 
-Until [Milestone 3.2](plan/milestone-3.2.md) every statement has a FoundationDB transaction of its own. So a statement that writes, and a `SELECT` from a user table, is refused with `0A000` if it shares its transaction with others: inside `BEGIN`, in a query of several statements, or together with others before one `Sync`. Tables of the catalog can be read there.
+All statements between `BEGIN` and `COMMIT`, of one simple query, or before one `Sync` share one transaction and one view of the catalog.
 
-* **Every kind of statement counts as writing** unless `stands_alone` in `pkg/server/statements/alone.blood` names it as harmless.
-* **A writing `Execute` waits for the next message.** Only a `Sync` right behind it shows that the statement is alone. It then runs and is committed. Anything else, also a `Flush`, refuses it. While it waits it has no place, and a cancel, a timeout or a shutdown ends it without a write.
-* **A `SELECT` does not wait.** Outside `BEGIN`, if the first `Execute` before a `Sync` reads a user table, it is answered, whatever follows it. A second one that reads a user table is refused.
+* **A statement borrows both** with `Backend.borrow_transaction`, and gives them back with `return_transaction`. The first one that asks begins them. **A statement never commits.** The session does, with work of its own at `COMMIT` or at the end of an implicit transaction, and this work is never interrupted.
+* **Between two statements the transaction rests.** It then has no transaction open in FoundationDB. What stays is data: its version, what it has read and what it has written. The snapshot task goes on renewing it. So a client that is idle inside a block costs no place, no task and no FoundationDB transaction, only memory.
+* **It is kept in a table of the server,** `OpenTransactions`, and the connection knows only its place there. A failed statement, `ROLLBACK` and every end of the session give it up at once, without a call to FoundationDB.
+* **An unknown end of the commit** is [settled](transactions.md#unknown-commits) before the client gets an answer. If that fails, the client gets `08007` and the connection is closed.
 
 ## The statement queue
 

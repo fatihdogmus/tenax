@@ -12,6 +12,7 @@ priv struct PortalRows {
     passed: u64 = 0
     execution: Option<executor.Execution> = .None
     is_volatile: bool = false
+    written: Option<u64> = .None
 }
 
 priv fn advance_portal(
@@ -21,7 +22,7 @@ priv fn advance_portal(
     in_block: bool,
     protocol: Protocol,
     move first: Vec<wire.Event>,
-) -> Answer needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+) -> Answer needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
     let returns_rows = portal.columns is .Some(_)
     let rest: Vec<wire.Event> = []
     try { run_rows(mut b, mut portal, max_rows, in_block, mut rest)? } catch {
@@ -30,6 +31,16 @@ priv fn advance_portal(
             rest.push(failure(protocol, report, returns_rows))
         },
     }
+    after_pause(mut b, first, rest, protocol, returns_rows)
+}
+
+priv fn after_pause(
+    mut b: Backend,
+    move first: Vec<wire.Event>,
+    move rest: Vec<wire.Event>,
+    protocol: Protocol,
+    returns_rows: bool,
+) -> Answer {
     if b.context.pause > 0 {
         b.waiting = .Some(Waiting { rest, protocol, returns_rows })
         return Answer { events: first, pause: .Some(b.context.pause.to_u64()) }
@@ -44,25 +55,34 @@ priv fn run_rows(
     max_rows: i32,
     in_block: bool,
     mut events: Vec<wire.Event>,
-) needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } fails { wire.Report } {
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } fails { wire.Report } {
     let begun = std.mem.take(mut portal.rows)
     let rows = match move begun {
         .Some(known) => known,
         .None => start_rows(mut b, portal, in_block)?,
     }
     let wanted = if max_rows > 0 { max_rows.to_u64() } else { std.u64.MAX }
-    let sent = send_rows(mut b.context, portal, mut rows, wanted, mut events)?
+    let sent = send_rows(mut b, portal, mut rows, wanted, mut events)?
+    let counted = rows.written ?? sent
     portal.rows = .Some(rows)
     tell_notices(std.mem.take(mut b.context.notices), mut events)
-    if sent == wanted { events.push(.Suspended) } else { events.push(.Finished { tag: tag_of(portal.body, sent) }) }
+    if sent == wanted { events.push(.Suspended) } else { events.push(.Finished { tag: tag_of(portal.body, counted) }) }
 }
 
 priv fn start_rows(mut b: Backend, portal: Portal, in_block: bool) -> PortalRows
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
     match portal.body {
         .Empty => PortalRows {},
+        .Command(command) if is_schema_change(command) => {
+            run_schema_change(mut b, command)?
+            only_notices(mut b)
+        },
+        .Command(command) if is_database_statement(command) => {
+            run_database_statement(mut b, command, in_block)?
+            only_notices(mut b)
+        },
         .Command(command) => {
             let moment = settings.Moment { in_block, has_queried: b.has_queried }
             let batch = run_command(command, moment, mut b.context)?
@@ -70,44 +90,49 @@ priv fn start_rows(mut b: Backend, portal: Portal, in_block: bool) -> PortalRows
         },
         .Query(operator) => {
             b.has_queried = true
+            if operator.writes() { return start_writing(mut b, portal, operator)? }
             if operator.reads_tables() { return PortalRows { kept: read_tables(mut b, portal, operator)? } }
-            let execution = open_execution(operator, portal.values)?
+            let execution = open_execution(mut b, operator, portal.values)?
             PortalRows { execution: .Some(execution), is_volatile: has_volatile_part(operator) }
         },
     }
 }
 
-priv fn read_tables(mut b: Backend, portal: Portal, operator: plan.Operator) -> Vec<KeptBatch>
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
-    fails { wire.Report }
-{
-    let reading = open_reading(b)?
-    defer close_reading(move reading)
-    let changed = plan_again(mut b, mut reading, portal)?
-    refresh_context(mut b.context)
-    match move changed {
-        .Some(newer) => kept_batches(newer, portal.values, mut b.context, mut reading.t),
-        .None => kept_batches(operator, portal.values, mut b.context, mut reading.t),
-    }
+priv fn only_notices(mut b: Backend) -> PortalRows {
+    PortalRows { kept: [KeptBatch { notices: std.mem.take(mut b.context.notices), batch: plan.Batch.new(0) }] }
 }
 
-priv fn open_execution(operator: plan.Operator, values: plan.ValueList) -> executor.Execution
+priv fn read_tables(mut b: Backend, portal: Portal, operator: plan.Operator) -> Vec<KeptBatch>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let changed = plan_again(mut b, mut lent, portal)?
+    refresh_context(mut b.context)
+    let kept = kept_batches(changed ?? operator.clone(), portal.values, portal.command, mut b.context, mut lent.t)
+    if portal.command is .Some(command) { lent.t.end_command(command) }
+    kept
+}
+
+priv fn open_execution(mut b: Backend, operator: plan.Operator, values: plan.ValueList) -> executor.Execution
     needs { Databases, storage.KvStore }
     fails { wire.Report }
 {
-    let t = Databases.begin_transaction()
-    defer txn.ActiveTxn.roll_back(move t)
-    executor.Execution.open(operator, values, executor.Sizes {}, mut t)?
+    let awake = b.wake_transaction()
+    defer b.rest_transaction(move awake)
+    executor.Execution.open(operator, values, executor.Sizes {}, mut awake.t)?
 }
 
 priv fn kept_batches(
     operator: plan.Operator,
     values: plan.ValueList,
+    command: Option<u32>,
     mut context: builtins.Context,
     mut t: txn.ActiveTxn,
 ) -> Vec<KeptBatch> needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
     let kept: Vec<KeptBatch> = []
-    try { read_to_end(operator, values, mut context, mut t, mut kept)? } catch {
+    try { read_to_end(operator, values, command, mut context, mut t, mut kept)? } catch {
         report => {
             let notices: Vec<wire.Report> = []
             for before in move kept { notices.append_move(before.notices) }
@@ -124,11 +149,15 @@ priv fn kept_batches(
 priv fn read_to_end(
     operator: plan.Operator,
     values: plan.ValueList,
+    command: Option<u32>,
     mut context: builtins.Context,
     mut t: txn.ActiveTxn,
     mut kept: Vec<KeptBatch>,
 ) needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } fails { wire.Report } {
-    let execution = executor.Execution.open(operator, values, executor.Sizes {}, mut t)?
+    let execution = match command {
+        .Some(given) => executor.Execution.open_at(operator, values, executor.Sizes {}, given)?,
+        .None => executor.Execution.open(operator, values, executor.Sizes {}, mut t)?,
+    }
     let most: u64 = if has_volatile_part(operator) { 1 } else { std.u64.MAX }
     let room = context.memory_limit
     loop {
@@ -175,11 +204,12 @@ priv fn has_volatile_part(operator: plan.Operator) -> bool {
         .Limit(limit) => has_volatile_part(limit.below),
         .Sort(sort) => has_volatile_part(sort.below),
         .InsertRows(insert) => has_volatile_part(insert.below),
+        .DeleteRows(delete) => has_volatile_part(delete.below),
     }
 }
 
 priv fn send_rows(
-    mut context: builtins.Context,
+    mut b: Backend,
     portal: Portal,
     mut rows: PortalRows,
     wanted: u64,
@@ -189,14 +219,14 @@ priv fn send_rows(
     fails { wire.Report }
 {
     let sent: u64 = 0
-    send_kept(context, portal, mut rows, wanted, mut sent, mut events)?
+    send_kept(b.context, portal, mut rows, wanted, mut sent, mut events)?
     if sent == wanted || rows.execution is .None { return sent }
-    let t = Databases.begin_transaction()
-    defer txn.ActiveTxn.roll_back(move t)
-    let room = context.memory_limit
-    while sent < wanted && compute_batch(mut context, mut rows, mut t, wanted - sent)? {
-        for made in rows.kept { take_room(mut room, made.batch, context)? }
-        send_kept(context, portal, mut rows, wanted, mut sent, mut events)?
+    let awake = b.wake_transaction()
+    defer b.rest_transaction(move awake)
+    let room = b.context.memory_limit
+    while sent < wanted && compute_batch(mut b.context, mut rows, mut awake.t, wanted - sent)? {
+        for made in rows.kept { take_room(mut room, made.batch, b.context)? }
+        send_kept(b.context, portal, mut rows, wanted, mut sent, mut events)?
     }
     sent
 }
@@ -248,10 +278,12 @@ priv fn tell_notices(move notices: Vec<wire.Report>, mut events: Vec<wire.Event>
 
 priv fn tag_of(body: PortalBody, rows: u64) -> str {
     match body {
-        .Query(_) => "SELECT ${rows}",
+        .Query(operator) => "${statement_word(operator)} ${rows}",
         .Command(.Begin { tag, .. }) => tag.clone(),
         .Command(.Show(_)) | .Command(.ShowAll) => "SHOW",
         .Command(.Reset(_)) | .Command(.ResetAll) => "RESET",
+        .Command(change) if is_schema_change(change) => change_tag(change),
+        .Command(change) if is_database_statement(change) => database_tag(change),
         .Command(_) | .Empty => "SET",
     }
 }

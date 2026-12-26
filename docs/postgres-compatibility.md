@@ -97,6 +97,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A client that closes its sending side** counts as gone. PostgreSQL first answers what it has already read.
 * **No connections are kept for superusers** (`superuser_reserved_connections`).
 * **A result of `repeat`** may be as large as `tenax.result_buffer`. PostgreSQL allows 1 GB. The error is `53200 out of memory` with a `DETAIL`.
+* **The number that `bttextcmp`, `btnamecmp`, `bpcharcmp`, `byteacmp` and `uuid_cmp` return** has PostgreSQL's sign, but may have another size. PostgreSQL returns what `memcmp` of the C library gives, which differs between calls with the same arguments. Tenax returns the difference of the first bytes that differ.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 
 Not supported yet, and refused with `0A000`:
@@ -105,7 +106,7 @@ Not supported yet, and refused with `0A000`:
 * Client encodings other than `UTF8` and `SQL_ASCII`.
 * `VALUES` in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
 * In a `SELECT` from a table: more than one table, views, system columns, whole rows, and columns of the types `regproc`, `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`.
-* `FunctionCall` messages for any function but those of the integer operators `+`, `-`, `*`, `/` and `%`.
+* `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 

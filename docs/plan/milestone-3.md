@@ -6,8 +6,8 @@ From here on, users can store their own data. Four parts. After 3.1, the others 
 
 | Part | What it builds | Afterwards |
 |---|---|---|
-| [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | `CREATE TABLE`, `INSERT` and `SELECT ... WHERE id = 1` work from `psql`, each statement on its own |
-| [3.2](milestone-3.2.md) | Transactions through SQL | `BEGIN`, `COMMIT`, savepoints and `FOR UPDATE` work, and conflicts are judged by PostgreSQL |
+| [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | `CREATE TABLE`, `INSERT` and `SELECT ... WHERE id = 1` work from `psql`, also inside `BEGIN` |
+| [3.2](milestone-3.2.md) | Transactions through SQL | Savepoints, `FOR UPDATE` and automatic retry work, and conflicts are judged by PostgreSQL |
 | [3.3](milestone-3.3.md) | All types and functions of Phase 1, and the measurements | Dates, `numeric` and the rest work, and every run says what to fix next |
 | [3.4](milestone-3.4.md) | `COPY`, temporary tables, `ALTER TABLE`, `test_setup` | PostgreSQL's own test suite can prepare its tables on Tenax |
 

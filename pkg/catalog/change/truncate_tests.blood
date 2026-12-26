@@ -1,0 +1,312 @@
+namespace catalog
+
+priv const TRUNCATE_DATA_LEFT: str = "keys outlived a truncate"
+priv const TRUNCATE_DATA_GONE: str = "keys went with a truncate"
+priv const TRUNCATE_SEVERAL: str = "several tables were truncated at once"
+priv const TRUNCATE_FIRST: str = "a truncate committed before a writer of its table"
+priv const WRITER_FIRST: str = "a writer committed before a truncate of its table"
+priv const TRUNCATE_OTHER: str = "a truncate and a writer of another table both committed"
+priv const TRUNCATE_CATALOG_TABLES: [u32; 9] = [
+    PG_NAMESPACE, PG_CLASS, PG_ATTRIBUTE, PG_ATTRDEF, PG_INDEX, PG_REWRITE, PG_DEPEND, PG_DEPEND_REFERENCE, TENAX_LAYOUT,
+]
+
+priv fn truncate_catalog_rows(world: Shared<Mutex<storage.SimWorld>>, database: u32) -> Vec<Vec<CatalogRow>>
+    fails { Error }
+{
+    let rows: Vec<Vec<CatalogRow>> = []
+    for table in TRUNCATE_CATALOG_TABLES { rows.push(cat_rows(world, database, table)?) }
+    rows
+}
+
+priv fn truncate_tables(mut c: TxnCatalog, mut t: txn.ActiveTxn, tables: Vec<u32>)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    c.truncate(mut t, command, tables)?
+    t.end_command(command)
+}
+
+priv fn truncate_oids(cache: CatalogCache, names: Vec<str>) -> Vec<u32>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = TxnCatalog.open(cache)
+    let found = try truncate_look(mut c, mut t, names)
+    c.close()
+    t.roll_back()
+    settled(move found)?
+}
+
+priv fn truncate_look(mut c: TxnCatalog, mut t: txn.ActiveTxn, names: Vec<str>) -> Vec<u32>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let numbers: Vec<u32> = []
+    for name in names { numbers.push(cat_relation(mut c, mut t, name)?) }
+    numbers
+}
+
+priv fn truncate_writer(mut c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, table: str, row: str)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let oid = cat_relation(mut c, mut t, table)?
+    let command = t.begin_command()
+    let key: Vec<u8> = []
+    let suffix = std.bytes.of_str(row)
+    storage.push_row_key_of(mut key, .Table { database, table: oid }, suffix)
+    t.write(command, key, .Set(std.bytes.of_str("data"))) catch { error => fail Error.Txn(move error) }
+    t.end_command(command)
+}
+
+priv fn truncate_keep_the_rest(
+    mut tape: std.Tape,
+    world: Shared<Mutex<storage.SimWorld>>,
+    mut reached: verify.ReachTracker,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error, storage.KvError, storage.CommitError }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let cache = CatalogCache.open(database, CatalogSettings {})?
+    defer CatalogCache.release(move cache)
+    let deeds: Vec<CatDeed> = [.CreateSchema("s0"), .CreateSchema("s1")]
+    let relations = drops_draw_tables(mut tape, mut deeds)
+    if cat_change(cache, oids, deeds) != "committed" { return false }
+    let numbers = drops_numbers(cache, relations)?
+    let keys = drops_fill(mut tape, database, relations, numbers)?
+    let before = truncate_catalog_rows(world, database)?
+    let table_at: Vec<u64> = []
+    for at in 0..relations.len() {
+        if !relations[at].is_index { table_at.push(at) }
+    }
+    let chosen: Vec<u64> = []
+    for at in table_at {
+        if tape.bool() { chosen.push(at) }
+    }
+    if chosen.is_empty() { chosen.push(table_at[tape.pick(table_at.len())]) }
+    let truncated: Vec<u32> = [numbers[at] for at in chosen]
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = TxnCatalog.open(cache)
+    let did = try truncate_tables(mut c, mut t, truncated)
+    c.close()
+    if cat_finish(move t, did) != "committed" { return false }
+    let _ = reached.sometimes(TRUNCATE_SEVERAL, chosen.len() > 1)
+    for entry in keys {
+        let is_truncated = chosen.contains(relations[entry.relation].table)
+        let is_live = !is_truncated
+        let _ = reached.sometimes(TRUNCATE_DATA_LEFT, is_live)
+        let _ = reached.sometimes(TRUNCATE_DATA_GONE, !is_live)
+        let wanted: Option<Vec<u8>> = if is_live { .Some(b"data") } else { .None }
+        if drops_stored(world, entry.key) != wanted { return false }
+    }
+    if truncate_catalog_rows(world, database)? != before { return false }
+    true
+}
+
+priv fn truncate_case(mut tape: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } { truncate_keep_the_rest(mut tape, world, mut reached) ?? false }
+}
+
+test "a truncate removes all rows and index entries of its tables, and no other key" {
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, TRUNCATE_DATA_LEFT)
+    reached.expect(.Sometimes, TRUNCATE_DATA_GONE)
+    reached.expect(.Sometimes, TRUNCATE_SEVERAL)
+    let outer = cat_world([])
+    defer Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "truncate clears keys", seed: 45_000, trials: 30, shrink_replays: 0) { mut tape =>
+            truncate_case(mut tape, mut reached)
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn truncate_overlap(
+    mut tape: std.Tape,
+    world: Shared<Mutex<storage.SimWorld>>,
+    mut reached: verify.ReachTracker,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let cache = CatalogCache.open(database, CatalogSettings {})?
+    defer CatalogCache.release(move cache)
+    let setup: Vec<CatDeed> = [
+        .CreateTable { schema: "public", name: "t", key: [1] },
+        .CreateTable { schema: "public", name: "u", key: [] },
+    ]
+    if cat_change(cache, oids, setup) != "committed" { return false }
+    let found = truncate_oids(cache, ["t", "u"])?
+    let table = found[0]
+    let other = found[1]
+    let truncate_first = tape.bool()
+    let writer_is_other = tape.bool()
+    let writer_table = if writer_is_other { other } else { table }
+    let writer_name = if writer_is_other { "u" } else { "t" }
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t_trunc = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let t_write = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c_trunc = TxnCatalog.open(cache)
+    let did_trunc = try truncate_tables(mut c_trunc, mut t_trunc, [table])
+    c_trunc.close()
+    let c_write = TxnCatalog.open(cache)
+    let did_write = try truncate_writer(mut c_write, mut t_write, database, writer_name, "row")
+    c_write.close()
+    let (trunc_end, write_end) = if truncate_first {
+        let first = cat_finish(move t_trunc, did_trunc)
+        let second = cat_finish(move t_write, did_write)
+        (first, second)
+    } else {
+        let first = cat_finish(move t_write, did_write)
+        let second = cat_finish(move t_trunc, did_trunc)
+        (second, first)
+    }
+    let wanted_trunc = if writer_is_other || truncate_first { "committed" } else { "40001" }
+    let wanted_write = if writer_is_other || !truncate_first { "committed" } else { "40001" }
+    if trunc_end != wanted_trunc || write_end != wanted_write { return false }
+    let _ = reached.sometimes(TRUNCATE_FIRST, !writer_is_other && truncate_first)
+    let _ = reached.sometimes(WRITER_FIRST, !writer_is_other && !truncate_first)
+    let _ = reached.sometimes(TRUNCATE_OTHER, writer_is_other)
+    let row_key: Vec<u8> = []
+    let suffix = std.bytes.of_str("row")
+    storage.push_row_key_of(mut row_key, .Table { database, table: writer_table }, suffix)
+    let stored = drops_stored(world, row_key)
+    let wanted: Option<Vec<u8>> = if write_end == "committed" { .Some(b"data") } else { .None }
+    stored == wanted
+}
+
+priv fn truncate_overlap_case(mut tape: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } { truncate_overlap(mut tape, world, mut reached) ?? false }
+}
+
+test "of a truncate and a writer that overlap only one lands" {
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, TRUNCATE_FIRST)
+    reached.expect(.Sometimes, WRITER_FIRST)
+    reached.expect(.Sometimes, TRUNCATE_OTHER)
+    let outer = cat_world([])
+    defer Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "truncate overlaps", seed: 46_000, trials: 40, shrink_replays: 0) { mut tape =>
+            truncate_overlap_case(mut tape, mut reached)
+        }
+    }
+    reached.assert_all()
+}
+
+test "a truncate refuses a view, an index and a catalog table" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let setup: Vec<CatDeed> = [
+            .CreateTable { schema: "public", name: "t", key: [1] },
+            .CreateIndex { table: "t", name: "i" },
+            .CreateView { name: "v", over: ["t"] },
+        ]
+        std.test.assert_eq_str("the setup", cat_change(cache, oids, setup), "committed")
+        let before = cat_contents(world)
+        let cases: Vec<(str, str)> = [("v", "42809"), ("i", "42809"), ("pg_catalog.pg_namespace", "42501")]
+        for (name, code) in cases {
+            std.test.assert_eq_str("truncate $name", cat_change(cache, oids, [.Truncate(name.clone())]), code)
+        }
+        assert cat_contents(world) == before
+    }
+}
+
+priv fn truncate_between_rows(mut c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, table: u32, is_taken_back: bool)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    truncate_writer(mut c, mut t, database, "t", "before")?
+    let savepoint = t.savepoint()
+    truncate_tables(mut c, mut t, [table])?
+    if is_taken_back { c.rollback_to(mut t, savepoint) }
+    truncate_writer(mut c, mut t, database, "t", "after")?
+}
+
+test "in one transaction a truncate takes the rows from before it and leaves those after it, unless it is rolled back" {
+    for is_taken_back in [false, true] {
+        let world = cat_world([])
+        defer Shared.release_mutex(move world)
+        provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+            let oids = OidSource.new()
+            defer OidSource.release(move oids)
+            let database = cat_database(oids)?
+            let cache = CatalogCache.open(database, CatalogSettings {})?
+            defer CatalogCache.release(move cache)
+            let setup: Vec<CatDeed> = [.CreateTable { schema: "public", name: "t", key: [1] }]
+            std.test.assert_eq_str("the setup", cat_change(cache, oids, setup), "committed")
+            let table = truncate_oids(cache, ["t"])?[0]
+            let renewals = txn.Renewals.new()
+            defer txn.Renewals.release(move renewals)
+            for is_first in [true, false] {
+                let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+                let c = TxnCatalog.open(cache)
+                let did = if is_first {
+                    try truncate_writer(mut c, mut t, database, "t", "stored")
+                } else {
+                    try truncate_between_rows(mut c, mut t, database, table, is_taken_back)
+                }
+                c.close()
+                std.test.assert_eq_str("the commit", cat_finish(move t, did), "committed")
+            }
+            for (row, is_kept) in [("stored", is_taken_back), ("before", is_taken_back), ("after", true)] {
+                let key: Vec<u8> = []
+                let suffix = std.bytes.of_str(row)
+                storage.push_row_key_of(mut key, .Table { database, table }, suffix)
+                std.test.assert_msg(drops_stored(world, key).is_some() == is_kept, "$row, taken back: $is_taken_back")
+            }
+        }
+    }
+}
+
+test "a truncate of no tables writes nothing" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let setup: Vec<CatDeed> = [.CreateTable { schema: "public", name: "t", key: [1] }]
+        std.test.assert_eq_str("the setup", cat_change(cache, oids, setup), "committed")
+        let before = cat_contents(world)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = TxnCatalog.open(cache)
+        let none: Vec<u32> = []
+        let did = try truncate_tables(mut c, mut t, none)
+        c.close()
+        std.test.assert_eq_str("nothing truncated", cat_finish(move t, did), "committed")
+        assert cat_contents(world) == before
+    }
+}
