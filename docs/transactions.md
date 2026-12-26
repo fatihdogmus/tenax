@@ -199,11 +199,12 @@ Record: [ADR-0022](decisions/0022-sequence-blocks.md)
 
 ## Using `tenax-txn`
 
-A server has one `Renewals`, and one task that runs `keep_renewing` on it. A statement gets its transaction from `Databases.begin_transaction`, so that it is on that list. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
+A server has one `Renewals`, and one task that runs `keep_renewing` on it. A statement gets the transaction [of its session](server.md#the-transaction-of-a-session), which is on that list. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
 
 | To | Call |
 |---|---|
 | Begin and end | `ActiveTxn.begin`, `commit`, `roll_back`. The last two consume the handle |
+| Keep it while no statement runs | `rest` ends its FoundationDB transaction and gives a `RestingTxn`, which is still renewed. `wake` gives the `ActiveTxn` back, `give_up` ends it |
 | Run a command | `begin_command` gives its number, `end_command` says that nobody reads with that number any more |
 | Read a key | `start_get`, then `take_value`. Several reads can be on their way at once |
 | Scan a range | `start_scan`, `next_rows` for each portion, `stop_read` at the end |

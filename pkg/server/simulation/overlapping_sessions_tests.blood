@@ -1,0 +1,420 @@
+namespace server
+
+priv const OVERLAP_TRIALS: u64 = 1
+priv const OVERLAP_RIVALS_SEED: u64 = 910_000
+priv const OVERLAP_IDLE_SEED: u64 = 911_000
+priv const OVERLAP_LOST_SEED: u64 = 912_000
+priv const OVERLAP_CANCEL_SEED: u64 = 913_000
+priv const OVERLAP_SHUTDOWN_SEED: u64 = 914_000
+priv const OVERLAP_UNKNOWN_SEED: u64 = 915_000
+priv const OVERLAP_IMPLICIT_SEED: u64 = 916_000
+priv const OVERLAP_KEPT_SEED: u64 = 917_000
+priv const OVERLAP_NEW_SEED: u64 = 918_000
+priv const OVERLAP_DRAWN_SEED: u64 = 920_000
+priv const OVERLAP_CHECK_LOOKS: u64 = 10_000
+priv const OVERLAP_SETTLE_MS: i64 = 15_000
+priv const OVERLAP_LEFT_OPEN: str = "open transactions once every client is gone"
+
+priv const OVERLAP_BOTH_COMMITTED: str = "two overlapped blocks both committed"
+priv const OVERLAP_ONE_REFUSED: str = "of two overlapped blocks one got 40001"
+priv const OVERLAP_IDLE_COMMITTED: str = "a block idle longer than a snapshot lives committed"
+priv const OVERLAP_IDLE_REFUSED: str = "a block idle longer than a snapshot lives got 40001 for what it wrote"
+priv const OVERLAP_IMPLICIT_WENT_ON: str = "an implicit commit went on despite a cancel or a lost client"
+
+priv const OVERLAP_RIVALS_GOALS: [str; 2] = [OVERLAP_BOTH_COMMITTED, OVERLAP_ONE_REFUSED]
+priv const OVERLAP_IDLE_GOALS: [str; 2] = [OVERLAP_IDLE_COMMITTED, OVERLAP_IDLE_REFUSED]
+priv const OVERLAP_LOST_GOALS: [str; 3] = [OVERLAP_LOST_WAITING, OVERLAP_LOST_IDLE, OVERLAP_LOST_IN_COMMIT]
+priv const OVERLAP_CANCEL_GOALS: [str; 1] = [OVERLAP_CANCEL_IN_BLOCK]
+priv const OVERLAP_SHUTDOWN_GOALS: [str; 1] = [OVERLAP_SHUT_WHILE_IDLE]
+priv const OVERLAP_UNKNOWN_GOALS: [str; 2] = [OVERLAP_UNKNOWN_COMMITTED, OVERLAP_UNKNOWN_NOT_COMMITTED]
+priv const OVERLAP_IMPLICIT_GOALS: [str; 1] = [OVERLAP_IMPLICIT_WENT_ON]
+
+priv struct OverlapEnd {
+    reached: Vec<str>
+    problems: Vec<history.Problem>
+    leaks: Vec<str>
+}
+
+priv fn overlap_put(rows: Vec<history.Row>) -> bool needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+        .Ok(tx) => {
+            for row in rows { storage.KvStore.set(tx, std.bytes.of_str(row.key), std.bytes.of_str(row.value)) }
+            (try storage.KvStore.commit(move tx)).is_ok()
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn overlap_prepare(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    loader: u64,
+    rows: Vec<history.Row>,
+) -> Option<catalog.CatalogCache> needs { std.sys.Clock } {
+    provide { storage.SimKvStore(world, loader), ClusterRandom(1) } {
+        if !overlap_put(rows) { return .None }
+        (try opened_catalog(start_boot())).ok()
+    }
+}
+
+priv fn overlap_renew(run: OverlapRun, setup: OverlapSetup, open: OpenTransactions)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let server = setup.scripts.len()
+    provide { storage.SimKvStore(run.world, server) } {
+        provide { CountedTxns(run.counts) } {
+            provide { txn.SimulatedRecorder(run.log, server, false) } {
+                while !overlap_is_checked(run) {
+                    let _ = open.renewals.renew_due(open.settings)
+                    std.sys.Clock.sleep(std.time.millis(setup.look_ms.to_i64()))
+                }
+            }
+        }
+    }
+}
+
+priv fn overlap_check_open(run: OverlapRun, setup: OverlapSetup, open: OpenTransactions) needs { std.sys.Clock } {
+    let seats = setup.scripts.len()
+    for _ in 0..OVERLAP_CHECK_LOOKS {
+        if run.desk.with_mutex({ mut held => held.done == seats }) { break }
+        std.sys.Clock.sleep(std.time.millis(OVERLAP_CHECK_LOOK_MS))
+    }
+    if run.desk.with_mutex({ mut held => held.done != seats }) { overlap_leak(run, "a session did not end") }
+    let left = open.count()
+    if left != 0 { overlap_leak(run, "${left} ${OVERLAP_LEFT_OPEN}") }
+    run.desk.with_mutex { mut held => held.is_checked = true }
+}
+
+priv fn overlap_act(
+    run: OverlapRun,
+    setup: OverlapSetup,
+    cache: catalog.CatalogCache,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    open: OpenTransactions,
+    actor: u64,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser } {
+    let seats = setup.scripts.len()
+    if actor < seats {
+        overlap_seat(run, setup, cache, facts, open, actor)
+    } else if actor == seats {
+        overlap_renew(run, setup, open)
+    } else {
+        overlap_check_open(run, setup, open)
+    }
+    true
+}
+
+priv fn overlap_check_nothing_left(run: OverlapRun, setup: OverlapSetup, open: OpenTransactions)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let begun = run.counts.with_mutex { mut held => held.begun }
+    let settings = open.settings
+    settings.renew_after_ms = 0
+    provide { storage.SimKvStore(run.world, setup.scripts.len()) } {
+        provide { CountedTxns(run.counts) } {
+            let _ = open.renewals.renew_due(settings)
+        }
+    }
+    let (now_begun, ended) = run.counts.with_mutex { mut held => (held.begun, held.ended) }
+    if now_begun != begun { overlap_leak(run, "a transaction of a client that is gone is still listed for renewal") }
+    if now_begun != ended { overlap_leak(run, "${now_begun} store transactions were begun and ${ended} ended") }
+}
+
+priv fn overlap_look() needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+        .Ok(tx) => storage.KvStore.cancel(move tx),
+        .Err(_) => (),
+    }
+}
+
+priv fn overlap_is_data(key: str) -> bool {
+    for at in 0..txn.SIMULATED_KEYS {
+        if txn.simulated_key_text(at) == key { return true }
+    }
+    false
+}
+
+priv fn overlap_record_of(run: OverlapRun, setup: OverlapSetup, before: u64) -> history.History {
+    let (landings, rows) = run.world.with_mutex { mut w => (w.landings(), w.contents()) }
+    let landed: Vec<history.Landing> = []
+    for at in before..landings.len() {
+        landed.push(history.Landing {
+            transaction: landings[at].transaction,
+            stamp: landings[at].commit.stamp,
+            at: landings[at].at_ns,
+        })
+    }
+    let data: Vec<history.Row> = []
+    for at in 0..rows.len() {
+        let key: str = std.bytes.to_str(rows.key(at)) ?? "?"
+        if !overlap_is_data(key) { continue }
+        let value: str = std.bytes.to_str(rows.value(at)) ?? "?"
+        data.push(history.Row { key: key.clone(), value: value.clone() })
+    }
+    let renewer = setup.scripts.len()
+    let (notes, helpers) = run.log.with_mutex { mut held => (held.notes.clone(), held.sent[renewer].clone()) }
+    let transactions = run.story.with_mutex { mut held => held.transactions.clone() }
+    for at in 0..transactions.len() {
+        for note in notes {
+            let is_shared = note.actor == renewer && (note.trouble is .SnapshotExpired | .FalseConflict)
+            if is_shared && note.at >= transactions[at].began && note.at <= transactions[at].ended {
+                transactions[at].met.push(note.trouble)
+            }
+        }
+    }
+    let upkeep = run.story.with_mutex { mut held => held.upkeep.clone() }
+    for id in helpers { upkeep.push(id) }
+    history.History { start: setup.first.clone(), transactions, landings: landed, upkeep, data }
+}
+
+priv fn overlap_is_excused(record: history.History, excused: Vec<u64>, problem: history.Problem) -> bool {
+    if !(problem.rule is .Cause) { return false }
+    let .Some(who) = problem.transaction else { return false }
+    excused.contains(who) && record.transactions[who].told is .Failed | .Unknown
+}
+
+priv fn overlap_note_overlaps(units: Vec<OverlapDone>, mut reached: Vec<str>) {
+    for first in units {
+        for second in units {
+            if first.seat == second.seat || !first.is_block || !second.is_block { continue }
+            if first.began >= second.ended || second.began >= first.ended { continue }
+            if !(first.told is .Committed) { continue }
+            if second.told is .Committed { reached.push(OVERLAP_BOTH_COMMITTED.clone()) }
+            if second.told is .Conflict { reached.push(OVERLAP_ONE_REFUSED.clone()) }
+        }
+    }
+}
+
+priv fn overlap_note_units(units: Vec<OverlapDone>, landings: Vec<history.Landing>, mut reached: Vec<str>) {
+    for unit in units {
+        if unit.is_long_idle && unit.told is .Committed { reached.push(OVERLAP_IDLE_COMMITTED.clone()) }
+        if unit.is_long_idle && unit.has_write && unit.told is .Conflict { reached.push(OVERLAP_IDLE_REFUSED.clone()) }
+        if unit.implicit_commit is .Some(id) && landings.any({ landing => landing.transaction == id }) {
+            reached.push(OVERLAP_IMPLICIT_WENT_ON.clone())
+        }
+    }
+}
+
+priv fn overlap_judge(run: OverlapRun, setup: OverlapSetup, before: u64) -> OverlapEnd {
+    let record = overlap_record_of(run, setup, before)
+    let excused = run.story.with_mutex { mut held => held.excused.clone() }
+    let problems: Vec<history.Problem> = []
+    for problem in history.check(record) {
+        if !overlap_is_excused(record, excused, problem) { problems.push(problem.clone()) }
+    }
+    let reached = run.story.with_mutex { mut held => held.reached.clone() }
+    let units = run.story.with_mutex { mut held => held.units.clone() }
+    let leaks = run.story.with_mutex { mut held => held.leaks.clone() }
+    overlap_note_overlaps(units, mut reached)
+    overlap_note_units(units, record.landings, mut reached)
+    OverlapEnd { reached, problems, leaks }
+}
+
+priv fn overlap_release(move run: OverlapRun) {
+    let OverlapRun { world, log, desk, counts, story, interrupts } = move run
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release_mutex(move counts)
+    std.sync.Shared.release_mutex(move story)
+    storage.Interrupts.release(move interrupts)
+}
+
+priv fn run_overlap(setup: OverlapSetup, facts: std.sync.Shared<catalog.BuiltIns>) -> OverlapEnd
+    needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser }
+{
+    std.tasks.fiber_seed(setup.schedule)
+    let seats = setup.scripts.len()
+    let actors = seats + 2
+    let nothing_sent: Vec<u64> = []
+    let sent: Vec<Vec<u64>> = Vec.filled(actors, nothing_sent)
+    let desk = OverlapDesk {
+        armed: Vec.filled(seats, Option<OverlapArm>.None),
+        struck: Vec.filled(seats, Option<OverlapArm>.None),
+    }
+    let run = OverlapRun {
+        world: storage.sim_world(storage.SimLimits {}, setup.plan),
+        log: std.sync.Shared.new_mutex<txn.SimulatedLog>(txn.SimulatedLog { sent }),
+        desk: std.sync.Shared.new_mutex<OverlapDesk>(desk),
+        counts: std.sync.Shared.new_mutex<TxnCounts>(TxnCounts { begun: 0, ended: 0 }),
+        story: std.sync.Shared.new_mutex<OverlapStory>(OverlapStory {}),
+        interrupts: storage.Interrupts.new(),
+    }
+    defer overlap_release(move run)
+    let .Some(cache) = overlap_prepare(run.world, seats + 1, setup.first) else {
+        return OverlapEnd { reached: [], problems: [], leaks: ["the database was not prepared"] }
+    }
+    defer catalog.CatalogCache.release(move cache)
+    let open = OpenTransactions.new(txn.TxnSettings {})
+    defer OpenTransactions.release(move open)
+    let before = run.world.with_mutex { mut w => w.landings().len() }
+    let _ = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> bool {
+        overlap_act(run, setup, cache, facts, open, actor)
+    })
+    std.sys.Clock.sleep(std.time.millis(OVERLAP_SETTLE_MS))
+    overlap_check_nothing_left(run, setup, open)
+    provide { storage.SimKvStore(run.world, seats + 1) } { overlap_look() }
+    overlap_judge(run, setup, before)
+}
+
+priv fn overlap_show(mut tape: std.Tape, setup: OverlapSetup, notes: Vec<str>) {
+    tape.show("setup", setup)
+    for note in notes { tape.show("note", note) }
+}
+
+priv fn overlap_holds(
+    mut tape: std.Tape,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    scenes: Vec<Option<OverlapScene>>,
+    goals: [str],
+    mut campaign: history.Campaign,
+    mut notes: Vec<str>,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser } {
+    let is_shown = !notes.is_empty()
+    for scene in scenes {
+        let setup = overlap_draw(mut tape, scene, .Nothing)
+        if is_shown { tape.show("setup", setup) } else { overlap_play(setup, facts, goals, mut campaign, mut notes) }
+    }
+    if is_shown { for note in notes { tape.show("note", note) } }
+    notes.is_empty()
+}
+
+priv fn overlap_play(
+    setup: OverlapSetup,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    goals: [str],
+    mut campaign: history.Campaign,
+    mut notes: Vec<str>,
+) needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser } {
+    let end = run_overlap(setup, facts)
+    let reached: Vec<str> = []
+    for goal in goals {
+        if end.reached.contains(goal) { reached.push(goal.clone()) }
+    }
+    campaign.add(reached, end.problems)
+    if !end.problems.is_empty() { notes.push("${setup.theme}: ${history.text_of(end.problems)}") }
+    for leak in end.leaks { notes.push("${setup.theme}: $leak") }
+}
+
+priv fn overlap_finds(
+    mut tape: std.Tape,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    scene: OverlapScene,
+    mistake: OverlapMistake,
+    mut notes: Vec<str>,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser } {
+    let setup = overlap_draw(mut tape, .Some(scene), mistake)
+    if !notes.is_empty() {
+        overlap_show(mut tape, setup, notes)
+        return false
+    }
+    let end = run_overlap(setup, facts)
+    let is_found = match mistake {
+        .KeepsLost => end.leaks.any({ leak => leak.ends_with(OVERLAP_LEFT_OPEN) }),
+        .NewPerStatement => end.problems.any({ problem => problem.rule is .ExactlyOnce }),
+        .Nothing => false,
+    }
+    if !is_found {
+        notes.push("$mistake is not found")
+        notes.push(history.text_of(end.problems))
+        for leak in end.leaks { notes.push(leak.clone()) }
+    }
+    is_found
+}
+
+priv fn check_overlap(scenes: Vec<Option<OverlapScene>>, seed: u64, goals: [str])
+    needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+    fails { types.Damaged }
+{
+    check_cluster_fibers()
+    let facts = empty_facts()?
+    defer release_facts(move facts)
+    let campaign = history.Campaign.new(goals)
+    let notes: Vec<str> = []
+    provide { SimParser } {
+        verify.property(name: "overlapping sessions", seed: seed, trials: OVERLAP_TRIALS, shrink_replays: 0) { mut tape =>
+            overlap_holds(mut tape, facts, scenes, goals, mut campaign, mut notes)
+        }
+    }
+    std.test.assert_eq_str("campaign", campaign.failure(), "")
+}
+
+priv fn overlap_variants(theme: OverlapTheme) -> Vec<Option<OverlapScene>> {
+    let scenes: Vec<Option<OverlapScene>> = []
+    for variant in 0..OVERLAP_VARIANTS { scenes.push(.Some(OverlapScene { theme, variant })) }
+    scenes
+}
+
+priv fn check_overlap_finds(scene: OverlapScene, mistake: OverlapMistake, seed: u64)
+    needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+    fails { types.Damaged }
+{
+    check_cluster_fibers()
+    let facts = empty_facts()?
+    defer release_facts(move facts)
+    let notes: Vec<str> = []
+    provide { SimParser } {
+        verify.property(name: "mistaken sessions", seed: seed, trials: OVERLAP_TRIALS, shrink_replays: 0) { mut tape =>
+            overlap_finds(mut tape, facts, scene, mistake, mut notes)
+        }
+    }
+}
+
+test "of overlapping blocks all commit that fit one order, and the others get 40001" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Rivals), OVERLAP_RIVALS_SEED, OVERLAP_RIVALS_GOALS)?
+    }
+}
+
+test "a block that is idle for longer than a snapshot lives commits, or gets 40001 if its reads changed" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.LongIdle), OVERLAP_IDLE_SEED, OVERLAP_IDLE_GOALS)?
+    }
+}
+
+test "a client lost while it waits, rests or commits leaves nothing behind of an unfinished block" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Lost), OVERLAP_LOST_SEED, OVERLAP_LOST_GOALS)?
+    }
+}
+
+test "a cancel in a block leaves nothing of the block" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Cancelled), OVERLAP_CANCEL_SEED, OVERLAP_CANCEL_GOALS)?
+    }
+}
+
+test "a shutdown leaves nothing of an idle block that has written" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Stopped), OVERLAP_SHUTDOWN_SEED, OVERLAP_SHUTDOWN_GOALS)?
+    }
+}
+
+test "a session is told the truth about a block whose commit had an unknown end" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Unknown), OVERLAP_UNKNOWN_SEED, OVERLAP_UNKNOWN_GOALS)?
+    }
+}
+
+test "an implicit commit goes on when its client is lost or cancels it" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap(overlap_variants(.Implicit), OVERLAP_IMPLICIT_SEED, OVERLAP_IMPLICIT_GOALS)?
+    }
+}
+
+test "overlapping sessions fit one order of commits, whatever ends them" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap([.None, .None], OVERLAP_DRAWN_SEED + seed, [])?
+    }
+}
+
+test "the simulation of sessions finds a lost client whose transaction stays open" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap_finds(OverlapScene { theme: .Lost, variant: 0 }, .KeepsLost, OVERLAP_KEPT_SEED)?
+    }
+}
+
+test "the simulation of sessions finds a server that begins a new transaction for every statement" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_overlap_finds(OverlapScene { theme: .Rivals, variant: 2 }, .NewPerStatement, OVERLAP_NEW_SEED)?
+    }
+}
