@@ -69,6 +69,7 @@ What FoundationDB 8.0.1 does although one would not expect it. `SimKvStore` does
 * **A key that is too long is not always an error.** Only writing it fails, with 2102. Reading it finds nothing, and clearing it does nothing.
 * **A read without any limit fails first.** 2210 comes even before the error of an earlier refused write, and does not stop the transaction.
 * **A read at a version in the future takes a second,** and then fails with 1009. For that second it keeps one of the few places for reads on the storage server, also after it was cancelled. 1,600 of them delayed all other reads by about 20 seconds.
+* **A transaction with a version in the future can clear its own stamped keys.** The client sends a part of an earlier `clear_range` again behind the stamped keys, up to the lowest stamp that it expects from the read version. If the commit gets a lower one, a key can be lost. Tenax never begins in the future, so the judge of the simulated store leaves this case out.
 * **The version zero** is accepted by `begin`, and everything after it fails with 2011.
 * **A key that waits for its versionstamp cannot be read.** A read that touches it fails with 1036, and so does a range that could contain it.
 * **The size of a transaction** grows with its reads, but only when they have ended.
