@@ -1,0 +1,450 @@
+namespace server
+
+priv const KEYED_ROWS_A_STATEMENT: u64 = 50
+priv const KEYED_LONG_BYTES: u64 = 200_000
+priv const KEYED_MOST_OF_ONE_PAGE: u64 = 45
+
+priv struct KeyedAnswer {
+    rows: Vec<Vec<str>>
+    trouble: Option<str>
+}
+
+priv struct KeyedCounts {
+    asked: Vec<(u64, u64)> = []
+    ranges: u64 = 0
+    entries: Vec<Vec<u8>> = []
+}
+
+priv const KEYED_TYPES: [str; 9] = ["16", "19", "20", "21", "23", "25", "26", "1042", "1043"]
+
+priv fn keyed_boot() -> Vec<catalog.BootTable> {
+    let tables = select_boot()
+    for table in catalog.BOOT_TABLES {
+        if table.oid != 1247 { continue }
+        for at in 0..tables.len() {
+            if tables[at].oid == 1247 { tables[at].rows = rows_starting_with(table.rows, KEYED_TYPES) }
+        }
+    }
+    tables
+}
+
+priv fn keyed_column(name: str, type_oid: u32) -> catalog.NewColumn {
+    let modifier: i32 = if type_oid == 1042 { 8 } else { -1 }
+    catalog.NewColumn { name: name.clone(), type_oid, modifier }
+}
+
+priv fn keyed_table(name: str, names: Vec<str>, type_oids: Vec<u32>, key: Vec<u16>) -> catalog.NewTable {
+    let columns: Vec<catalog.NewColumn> = [keyed_column(names[at], type_oids[at]) for at in 0..names.len()]
+    catalog.NewTable { schema: catalog.PUBLIC_SCHEMA, name: name.clone(), columns, key: key.clone() }
+}
+
+priv fn create_keyed_tables(
+    mut c: catalog.TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: catalog.OidSource,
+    tables: Vec<catalog.NewTable>,
+)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    for wanted in tables {
+        let command = t.begin_command()
+        let _ = c.create_table(mut t, oids, command, wanted)?
+        t.end_command(command)
+    }
+}
+
+priv fn make_keyed_tables(cache: catalog.CatalogCache, tables: Vec<catalog.NewTable>)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let made = try create_keyed_tables(mut c, mut t, oids, tables)
+    c.close()
+    assert committed(move t)
+    assert made is .Ok(_)
+}
+
+priv fn keyed_found(b: Backend, name: str) -> binder.FoundTable
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let statements = parser.statements("SELECT * FROM $name")?
+    let reading = open_reading(b)?
+    defer close_reading(move reading)
+    let tables = look_up_tables(mut reading, statements[0].body, surroundings(b)?)?
+    let .Some(found) = tables.wanted[0].clone() else { fail server_error("42P01", "the new table was not found") }
+    found
+}
+
+priv fn keyed_number(value: str) -> i64 { std.num.parse_i64(value) ?? 0 }
+
+priv fn keyed_stored(type_oid: u32, value: str) -> Vec<u8> {
+    match type_oid {
+        16 => [if value == "t" { 1 } else { 0 }],
+        21 => big_endian(keyed_number(value), 2),
+        23 | 26 => big_endian(keyed_number(value), 4),
+        20 => big_endian(keyed_number(value), 8),
+        _ => std.bytes.of_str(value),
+    }
+}
+
+priv fn keyed_insert(
+    database: u32,
+    found: binder.FoundTable,
+    rows: Vec<Vec<Option<str>>>,
+    from: u64,
+    to: u64,
+) -> plan.Operator {
+    let places = columns_of(found)
+    let given: Vec<Vec<plan.Expression>> = []
+    for at in from..to {
+        let row: Vec<plan.Expression> = []
+        for column in 0..places.len() {
+            let stored: Option<Vec<u8>> = if rows[at][column] is .Some(value) {
+                .Some(keyed_stored(places[column].type.oid, value))
+            } else {
+                .None
+            }
+            row.push(plan.Expression.Constant { stored, type: places[column].type, at: .None })
+        }
+        given.push(row)
+    }
+    let columns: Vec<plan.WrittenColumn> = []
+    for at in 0..places.len() {
+        let known = found.relation.columns[at].clone()
+        columns.push(plan.WrittenColumn { column: places[at], name: known.name, is_not_null: known.is_not_null })
+    }
+    let numbers: Vec<u32> = [place.number for place in places]
+    plan.Operator.InsertRows(plan.InsertRows {
+        below: plan.Operator.Rows(plan.Rows { numbers, rows: given }),
+        place: catalog.row_place(database, found.oid, false),
+        layout: layout_of(found),
+        columns,
+        schema: found.schema.clone(),
+        table: found.relation.name.clone(),
+        key_name: "${found.relation.name}_pkey",
+    })
+}
+
+priv fn keyed_cell(value: types.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(flag) => "$flag",
+        .Int2(number) => "$number",
+        .Int4(number) => "$number",
+        .Int8(number) => "$number",
+        .Oid(number) => "$number",
+        .Text(bytes) => "'${std.text.from_utf8_lossy(bytes)}'",
+        .Char(bytes) => "'${std.text.from_utf8_lossy(bytes)}'",
+        _ => "unexpected",
+    }
+}
+
+priv fn keyed_trouble(report: wire.Report) -> str {
+    let message = report.message.to_str() ?? "unreadable"
+    "${report.sqlstate} ${message}"
+}
+
+priv fn keyed_answered(mut c: Client, operator: plan.Operator, mut t: txn.ActiveTxn) -> KeyedAnswer
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let execution = executor.Execution.open(operator, plan.ValueList.new(), executor.Sizes {}, mut t)?
+    let rows: Vec<Vec<str>> = []
+    let trouble: Option<str> = .None
+    loop {
+        let .Some(batch) = execution.next(mut t, mut c.backend.context, ROWS_ASKED_FOR)? else { break }
+        for row in 0..batch.count() {
+            let cells: Vec<str> = [keyed_cell(batch.value(row, column)) for column in 0..batch.width()]
+            rows.push(cells)
+        }
+        let stopped = batch.take_trouble()
+        if move stopped is .Some(report) { trouble = .Some(keyed_trouble(report)) }
+    }
+    KeyedAnswer { rows, trouble }
+}
+
+priv fn keyed_run(mut c: Client, operator: plan.Operator) -> KeyedAnswer
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    errdefer txn.ActiveTxn.roll_back(move t)
+    let answer = keyed_answered(mut c, operator, mut t)?
+    assert committed(move t)
+    answer
+}
+
+priv fn keyed_fill(mut c: Client, database: u32, name: str, rows: Vec<Vec<Option<str>>>)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { txn.Error, wire.Report }
+{
+    let found = keyed_found(c.backend, name)?
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = std.num.min(from + KEYED_ROWS_A_STATEMENT, rows.len())
+        let answer = keyed_run(mut c, keyed_insert(database, found, rows, from, to))?
+        assert answer.trouble is .None
+        from = to
+    }
+}
+
+priv fn keyed_prefix(database: u32, found: binder.FoundTable) -> Vec<u8> {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, catalog.row_place(database, found.oid, false))
+    prefix
+}
+
+priv fn keyed_is_under(prefix: [u8], key: [u8]) -> bool {
+    key.len() >= prefix.len() && std.bytes.eq(key[0..prefix.len()], prefix)
+}
+
+priv fn keyed_note_answer(
+    counts: std.sync.Shared<std.sync.Mutex<KeyedCounts>>,
+    on: u64,
+    answer: Option<storage.Answer>,
+) {
+    let .Some(heard) = answer else { return }
+    if heard.found is .Rows { rows, .. } {
+        counts.with_mutex { mut held =>
+            if held.asked.contains((on, heard.tag)) {
+                for at in 0..rows.len() { held.entries.push(rows.value(at).to_vec()) }
+            }
+        }
+    }
+}
+
+priv layer KeyedReads(prefix: Vec<u8>, counts: std.sync.Shared<std.sync.Mutex<KeyedCounts>>): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        if read is .Range { span, .. } && keyed_is_under(prefix, span.begin) {
+            let on = tx.id
+            counts.with_mutex { mut held =>
+                held.ranges += 1
+                held.asked.push((on, tag))
+            }
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.take_answer(tx)
+        keyed_note_answer(counts, tx.id, answer)
+        answer
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        keyed_note_answer(counts, tx.id, answer)
+        answer
+    }
+    ..
+}
+
+priv fn keyed_took(counts: std.sync.Shared<std.sync.Mutex<KeyedCounts>>) -> (u64, Vec<Vec<u8>>) {
+    counts.with_mutex { mut held =>
+        let seen = (held.ranges, std.mem.take(mut held.entries))
+        held.ranges = 0
+        held.asked = []
+        seen
+    }
+}
+
+priv fn keyed_stored_text(row: [u8], at: u64) -> str fails { types.Damaged, storage.UnknownFormat } {
+    let unread = storage.read_row(row)?
+    for _ in 0..at { let _ = unread.next()? }
+    if unread.next()? is .Some(.Stored(stored)) { return std.text.from_utf8_lossy(stored) }
+    "null"
+}
+
+priv fn keyed_asked(
+    mut c: Client,
+    counts: std.sync.Shared<std.sync.Mutex<KeyedCounts>>,
+    query: str,
+    wanted: str,
+) -> (u64, Vec<Vec<u8>>)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption, std.test.Asserts }
+{
+    std.test.assert_eq_str(query, c.ask(query), "$wanted | idle")
+    keyed_took(counts)
+}
+
+priv fn keyed_ids(rows: Vec<str>) -> str {
+    let shown: Vec<str> = ["(id:23/4 with a table)"]
+    for id in rows { shown.push("[$id]") }
+    shown.push("SELECT ${rows.len()}")
+    std.text.join(shown, " | ")
+}
+
+test "a condition or an order on the key reads only the rows it needs from the store" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(keyed_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        make_keyed_tables(cache, [keyed_table("accounts", ["id", "name"], [23, 25], [1])])
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let filler = "f".repeat(2_000)
+            let rows: Vec<Vec<Option<str>>> = []
+            for id in 1..=500 {
+                let name = if id == 7 { "x" } else { filler.clone() }
+                rows.push([.Some("$id"), .Some(name)])
+            }
+            keyed_fill(mut client, cache.database, "accounts", rows)?
+            let found = keyed_found(client.backend, "accounts")?
+            let prefix = keyed_prefix(cache.database, found)
+            provide { KeyedReads(prefix, counts) } {
+                let select = "SELECT id FROM accounts"
+
+                let control = keyed_asked(mut client, counts, "$select WHERE name = 'x'", keyed_ids(["7"]))
+                std.test.assert_eq("no key: all rows", control.1.len(), 500)
+
+                let point = keyed_asked(mut client, counts, "$select WHERE id = 250", keyed_ids(["250"]))
+                std.test.assert_eq("a point: rows", point.1.len(), 1)
+
+                let missing = keyed_asked(mut client, counts, "$select WHERE id = 1000", keyed_ids([]))
+                std.test.assert_eq("no such row: rows", missing.1.len(), 0)
+
+                let ten: Vec<str> = ["$id" for id in 101..=110]
+                let between = keyed_asked(mut client, counts, "$select WHERE id > 100 AND id <= 110", keyed_ids(ten))
+                std.test.assert_eq("a range: rows", between.1.len(), 10)
+
+                let outside = keyed_asked(mut client, counts, "$select WHERE id = 3000000000", keyed_ids([]))
+                std.test.assert_eq("outside the type: range reads", outside.0, 0)
+                std.test.assert_eq("outside the type: rows", outside.1.len(), 0)
+
+                let first = keyed_asked(mut client, counts, "$select ORDER BY id LIMIT 1", keyed_ids(["1"]))
+                std.test.assert_eq("the first: range reads", first.0, 1)
+                std.test.assert_msg(first.1.len() <= KEYED_MOST_OF_ONE_PAGE, "the first: ${first.1.len()} rows")
+
+                let last = keyed_asked(mut client, counts, "$select ORDER BY id DESC LIMIT 1", keyed_ids(["500"]))
+                std.test.assert_eq("the last: range reads", last.0, 1)
+                std.test.assert_msg(last.1.len() <= KEYED_MOST_OF_ONE_PAGE, "the last: ${last.1.len()} rows")
+            }
+        }
+    }
+}
+
+test "a write with a condition on the key reads only the rows of that range from the store" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(keyed_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        make_keyed_tables(cache, [
+            keyed_table("accounts", ["id", "name"], [23, 25], [1]),
+            keyed_table("copies", ["id", "name"], [23, 25], [1]),
+        ])
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let rows: Vec<Vec<Option<str>>> = [[.Some("$id"), .Some("n$id")] for id in 1..=100]
+            keyed_fill(mut client, cache.database, "accounts", rows)?
+            let found = keyed_found(client.backend, "accounts")?
+            provide { KeyedReads(keyed_prefix(cache.database, found), counts) } {
+                let cases: Vec<(str, str, u64)> = [
+                    ("INSERT INTO copies SELECT id, name FROM accounts WHERE id = 50", "INSERT 0 1", 1),
+                    ("INSERT INTO copies SELECT id, name FROM accounts WHERE id > 95 ORDER BY id DESC", "INSERT 0 5", 5),
+                    ("DELETE FROM accounts WHERE id = 50", "DELETE 1", 1),
+                    ("DELETE FROM accounts WHERE id = 50", "DELETE 0", 0),
+                    ("DELETE FROM accounts WHERE id < 11 AND name <> 'n3'", "DELETE 9", 10),
+                    ("DELETE FROM accounts WHERE name = 'n3'", "DELETE 1", 90),
+                ]
+                for (sql, tag, read) in cases {
+                    let seen = keyed_asked(mut client, counts, sql, tag)
+                    std.test.assert_eq("$sql: rows read", seen.1.len(), read)
+                }
+            }
+        }
+    }
+}
+
+test "the last row under the first column of a key is found without reading the others" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(keyed_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        make_keyed_tables(cache, [keyed_table("pairs", ["amount", "region", "id"], [23, 25, 20], [2, 3])])
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let rows: Vec<Vec<Option<str>>> = []
+            for place in ["a", "b"] {
+                for id in 1..=100 { rows.push([.Some("0"), .Some(place.clone()), .Some("$id")]) }
+            }
+            keyed_fill(mut client, cache.database, "pairs", rows)?
+            let found = keyed_found(client.backend, "pairs")?
+            let prefix = keyed_prefix(cache.database, found)
+            provide { KeyedReads(prefix, counts) } {
+                let query = "SELECT id FROM pairs WHERE region = 'a' ORDER BY id DESC LIMIT 1"
+                let wanted = "(id:20/8 with a table) | [100] | SELECT 1"
+                let seen = keyed_asked(mut client, counts, query, wanted)
+                std.test.assert_eq("range reads", seen.0, 1)
+                assert !seen.1.is_empty()
+                for entry in seen.1 {
+                    std.test.assert_eq_str("the region of a row that was read", keyed_stored_text(entry, 1)?, "a")
+                }
+            }
+        }
+    }
+}
+
+test "a row of several pieces comes whole out of a backwards read and a point read" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(keyed_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        make_keyed_tables(cache, [keyed_table("notes", ["id", "body"], [23, 25], [1])])
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let long: str = "<"
+            long.push("m".repeat(KEYED_LONG_BYTES))
+            long.push(">")
+            let rows: Vec<Vec<Option<str>>> = [
+                [.Some("1"), .Some("first")],
+                [.Some("2"), .Some(long.clone())],
+                [.Some("3"), .Some("last")],
+            ]
+            keyed_fill(mut client, cache.database, "notes", rows)?
+            let found = keyed_found(client.backend, "notes")?
+            let prefix = keyed_prefix(cache.database, found)
+            provide { KeyedReads(prefix, counts) } {
+                let backwards = run_rows_of(mut client, "SELECT id, body FROM notes ORDER BY id DESC", true, 0)
+                std.test.assert_eq_str("backwards: end", backwards.1, "SELECT 3")
+                assert backwards.0.len() == 3
+                assert backwards.0[0][0] == some_text("3") && backwards.0[0][1] == some_text("last")
+                assert backwards.0[1][0] == some_text("2")
+                assert backwards.0[2][0] == some_text("1") && backwards.0[2][1] == some_text("first")
+                let whole = backwards.0[1][1].clone() ?? []
+                std.test.assert_eq("backwards: length", whole.len(), KEYED_LONG_BYTES + 2)
+                assert whole[0] == '<' && whole[1] == 'm' && whole[whole.len() - 1] == '>'
+                let walked = keyed_took(counts)
+                assert !walked.1.is_empty()
+                std.test.assert_eq_str("the row read first", keyed_stored_text(walked.1[0], 1)?, "last")
+
+                let point = run_rows_of(mut client, "SELECT id, body FROM notes WHERE id = 2", true, 0)
+                std.test.assert_eq_str("point: end", point.1, "SELECT 1")
+                assert point.0.len() == 1 && point.0[0][0] == some_text("2")
+                let alone = point.0[0][1].clone() ?? []
+                std.test.assert_eq("point: length", alone.len(), KEYED_LONG_BYTES + 2)
+                assert alone[0] == '<' && alone[1] == 'm' && alone[alone.len() - 1] == '>'
+                std.test.assert_eq("point: pieces read", keyed_took(counts).1.len(), 3)
+            }
+        }
+    }
+}

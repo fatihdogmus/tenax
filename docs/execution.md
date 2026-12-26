@@ -68,6 +68,13 @@ Record: [ADR-0027](decisions/0027-rules-before-costs.md)
 
 Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writing histograms/MCVs into FDB catalog stats tables) and cost-based join/access planning in Phase 3.
 
+### Reading by primary key
+
+* **A comparison of a key column with a constant becomes a range of keys** if it cannot fail and compares as the key is sorted. It then leaves the filter. The range covers the leading key columns that are compared with `=`, and a lower and an upper bound on the next one.
+* A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
+* **An `ORDER BY` that the key already gives needs no sort.** A key column fixed by `=` may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
+* `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
+
 ### Expressions that can fail
 
 Record: [ADR-0073](decisions/0073-the-planner-causes-no-errors.md)
