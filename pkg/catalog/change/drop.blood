@@ -3,6 +3,14 @@ namespace catalog
 @derive(Copy, Eq, Show)
 pub enum DropBehavior { Restrict, Cascade }
 
+@derive(Eq, Show)
+pub struct Drop {
+    pub class: ObjectClass
+    pub oids: Vec<u32>
+    pub behavior: DropBehavior
+    pub path: Vec<u32> = []
+}
+
 @derive(Copy, Eq, Show)
 priv struct Fallen {
     class: ObjectClass
@@ -32,29 +40,41 @@ pub fn TxnCatalog.drop_relation(mut c: TxnCatalog, mut t: txn.ActiveTxn, command
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
-    drop_object(mut c, mut t, command, .Relation, oid, behavior)?
+    c.drop(mut t, command, Drop { class: .Relation, oids: [oid], behavior })?
 }
 
 pub fn TxnCatalog.drop_schema(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, oid: u32, behavior: DropBehavior) -> Vec<Dependent>
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
-    drop_object(mut c, mut t, command, .Schema, oid, behavior)?
+    c.drop(mut t, command, Drop { class: .Schema, oids: [oid], behavior })?
 }
 
-priv fn drop_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, class: ObjectClass, oid: u32, behavior: DropBehavior) -> Vec<Dependent>
+pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wanted: Drop) -> Vec<Dependent>
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
-    settled(c.look_up(mut t, { found, mut uses => try check_droppable(found, class, oid, mut uses) })?)?
+    if wanted.oids.is_empty() { return [] }
+    settled(c.look_up(mut t, { found, mut uses => try check_droppable(found, wanted, mut uses) })?)?
     let walk = DropWalk { seen: Set.new(), silent: Set.new() }
-    collect_fallen(mut t, c.database(), Fallen { class, oid, on: oid, is_silent: false }, mut walk)?
-    let plan = settled(c.look_up(mut t, { found, mut uses => try plan_drop(found, walk.fallen, mut uses) })?)?
-    let dependents = reported_dependents(plan, walk.silent, oid)
-    let target = plan.objects[plan.objects.len() - 1].shown.clone()
-    if behavior is .Restrict && !dependents.is_empty() { fail Error.HasDependents { object: target, dependents } }
+    for oid in wanted.oids {
+        collect_fallen(mut t, c.database(), Fallen { class: wanted.class, oid, on: oid, is_silent: false }, mut walk)?
+    }
+    let plan = settled(c.look_up(mut t, { found, mut uses => try plan_drop(found, walk.fallen, wanted.path, mut uses) })?)?
+    let dependents = reported_dependents(plan, walk.silent, wanted.oids)
+    if wanted.behavior is .Restrict && !dependents.is_empty() {
+        let object: Option<ObjectRef> = if wanted.oids.len() == 1 {
+            .Some(plan.objects[plan.objects.len() - 1].shown.clone())
+        } else {
+            .None
+        }
+        fail Error.HasDependents { object, dependents }
+    }
     let writer = writer_of(c, command)
-    for object in plan.objects { remove_object(mut c, mut t, writer, object)? }
+    for object in plan.objects {
+        clear_rows(mut t, writer, object, plan.tables)?
+        remove_object(mut c, mut t, writer, object)?
+    }
     for table in plan.tables.keys_view() {
         let .Some(relation) = plan.tables.get_cloned(table) else { continue }
         change_object(mut c, mut t, writer, table, .Relation(relation))?
@@ -63,10 +83,12 @@ priv fn drop_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, class
     dependents
 }
 
-priv fn check_droppable(c: TxnCatalog, class: ObjectClass, oid: u32, mut uses: Uses) fails { Error } {
-    match held_content(c, class, oid, mut uses)? {
-        .Schema(name) => if is_pinned(.Schema, oid) { fail Error.NeededSchema(name.clone()) },
-        .Relation(relation) => if oid < FIRST_USER_OID { fail Error.SystemRelation(relation.name.clone()) },
+priv fn check_droppable(c: TxnCatalog, wanted: Drop, mut uses: Uses) fails { Error } {
+    for oid in wanted.oids {
+        match held_content(c, wanted.class, oid, mut uses)? {
+            .Schema(name) => if is_pinned(.Schema, oid) { fail Error.NeededSchema(name.clone()) },
+            .Relation(relation) => if oid < FIRST_USER_OID { fail Error.SystemRelation(relation.name.clone()) },
+        }
     }
 }
 
@@ -113,11 +135,11 @@ priv fn dependent_relation(mut t: txn.ActiveTxn, database: u32, entry: DependRow
     fail damaged("rule ${entry.object} belongs to no view")
 }
 
-priv fn plan_drop(c: TxnCatalog, fallen: Vec<Fallen>, mut uses: Uses) -> DropPlan fails { Error } {
+priv fn plan_drop(c: TxnCatalog, fallen: Vec<Fallen>, path: Vec<u32>, mut uses: Uses) -> DropPlan fails { Error } {
     let plan = DropPlan { tables: Map.new() }
     for one in fallen {
         let content = fallen_content(c, one, mut uses)?
-        let shown = fallen_ref(c, content, mut uses)?
+        let shown = fallen_ref(c, content, path, mut uses)?
         use_name(mut uses, name_of(one.oid, content))
         if content is .Relation(relation) && relation.body is .Index { table, .. } {
             let falls_too = fallen.any({ other => other.oid == table })
@@ -135,20 +157,33 @@ priv fn fallen_content(c: TxnCatalog, one: Fallen, mut uses: Uses) -> Content fa
     }
 }
 
-priv fn fallen_ref(c: TxnCatalog, content: Content, mut uses: Uses) -> ObjectRef fails { Error } {
+priv fn fallen_ref(c: TxnCatalog, content: Content, path: Vec<u32>, mut uses: Uses) -> ObjectRef fails { Error } {
     match content {
         .Schema(name) => ObjectRef { kind: .Schema, schema: "", name: name.clone() },
-        .Relation(relation) => relation_ref(c, relation, mut uses)?,
+        .Relation(relation) => {
+            if is_visible(c, relation, path, mut uses) {
+                ObjectRef { kind: relation.kind(), schema: "", name: relation.name.clone() }
+            } else {
+                relation_ref(c, relation, mut uses)?
+            }
+        },
     }
 }
 
-priv fn reported_dependents(plan: DropPlan, silent: Set<u32>, target: u32) -> Vec<Dependent> {
+priv fn is_visible(c: TxnCatalog, relation: Relation, path: Vec<u32>, mut uses: Uses) -> bool {
+    for schema in path {
+        if is_bound(c, relation_name(schema, relation.name), mut uses) { return schema == relation.schema }
+    }
+    false
+}
+
+priv fn reported_dependents(plan: DropPlan, silent: Set<u32>, targets: Vec<u32>) -> Vec<Dependent> {
     let dependents: Vec<Dependent> = []
     let at = plan.objects.len()
     while at > 0 {
         at -= 1
         let fallen = plan.objects[at].fallen
-        if fallen.oid == target || silent.contains(fallen.oid) { continue }
+        if targets.contains(fallen.oid) || silent.contains(fallen.oid) { continue }
         for other in plan.objects {
             if other.fallen.oid == fallen.on {
                 dependents.push(Dependent { object: plan.objects[at].shown.clone(), on: other.shown.clone() })
@@ -156,6 +191,25 @@ priv fn reported_dependents(plan: DropPlan, silent: Set<u32>, target: u32) -> Ve
         }
     }
     dependents
+}
+
+priv fn clear_rows(mut t: txn.ActiveTxn, writer: RowWriter, object: FallenObject, kept_tables: Map<u32, Relation>)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let .Relation(relation) = object.content else { return }
+    let oid = object.fallen.oid
+    let span: storage.Span = match relation.body {
+        .Table { .. } => storage.table_span(writer.database, oid),
+        .Index { table, .. } => {
+            if !kept_tables.contains(table) { return }
+            let prefix: Vec<u8> = []
+            storage.push_index_prefix(mut prefix, storage.IndexPlace { database: writer.database, table, index: oid })
+            storage.prefix_span(prefix)
+        },
+        .View { .. } => return,
+    }
+    t.clear_for_good(writer.command, span) catch { error => fail Error.Txn(move error) }
 }
 
 priv fn remove_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, writer: RowWriter, object: FallenObject)

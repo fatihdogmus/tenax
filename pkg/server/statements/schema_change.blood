@@ -1,0 +1,215 @@
+namespace server
+
+priv const COMMIT_PATIENCE: u64 = 10 * SECOND
+
+priv struct HeldChange {
+    body: parser.StatementBody
+    notices: Vec<wire.Report>
+}
+
+priv fn is_schema_change(body: parser.StatementBody) -> bool {
+    body is .CreateSchema(_) | .CreateTable(_) | .Drop(_)
+}
+
+priv fn change_tag(body: parser.StatementBody) -> str {
+    match body {
+        .CreateSchema(_) => "CREATE SCHEMA",
+        .CreateTable(_) => "CREATE TABLE",
+        .Drop(drop) => if drop.kind is .Schema { "DROP SCHEMA" } else { "DROP TABLE" },
+        _ => "",
+    }
+}
+
+priv fn check_writable(s: settings.Settings, command: str) fails { wire.Report } {
+    if s.show("transaction_read_only")?.value == "on" {
+        fail server_error("25006", "cannot execute $command in a read-only transaction")
+    }
+}
+
+priv fn try_change(mut b: Backend, body: parser.StatementBody, in_block: bool)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let tag = change_tag(body)
+    check_writable(b.context.settings, tag)?
+    if in_block { fail unsupported("$tag together with other statements in one transaction") }
+    let reading = open_reading(b)?
+    defer close_reading(move reading)
+    change_catalog(mut b, body, mut reading)?
+    b.held_change = .Some(HeldChange { body: body.clone(), notices: b.context.notices.clone() })
+}
+
+priv fn commit_held_change(mut b: Backend)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let .Some(change) = std.mem.take(mut b.held_change) else { return }
+    refresh_context(mut b.context)
+    let reading = open_reading(b)?
+    let changed = try change_catalog(mut b, change.body, mut reading)
+    let notices = std.mem.take(mut b.context.notices)
+    if changed is .Err(report) {
+        close_reading(move reading)
+        fail report.clone()
+    }
+    if notices != change.notices {
+        close_reading(move reading)
+        fail store_report(.Txn(.Serialization))
+    }
+    commit_reading(move reading) catch { error => fail store_report(.Txn(error)) }
+}
+
+priv fn commit_reading(move reading: Reading)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let Reading { cache, renewals, t, held } = move reading
+    held.close()
+    let ended = try commit_txn(move t)
+    renewals.release()
+    cache.release()
+    if ended is .Err(error) { fail error.clone() }
+}
+
+priv fn commit_txn(move t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    match t.commit() {
+        .Committed(_) => (),
+        .Refused(error) => fail error,
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + COMMIT_PATIENCE
+            if token.resolve(txn.TxnSettings {}, until)? is .NotCommitted { fail txn.Error.Serialization }
+        },
+    }
+}
+
+priv fn change_catalog(mut b: Backend, body: parser.StatementBody, mut reading: Reading)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let command = reading.t.begin_command()
+    match body {
+        .CreateSchema(wanted) => make_schema(mut b, mut reading, command, wanted)?,
+        .CreateTable(wanted) => make_table(mut b, mut reading, command, wanted)?,
+        .Drop(wanted) => drop_objects(mut b, mut reading, command, wanted)?,
+        _ => (),
+    }
+    reading.t.end_command(command)
+}
+
+priv fn make_schema(mut b: Backend, mut reading: Reading, command: u32, wanted: parser.CreateSchema)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if !b.superuser { fail server_error("42501", "permission denied for database ${b.context.session.database}") }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    match (try reading.held.create_schema(mut reading.t, oids, command, wanted.name)) {
+        .Ok(_) => (),
+        .Err(.DuplicateSchema(name)) if wanted.if_not_exists => {
+            b.context.notices.push(already_there("42P06", "schema \"$name\""))
+        },
+        .Err(error) => fail change_report(error),
+    }
+}
+
+priv fn make_table(mut b: Backend, mut reading: Reading, command: u32, wanted: parser.CreateTable)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let place = found_place(mut reading, wanted.name, around, b.superuser)?
+    let name = wanted.name.names[wanted.name.names.len() - 1].clone()
+    if place.is_taken && wanted.if_not_exists {
+        b.context.notices.push(already_there("42P07", "relation \"$name\""))
+        return
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let plain = match facts.with({ known => try binder.bind_new_columns(wanted, known) }) {
+        .Ok(columns) => columns.clone(),
+        .Err(report) => fail report.clone(),
+    }
+    let with_defaults = facts.with({ known => try binder.bind_defaults(wanted, plain.columns, around, known) })
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let table = catalog.NewTable {
+        schema: place.schema,
+        name,
+        columns: if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() },
+        key: if plain.key is .Some(key) { key.columns.clone() } else { [] },
+    }
+    let oid = reading.held.create_table(mut reading.t, oids, command, table) catch { error => fail change_report(error) }
+    if with_defaults is .Err(report) { fail report.clone() }
+    if plain.key is .Some(key) { make_key(mut reading, oids, command, table, oid, key)? }
+}
+
+priv fn found_place(
+    mut reading: Reading,
+    table: parser.TableName,
+    around: binder.Surroundings,
+    may_create: bool,
+) -> binder.NewPlace needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let found = reading.held.look_up(mut reading.t, { held, mut uses =>
+        try binder.new_table_place(held, mut uses, table, around, may_create)
+    }) catch { error => fail store_report(error) }
+    match move found {
+        .Ok(place) => place,
+        .Err(report) => fail report,
+    }
+}
+
+priv fn make_key(
+    mut reading: Reading,
+    oids: catalog.OidSource,
+    command: u32,
+    table: catalog.NewTable,
+    oid: u32,
+    key: binder.NewKey,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let name = match key.name {
+        .Some(given) => given.clone(),
+        .None => free_name(mut reading, table)?,
+    }
+    let index = catalog.NewIndex {
+        table: oid,
+        name,
+        columns: key.columns.map({ column => catalog.IndexColumn { column } }),
+        is_unique: true,
+        is_primary: true,
+    }
+    let _ = reading.held.create_index(mut reading.t, oids, command, index) catch { error => fail change_report(error) }
+}
+
+priv fn free_name(mut reading: Reading, table: catalog.NewTable) -> str
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    reading.held.look_up(mut reading.t, { held, mut uses =>
+        binder.free_key_name(held, mut uses, table.schema, table.name)
+    }) catch { error => fail store_report(error) }
+}
+
+priv fn drop_objects(mut b: Backend, mut reading: Reading, command: u32, wanted: parser.Drop)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let is_owner = b.superuser
+    let targets = reading.held.look_up(mut reading.t, { held, mut uses =>
+        binder.find_dropped(held, mut uses, wanted, around, is_owner)
+    }) catch { error => fail store_report(error) }
+    for notice in targets.notices { b.context.notices.push(notice.clone()) }
+    if targets.refusal is .Some(report) { fail report.clone() }
+    if targets.oids.is_empty() { return }
+    let drop = catalog.Drop {
+        class: if wanted.kind is .Schema { .Schema } else { .Relation },
+        oids: targets.oids.clone(),
+        behavior: if wanted.cascades { .Cascade } else { .Restrict },
+        path: targets.path.clone(),
+    }
+    let dropped = reading.held.drop(mut reading.t, command, drop) catch { error => fail change_report(error) }
+    if !dropped.is_empty() { b.context.notices.push(cascade_notice(dropped)) }
+}

@@ -211,6 +211,7 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every
 | Depend on what was looked up in a copy of an older version | `open_view`, `declare_reads_at` |
 | Read and write rows of any size | `start_row`, `take_row`, `write_row`, `delete_row` |
 | Write the versionstamp of the commit into a key | `stamp` |
+| Clear a whole range that is not read or written again, as for a dropped table | `clear_for_good` |
 | Lock | `lock`, `declare_read`, `declare_written` |
 | Savepoints | `savepoint`, `rollback_to`, `release` |
 | Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |

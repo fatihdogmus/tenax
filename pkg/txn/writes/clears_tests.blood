@@ -1,0 +1,212 @@
+namespace txn
+
+priv const CLEAR_KEYS: u64 = 6
+priv const CLEAR_TAKEN_BACK: str = "a rollback took back a clear"
+priv const CLEAR_OF_OWN: str = "a clear removed what the transaction wrote"
+priv const CLEAR_OF_RIVAL: str = "a clear removed what another transaction wrote meanwhile"
+priv const CLEAR_KEPT: str = "a key outside the clears stayed"
+
+priv struct ClearMark {
+    command: u32
+    from: u64
+    to: u64
+}
+
+priv struct ClearModel {
+    clears: Vec<ClearMark>
+    writes: Vec<WriteMark>
+}
+
+priv fn clear_key(at: u64) -> Vec<u8> { [97 + at.to_u8()] }
+
+priv fn clear_is_covered(model: ClearModel, key: u64) -> bool {
+    model.clears.any({ mark => mark.from <= key && key < mark.to })
+}
+
+priv fn clear_expected(model: ClearModel, key: u64, has_rival: bool) -> Option<Vec<u8>> {
+    if clear_is_covered(model, key) { return .None }
+    let value: Vec<u8> = b"before"
+    if has_rival { value = b"rival" }
+    for mark in model.writes {
+        if mark.key == key { value = mark.value.clone() }
+    }
+    .Some(value)
+}
+
+priv fn clear_step(
+    mut tape: std.Tape,
+    mut t: ActiveTxn,
+    mut model: ClearModel,
+    mut savepoints: Vec<u32>,
+    mut reached: verify.ReachTracker,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    match tape.pick(4) {
+        0 => {
+            let key = tape.pick(CLEAR_KEYS)
+            if clear_is_covered(model, key) { return }
+            let value = stamp_written_value(model.writes.len())
+            let command = t.begin_command()
+            t.write(command, clear_key(key), .Set(value.clone()))?
+            t.end_command(command)
+            model.writes.push(WriteMark { command, key, value: move value })
+        },
+        1 => {
+            let from = tape.pick(CLEAR_KEYS)
+            let to = from + 1 + tape.pick(CLEAR_KEYS - from)
+            let command = t.begin_command()
+            t.clear_for_good(command, live_span(clear_key(from), clear_key(to)))?
+            t.end_command(command)
+            model.clears.push(ClearMark { command, from, to })
+        },
+        2 => savepoints.push(t.savepoint()),
+        _ => {
+            if savepoints.is_empty() { return }
+            let at = tape.pick(savepoints.len())
+            let savepoint = savepoints[at]
+            savepoints.truncate(at + 1)
+            t.rollback_to(savepoint)
+            let _ = reached.sometimes(CLEAR_TAKEN_BACK, model.clears.any({ mark => mark.command >= savepoint }))
+            model.clears.retain({ mark => mark.command < savepoint })
+            model.writes.retain({ mark => mark.command < savepoint })
+        },
+    }
+}
+
+priv fn clear_history(
+    mut tape: std.Tape,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    note: std.sync.Shared<std.sync.Mutex<StampSizeNote>>,
+    mut reached: verify.ReachTracker,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error, storage.KvError, storage.CommitError }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    for at in 0..CLEAR_KEYS { live_put(clear_key(at), "before")? }
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    let _ = t.open_view()?
+    let rivals: Vec<bool> = []
+    for at in 0..CLEAR_KEYS {
+        let has_rival = tape.bool()
+        if has_rival { live_put(clear_key(at), "rival")? }
+        rivals.push(has_rival)
+    }
+    let model = ClearModel { clears: [], writes: [] }
+    let savepoints: Vec<u32> = []
+    for _ in 0..1 + tape.pick(10) { clear_step(mut tape, mut t, mut model, mut savepoints, mut reached)? }
+    let counted = counted_bytes(t)
+    let end = live_end(move t)
+    let is_right = end == "committed" || end == "nothing sent"
+    for at in 0..CLEAR_KEYS {
+        let is_covered = clear_is_covered(model, at)
+        let _ = reached.sometimes(CLEAR_OF_OWN, is_covered && model.writes.any({ mark => mark.key == at }))
+        let _ = reached.sometimes(CLEAR_OF_RIVAL, is_covered && rivals[at])
+        let _ = reached.sometimes(CLEAR_KEPT, !is_covered && !model.clears.is_empty())
+        if live_stored(world, clear_key(at)) != clear_expected(model, at, rivals[at]) { is_right = false }
+    }
+    let stored = note.with_mutex { mut seen => seen.stored }
+    is_right && (end == "nothing sent" || counted >= stored)
+}
+
+priv fn clear_case(mut tape: std.Tape, mut reached: verify.ReachTracker) -> bool needs { storage.KvStore, std.sys.Clock } {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let note = std.sync.Shared.new_mutex<StampSizeNote>(StampSizeNote {})
+    defer std.sync.Shared.release_mutex(move note)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), StampSizeAtCommit(note) } {
+        clear_history(mut tape, world, note, mut reached) ?? false
+    }
+}
+
+test "clears remove their keys whoever wrote them, unless a savepoint takes them back" {
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, CLEAR_TAKEN_BACK)
+    reached.expect(.Sometimes, CLEAR_OF_OWN)
+    reached.expect(.Sometimes, CLEAR_OF_RIVAL)
+    reached.expect(.Sometimes, CLEAR_KEPT)
+    let outer = live_world([])
+    defer std.sync.Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "clear histories", seed: 622, trials: 500) { mut t => clear_case(mut t, mut reached) }
+    }
+    reached.assert_all()
+}
+
+test "a transaction that only clears is sent, and the keys at the ends of the range are judged as a range" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        for key in ["a", "b", "bz", "d"] { live_put(key, "old")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let command = t.begin_command()
+        t.clear_for_good(command, live_span("b", "d"))?
+        t.end_command(command)
+        std.test.assert_eq_str("the commit", live_end(move t), "committed")
+        assert live_stored(world, "a") == .Some(b"old")
+        assert live_stored(world, "b") is .None
+        assert live_stored(world, "bz") is .None
+        assert live_stored(world, "d") == .Some(b"old")
+    }
+}
+
+test "a clear of a command that began before the savepoint stays, also when it is made after it" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        for key in ["a", "b"] { live_put(key, "old")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let outer = t.begin_command()
+        let savepoint = t.savepoint()
+        let inner = t.begin_command()
+        t.clear_for_good(inner, live_span("a", "b"))?
+        t.end_command(inner)
+        t.clear_for_good(outer, live_span("b", "c"))?
+        t.rollback_to(savepoint)
+        t.end_command(outer)
+        std.test.assert_eq_str("the commit", live_end(move t), "committed")
+        assert live_stored(world, "a") == .Some(b"old")
+        assert live_stored(world, "b") is .None
+    }
+}
+
+priv fn clear_fill(settings: TxnSettings) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, settings)
+    let command = t.begin_command()
+    match (try t.clear_for_good(command, live_span("b", "c"))) {
+        .Ok(_) => {
+            t.end_command(command)
+            live_end(move t)
+        },
+        .Err(error) => {
+            let code = error.sqlstate()
+            t.roll_back()
+            code
+        },
+    }
+}
+
+test "a clear that goes over the size limit fails with 54000" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let mutation: u64 = 44 + 2
+        let conflict: u64 = 24 + 2
+        let cost = marker_cost() + key_span_bytes(storage.format_version_key()) + mutation + conflict
+        let fits = TxnSettings { limits: TxnLimits { bytes: cost }, ..TxnSettings {} }
+        std.test.assert_eq_str("fits", clear_fill(fits), "committed")
+        let too_big = TxnSettings { limits: TxnLimits { bytes: cost - 1 }, ..TxnSettings {} }
+        std.test.assert_eq_str("too big", clear_fill(too_big), "54000")
+    }
+}

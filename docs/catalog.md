@@ -40,6 +40,7 @@ A conflict range on the single global key would abort every running write transa
 * "Changes" means every object whose cached form is different afterwards, also one that is only affected indirectly. Otherwise [reloading](#the-catalog-and-its-cache) would miss it.
 * Dependencies count as uses: a statement on a table also depends on that table's indexes, constraints, and any views, types or functions it was bound through.
 * **A schema change that is refused because of dependents reads them from FDB,** not from the cache, with a read-conflict range on the `pg_depend` entries of its object. Otherwise a `CREATE VIEW` that commits just before a `DROP TABLE` would leave a view without its table. The same holds for "is this table empty" and "does this schema contain anything".
+* **As long as a session cannot hold a transaction open, a schema change runs twice.** At `Execute` it is tried and rolled back, so that its error and notices come where PostgreSQL sends them. It is run again and committed at `Sync`, because a client that never sends `Sync` must not have changed anything. If the second run would give other notices than the client was told, it ends with `40001`.
 
 ## Creating a cluster and a database
 
@@ -59,7 +60,7 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 | Give out OIDs | `OidSource.new`, `share`, `release` |
 | Begin and end with a transaction | `TxnCatalog.open`, `close` |
 | Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
-| Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_schema`, `drop_relation`, `drop_schema`, each with the number of its command |
+| Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_schema`, `drop`, `drop_relation`, `drop_schema`, each with the number of its command |
 | Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn` |
 | Raise the format version | `raise_format_version` |
 
