@@ -1,0 +1,162 @@
+namespace server
+
+priv const RESOLVE_PATIENCE: u64 = 10_000 * MILLISECOND
+
+priv fn is_write(body: parser.StatementBody) -> bool { body is .Insert(_) | .Delete(_) }
+
+priv fn check_alone(in_block: bool) fails { wire.Report } {
+    if in_block { fail unsupported("a statement on a table inside a transaction block or together with others") }
+}
+
+priv fn reads_user_table(operator: plan.Operator) -> bool {
+    match operator {
+        .Rows(_) => false,
+        .Scan(scan) => scan.place is .Table { table, .. } && table >= catalog.FIRST_USER_OID,
+        .Filter(filter) => reads_user_table(filter.below),
+        .Project(project) => reads_user_table(project.below),
+        .Limit(limit) => reads_user_table(limit.below),
+        .InsertRows(_) | .DeleteRows(_) => true,
+    }
+}
+
+priv fn statement_word(operator: plan.Operator) -> str {
+    match operator {
+        .Rows(_) | .Scan(_) => "SELECT",
+        .Filter(filter) => statement_word(filter.below),
+        .Project(project) => statement_word(project.below),
+        .Limit(limit) => statement_word(limit.below),
+        .InsertRows(_) => "INSERT 0",
+        .DeleteRows(_) => "DELETE",
+    }
+}
+
+priv fn write_at_once(mut b: Backend, statement: parser.Statement, in_block: bool) -> Answer
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let events: Vec<wire.Event> = []
+    try { run_write(mut b, statement, in_block, mut events)? } catch {
+        report => {
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            events.push(.Failed(report))
+        },
+    }
+    after_pause(mut b, [], events, .Simple, false)
+}
+
+priv fn run_write(mut b: Backend, statement: parser.Statement, in_block: bool, mut events: Vec<wire.Event>)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    refresh_context(mut b.context)
+    check_alone(in_block)?
+    b.has_queried = true
+    let reading = open_reading(b)?
+    let (portal, rows) = keep_writes(mut b, try written_portal(mut b, mut reading, statement), move reading)?
+    tell_notices(std.mem.take(mut b.context.notices), mut events)
+    if portal.columns is .Some(shown) { events.push(.Columns(wire_columns(shown, []))) }
+    let sent = send_rows(mut b.context, portal, mut rows, std.u64.MAX, mut events)?
+    events.push(.Finished { tag: tag_of(portal.body, rows.written ?? sent) })
+}
+
+priv fn written_portal(mut b: Backend, mut reading: Reading, statement: parser.Statement) -> (Portal, PortalRows)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let tables = look_up_tables(mut reading, statement.body, around)?
+    let bound_now = bind_statement(statement.body, tables, around, .NotAllowed)?
+    let operator = plan_statement(mut b, bound_now.body, plan.ValueList.new())?
+    let columns = bound_now.output.clone()
+    let rows = written_rows(mut b, mut reading, operator, columns is .Some(_))?
+    (Portal { fingerprint: .Some(statement.fingerprint), body: .Query(operator), columns }, rows)
+}
+
+priv fn start_writing(mut b: Backend, portal: Portal, operator: plan.Operator, in_block: bool) -> PortalRows
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    check_alone(in_block)?
+    let reading = open_reading(b)?
+    keep_writes(mut b, try rows_of_portal(mut b, mut reading, portal, operator), move reading)?
+}
+
+priv fn rows_of_portal(mut b: Backend, mut reading: Reading, portal: Portal, operator: plan.Operator) -> PortalRows
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let changed = plan_again(mut b, mut reading, portal)?
+    refresh_context(mut b.context)
+    written_rows(mut b, mut reading, changed ?? operator.clone(), portal.columns is .Some(_))?
+}
+
+priv fn written_rows(
+    mut b: Backend,
+    mut reading: Reading,
+    operator: plan.Operator,
+    returns_rows: bool,
+) -> PortalRows
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let execution = executor.Execution.open(operator, plan.ValueList.new(), executor.Sizes {}, mut reading.t)?
+    let most: u64 = if has_volatile_part(operator) { 1 } else { std.u64.MAX }
+    let kept: Vec<KeptBatch> = []
+    let written: u64 = 0
+    let room = b.context.memory_limit
+    while asked_batch(mut execution, mut reading.t, mut b.context, most)? is .Some(batch) {
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) { fail report }
+        written += batch.count()
+        if !returns_rows { continue }
+        let size = answer_bytes(batch)
+        if size > room { fail answer_too_large(b.context.memory_limit) }
+        room -= size
+        kept.push(KeptBatch { notices: [], batch })
+    }
+    kept.reverse()
+    PortalRows { kept, written: if returns_rows { .None } else { .Some(written) } }
+}
+
+priv fn keep_writes<T>(mut b: Backend, move outcome: Result<T, wire.Report>, move reading: Reading) -> T
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    match move outcome {
+        .Ok(written) => {
+            let Reading { cache, renewals, t, held } = move reading
+            defer catalog.CatalogCache.release(move cache)
+            defer txn.Renewals.release(move renewals)
+            held.close()
+            b.held = .Some(t.hold() catch { error => fail store_report(.Txn(error)) })
+            written
+        },
+        .Err(report) => {
+            close_reading(move reading)
+            fail report
+        },
+    }
+}
+
+priv fn commit_writes(held: txn.HeldCommit)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    match held.commit() {
+        .Committed(_) => (),
+        .Refused(error) => fail store_report(.Txn(error)),
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + RESOLVE_PATIENCE
+            match (try txn.CommitUnknownToken.resolve(move token, txn.TxnSettings {}, until)) {
+                .Ok(.Committed) => (),
+                .Ok(.NotCommitted) => fail store_report(.Txn(.Serialization)),
+                .Err(_) => fail unresolved_commit(),
+            }
+        },
+    }
+}
+
+priv fn unresolved_commit() -> wire.Report {
+    let detail = "The transaction may have been committed. The server could not find out in time."
+    let report = server_error("08007", "transaction resolution unknown")
+    wire.Report { severity: "FATAL", detail: .Some(detail), ..report }
+}

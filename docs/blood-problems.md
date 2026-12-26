@@ -15,7 +15,10 @@ Problems with the Blood language, its compiler, library or tools that made us wr
 
 ## Not reported
 
-Nothing.
+| Problem | Smallest program | What we do instead |
+|---|---|---|
+| A linear value that an `errdefer` gives back cannot be moved elsewhere if anything after that can still fail: `use_after_move` | `errdefer give_back(move held)`, then `let used = use_up(move held)`, then `may_fail(used)?` | Move it in the last step of a function of its own (`run_and_commit` in `pkg/executor/operators/delete_rows_tests.blood`), or match the result (`keep_writes` in `pkg/server/statements/writing.blood`) |
+| If a call with `?` gives a `Vec<u8>` where a variant holds a `[u8]`, the error is about the `?`: "`?` needs a call that can fail" | `enum Shown { Text([u8]) }`, `fn made() -> Vec<u8> fails { Broken }` and `count(.Text(made()?))` | A `let` in between |
 
 ## Reported
 

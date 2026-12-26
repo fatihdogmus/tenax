@@ -509,7 +509,7 @@ testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps. The same seed and number
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps, or up to ten with writes. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
 too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.
@@ -521,6 +521,7 @@ For each kind the command prints the script, what Tenax said, and the command th
 
 It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
+The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
 `run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
 
