@@ -29,14 +29,14 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | **Phase 1: MVP** | **Passes all of Tier A. Needs nothing of Tier B except what [`test_setup`](../audit/tier-a-dependencies.md#what-test_setup-needs) and real applications need** | |
 | 0 | Workspace, regression runner, audit of the tests | Done ([old text](https://github.com/fatihdogmus/tenax/blob/3289b66/docs/PLAN.md#milestone-0-workspace-oracle-harness--dependency-audit)) |
 | [1](milestone-1.md) | Wire protocol, sessions, the server | Done, except one criterion that needs Milestone 5 |
-| [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | In progress |
+| [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | Done |
 | [**3**](milestone-3.md) | **Core SQL** | |
-| [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | |
+| [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | In progress |
 | [3.2](milestone-3.2.md) | Transactions through SQL | |
 | [3.3](milestone-3.3.md) | All types and functions of Phase 1, and the measurements | |
 | [3.4](milestone-3.4.md) | `COPY`, temporary tables, `ALTER TABLE`, `test_setup` | |
 | [**4**](milestone-4.md) | **Proof under failures** | |
-| [4.1](milestone-4.1.md) | One address for clients: the image, HAProxy, stopping and adding servers | |
+| [4.1](milestone-4.1.md) | One address for clients: the image, HAProxy, stopping and adding servers | Done |
 | [4.2](milestone-4.2.md) | Network splits, killed and frozen processes | |
 | [4.3](milestone-4.3.md) | Moving data, large data, the first benchmarks | |
 | [**5**](milestone-5.md) | **A relational database** | |
