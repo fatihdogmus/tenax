@@ -270,7 +270,7 @@ commit it. Never write or change a reply by hand.
 time there. `tenax_wire.toml` lists the scripts that do not pass completely yet, each with the number of steps that pass and the reason. The test fails if
 
 - a script that is not listed fails,
-- a listed script passes more or fewer steps than the list says, or passes completely,
+- a listed script passes more or fewer steps than the list says, or passes completely (with `varies = true`, for rows in a random order, only fewer),
 - a listed script does not exist, or has no reason or no milestone.
 
 So after a change that makes more steps pass, take the new number from the failure and write it into the list, or remove the entry.
