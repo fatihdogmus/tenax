@@ -174,13 +174,138 @@ test "a scan of many ranges reads no more of them than rows are asked for, and m
     }
 }
 
+priv struct ShortReadCase {
+    label: str
+    operator: plan.Operator
+    first_row: str
+    reads: u64
+    entries: u64
+    own_changes: Vec<storage.RowChange> = []
+    splits: Vec<u64> = [1_000]
+    sizes: Sizes = Sizes {}
+    value_bytes: u64 = 90_000
+}
+
+priv fn limited_from(move below: plan.Operator, offset: i64, count: i64) -> plan.Operator {
+    plan.Operator.Limit(plan.Limit { below, count: .Some(bound_of(count)), offset: .Some(bound_of(offset)) })
+}
+
+priv fn next_number(move below: plan.Operator) -> plan.Operator {
+    one_column(below, 2, call_of(ADD, [column_of(1), number_of(1)], INT4_TYPE))
+}
+
+priv fn hidden_ids(ids: Vec<i32>) -> Vec<storage.RowChange> {
+    [storage.RowChange { sets: [], clears: [table_key(id) for id in ids] }]
+}
+
+test "a limit makes the first page of a read as short as the rows it needs, unless rows may be lost in between" {
+    let two_halves: Vec<storage.Span> = [
+        storage.Span { begin: table_key(0), end: table_key(150) },
+        storage.Span { begin: table_key(150), end: table_key(300) },
+    ]
+    let halves = scan_over(two_halves, [plan.TableColumn { number: 1, column: 1, type: INT4_TYPE }])
+    let is_from_100 = call_of(IS_NOT_ZERO, [call_of(DIVIDE, [column_of(1), number_of(100)], INT4_TYPE)], BOOL_TYPE)
+    let by_id: Vec<plan.OrderKey> = [plan.OrderKey { number: 1, is_descending: true, puts_nulls_first: true }]
+    let sorted = plan.Operator.Sort(plan.Sort { below: scan_of_ids(), keys: by_id, most: .Some(1) })
+    let no_count = plan.Operator.Limit(plan.Limit { below: scan_of_ids(), offset: .Some(bound_of(1)) })
+    let cases: Vec<ShortReadCase> = [
+        ShortReadCase { label: "LIMIT 1", operator: limited(scan_of_ids(), 1), first_row: "0", reads: 1, entries: 1 },
+        ShortReadCase { label: "backwards", operator: limited(backward_scan(scan_of_ids()), 1), first_row: "299", reads: 1, entries: 1 },
+        ShortReadCase { label: "OFFSET 5 LIMIT 2", operator: limited_from(scan_of_ids(), 5, 2), first_row: "5", reads: 1, entries: 7 },
+        ShortReadCase { label: "a projection between", operator: limited(next_number(scan_of_ids()), 3), first_row: "1", reads: 1, entries: 3 },
+        ShortReadCase { label: "row by row", operator: limited(scan_of_ids(), 10), first_row: "0", reads: 1, entries: 10, splits: [1] },
+        ShortReadCase { label: "two ranges, one row", operator: limited(halves.clone(), 1), first_row: "0", reads: 1, entries: 1 },
+        ShortReadCase {
+            label: "one range after the other",
+            operator: limited(halves.clone(), 160),
+            first_row: "0",
+            reads: 2,
+            entries: 160,
+            sizes: Sizes { reads_at_once: 1, ..Sizes {} },
+        },
+        ShortReadCase { label: "two ranges backwards", operator: limited(backward_scan(halves), 1), first_row: "299", reads: 1, entries: 1 },
+        ShortReadCase {
+            label: "own changes hide the first rows",
+            operator: limited(scan_of_ids(), 1),
+            first_row: "3",
+            reads: 2,
+            entries: 300,
+            own_changes: hidden_ids([0, 1, 2]),
+        },
+        ShortReadCase {
+            label: "a row in several pieces",
+            operator: limited(scan_of_ids(), 1),
+            first_row: "0",
+            reads: 2,
+            entries: 900,
+            value_bytes: 4,
+        },
+        ShortReadCase { label: "no limit", operator: scan_of_ids(), first_row: "0", reads: 1, entries: 300 },
+        ShortReadCase { label: "row by row without a limit", operator: scan_of_ids(), first_row: "0", reads: 1, entries: 300, splits: [1, 1_000] },
+        ShortReadCase { label: "OFFSET alone", operator: no_count, first_row: "1", reads: 1, entries: 300 },
+        ShortReadCase { label: "a filter", operator: limited(filtered(scan_of_ids(), is_from_100), 1), first_row: "100", reads: 1, entries: 300 },
+        ShortReadCase { label: "a sort", operator: limited(sorted, 1), first_row: "299", reads: 1, entries: 300 },
+        ShortReadCase {
+            label: "a volatile projection",
+            operator: limited(one_column(scan_of_ids(), 2, sleep_of_a_second()), 1),
+            first_row: "?",
+            reads: 1,
+            entries: 300,
+        },
+    ]
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        for c in cases {
+            let seen = travel(DrawnCase {
+                operator: c.operator.clone(),
+                table: rows_up_to(300),
+                own_changes: c.own_changes.clone(),
+                splits: c.splits.clone(),
+                sizes: c.sizes,
+                value_bytes: c.value_bytes,
+            }, .Whole)
+            std.test.assert_eq_str("${c.label}: complaints", std.text.join(seen.complaints, " "), "")
+            std.test.assert_eq_str("${c.label}: first row", shown_plain(seen.end.rows[0][0]), c.first_row)
+            std.test.assert_eq("${c.label}: reads", seen.used.reads, c.reads)
+            std.test.assert_eq("${c.label}: entries", seen.used.entries, c.entries)
+        }
+    }
+}
+
+test "a scan that a limit ends conflicts only with new rows up to the last row that it read" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, storage.SimKvStore(world, 0) } {
+        put_rows(inserting(int_table(), given_rows([1, 2, 3], [int_row(10), int_row(20), int_row(30)])), renewals)?
+        let forwards = limited(scan_of_ids(), 2)
+        let backwards = limited(backward_scan(scan_of_ids()), 1)
+        std.test.assert_eq_str("behind the last row", read_and_change(forwards, renewals, 25)?, "committed")
+        std.test.assert_eq_str("before the last row", read_and_change(forwards, renewals, 15)?, "40001")
+        std.test.assert_eq_str("behind the last row backwards", read_and_change(backwards, renewals, 500)?, "committed")
+        std.test.assert_eq_str("before the last row backwards", read_and_change(backwards, renewals, 5_000)?, "40001")
+        let skipping = limited_from(scan_of_ids(), 2, 1)
+        std.test.assert_eq_str("among the skipped rows", read_and_change(skipping, renewals, 12)?, "40001")
+        std.test.assert_eq_str("behind the skipped rows", read_and_change(skipping, renewals, 28)?, "committed")
+    }
+}
+
 priv fn read_ids(ids: Vec<i32>, most: i64, renewals: txn.Renewals, changed: i32) -> str
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    read_and_change(limited(scan_of_ranges(ids), most), renewals, changed)?
+}
+
+priv fn read_and_change(operator: plan.Operator, renewals: txn.Renewals, changed: i32) -> str
     needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { wire.Report, txn.Error }
 {
     let reader = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
     errdefer txn.ActiveTxn.roll_back(move reader)
-    let _ = run_statement(limited(scan_of_ranges(ids), most), Sizes {}, mut reader)?
+    let _ = run_statement(operator.clone(), Sizes {}, mut reader)?
     let _ = run_statement(inserting(int_table(), given_rows([1, 2, 3], [int_row(1_000 + changed)])), Sizes {}, mut reader)?
     let writer = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
     errdefer txn.ActiveTxn.roll_back(move writer)
