@@ -6,3 +6,4 @@ The median in milliseconds: less is better. The first line is [PostgreSQL's refe
 |---|---|---|---|---|
 | **PostgreSQL** | **0.48** | **5.60** | **2.30** | **1.27** |
 | [2026-12-26T0815-5e56dfdc942d](runs/2026-12-26T0815-5e56dfdc942d.md) | 5.72 | 42.98 | 53.29 | 19.21 |
+| [2026-12-26T1054-6f1ced8a234c](runs/2026-12-26T1054-6f1ced8a234c.md) | 4.53 | 42.96 | 50.74 | 19.35 |
