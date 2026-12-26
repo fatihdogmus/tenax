@@ -252,7 +252,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
