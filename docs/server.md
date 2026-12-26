@@ -96,8 +96,8 @@ The number of tasks is fixed when the server starts. It never grows with the num
 
 | Task | How many | What it does |
 |---|---|---|
-| **Watching task** | 1 | Owns every socket, connection, queue and counter. Accepts, reads, sends, logs clients in, decides who may run, keeps all deadlines. It never waits for a client, never parses SQL and never runs a statement. |
-| **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, and gives it back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. The task that became free last gets the next work, because its memory is still in the processor's caches. |
+| **Watching task** | 1 | Owns every socket, connection, queue and counter. Accepts, reads, sends what a statement task could not send, logs clients in, decides who may run, keeps all deadlines. It never waits for a client, never parses SQL and never runs a statement. |
+| **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, sends the answer, and gives the connection back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. The task that became free last gets the next work, because its memory is still in the processor's caches. |
 | **Log task** | 1 | Writes log lines to standard error. |
 | **Number task** | 1 | Takes, keeps and gives up the [server number](#the-server-number), and reads this server's [mailbox](#cancel-requests). |
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
@@ -106,6 +106,8 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all transactions that stay open for long, also while their client is idle. |
 
 Only the last five wait for FoundationDB on behalf of the server. All but the snapshot task tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
+
+**A statement task sends its own answer,** because the watching task would otherwise limit the whole server. It may do so only if nothing older waits for that client, and it never waits for the socket. What the socket does not take at once goes back with the connection, and the watching task sends it. The socket of a connection that is away is never closed, because its number could then belong to somebody else.
 
 One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 
@@ -184,7 +186,7 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 4. **Waiting.** It has something to run and stands in the queue. It costs no task.
 5. **Running.** It is with a statement task.
 6. **Sleeping.** `pg_sleep` keeps its place in the limit of running statements, but no task.
-7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
+7. **Sending.** The statement task sends what the socket takes at once. The rest stays in memory, and the watching task sends it when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 
 While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 

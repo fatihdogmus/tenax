@@ -12,6 +12,11 @@ No new kind of SQL. This part runs what others wrote against all of Milestone 5 
 ## To decide with the owner
 
 * Measure how many conflicts changed nothing that the statement used, to see whether such transactions are worth saving.
+* **Four ways to more speed.** Decide each one with numbers from three servers, because a wait for FoundationDB costs more there than on one machine.
+  1. **Several watching tasks,** each with its own clients. One [watching task](../server.md#tasks) handles all sockets of a server, so it limits how many short statements that server can run, however many processors it has. The queue of statements, the limits, cancel requests and the shutdown must then work across all of them, in the simulation too. More servers help as well, without any change.
+  2. **A single write begins at a version that the server already knows,** such as that of its last commit. That saves the wait for the read version. The commit still fails if anything that was read has changed. A statement that commits nothing proves nothing, so an error or "0 rows" must be repeated at a new version before the client sees it. This needs [automatic retry](milestone-3.2.md), an exception in [ADR-0044](../decisions/0044-view-at-first-statement.md) (the view of the data begins at the first statement), and an addition to [ADR-0045](../decisions/0045-retry-only-whole-transactions.md) (what may be repeated). [ADR-0015](../decisions/0015-always-strictly-serializable.md) stays as it is.
+  3. **Reads that may be slightly old,** only for users who ask for them with a setting. It saves the same wait, but nothing checks such a read, so it can miss a change that was just committed. This would be an exception to ADR-0015.
+  4. **Read a large table in several parts at once.** This needs more memory for each statement, and helps most when several storage servers share the work.
 
 ## Exit criteria
 
