@@ -64,6 +64,7 @@ docker compose build oracle
 **What the runner does,** the same way each time:
 
 * It starts one FoundationDB process (`memory` engine, one copy), one Tenax server and one PostgreSQL 18.6 container, all empty, on this machine. Tenax and PostgreSQL have their default settings, so PostgreSQL waits for the disk at each commit (`fsync` on). At the end it removes all three.
+* FoundationDB gets 4 GiB for data, far more than the benchmarks need. It slows down all writers when less than 100 MB is free, so a small store would measure that and not Tenax.
 * It loads the same 100,000 rows into both, and runs `VACUUM ANALYZE` on PostgreSQL. Row number `n` always holds the same values, so nothing is random except which rows many clients read.
 * It takes three rounds. In each round every statement runs up to 10 times on Tenax and then on PostgreSQL, over one connection to `127.0.0.1`. A statement for which this takes longer than 3 seconds runs fewer times, but at least once a round. A statement may take at most 5 minutes.
 * A time runs from sending the statement until the last row has arrived. The first runs count too, so the greatest time often shows a cold start. Read the median.
