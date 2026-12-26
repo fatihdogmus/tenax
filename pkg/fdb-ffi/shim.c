@@ -57,7 +57,7 @@ static struct client_functions {
 static FDBDatabase *database;
 static pthread_t network;
 
-enum kind { VALUE, ROWS, SIZE, VERSION, COMMIT, STAMP, CONFLICTS, CHANGE };
+enum kind { VALUE, ROWS, SIZE, VERSION, COMMIT, STAMP, CONFLICTS, CHANGE, METADATA };
 
 struct inbox;
 
@@ -399,6 +399,7 @@ static fdb_error_t read_result(struct request *request, struct finished *out)
 		return error;
 	switch (request->kind) {
 	case VALUE:
+	case METADATA:
 		return fdb.future_get_value(request->future, &out->is_present, &request->bytes, &request->length);
 	case STAMP:
 		return fdb.future_get_key(request->future, &request->bytes, &request->length);
@@ -471,6 +472,13 @@ void tenax_fdb_start_version(struct inbox *inbox)
 void tenax_fdb_start_get(struct inbox *inbox, uint64_t tag, const uint8_t *key, size_t key_size, bool is_snapshot)
 {
 	expect(inbox, VALUE, tag, fdb.transaction_get(inbox->transaction, key, as_length(key_size), is_snapshot));
+}
+
+void tenax_fdb_start_metadata(struct inbox *inbox)
+{
+	static const uint8_t key[] = "\xff" "/metadataVersion";
+
+	expect(inbox, METADATA, 0, fdb.transaction_get(inbox->transaction, key, as_length(sizeof key - 1), 1));
 }
 
 void tenax_fdb_start_range(struct inbox *inbox, int32_t kind, uint64_t tag, const uint8_t *begin, size_t begin_size,
