@@ -6,7 +6,7 @@ How work is split, checked, committed and approved, and the rules for CI.
 
 **A document changes only when a decision, a rule or something users see changes.** Most changes to code touch no document.
 
-* **Never written down:** test results and numbers, dates, commits, progress, and what a reader can see in the code or in a workflow file. CI has the results, and Git the history.
+* **Never written down:** test results and numbers, dates, commits, progress, and what a reader can see in the code or in a workflow file. CI has the results, and Git the history. The one exception is [benchmarks](benchmarks/README.md): the result of every run is kept, so that the trend shows.
 * **Before you add a sentence,** ask whether the next ordinary change to the code would make it wrong. If so, leave it out.
 * **What belongs in a document:** how something is designed and why, traps that the code cannot show, and how to run things.
 * **The [plan](plan/README.md)** changes when a criterion is met, which ticks its box, and when the owner decides something.

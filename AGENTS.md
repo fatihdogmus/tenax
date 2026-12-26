@@ -15,7 +15,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 > **Never write down** results, test numbers, dates, commits, progress, or what the code already says: they belong in the
 > conversation, in CI and in Git. If the next ordinary change to the code would make a sentence wrong, leave it out. What we
 > decided goes to the plan or a topic document, and only a major design decision to `docs/decisions/`, with its
-> measurements in `docs/decisions/evidence/`. This file holds only what every task needs.
+> measurements in `docs/decisions/evidence/`. The one exception is `docs/benchmarks/`, which keeps the result of every run. This file holds only what every task needs.
 > [More](docs/workflow.md#when-a-document-changes)
 
 ## Documents
@@ -44,7 +44,7 @@ Tenax is a stateless, PostgreSQL-compatible SQL engine on FoundationDB, written 
 | **Workflow** | [docs/workflow.md](docs/workflow.md) | Splitting work, committing, changing CI or dependencies, or upgrading Blood | When a document changes, commits, owner decisions, CI, weekly upgrade |
 | **Problems with Blood** | [docs/blood-problems.md](docs/blood-problems.md) | Blood blocks or surprises you, before reporting anything upstream, and after upgrading Blood | Known problems, our workarounds, what was reported and what waits for the owner |
 | **Versions** | [docs/VERSIONS.md](docs/VERSIONS.md) | Adding, upgrading or looking up a dependency, image or CI action | Every exact pin and where it is written |
-| **Benchmarks** | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Running, adding or reporting a benchmark | Rules, workloads, published numbers, performance under faults |
+| **Benchmarks** | [docs/benchmarks/README.md](docs/benchmarks/README.md) | Running, adding or reporting a benchmark, and before making something faster | How to run them, rules, planned workloads, published numbers. One folder per benchmark: how it is run, PostgreSQL's reference, the trend, and every run with what to improve next |
 | **After v1.0** | [docs/future/](docs/future/) | Changing an interface these depend on | [Long transactions](docs/future/long-transactions.md), [extensions](docs/future/extensions.md) |
 
 ## Decision records

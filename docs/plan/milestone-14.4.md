@@ -5,7 +5,7 @@
 No new features. Everything that was shown piece by piece is shown once more together, on the build that is released.
 
 * **v1.0 Certification Soak:** Long-running multi-node certification combining Blood DST, `fdbserver` 8.0 Buggify simulation, real-cluster Jepsen partition chaos (on `tenax-fdb-wire`), TPC-C, and full Django/SQLAlchemy/application suites.
-* **v1.0 benchmark report:** Repeat every benchmark in [BENCHMARKS.md](../BENCHMARKS.md), including the performance-under-faults run with phases 1–6 in one continuous run, and publish it next to the CockroachDB and YugabyteDB reference numbers.
+* **v1.0 benchmark report:** Repeat every benchmark in [docs/benchmarks](../benchmarks/README.md), including the performance-under-faults run with phases 1–6 in one continuous run, and publish it next to the CockroachDB and YugabyteDB reference numbers.
 * **The security review** of the whole code, and the [known limits](risks.md) brought up to date for users.
 
 ## Exit criteria

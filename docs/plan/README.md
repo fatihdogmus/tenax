@@ -14,7 +14,7 @@ What gets built, in which order, and what must be true before each step counts a
 
 A stateless SQL server in Blood (`tenax`) that speaks the PostgreSQL wire protocol over FoundationDB 8.0.1+ (API version 800). Applications connect as if to PostgreSQL. FoundationDB replicates the data, replaces failed machines, spreads the data and moves it while in use. Tenax adds SQL, the catalog, planning, execution and PostgreSQL's exact protocol and errors.
 
-**Make it work, make it right, make it fast**, in that order. Speed is measured from Phase 1 on, but targets are set only after Phase 1, from measured data. [BENCHMARKS.md](../BENCHMARKS.md) defines the benchmarks.
+**Make it work, make it right, make it fast**, in that order. Speed is measured from Phase 1 on, but targets are set only after Phase 1, from measured data. [docs/benchmarks](../benchmarks/README.md) defines the benchmarks and keeps their results.
 
 Tenax is built to production standards, but stays labelled **"not for production until Blood is"**: Blood is pre-alpha, its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 

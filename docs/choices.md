@@ -247,7 +247,7 @@ nothing else with it.
 ### Published benchmarks
 
 We run the same kinds of benchmarks that CockroachDB and YugabyteDB publish, so that results can be read next to theirs, and one of our own for speed while things break
-([BENCHMARKS.md](BENCHMARKS.md)). Published numbers are a reference and not a target. A run counts only if its data is consistent afterwards.
+([benchmarks](benchmarks/README.md)). Published numbers are a reference and not a target. A run counts only if its data is consistent afterwards.
 
 *Turned down:* TPC-E, TPC-DS and vector benchmarks, because they test things that v1.0 does not aim at. (0060)
 

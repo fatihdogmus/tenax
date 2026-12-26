@@ -5,7 +5,7 @@
 * **Locality report:** a command of `tenax-server` that shows how each table and index is spread over FoundationDB's shards, and which ranges are hot.
 * **Scaling FoundationDB under load:** add storage processes (scale-out), and exclude them (scale-in), while clients write all the time.
 * **Large runs without faults** on a real FoundationDB, because faults keep the data small ([why](../testing.md#simulation-generated-input-and-model-checking)).
-* **Benchmark runner ([BENCHMARKS.md](../BENCHMARKS.md)):** Pin the tools and build the `tenax-testkit` runner (start cluster, load, run, check, write one result file). First workloads: KV and YCSB. Record results; do not tune for them.
+* **Benchmarks on three servers ([docs/benchmarks](../benchmarks/README.md)):** Extend `testkit bench`, which measures one server, to a cluster: start it, load, run, check, and write one page per run. Pin the tools. First workloads: KV and YCSB. Record results; do not tune for them.
 
 ## Exit criteria
 

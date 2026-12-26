@@ -84,7 +84,7 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 - **Real PostgreSQL as the judge.** PostgreSQL 18's own regression tests run unmodified, and random queries are compared against a live server.
 - **Generated tests.** Rules such as "encoding never changes sort order" are checked against random input, then shrunk to the smallest failing case.
 - **Real chaos.** Live clusters face killed processes, split networks and frozen disks while a checker looks for lost or duplicated writes.
-- **Benchmarks under fire.** Speed is measured [while things fail](docs/BENCHMARKS.md#5-performance-under-faults), not only on a good day.
+- **Benchmarks under fire.** Speed is measured [while things fail](docs/benchmarks/README.md#5-performance-under-faults), not only on a good day.
 
 ## Roadmap
 
@@ -119,7 +119,7 @@ Better to hear these now than in production. For v1.0:
 | [Transactions](docs/transactions.md), [storage](docs/storage.md), [catalog](docs/catalog.md), [execution](docs/execution.md) | How the engine is designed |
 | [PostgreSQL](docs/postgres-compatibility.md) and [FoundationDB](docs/foundationdb.md) | How Tenax matches the one and lives within the limits of the other |
 | [Testing](docs/testing.md) and [testkit](testkit/README.md) | Generated tests, simulated clusters, and how to run PostgreSQL's own test suite |
-| [Benchmarks](docs/BENCHMARKS.md) | What will be measured, how to keep it fair, and published numbers from other databases |
+| [Benchmarks](docs/benchmarks/README.md) | Tenax next to PostgreSQL, run after run, how to repeat it, and what will be measured later |
 | [Decisions](docs/decisions/README.md) | The major design decisions: why they were made, what else was possible, and what they cost |
 | [Agent instructions](AGENTS.md) | Rules for the AI coding agents that help build Tenax, and a map of every document |
 
