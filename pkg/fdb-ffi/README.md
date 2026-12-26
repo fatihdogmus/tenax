@@ -44,7 +44,8 @@ own connections and its own database object. It costs about 16 MB of memory.
   profiler that never runs in a client.
 - `grv_batch_timeout=0`: otherwise the client holds a request for a read version back, so that others can join it. With
   few clients that is a good part of a short statement. Each transaction then sends its own request. With many clients,
-  waiting did not make anything faster.
+  waiting did not make anything faster. Holding new requests back in `shim.c` while one is under way, so that they share
+  the next one, brought no clear gain either.
 
 ## Waiting
 
