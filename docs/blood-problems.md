@@ -21,6 +21,7 @@ Nothing.
 
 | Problem | Issue | What we do instead |
 |---|---|---|
+| Packages vanish from the cache of the user, and `blood` refuses to run: once the cache is larger than 10 GiB, a build removes packages that are in use. Several checkouts reach that soon | [#3857](https://github.com/anomalyco/blood/issues/3857) | `blood pkg fetch` brings them back. `BLOOD_CACHE_MAX_GB=0` keeps a build from removing anything |
 | Code outside `std` cannot run a piece of work under a `CancelSource`, so a task cannot stop the work of another one | [#6205](https://github.com/anomalyco/blood/issues/6205) | `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to. Every wait of a store that can be interrupted ends after at most 20 ms to look into it |
 | `syntax.lex_line` takes text inside a string for a comment, after a quote inside `${ }` or in a string over several lines | [#5498](https://github.com/anomalyco/blood/issues/5498) | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string ends |
 | `test_caps` does not count in a helper function of a test, so a capability that only the helper needs lands in `caps`, and in the `Dep` of every package above | [#5499](https://github.com/anomalyco/blood/issues/5499) | `.Clock` stands in the `caps` of `storage`, `txn` and `fdb-ffi`, and in the `Dep`s on them |
