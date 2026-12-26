@@ -12,20 +12,38 @@ provide { fdb_ffi.Fdb, std.sys.Poll.Live, fdb_ffi.FdbStore(library, cluster, fdb
 
 - FoundationDB can be started once per process, and never again after it was stopped. So a process builds `FdbStore`
   once. A second one fails with 2201.
-- The layer owns the only database object and the only thread that `shim.c` creates, which runs FoundationDB's network
-  loop. Both end with the layer, also if no cluster ever answered. If the program ends without that, they end with it.
-- The network thread blocks every signal, so a signal to the process always reaches a thread that expects it.
+- The layer owns the database objects and the threads that `shim.c` creates, which run FoundationDB's network loops.
+  All of them end with the layer, also if no cluster ever answered. If the program ends without that, they end with it.
+- The network threads block every signal, so a signal to the process always reaches a thread that expects it.
 - The library is opened with `dlopen` and not linked. Tests without host effects run in a temporary directory, where a
   relative run path finds nothing, so linking would break every package that depends on this one. If the file or one
   of its functions is missing, the layer fails with -3. The library is never closed, because its threads and
   destructors may still use it.
 
+## Several network threads
+
+`FdbSizes.network_threads` says how many copies of the library are loaded. Each copy has its own network thread, its
+own connections and its own database object. It costs about 16 MB of memory.
+
+- The system loads a file only once. So every copy but the first is made in memory (`memfd_create`) and loaded from
+  there. All of them stay open until the last one is loaded, because the loader knows a library by its name, and the name
+  of a closed copy would be used again.
+- **A transaction belongs to one copy** from `begin` to its end. A request remembers the copy that made its future,
+  because a `Watcher` waits for futures of several.
+- **A copy is used when those before it are busy,** that is, when each has `SHARE_ONE_THREAD` open transactions. If all are, the one
+  with the fewest is taken. Requests of one copy share packets, so spreading a few transactions over many copies costs more
+  than it brings.
+- **A copy refuses a version that is older than all that it has fetched itself,** with 1007, and one that has fetched none
+  refuses all. So a transaction with a given version goes to a copy that has fetched one at least as old.
+
 ## Waiting
 
 - Each open transaction and each `Watcher` has one `inbox` in C, with one `eventfd`, its bell. FoundationDB calls
   `on_ready` on its network thread when a read ends. That moves the read from the list `open` to the list `done`, and
-  rings the bell only if `done` was empty. The task waits for the bell through `std.sys.Poll`. So one task waits for
-  any number of reads, and taking an answer looks at the first entry only.
+  rings the bell unless it has rung since `done` was last empty. The task waits for the bell through `std.sys.Poll`. So one
+  task waits for any number of reads, and taking an answer looks at the first entry only.
+- A read version does not ring if the metadata version is still to come. Both are asked for together and
+  come right after each other, so the task would wake up twice.
 - Nothing rings the bell for an [interruption](../../docs/foundationdb.md#the-capability-kvstore). A wait that can be
   interrupted ends its poll at the latest after the time that `storage.Interrupts.patience` allows, and asks again. Every
   other wait polls without an end.
