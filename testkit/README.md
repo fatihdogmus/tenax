@@ -506,6 +506,7 @@ blood build server.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
+testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
@@ -518,6 +519,8 @@ For each kind the command prints the script, what Tenax said, and the command th
 |---|---|
 | `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece |
 | `failures/<n>.wire` | The small script of each kind, with PostgreSQL's replies |
+
+With `--piece` the same cases are drawn, but only those of one piece are asked and counted. Use it to test one topic in depth.
 
 It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
