@@ -150,8 +150,10 @@ The [plan](plan/README.md) has the milestones.
 ### Correct first, fast later
 
 Make it work, make it right, make it fast, in that order. Speed is measured from Phase 1 on, but the owner sets targets only after Milestone 7, because targets at the start would be guesses.
-Work stops for the owner's approval only at the [gates of the plan](plan/README.md#when-the-owner-approves), and no document gives time estimates. The cost: until Phase 1 ends, nothing says whether the engine is fast
-enough, and TLS, permissions and backups come late.
+Work stops for the owner's approval only at the [gates of the plan](plan/README.md#when-the-owner-approves), and no document gives time estimates. The cost: TLS, permissions and backups come late.
+
+**One round of speed comes early,** as soon as one table can be created, written and read through SQL, and before `UPDATE` and later features. The first [benchmarks](benchmarks/README.md) showed that
+every statement costs too much, and what each statement costs is cheaper to repair while the engine is small. Each step begins with a measurement and ends with a recorded run. The cost: features wait.
 
 *Turned down:* hard speed targets from the start. (0013)
 
