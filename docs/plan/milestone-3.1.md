@@ -15,7 +15,7 @@ For the batch of rows, look at the [fast loops](https://github.com/pauldix/blood
 * **Binder (`tenax-binder`):** names of schemas, tables and columns, `search_path`, and the choice of operators, functions and casts by the rows of PostgreSQL's catalog. It records [every object and name a statement used](../catalog.md#which-transactions-a-schema-change-aborts), also names that were not found.
 * **Planner and executor:** point lookups by primary key, ranges of the primary key, and full scans, as a closed enum of pull-based operators over batches that own their memory ([execution.md](../execution.md)). A `WHERE` on the first key columns becomes a range, and `ORDER BY` on the key needs no sort.
 * **The [read queue](../execution.md#the-read-queue)** for all reads of a statement ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
-* **Memory** is reserved from the server's [budget](../foundationdb.md#overload), also by sorts. The budget covers the parser too, whose memory [has no limit](../server.md#limits) before.
+* **Memory** is reserved from the server's [budget](../server.md#the-memory-of-statements), also by sorts and by the parser.
 * **Types:** `bool`, `int2`, `int4`, `int8`, `text`, `varchar`, `char(n)`, `name` and `oid`. Any other type is a clear `0A000`.
 * **Schema:** `CREATE` and `DROP` of `TABLE`, `SCHEMA` and `DATABASE`, with `PRIMARY KEY`, `NOT NULL` and `DEFAULT`. `DROP` and `TRUNCATE` also remove the rows, by clearing their range.
 * **Data:** `INSERT` (`VALUES` and `SELECT`), `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`, `RETURNING`, and `VALUES` as a query.

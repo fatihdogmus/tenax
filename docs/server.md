@@ -53,7 +53,7 @@ A user with a verifier must always prove the password, also with `trust`. A user
 
 The server refuses to start in these cases:
 
-* `tenax.result_buffer` is under 64 kB, or `tenax.receive_memory` is under 16 kB.
+* `tenax.result_buffer` is under 64 kB, `tenax.receive_memory` is under 16 kB, or `tenax.statement_memory` is under 128 kB.
 * `tenax.max_running_statements` is more than Blood can run at a time on this machine. Some tasks are kept for the server itself and for `COMMIT` and `ROLLBACK`.
 * The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check, FoundationDB and a few more.
 * The cluster file cannot be read, or the client library cannot be loaded.
@@ -116,7 +116,7 @@ A statement that waits for FoundationDB does not wait until then. The watching t
 * An entry belongs to one job and is gone when the job is done. So an interruption that comes too late finds nothing, and never hits the next statement or another client.
 * `COMMIT` and `ROLLBACK` are never interrupted.
 
-The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that stands in the queue or sleeps. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and the timeout both happen during a wait, the error names the first one. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
+The watching task also keeps the [time limits of a session](#time-limits-of-a-session). A connection has at most one entry in its list of deadlines, so an idle client costs no work. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and a timeout both happen during a wait, the error names the first one. A `Connection` has no clock. Its caller tells it the time (`tell_time`), and that the client has taken everything and is silent (`begin_silence`). It answers with the deadline for its work (`work_deadline`) or for the silence (`silence_deadline`).
 
 A socket event names its client by a number that is never used twice. An event that was reported before its client left therefore finds nobody. The session number of a client that left is free again only at the end of the turn.
 
@@ -214,21 +214,18 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `tenax.max_running_statements` | 64 | Statements wait. |
 | `tenax.max_waiting_statements` | 1000 | `53000` |
 | `tenax.queue_timeout` | 1 s | `53000` |
-| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it. |
+| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it, like the next three. |
+| `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
+| `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
+| `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
 | `tenax.result_buffer` | 16 MiB | The server stops making the answer until the client has taken enough of it. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |
+| `tenax.statement_memory` | 2 GiB | The statement that asks for more fails with `53200`. One client gets at most half of it. [What counts](#the-memory-of-statements) |
 | `tenax.shutdown_timeout` | 5 s | What still runs is cancelled. |
 | `tenax.leave_time` | 3 s | The [shutdown](#shutdown) begins. Until then the server is leaving. 0 means no time to leave. |
 | `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout` | 0 | 0 means the value of the operating system. |
-
-The clock of `statement_timeout` follows PostgreSQL's:
-
-* Each statement of a simple query has its own time. It starts with the value that holds at that moment, so a `SET` earlier in the same string counts. The time to parse the string belongs to the first statement.
-* In the extended protocol it starts with the first `Parse`, `Bind`, `Describe` or `Execute`, and stops when an `Execute` has returned its last row, and at `Sync`. It goes on while the client is silent. If it runs out then, the error comes with the next message, and that message is not done.
-* A function call has a time too.
-* The time in the queue counts. `COMMIT` and `ROLLBACK` have no limit.
 
 Messages have limits that are not settings:
 
@@ -237,9 +234,51 @@ Messages have limits that are not settings:
 * The watching task reads messages, so a large one must not hold up the other clients: each pass over 64 MiB takes 8 to 13 ms. The text of a `Query` or `Parse` is therefore checked and put together while it arrives, and a value that fills more than half of the read buffer takes the buffer over instead of being copied. Freeing a lot of memory in one piece stops every thread that needs memory, about 0.1 ms per MiB, also when a statement task does it.
 * A client that has begun a message larger than 16 KiB must send something every 60 seconds. If it does not, it is disconnected without a word, because the memory for the message is kept for it.
 
-**The memory of the parser has no limit yet.** While a statement is parsed, it can take about 110 times the size of its text (`1+1+1+...`), and a text of many small statements about 180 times. One client that is logged in can so take several GB for a moment. The budget for the memory of a statement comes in Milestone 3. Until then, whoever may log in must be trusted this far.
-
 A refusal happens only after the start-up packet is read, because only then does the server know whether it is a cancel request. So the server also holds the sockets of clients that it will refuse, at most `tenax.max_unfinished_logins` of them. When one more arrives, it closes the one that came first, without a word. This way clients that connect and stay silent cannot keep a cancel request out.
+
+### Time limits of a session
+
+All clocks follow PostgreSQL's. That of `statement_timeout`:
+
+* Each statement of a simple query has its own time. It starts with the value that holds at that moment, so a `SET` earlier in the same string counts. The time to parse the string belongs to the first statement.
+* In the extended protocol it starts with the first `Parse`, `Bind`, `Describe` or `Execute`, and stops when an `Execute` has returned its last row, and at `Sync`. It goes on while the client is silent. If it runs out then, the error comes with the next message, and that message is not done.
+* A function call has a time too.
+* The time in the queue counts. `COMMIT` and `ROLLBACK` have no limit.
+
+That of `transaction_timeout`:
+
+* It starts with the first work of a transaction, also with a `Parse`, and again after `COMMIT` and `ROLLBACK` with `AND CHAIN`. It goes on while statements wait, run or sleep, and while the client is silent or slow to take its answer.
+* It stops when the commit begins, so a commit that was sent is never reported as timed out. It also stops at every error: a failed block has only the idle limit.
+* A `SET` inside the transaction starts it if none runs, and stops it with 0. Any other new value counts from the next transaction on.
+
+Those of the two idle limits:
+
+* They start when the client has taken its whole answer, and stop when its next message is complete. A pipeline without `Sync` is not idle.
+* A failed block counts as idle in a transaction.
+
+`statement_timeout` and `idle_in_transaction_session_timeout` count only if they are shorter than `transaction_timeout` or if that is 0.
+
+A session that ends this way gives up its transaction, its place and its position in the queue at once. Only its last rows and the error still wait for a slow client, for a limited time.
+
+### The memory of statements
+
+All statements of the server share one budget, `tenax.statement_memory`. A statement that finds no room in it fails with `53200 out of memory` and a `DETAIL`, and everybody else goes on.
+
+| What counts | How much |
+|---|---|
+| Parsing a text | An upper bound, reserved before the parser sees the text. It follows the number of words and signs, not the length: a list like `a,a,a,...` counts about 400 times its text, a long constant only a few times. |
+| The statement while it runs, and as long as it is prepared | The same amount. |
+| A portal | Half of that, its parameters, and the rows that it has read and not sent |
+| A running statement | The rows it has made, and all that its [operators](execution.md#executor) hold, such as a sort |
+| An open transaction, also while its client is idle | What it has written, also what it has replaced since if an open portal can still see it, and which keys it has read |
+| A statement that sleeps in `pg_sleep` | All it had reserved |
+
+* **Memory is reserved in portions of 64 KiB,** and each session is rounded down. So small statements never ask, and an idle session can hold up to 64 KiB that nobody counts.
+* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts.
+* **`COMMIT` and `ROLLBACK` never need memory,** so a client can always give back what its transaction holds.
+* **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
+* **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the pages that a scan has asked for ahead, the values of settings, and the catalog.
+* `work_mem` and PostgreSQL's other settings for memory can be set and shown, but limit nothing.
 
 ## Cancel requests
 

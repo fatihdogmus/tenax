@@ -38,7 +38,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -74,6 +74,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
+| `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
@@ -556,6 +557,37 @@ What it cannot see:
 - Sessions that overlap, cancelled statements and large results.
 - How long a query takes, unless it needs more than ten seconds.
 
+## Timeouts
+
+`timeouts` checks `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout`.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle
+testkit/out/testkit timeouts --tenax testkit/out/tenax
+testkit/out/testkit timeouts --tenax testkit/out/tenax --seed 7 --cases 2000
+```
+
+A small model says what a session with these settings hears, and when it is closed. The command draws sessions from a seed and plays each one in real
+time, first against PostgreSQL, which judges the model, and then against Tenax. Without `--tenax` only PostgreSQL judges the model.
+
+A tick is 200 ms. Silences and sleeps are whole ticks, and limits are a whole number of ticks and a half. So a limit never runs out when something else
+happens. A case in which two limits would run out at the same moment is cut short before that. 50 sessions run side by side.
+
+Compared are the ends of commands, errors, `ReadyForQuery` and the end of the connection, which must come within half a tick of the model. Rows and
+notices are not compared. A busy computer can disturb a case, so a case that differs is played again alone and counts only if it differs again. More
+than 5 % of the cases played again is a failure too.
+
+Two differences are not drawn:
+
+- In PostgreSQL `statement_timeout` also ends the `Parse` and `Bind` of a `COMMIT` or `ROLLBACK` whose client is slow. In Tenax
+  [the end of a transaction has no limit](../docs/server.md#time-limits-of-a-session).
+- PostgreSQL sends the answers of an open pipeline early when it adds a warning. Tenax keeps them until `Flush` or `Sync`, because it cannot
+  [retry](../docs/transactions.md#automatic-retry) what it has sent.
+
+`blood test` plays such cases against Tenax's `Connection` with a clock that does not wait (`timeouts/connection_timeouts_tests.blood`).
+
 ## Real drivers
 
 Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
@@ -621,6 +653,7 @@ fails if a value is out of its bound. All scenarios of a run share [one cluster]
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
 | `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
+| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error, and what the clients held is free again once they are gone |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
@@ -631,7 +664,7 @@ The large test belongs [before each milestone gate](../docs/workflow.md#ci). The
 one set for each size.
 
 The test needs Linux, because it reads the server's memory and threads from `/proc`. It raises its own limit of open files, and the server
-inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
+inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 8 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
 ## Two servers on one cluster

@@ -47,6 +47,7 @@ When the snapshot at version `R` is about 2.5 seconds old:
 Rules that are easy to break:
 
 * **A result is handed over and recorded in one step.** If a helper started between the two, it would not cover what the client has already seen. So a read that records something else than itself, as a [foreign key check](#foreign-keys) does, says so in the call that takes the result.
+* **Renewals must not keep a read going forever.** Each one asks for all open reads again, so an overloaded FoundationDB can be overtaken every time. A wait that brings no result for ten seconds ends with `58030`, also if renewals succeed in between.
 * The helper is never repeated by FDB's retry loop (`fdb_transaction_on_error`), which would take a new read version and forget the reads.
 * It never writes the rows that were read, those of `FOR UPDATE`, or the transaction's [marker](#unknown-commits). Every later commit of the transaction would fail. Write-conflict ranges of `FOR UPDATE` belong to the final commit only.
 * What was read **without** a conflict range is not covered by any helper:
@@ -61,7 +62,7 @@ Rules that are easy to break:
 * The [write buffer](#writes-and-savepoints), savepoints and `now()` do not change. The `epoch_bucket` of the marker is chosen at the final commit.
 * One task finds the snapshots of a server that are due, and sends their helpers, eight at a time ([thread rule](foundationdb.md#the-client)). A transaction holds its results back only while its own helper is on its way. Its session then begins the new FDB transaction itself. Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
 * Neighbouring recorded ranges are merged, because every renewal sends all of them again.
-* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, as in PostgreSQL.
+* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, [as in PostgreSQL](server.md#time-limits-of-a-session).
 * After a recovery of FDB, every open transaction that has written or locked something is [lost](#a-lost-snapshot).
 
 ### A lost snapshot
@@ -160,7 +161,7 @@ All mutations wait inside the SQL node, in an ordered in-memory map. Each write 
 * **Checks** see the latest write, also one of their own command: unique keys, `ON CONFLICT`, and foreign keys. Unique keys are checked when the row is written, foreign keys after all rows of the command.
 * **Changing a row** starts from its latest version. If the command itself wrote that version, the row is skipped, and `ON CONFLICT DO UPDATE` and `MERGE` fail with `21000`. If a later command wrote it, as a trigger can, the statement fails with `27000`.
 * **A savepoint is a value of the counter.** `ROLLBACK TO SAVEPOINT` drops the writes with that number or a higher one, **but never read-conflict ranges:** the client has already seen those values and may act on them, so forgetting the reads would allow wrong results. Row locks and other write-conflict ranges stay too, which can only cause a needless `40001`.
-* An older version of a key stays in the buffer as long as a running query or a savepoint can need it.
+* An older version of a key stays in the buffer as long as a running query, an open portal or a savepoint can need it, and no longer. It does not count towards the size of the commit, but towards the [memory](server.md#the-memory-of-statements) of the session.
 
 ## Unknown commits
 
