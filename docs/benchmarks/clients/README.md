@@ -29,6 +29,7 @@ It uses at most 8 threads (`--jobs`). The two scripts are in `testkit/bench/scri
 * The latencies come from the log of `pgbench`, which has every transaction.
 * A transaction that ends in `40001` is tried again, up to 10 times. The page shows how many needed that, and how many failed in the end.
 * After each round of inserts the runner counts the rows. If it is not the number that `pgbench` says, the line shows this instead of a rate.
+* The processor time of a transaction is that of the whole Tenax server process, with FoundationDB's client library in it but not FoundationDB itself. It is measured only for Tenax.
 
 ## Results
 
