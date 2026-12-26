@@ -715,7 +715,7 @@ round, and `--rounds` makes the run longer.
 | `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
 | `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
 
-The writers use `tenax-txn` directly, since SQL cannot write yet. They move money between accounts and append to lists. The SQL clients only ask for values.
+The writers use `tenax-txn` directly, since SQL has no transactions of several statements yet. They move money between accounts and append to lists. The SQL clients only ask for values.
 
 | What is checked | What must hold |
 |---|---|

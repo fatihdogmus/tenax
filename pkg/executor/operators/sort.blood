@@ -1,0 +1,190 @@
+namespace executor
+
+priv struct OpenedSort {
+    below: Opened
+    keys: Vec<SortPlace>
+    width: u64
+    most: Option<u64>
+    state: u64
+}
+
+@derive(Copy)
+priv struct SortPlace {
+    place: u64
+    is_descending: bool
+    puts_nulls_first: bool
+}
+
+priv struct SortState {
+    kept: plan.Batch
+    order: Vec<u64>
+    passed: u64
+    taken: u64
+    is_sorted: bool
+}
+
+priv fn open_sort(sort: plan.Sort, parameters: plan.ValueList, mut run: Run) -> OpenedSort fails { wire.Report } {
+    let below = open_operator(sort.below, parameters, mut run)?
+    let input = sort.below.output()
+    let keys: Vec<SortPlace> = []
+    for key in sort.keys {
+        let number = key.number
+        let place = input.find_index({ other => other == number }) ?? input.len()
+        keys.push(SortPlace { place, is_descending: key.is_descending, puts_nulls_first: key.puts_nulls_first })
+    }
+    let width = input.len()
+    run.sorts.push(SortState { kept: plan.Batch.new(width), order: [], passed: 0, taken: 0, is_sorted: false })
+    OpenedSort { below, keys, width, most: sort.most, state: run.sorts.len() - 1 }
+}
+
+priv fn step_sort(
+    opened: OpenedSort,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    if run.sorts[opened.state].is_sorted {
+        return hand_out(opened, mut run.sorts[opened.state], sizes, most)
+    }
+    let pulled = next_batch(opened.below, mut run, mut t, mut context, sizes.batch_rows)?
+    match pulled {
+        .None => finish_sort(opened, mut run.sorts[opened.state], mut context, sizes, most),
+        .Some(input) => {
+            let batch = accept_batch(opened, mut run.sorts[opened.state], mut input, mut context)
+            return .Some(batch)
+        },
+    }
+}
+
+priv fn accept_batch(
+    opened: OpenedSort,
+    mut state: SortState,
+    mut input: plan.Batch,
+    mut context: builtins.Context,
+) -> plan.Batch {
+    let trouble = input.take_trouble()
+    if move trouble is .Some(report) {
+        return refuse(opened, mut state, move report)
+    }
+    append_kept(mut state.kept, input)
+    account_for(mut state, mut context) catch {
+        report => return refuse(opened, mut state, move report),
+    }
+    if opened.most is .Some(count) && should_compact(state.kept.count(), count) {
+        compact(opened, count, mut state)
+    }
+    plan.Batch.new(opened.width)
+}
+
+priv fn finish_sort(
+    opened: OpenedSort,
+    mut state: SortState,
+    mut context: builtins.Context,
+    sizes: Sizes,
+    most: u64,
+) -> Option<plan.Batch> {
+    state.order = sorted_order(state.kept, opened.keys)
+    if opened.most is .Some(count) && state.order.len() > count {
+        state.order.truncate(count)
+    }
+    state.is_sorted = true
+    account_for(mut state, mut context) catch {
+        report => return .Some(refuse(opened, mut state, move report)),
+    }
+    hand_out(opened, mut state, sizes, most)
+}
+
+priv fn hand_out(opened: OpenedSort, mut state: SortState, sizes: Sizes, most: u64) -> Option<plan.Batch> {
+    let batch = plan.Batch.new(opened.width)
+    while state.passed < state.order.len() && takes_more(batch, most, sizes) {
+        append_row(mut batch, state.kept, state.order[state.passed])
+        state.passed += 1
+    }
+    if state.passed == state.order.len() {
+        let has_rows = batch.count() > 0
+        drop_kept(opened, mut state)
+        if !has_rows { return .None }
+    }
+    .Some(batch)
+}
+
+priv fn compact(opened: OpenedSort, count: u64, mut state: SortState) {
+    let order = sorted_order(state.kept, opened.keys)
+    let kept = plan.Batch.new(opened.width)
+    let rows = std.num.min(count, order.len())
+    for at in 0..rows {
+        append_row(mut kept, state.kept, order[at])
+    }
+    state.kept = kept
+    state.order.clear()
+}
+
+priv fn should_compact(rows: u64, count: u64) -> bool {
+    rows >= std.num.max(std.u64.saturating_mul(count, 2), 64)
+}
+
+priv fn refuse(opened: OpenedSort, mut state: SortState, move report: wire.Report) -> plan.Batch {
+    let batch = plan.Batch.new(opened.width)
+    batch.stop(report)
+    drop_kept(opened, mut state)
+    batch
+}
+
+priv fn drop_kept(opened: OpenedSort, mut state: SortState) {
+    state.kept = plan.Batch.new(opened.width)
+    state.order.clear()
+    state.passed = 0
+}
+
+priv fn account_for(mut state: SortState, mut context: builtins.Context) fails { wire.Report } {
+    let held = state.kept.held_bytes() + state.order.len() * 8
+    if held > state.taken {
+        context.take_memory(held - state.taken)?
+        state.taken = held
+    }
+}
+
+priv fn append_kept(mut kept: plan.Batch, input: plan.Batch) {
+    for row in 0..input.count() {
+        append_row(mut kept, input, row)
+    }
+}
+
+priv fn append_row(mut out: plan.Batch, source: plan.Batch, row: u64) {
+    for column in 0..out.width() {
+        out.values.push(source.value(row, column))
+    }
+    out.end_row()
+}
+
+priv fn sorted_order(kept: plan.Batch, keys: Vec<SortPlace>) -> Vec<u64> {
+    let order: Vec<u64> = [row for row in 0..kept.count()]
+    order.sort_by({ one, other => row_order(kept, keys, one, other) })
+    order
+}
+
+priv fn row_order(kept: plan.Batch, keys: Vec<SortPlace>, one: u64, other: u64) -> Ordering {
+    for key in keys {
+        let order = key_order(kept.value(one, key.place), kept.value(other, key.place), key)
+        if order is .Equal { continue }
+        return order
+    }
+    Ord.cmp(one, other)
+}
+
+priv fn key_order(left: types.Value, right: types.Value, key: SortPlace) -> Ordering {
+    let left_is_null = left is .Null
+    let right_is_null = right is .Null
+    if left_is_null || right_is_null {
+        if left_is_null && right_is_null { return .Equal }
+        if left_is_null { return if key.puts_nulls_first { .Less } else { .Greater } }
+        return if key.puts_nulls_first { .Greater } else { .Less }
+    }
+    let order = types.Value.compare(left, right)
+    if key.is_descending { order.reverse() } else { order }
+}

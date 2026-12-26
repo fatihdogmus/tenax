@@ -103,8 +103,9 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
 | **Catalog task** | 1 | Checks or writes the stored format at the start, creates and opens the databases of `--database`, and later looks up [databases](#databases) that a client names. |
+| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all statements that run for long. |
 
-Only the last four wait for FoundationDB on behalf of the server. They tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
+Only the last five wait for FoundationDB on behalf of the server. All but the snapshot task tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
 One task owns all state, so there are no locks and no races on it. A `Connection` *moves* to a statement task and moves back when the work is done. While it is away, the watching task remembers what happened to it: cancelled, lost, or shutting down. It applies that when the connection returns: first the loss, then the shutdown, then the cancel. A cancel belongs to the request that ran when it came. If a part of that request is already committed, as in `COMMIT; SELECT ...`, it ends the statement behind it. If the answer to the request is complete, the cancel is dropped, so it never hits the next one.
 

@@ -199,7 +199,7 @@ Record: [ADR-0022](decisions/0022-sequence-blocks.md)
 
 ## Using `tenax-txn`
 
-A server has one `Renewals`, and one task that runs `keep_renewing` on it. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
+A server has one `Renewals`, and one task that runs `keep_renewing` on it. A statement gets its transaction from `Databases.begin_transaction`, so that it is on that list. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
 
 | To | Call |
 |---|---|
