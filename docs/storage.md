@@ -218,6 +218,7 @@ A row of a catalog table is a row like any other. Its key columns are those of P
 
 * **`pg_depend`** is keyed by all of its seven columns, because PostgreSQL has no unique key there.
 * **`pg_rewrite`** is keyed by `ev_class` and `rulename`, so that the rules of a relation lie together.
+* **`pg_attrdef`** is keyed by `adrelid` and `adnum`, so that the defaults of a relation lie together. Its `adbin` holds the SQL text of the default.
 
 No secondary index of the catalog is stored but one: the reference index of `pg_depend`, which finds the dependents of an object. Its entries are rows with the same seven columns, the referenced side first.
 

@@ -1,0 +1,176 @@
+namespace server
+
+priv fn is_schema_change(body: parser.StatementBody) -> bool {
+    body is .CreateSchema(_) | .CreateTable(_) | .Drop(_) | .Truncate(_)
+}
+
+priv fn change_tag(body: parser.StatementBody) -> str {
+    match body {
+        .CreateSchema(_) => "CREATE SCHEMA",
+        .CreateTable(_) => "CREATE TABLE",
+        .Drop(drop) => if drop.kind is .Schema { "DROP SCHEMA" } else { "DROP TABLE" },
+        .Truncate(_) => "TRUNCATE TABLE",
+        _ => "",
+    }
+}
+
+priv fn run_schema_change(mut b: Backend, body: parser.StatementBody)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    b.has_queried = true
+    check_writable(b.context.settings, change_tag(body))?
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let command = lent.t.begin_command()
+    errdefer lent.t.end_command(command)
+    match body {
+        .CreateSchema(wanted) => make_schema(mut b, mut lent, command, wanted)?,
+        .CreateTable(wanted) => make_table(mut b, mut lent, command, wanted)?,
+        .Drop(wanted) => drop_objects(mut b, mut lent, command, wanted)?,
+        .Truncate(wanted) => truncate_tables(mut b, mut lent, command, wanted)?,
+        _ => (),
+    }
+    lent.t.end_command(command)
+    b.has_changed_schema = true
+    b.memory.grow(lent.t.held_bytes())?
+}
+
+priv fn make_schema(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateSchema)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if !b.superuser { fail server_error("42501", "permission denied for database ${b.context.session.database}") }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    match (try lent.held.create_schema(mut lent.t, oids, command, wanted.name)) {
+        .Ok(_) => (),
+        .Err(.DuplicateSchema(name)) if wanted.if_not_exists => {
+            b.context.notices.push(already_there("42P06", "schema \"$name\""))
+        },
+        .Err(error) => fail change_report(error),
+    }
+}
+
+priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateTable)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let place = found_place(mut lent, wanted.name, around, b.superuser)?
+    let name = wanted.name.names[wanted.name.names.len() - 1].clone()
+    if place.is_taken && wanted.if_not_exists {
+        b.context.notices.push(already_there("42P07", "relation \"$name\""))
+        return
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let plain = match facts.with({ known => try binder.bind_new_columns(wanted, known) }) {
+        .Ok(columns) => columns.clone(),
+        .Err(report) => fail report.clone(),
+    }
+    let with_defaults = facts.with({ known => try binder.bind_defaults(wanted, plain.columns, around, known) })
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let table = catalog.NewTable {
+        schema: place.schema,
+        name,
+        columns: if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() },
+        key: if plain.key is .Some(key) { key.columns.clone() } else { [] },
+    }
+    let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
+    if with_defaults is .Err(report) { fail report.clone() }
+    if plain.key is .Some(key) { make_key(mut lent, oids, command, table, oid, key)? }
+}
+
+priv fn found_place(
+    mut lent: SessionTransaction,
+    table: parser.TableName,
+    around: binder.Surroundings,
+    may_create: bool,
+) -> binder.NewPlace needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let found = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.new_table_place(held, mut uses, table, around, may_create)
+    }) catch { error => fail store_report(error) }
+    match move found {
+        .Ok(place) => place,
+        .Err(report) => fail report,
+    }
+}
+
+priv fn make_key(
+    mut lent: SessionTransaction,
+    oids: catalog.OidSource,
+    command: u32,
+    table: catalog.NewTable,
+    oid: u32,
+    key: binder.NewKey,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let name = match key.name {
+        .Some(given) => given.clone(),
+        .None => free_name(mut lent, table)?,
+    }
+    let index = catalog.NewIndex {
+        table: oid,
+        name,
+        columns: key.columns.map({ column => catalog.IndexColumn { column } }),
+        is_unique: true,
+        is_primary: true,
+    }
+    let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+}
+
+priv fn free_name(mut lent: SessionTransaction, table: catalog.NewTable) -> str
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.free_key_name(held, mut uses, table.schema, table.name)
+    }) catch { error => fail store_report(error) }
+}
+
+priv fn drop_objects(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.Drop)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let is_owner = b.superuser
+    let targets = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.find_dropped(held, mut uses, wanted, around, is_owner)
+    }) catch { error => fail store_report(error) }
+    for notice in targets.notices { b.context.notices.push(notice.clone()) }
+    if targets.refusal is .Some(report) { fail report.clone() }
+    if targets.oids.is_empty() { return }
+    let drop = catalog.Drop {
+        class: if wanted.kind is .Schema { .Schema } else { .Relation },
+        oids: targets.oids.clone(),
+        behavior: if wanted.cascades { .Cascade } else { .Restrict },
+        path: targets.path.clone(),
+    }
+    let dropped = lent.held.drop(mut lent.t, command, drop) catch { error => fail change_report(error) }
+    if !dropped.is_empty() { b.context.notices.push(cascade_notice(dropped)) }
+    let being_read = tables_being_read(b)
+    for oid in targets.oids {
+        for table in being_read {
+            let falls = if wanted.kind is .Schema { table.relation.schema == oid } else { table.oid == oid }
+            if falls { fail binder.table_in_use("DROP TABLE", table.relation.name) }
+        }
+    }
+}
+
+priv fn truncate_tables(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.Truncate)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let is_owner = b.superuser
+    let being_read = [table.oid for table in tables_being_read(b)]
+    let found = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.find_truncated(held, mut uses, wanted, around, is_owner, being_read)
+    }) catch { error => fail store_report(error) }
+    let tables = match move found {
+        .Ok(tables) => tables,
+        .Err(report) => fail report,
+    }
+    lent.held.truncate(mut lent.t, command, tables) catch { error => fail change_report(error) }
+}

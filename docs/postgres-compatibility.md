@@ -10,6 +10,10 @@ Parse SQL via `tenax-parser-ffi` wrapping `libpg_query` (PostgreSQL 18), which i
 
 Link it as an archive built by its own Makefile, and convert its JSON tree by hand: every node lists the fields it accepts, so an unsupported clause is an error and never dropped silently. Do not use Blood's generated Protobuf decoder until it stops overflowing the stack on ordinary queries.
 
+The conversion limits how deeply expressions nest, because a query that uses up the stack of its thread would end the server. Too deep is PostgreSQL's error `54001`. A construct that needs more stack in the binder or the planner counts as several levels. When you add a construct that nests, add it to the tests that nest every construct up to the limit, in `pkg/parser` and `pkg/server/statements`.
+
+PostgreSQL compares the left side of `BETWEEN`, and of `IN` with columns in its list, once per bound or item, and so do we. Nested, a short statement would grow until the server has no memory left. So each statement has one allowance for all its copies, in `pkg/binder/expressions/copies.blood`, and beyond it the answer is `54001`. Whoever copies an operand charges the allowance before making the copy.
+
 ## Types, functions and operators
 
 Record: [ADR-0008](decisions/0008-postgresql-catalog-data.md)
@@ -93,15 +97,16 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A client that closes its sending side** counts as gone. PostgreSQL first answers what it has already read.
 * **No connections are kept for superusers** (`superuser_reserved_connections`).
 * **A result of `repeat`** may be as large as `tenax.result_buffer`. PostgreSQL allows 1 GB. The error is `53200 out of memory` with a `DETAIL`.
+* **The number that `bttextcmp`, `btnamecmp`, `bpcharcmp`, `byteacmp` and `uuid_cmp` return** has PostgreSQL's sign, but may have another size. PostgreSQL returns what `memcmp` of the C library gives, which differs between calls with the same arguments. Tenax returns the difference of the first bytes that differ.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 
 Not supported yet, and refused with `0A000`:
 
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
-* `VALUES` with `ORDER BY`, `LIMIT` or in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
-* In a `SELECT` from a table: views, user tables, expressions, system columns, whole rows, and columns of the types `regproc`, `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`. Only columns and `*` of one table of the system catalog are read.
-* `FunctionCall` messages for any function but those of the integer operators `+`, `-`, `*`, `/` and `%`.
+* `VALUES` in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
+* In a `SELECT` from a table: more than one table, views, system columns, whole rows, and columns of the types `regproc`, `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`.
+* `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 

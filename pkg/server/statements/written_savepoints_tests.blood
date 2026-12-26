@@ -1,0 +1,211 @@
+namespace server
+
+priv const TWO_COLUMNS: str = "(id:23/4 with a table,n:21/2 with a table)"
+priv const NOTHING_LEFT_OPEN: str = "0 reads and 0 commands"
+
+priv fn Client.left_open(mut c: Client) -> str needs { Databases, storage.KvStore } {
+    let awake = c.backend.wake_transaction()
+    let left = txn.left_open(awake.t)
+    c.backend.rest_transaction(move awake)
+    left
+}
+
+priv fn failing_statements() -> Vec<(str, str)> {
+    [
+        ("INSERT INTO t (id, n) VALUES (7, 7), (1, 7)", "23505"),
+        ("INSERT INTO t (id, n) SELECT id + 10, n / (id - 2) FROM t", "22012"),
+        ("INSERT INTO t (id, n) SELECT id + 10, n / (id - 2) FROM t RETURNING id", "22012"),
+        ("DELETE FROM t WHERE n / (id - 2) = 0 - 10", "22012"),
+        ("SELECT n / (id - 2) FROM t", "22012"),
+        ("CREATE TABLE t (a int4)", "42P07"),
+        ("CREATE TABLE new (a int4, a int4)", "42701"),
+        ("DROP TABLE missing", "42P01"),
+        ("TRUNCATE missing", "42P01"),
+    ]
+}
+
+test "a statement that fails behind a savepoint takes back what came after it, keeps what came before and leaves nothing open" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            for (query, code) in failing_statements() {
+                for is_pipeline in [false, true] {
+                    let name = "$query, is_pipeline = $is_pipeline"
+                    expect_talk(mut client, [
+                        ("BEGIN", "BEGIN | open"),
+                        ("INSERT INTO t (id, n) VALUES (1, 10)", "INSERT 0 1 | open"),
+                        ("SAVEPOINT s", "SAVEPOINT | open"),
+                        ("INSERT INTO t (id, n) VALUES (2, 20)", "INSERT 0 1 | open"),
+                    ])
+                    let said = if is_pipeline { client.talk(pipeline_of([query.clone()])) } else { client.ask(query) }
+                    std.test.assert_msg(said.contains("ERROR $code ") && said.ends_with(" | failed"), "$name: $said")
+                    std.test.assert_eq_str(name, client.left_open(), NOTHING_LEFT_OPEN)
+                    expect_talk(mut client, [
+                        ("ROLLBACK TO s", "ROLLBACK | open"),
+                        ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,10] | SELECT 1 | open"),
+                        ("INSERT INTO t (id, n) VALUES (3, 30)", "INSERT 0 1 | open"),
+                        ("COMMIT", "COMMIT | idle"),
+                        ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,10] | [3,30] | SELECT 2 | idle"),
+                        ("DELETE FROM t", "DELETE 2 | idle"),
+                    ])
+                    std.test.assert_eq(name, user_entries(world, cache.database), 0)
+                }
+            }
+        }
+    }
+}
+
+test "a write that a read-only transaction refuses leaves nothing open, and works after ROLLBACK TO" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let refused = "SAVEPOINT | SET | ERROR 25006 cannot execute INSERT in a read-only transaction | failed"
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("SAVEPOINT s; SET TRANSACTION READ ONLY; INSERT INTO t (id, n) VALUES (1, 10)", "$refused"),
+            ])
+            std.test.assert_eq_str("after the refusal", client.left_open(), NOTHING_LEFT_OPEN)
+            expect_talk(mut client, [
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("INSERT INTO t (id, n) VALUES (1, 10)", "INSERT 0 1 | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,10] | SELECT 1 | idle"),
+            ])
+        }
+    }
+}
+
+test "TRUNCATE, DROP and CREATE behind a savepoint are taken back with the rows, and stay after a RELEASE" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let changes: Vec<(str, str)> = [
+                ("TRUNCATE t", "TRUNCATE TABLE | INSERT 0 1 | open"),
+                ("DROP TABLE t; CREATE TABLE t (id int4 PRIMARY KEY, n int2)", "DROP TABLE | CREATE TABLE | INSERT 0 1 | open"),
+            ]
+            for (change, answer) in changes {
+                for keeps in [false, true] {
+                    let (end, tag) = if keeps { ("RELEASE s", "RELEASE") } else { ("ROLLBACK TO s", "ROLLBACK") }
+                    let left = if keeps { "[3,30] | SELECT 1" } else { "[1,10] | [2,20] | SELECT 2" }
+                    expect_talk(mut client, [
+                        ("INSERT INTO t (id, n) VALUES (1, 10)", "INSERT 0 1 | idle"),
+                        ("BEGIN", "BEGIN | open"),
+                        ("INSERT INTO t (id, n) VALUES (2, 20)", "INSERT 0 1 | open"),
+                        ("SAVEPOINT s", "SAVEPOINT | open"),
+                        ("$change; INSERT INTO t (id, n) VALUES (3, 30)", "$answer"),
+                        ("$end", "$tag | open"),
+                        ("SELECT id, n FROM t", "$TWO_COLUMNS | $left | open"),
+                        ("COMMIT", "COMMIT | idle"),
+                        ("SELECT id, n FROM t", "$TWO_COLUMNS | $left | idle"),
+                    ])
+                    assert client.ask("DELETE FROM t").ends_with(" | idle")
+                }
+            }
+        }
+    }
+}
+
+test "a portal bound before a savepoint shows the rows of its Bind, and a write bound there writes when it runs" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("INSERT INTO t (id, n) VALUES (1, 10)", "INSERT 0 1 | open"),
+            ])
+            let bound = client.talk([
+                parse_as("read", "SELECT id FROM t", []), parse_as("write", "INSERT INTO t (id, n) VALUES (9, 90)", []),
+                bind_same("read"), bind_same("write"), .Sync,
+            ])
+            std.test.assert_eq_str("bound", bound, "parsed | parsed | bound | bound | open")
+            expect_talk(mut client, [
+                ("SAVEPOINT s", "SAVEPOINT | open"),
+                ("INSERT INTO t (id, n) VALUES (2, 20)", "INSERT 0 1 | open"),
+            ])
+            let ran = client.talk([execute_named("write"), execute_named("read"), .Sync])
+            std.test.assert_eq_str("run behind the savepoint", ran, "INSERT 0 1 | [1] | SELECT 1 | open")
+            expect_talk(mut client, [
+                ("SELECT id FROM t", "(id:23/4 with a table) | [1] | [2] | [9] | SELECT 3 | open"),
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("SELECT id FROM t", "(id:23/4 with a table) | [1] | SELECT 1 | idle"),
+            ])
+        }
+    }
+}
+
+test "a portal that failed behind a savepoint no longer keeps its table from being dropped" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            assert client.ask("INSERT INTO t (id, n) VALUES (1, 10)") == "INSERT 0 1 | idle"
+            assert client.ask("BEGIN") == "BEGIN | open"
+            let _ = client.talk([parse_as("p", "SELECT n / (id - 1) FROM t", []), bind_same("p"), .Sync])
+            std.test.assert_eq_str("bound", client.ask("SAVEPOINT s; TRUNCATE t"), "SAVEPOINT | ${pair_in_use("TRUNCATE")} | failed")
+            assert client.ask("ROLLBACK TO s") == "ROLLBACK | open"
+            std.test.assert_eq_str("run", client.talk([execute_named("p"), .Sync]), "ERROR 22012 division by zero | failed")
+            std.test.assert_eq_str("run", client.left_open(), NOTHING_LEFT_OPEN)
+            expect_talk(mut client, [
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("DROP TABLE t", "DROP TABLE | open"),
+                ("COMMIT", "COMMIT | idle"),
+            ])
+        }
+    }
+}
+
+test "a savepoint before every statement on one row costs the last of them no more than the first" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            for releases in [false, true] {
+                let client = select_client(cache.database)?
+                assert client.ask("BEGIN") == "BEGIN | open"
+                let times: Vec<u64> = []
+                for _ in 0..8 {
+                    let began = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+                    for _ in 0..200 {
+                        let write = client.ask("SAVEPOINT s; INSERT INTO t (id, n) VALUES (1, 1); DELETE FROM t WHERE id = 1")
+                        assert write == "SAVEPOINT | INSERT 0 1 | DELETE 1 | open"
+                        if releases { assert client.ask("RELEASE s") == "RELEASE | open" }
+                    }
+                    let ended = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+                    times.push((ended - began) / 1_000_000)
+                }
+                let first = times[0] + times[1]
+                let last = times[6] + times[7]
+                std.test.assert_msg(last <= 2 * first + 100, "$times ms, releases = $releases")
+                assert client.ask("ROLLBACK") == "ROLLBACK | idle"
+            }
+        }
+    }
+}

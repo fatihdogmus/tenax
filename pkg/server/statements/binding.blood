@@ -7,7 +7,9 @@ priv struct TableUse {
     tables: binder.Tables
 }
 
-priv fn is_query(body: parser.StatementBody) -> bool { body is .Select { .. } | .SelectFrom { .. } | .Values { .. } }
+priv fn is_query(body: parser.StatementBody) -> bool {
+    body is .Select { .. } | .SelectFrom { .. } | .Values { .. } || is_write(body)
+}
 
 priv fn is_undecided(oid: u32) -> bool { oid == 0 || oid == UNKNOWN_TYPE }
 
@@ -41,20 +43,33 @@ priv fn bind_statement(
     around: binder.Surroundings,
     parameters: binder.ParameterTypes,
 ) -> plan.BoundStatement
-    needs { Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones }
     fails { wire.Report }
 {
+    let defaults = if body is .Insert(_) { stored_defaults(tables)? } else { [] }
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let outcome = facts.with({ known => try binder.bind(body, tables, around, known, parameters) })
+    let outcome = facts.with({ known => try binder.bind(body, tables, around, known, parameters, defaults) })
     match move outcome {
         .Ok(found) => found,
         .Err(report) => fail report,
     }
 }
 
+priv fn stored_defaults(tables: binder.Tables) -> Vec<Option<parser.Expression>>
+    needs { parser_ffi.SqlParser }
+    fails { wire.Report }
+{
+    let .Some(target) = tables.wanted[0] else { return [] }
+    let defaults: Vec<Option<parser.Expression>> = []
+    for column in target.relation.columns {
+        defaults.push(if column.default is .Some(text) { .Some(parser.expression(text)?) } else { .None })
+    }
+    defaults
+}
+
 priv fn declared_types(b: Backend, given: Vec<u32>) -> Vec<plan.ColumnType>
-    needs { Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones }
     fails { wire.Report }
 {
     let nothing: parser.StatementBody = .Select { targets: [], filter: .None, ending: parser.Ending {} }
@@ -62,12 +77,15 @@ priv fn declared_types(b: Backend, given: Vec<u32>) -> Vec<plan.ColumnType>
 }
 
 priv fn check_permission(superuser: bool, query: plan.Query) fails { wire.Report } {
+    if superuser { return }
     for source in query.sources {
-        if source is .Table(read) && read.table == catalog.PG_AUTHID && !superuser {
-            fail permission_denied("pg_authid")
-        }
+        let .Table(read) = source else { continue }
+        if read.table == catalog.PG_AUTHID { fail permission_denied("pg_authid") }
+        if read.table >= catalog.FIRST_USER_OID { fail only_for_superusers() }
     }
 }
+
+priv fn only_for_superusers() -> wire.Report { unsupported("a table of a user, for a role that is no superuser,") }
 
 priv fn plan_statement(
     mut b: Backend,
@@ -81,22 +99,29 @@ priv fn plan_statement(
             check_permission(b.superuser, query)?
             operator
         },
-        .Insert(_) | .Update(_) | .Delete(_) | .Utility(_) => fail unsupported("a statement that is no query"),
+        .Insert(insert) => {
+            let operator = planner.plan_insert(insert, values, mut b.context)?
+            if insert.source is .Query { query, .. } { check_permission(b.superuser, query)? }
+            if !b.superuser { fail only_for_superusers() }
+            operator
+        },
+        .Delete(delete) => {
+            let operator = planner.plan_delete(delete, values, mut b.context)?
+            if !b.superuser { fail only_for_superusers() }
+            operator
+        },
+        .Update(_) | .Utility(_) => fail unsupported("a statement that is no query"),
     }
 }
 
 priv fn plan_again(mut b: Backend, mut lent: SessionTransaction, portal: Portal) -> Option<plan.Operator>
-    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let .Some(kept) = portal.table_binding else { return .None }
-    let around = surroundings(b)?
-    let tables = look_up_tables(mut lent, kept.table_use.body, around)?
-    if tables == kept.table_use.tables { return .None }
-    let given: Vec<u32> = [decided.oid for decided in kept.parameters]
-    let bound_again = bind_statement(kept.table_use.body, tables, around, .Given(given))?
-    if !has_same_rows(portal.columns, bound_again.output) { fail changed_result_type() }
-    .Some(plan_statement(mut b, bound_again.body, kept.values)?)
+    let newer = prepared_again(b, mut lent, kept.table_use, kept.parameters, portal.columns)?
+    let .Some(Prepared { meaning: .Bound(statement), .. }) = newer else { return .None }
+    .Some(plan_statement(mut b, statement, portal.values)?)
 }
 
 priv fn has_same_rows(before: Option<Vec<plan.OutputColumn>>, now: Option<Vec<plan.OutputColumn>>) -> bool {
