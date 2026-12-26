@@ -19,7 +19,7 @@ tenax user NAME [--superuser] [--iterations 4096]
 
 Several servers may start at the same time, also on an empty cluster. If the cluster does not answer, the server waits for it and does not end. It writes nothing before the first step has succeeded.
 
-If two servers create the same database, one of them is first, and the other one waits until that database is complete. If its creator dies halfway, another server that needs the database makes it again, after the same unfinished one has been there for 20 seconds on its own clock.
+If two servers create the same database, one of them is first, and the other one uses that database. If a creator dies halfway, nobody sees [what it wrote](catalog.md), and another server that needs the database makes it at once.
 
 Every value is checked once at the start. A bad one ends the program with exit code 1 and one line on standard error. A command line that cannot be read ends it with exit code 2. After a [shutdown](#shutdown), the exit code is 0 if it finished in time, and 1 otherwise. It is also 1 if the server ended because of an [unknown format](#an-unknown-stored-format).
 
@@ -155,7 +155,7 @@ The databases of the cluster are the rows of `pg_database`. The server keeps the
 |---|---|
 | A usable database | its session, and the database stays open |
 | No such database | `3D000 database "..." does not exist` |
-| A database that is not complete | `55000 cannot connect to invalid database "..."` |
+| A database with `datconnlimit` -2, which PostgreSQL gives to one that is half dropped | `55000 cannot connect to invalid database "..."` |
 | No answer from FoundationDB in a few seconds | `58030 could not look up database "..." in FoundationDB` |
 | 256 look-ups wait already | `53300 sorry, too many clients already` |
 

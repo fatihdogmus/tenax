@@ -46,7 +46,8 @@ A conflict range on the single global key would abort every running write transa
 
 * **The cluster** is started in one transaction: the format version, the counter for OIDs and the shared catalog tables. Two servers may try it at once, and starting again changes nothing.
 * **OIDs** come in blocks from one counter for the whole cluster, in a short transaction of their own, beginning with 16384. A block that is not used up is lost. No OID is given out twice.
-* **A new database** does not fit into one transaction. Its row in `pg_database` is written first, with `datconnlimit` -2, which PostgreSQL also uses for a database that is not whole. Then come the rows of its catalog, in several transactions, and at last the limit becomes -1. A database with -2 cannot be opened. Creating the name again replaces it by a new one with another OID, also while the first creator is still at work. So whoever finds an unfinished database first waits [until its creator must have died](server.md#start).
+* **A new database** does not fit into one transaction. The rows of its catalog are written first, in several transactions under a new OID, where nobody looks. Its row in `pg_database` comes last, in one transaction that also checks that the name is still free. So a database is listed only when it is whole, and of several creators of one name exactly one wins. If a creator dies, its rows stay under an OID that is never used again. Nothing removes them yet.
+* **`CREATE DATABASE` cannot be undone,** so it runs only outside a transaction block, as in PostgreSQL. A cancel or a timeout ends it until its last commit begins. `template0` and `template1` exist only as names: a new database is always made from PostgreSQL's catalog data, never copied. `DROP DATABASE` checks everything that PostgreSQL checks, but does not drop yet.
 
 ## Using `tenax-catalog`
 
