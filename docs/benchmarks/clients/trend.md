@@ -1,0 +1,8 @@
+# clients: the trend
+
+Transactions per second: more is better. The first line is [PostgreSQL's reference](postgres.md), and below it are all runs of Tenax, the oldest first. `testkit bench` writes this page.
+
+| | reads by key, 1 client | reads by key, 8 clients | reads by key, 32 clients | inserts of one row, 1 client | inserts of one row, 8 clients | inserts of one row, 32 clients |
+|---|---|---|---|---|---|---|
+| **PostgreSQL** | **10101** | **68878** | **167774** | **2632** | **12362** | **31748** |
+| [2026-12-26T0815-5e56dfdc942d](runs/2026-12-26T0815-5e56dfdc942d.md) | 707 | 5401 | 10106 | 264 | 1955 | 4423 |
