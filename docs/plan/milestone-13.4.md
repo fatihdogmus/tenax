@@ -9,5 +9,6 @@
 ## Exit criteria
 
 * [ ] **100% of Tier A + Tier B** passes in order-aware mode (serially and in parallel) with frozen expected files and an empty or owner-approved ledger.
+* [ ] The owner has looked again at every entry left in `testkit/given_up.toml`, such as those of `prepared_xacts`, and each reason still holds.
 * [ ] The nightly rate on newly generated queries has not fallen during the climb.
 * [ ] All isolation specs of groups 1 to 3 pass under the rules of [ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md) and the owner's rule for group 3.

@@ -98,6 +98,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **No connections are kept for superusers** (`superuser_reserved_connections`).
 * **A result of `repeat`** may be as large as `tenax.result_buffer`. PostgreSQL allows 1 GB. The error is `53200 out of memory` with a `DETAIL`.
 * **The number that `bttextcmp`, `btnamecmp`, `bpcharcmp`, `byteacmp` and `uuid_cmp` return** has PostgreSQL's sign, but may have another size. PostgreSQL returns what `memcmp` of the C library gives, which differs between calls with the same arguments. Tenax returns the difference of the first bytes that differ.
+* **`cbrt`, `exp`, `ln`, `log10` and `power` on `float8`** may differ in the last digit, so `cbrt(0.5)` ends in `7` and not in `8`. PostgreSQL calls the C library here, and Tenax the functions of Blood. `numeric` is exact. The comparison with PostgreSQL rounds these functions. Whether this stays is decided in [Milestone 6](plan/milestone-6.md#to-decide-with-the-owner).
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 
 Not supported yet, and refused with `0A000`:

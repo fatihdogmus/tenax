@@ -33,6 +33,8 @@ We chose **a number per command for queries, and the latest write for checks**, 
 * Every *command* gets the next number of its transaction, and its writes carry it. A command is a statement of the client, a cascading action of a
   foreign key, or a statement inside a function or trigger.
 * A query sees writes with a lower number than its own. A half-read result keeps the number it began with.
+* One exception: the writes of an `INSERT`, `UPDATE` or `DELETE` with `RETURNING` whose rows were fetched only in part stay invisible to other
+  commands until a later command has ended, as in PostgreSQL.
 * A check for a unique key, for `ON CONFLICT` or for a foreign key sees the latest write, also one of its own command.
 * Before a command changes a row, it looks at who wrote it last. If it was the same command, the row is left alone, or the statement fails where
   PostgreSQL does.

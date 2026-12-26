@@ -1,0 +1,8 @@
+# lists: the trend
+
+The median in milliseconds: less is better. The first line is [PostgreSQL's reference](postgres.md), and below it are all runs of Tenax, the oldest first. `testkit bench` writes this page.
+
+| | 10 keys in a list | 1,000 keys in a list | 10,000 keys in a list | 10,000 values in a list, no key | every key of the table in a list |
+|---|---|---|---|---|---|
+| **PostgreSQL** | **0.23** | **2.48** | **21.13** | **24.31** | **148.71** |
+| [2026-12-26T0815-5e56dfdc942d](runs/2026-12-26T0815-5e56dfdc942d.md) | 167.20 | 2368.45 | 22363.24 | 22221.88 | 144548.38 |

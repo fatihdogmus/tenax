@@ -1,0 +1,8 @@
+# filters: the trend
+
+The median in milliseconds: less is better. The first line is [PostgreSQL's reference](postgres.md), and below it are all runs of Tenax, the oldest first. `testkit bench` writes this page.
+
+| | a filter that finds one row | a filter that finds half of the table | a text pattern that finds one row in 100 | the first match, near the end of the table | the first 10 rows in another order | the whole table in another order |
+|---|---|---|---|---|---|---|
+| **PostgreSQL** | **6.69** | **25.19** | **17.64** | **6.35** | **12.16** | **76.98** |
+| [2026-12-26T0815-5e56dfdc942d](runs/2026-12-26T0815-5e56dfdc942d.md) | 148.08 | 237.49 | 174.88 | 547.64 | 174.68 | 486.89 |

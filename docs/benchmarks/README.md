@@ -1,8 +1,82 @@
 # Tenax benchmarks
 
-Tenax runs the same kinds of benchmarks CockroachDB and YugabyteDB publish, so that its results can be read next to theirs. The [plan](plan/README.md) says when each one runs; this file says what it is and how to run it fairly.
+Each benchmark has a folder of its own. We run them again and again, so that a trend shows and not a single number.
 
-Records: [published benchmarks](choices.md#published-benchmarks) on which benchmarks, [one development machine](choices.md#one-development-machine) on where they run.
+| Benchmark | What it asks | Results |
+|---|---|---|
+| [keys](keys/README.md) | How fast are rows read by their key? | [trend](keys/trend.md), [PostgreSQL](keys/postgres.md) |
+| [lists](lists/README.md) | How fast is `IN` with 10 to 100,000 items? | [trend](lists/trend.md), [PostgreSQL](lists/postgres.md) |
+| [filters](filters/README.md) | How fast are filters and sorts that no key helps? | [trend](filters/trend.md), [PostgreSQL](filters/postgres.md) |
+| [writes](writes/README.md) | How fast are inserts and deletes? | [trend](writes/trend.md), [PostgreSQL](writes/postgres.md) |
+| [clients](clients/README.md) | How much do 1, 8 and 32 clients get done at once? | [trend](clients/trend.md), [PostgreSQL](clients/postgres.md) |
+
+In each folder:
+
+| File | What it holds | Who writes it |
+|---|---|---|
+| `README.md` | What is measured, and how it is run against Tenax and PostgreSQL | We do |
+| `postgres.md` | The one reference of PostgreSQL that every run is compared with | `testkit bench` |
+| `trend.md` | All runs under each other, below the reference | `testkit bench` |
+| `runs/DATE-COMMIT.md` | One run: its results, how it was run, and **what to improve next** | `testkit bench`, and we write the part about improvements |
+
+The `.json` files hold every single time that was measured. The pages are made from them.
+
+The [benchmarks that are still to come](#3-workloads) are those that CockroachDB and YugabyteDB publish. The [plan](../plan/README.md) says when each one runs.
+
+## Run the benchmarks
+
+You need Linux on x86-64, 8 GB of free memory and about 5 GB of free disk. Run everything from the root of the repository.
+
+**Once for each checkout:** do steps 1 to 4 of [Set up](../../testkit/README.md#set-up). They install the tools and download libraries with pinned versions and checksums. Then build the image with PostgreSQL 18.6:
+
+```sh
+docker compose build oracle
+```
+
+**For each run:**
+
+1. Take the newest `main`, without changes of your own. `git status --short` must print nothing.
+
+   ```sh
+   git switch main
+   git pull --ff-only
+   ```
+
+2. Build both programs. Build `testkit` without `--dev` here, or the client is slower than what it measures.
+
+   ```sh
+   blood build server.main -o testkit/out/tenax
+   blood build testkit.main -o testkit/out/testkit-bench
+   ```
+
+3. Stop other work on the machine: builds, tests, other containers. The runner refuses to start if the load of the last minute is above a quarter of the processors, which is 8 of 32. `uptime` shows it.
+4. Run all benchmarks, or one of them with `--only keys`:
+
+   ```sh
+   testkit/out/testkit-bench bench --tenax testkit/out/tenax
+   ```
+
+5. Open each new page in `runs/`. Write under "What to improve next" why the slow lines are slow, how you found out, and what to change. Look at the line of the run before: did the last improvement work?
+6. Commit the folder `docs/benchmarks`.
+
+**To measure another commit,** such as an older one or a branch, build only `tenax` there, in a worktree with the libraries of [Set up](../../testkit/README.md#set-up). Then run step 4 in the first checkout with `--tenax /path/of/the/worktree/testkit/out/tenax`. The runner takes the commit from the checkout that holds the program, so the program must be built from that commit.
+
+**What the runner does,** the same way each time:
+
+* It starts one FoundationDB process (`memory` engine, one copy), one Tenax server and one PostgreSQL 18.6 container, all empty, on this machine. Tenax and PostgreSQL have their default settings, so PostgreSQL waits for the disk at each commit (`fsync` on). At the end it removes all three.
+* FoundationDB gets 4 GiB for data, far more than the benchmarks need. It slows down all writers when less than 100 MB is free, so a small store would measure that and not Tenax.
+* It loads the same 100,000 rows into both, and runs `VACUUM ANALYZE` on PostgreSQL. Row number `n` always holds the same values, so nothing is random except which rows many clients read.
+* It takes three rounds. In each round every statement runs up to 10 times on Tenax and then on PostgreSQL, over one connection to `127.0.0.1`. A statement for which this takes longer than 3 seconds runs fewer times, but at least once a round. A statement may take at most 5 minutes.
+* A time runs from sending the statement until the last row has arrived. The first runs count too, so the greatest time often shows a cold start. Read the median.
+* **It compares every answer.** If Tenax and PostgreSQL disagree about any row, the run fails and nothing is saved.
+
+**To try something out** while you work, add `--draft`. It also runs on a busy machine and with uncommitted changes, and takes other sizes such as `--rows 10000 --rounds 1`. It saves nothing, because nobody could repeat it.
+
+**The reference of PostgreSQL** is set by the first run and then stays, so that all runs are compared with the same values. Each run still measures PostgreSQL. If "PostgreSQL in this run" is far from the reference, the machine was slower or faster that day, and Tenax's times changed for the same reason. Set a new reference with `--new-reference` only after moving to another machine, another PostgreSQL version, or other statements, and say so in the commit.
+
+**What these numbers do not show:** All programs share one machine, so there is no network between them, and FoundationDB keeps one copy. A real cluster is slower for a single statement and can serve more clients.
+
+Records: [published benchmarks](../choices.md#published-benchmarks) on which benchmarks, [one development machine](../choices.md#one-development-machine) on where they run.
 
 ## 1. Rules
 
@@ -10,7 +84,7 @@ Records: [published benchmarks](choices.md#published-benchmarks) on which benchm
 2. **Published numbers are a reference, not a target.** The owner sets targets after Milestone 7, from measured data. Nobody tunes for a benchmark before then.
 3. **No special cases.** Never detect a benchmark's tables or queries in engine code. Anything tuned for a run must be a documented setting any user can change.
 4. **Compare like with like.** Only put two results side by side if machine type, machine count, copies of the data, data size and client settings match, or the differences are listed next to the numbers. Count FoundationDB's machines as part of Tenax's cluster: the other systems store data on the same machines that run SQL.
-5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](choices.md#rocksdb-for-fault-tests-and-benchmarks), exact commands, raw output, and runs that went badly.
+5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](../choices.md#rocksdb-for-fault-tests-and-benchmarks), exact commands, raw output, and runs that went badly.
 6. **Always report the retry rate.** Tenax answers contention with `40001` where others wait on locks. Report successful transactions per second, latency at p50, p95 and p99 **including retries**, the `40001` rate and the rate of other errors.
 7. **Name TPC workloads honestly.** Ours are "derived from TPC-C" and "derived from TPC-H", unaudited, and not comparable to published TPC results.
 
@@ -59,7 +133,7 @@ Notes:
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
 * **Scan and write:** Report the share of scanning transactions that commit, for Tenax and for PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE`. The mix follows [Wang and others](https://arxiv.org/pdf/1605.04292), section 8.4. There, a database that checks reads only at commit, like FoundationDB, fell below 20% of the throughput of snapshot isolation at 60 threads. That one ran in memory and kept a single version of each row, so its number is a warning and not a prediction.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.
-* **TPC-H:** Queries longer than five seconds must [renew their snapshot](transactions.md#renewing-the-snapshot), and fail if their data changes. Use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
+* **TPC-H:** Queries longer than five seconds must [renew their snapshot](../transactions.md#renewing-the-snapshot), and fail if their data changes. Use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
 * **Not adopted:** TPC-E, TPC-DS and vector benchmarks. They test things v1.0 does not aim at.
 
 ### Tools and licences
@@ -70,7 +144,7 @@ Notes:
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
-**CockroachDB's benchmark code** may be used from `v23.2.15` only ([CockroachDB's code](choices.md#code-from-cockroachdb)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
+**CockroachDB's benchmark code** may be used from `v23.2.15` only ([CockroachDB's code](../choices.md#code-from-cockroachdb)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
 
 Pins go in `docs/VERSIONS.md`. `tenax-testkit` holds the configuration files and the runner that starts a cluster, loads data, runs the workload, checks consistency and writes one result file per run.
 

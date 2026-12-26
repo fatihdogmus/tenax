@@ -6,7 +6,7 @@ How work is split, checked, committed and approved, and the rules for CI.
 
 **A document changes only when a decision, a rule or something users see changes.** Most changes to code touch no document.
 
-* **Never written down:** test results and numbers, dates, commits, progress, and what a reader can see in the code or in a workflow file. CI has the results, and Git the history.
+* **Never written down:** test results and numbers, dates, commits, progress, and what a reader can see in the code or in a workflow file. CI has the results, and Git the history. The one exception is [benchmarks](benchmarks/README.md): the result of every run is kept, so that the trend shows.
 * **Before you add a sentence,** ask whether the next ordinary change to the code would make it wrong. If so, leave it out.
 * **What belongs in a document:** how something is designed and why, traps that the code cannot show, and how to run things.
 * **The [plan](plan/README.md)** changes when a criterion is met, which ticks its box, and when the owner decides something.
@@ -16,6 +16,7 @@ How work is split, checked, committed and approved, and the rules for CI.
 ## Working agreement
 
 * **Coordination:** One orchestrator splits the work and integrates the results. Each worker gets its own Git worktree and a brief that names the files it may change; no two workers change the same file at the same time. The orchestrator reads every change in full and runs the checks itself before merging it; a worker's report is not proof. Every brief that touches Blood code tells the worker to load the `blood` skill first, and every brief that changes behaviour tells it to load and follow the `tdd` skill. The orchestrator sends back work whose tests were never shown to fail.
+* **Removing a worktree:** Whoever removes one deletes its store in Blood's cache in the same step, because Blood never does. `grep -l '"physical_path":"/path/of/the/worktree"' ~/.cache/blood/v1/ws/*/origin` finds it, and the folder of that file goes. Containers and images that only this worktree used go too, but nothing that belongs to another project.
 * **Small, atomic changes:** One behavior or bug fix per change, always paired with shrinking PBT or `bt1_` DST regression tests.
 * **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
 * **Owner decisions:** Work stops at the [gates of the plan](plan/README.md#when-the-owner-approves) until the owner approves. Between them the main session decides what is next, and shows each part when it is done. Accepted [decision records](decisions/README.md) are locked: only the owner accepts, replaces or rejects one, and nothing may be built on a proposed one. Ledger entries, statements that are given up, tier changes and dependency changes always need the owner too. The [weekly Blood upgrade](choices.md#weekly-blood-upgrade) is the one exception.
