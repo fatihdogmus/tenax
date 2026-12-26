@@ -116,7 +116,7 @@ A statement that waits for FoundationDB does not wait until then. The watching t
 * An entry belongs to one job and is gone when the job is done. So an interruption that comes too late finds nothing, and never hits the next statement or another client.
 * `COMMIT` and `ROLLBACK` are never interrupted.
 
-The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that stands in the queue or sleeps. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and the timeout both happen during a wait, the error names the first one. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
+The watching task also keeps the [time limits of a session](#time-limits-of-a-session). A connection has at most one entry in its list of deadlines, so an idle client costs no work. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and a timeout both happen during a wait, the error names the first one. A `Connection` has no clock. Its caller tells it the time (`tell_time`), and that the client has taken everything and is silent (`begin_silence`). It answers with the deadline for its work (`work_deadline`) or for the silence (`silence_deadline`).
 
 A socket event names its client by a number that is never used twice. An event that was reported before its client left therefore finds nobody. The session number of a client that left is free again only at the end of the turn.
 
@@ -214,7 +214,10 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `tenax.max_running_statements` | 64 | Statements wait. |
 | `tenax.max_waiting_statements` | 1000 | `53000` |
 | `tenax.queue_timeout` | 1 s | `53000` |
-| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it. |
+| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it, like the next three. |
+| `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
+| `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
+| `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
 | `tenax.result_buffer` | 16 MiB | The server stops making the answer until the client has taken enough of it. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
@@ -224,13 +227,6 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `tenax.leave_time` | 3 s | The [shutdown](#shutdown) begins. Until then the server is leaving. 0 means no time to leave. |
 | `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout` | 0 | 0 means the value of the operating system. |
 
-The clock of `statement_timeout` follows PostgreSQL's:
-
-* Each statement of a simple query has its own time. It starts with the value that holds at that moment, so a `SET` earlier in the same string counts. The time to parse the string belongs to the first statement.
-* In the extended protocol it starts with the first `Parse`, `Bind`, `Describe` or `Execute`, and stops when an `Execute` has returned its last row, and at `Sync`. It goes on while the client is silent. If it runs out then, the error comes with the next message, and that message is not done.
-* A function call has a time too.
-* The time in the queue counts. `COMMIT` and `ROLLBACK` have no limit.
-
 Messages have limits that are not settings:
 
 * A message of more than 64 MiB is thrown away like one that finds no memory, and its statement fails with `53200`.
@@ -239,6 +235,30 @@ Messages have limits that are not settings:
 * A client that has begun a message larger than 16 KiB must send something every 60 seconds. If it does not, it is disconnected without a word, because the memory for the message is kept for it.
 
 A refusal happens only after the start-up packet is read, because only then does the server know whether it is a cancel request. So the server also holds the sockets of clients that it will refuse, at most `tenax.max_unfinished_logins` of them. When one more arrives, it closes the one that came first, without a word. This way clients that connect and stay silent cannot keep a cancel request out.
+
+### Time limits of a session
+
+All clocks follow PostgreSQL's. That of `statement_timeout`:
+
+* Each statement of a simple query has its own time. It starts with the value that holds at that moment, so a `SET` earlier in the same string counts. The time to parse the string belongs to the first statement.
+* In the extended protocol it starts with the first `Parse`, `Bind`, `Describe` or `Execute`, and stops when an `Execute` has returned its last row, and at `Sync`. It goes on while the client is silent. If it runs out then, the error comes with the next message, and that message is not done.
+* A function call has a time too.
+* The time in the queue counts. `COMMIT` and `ROLLBACK` have no limit.
+
+That of `transaction_timeout`:
+
+* It starts with the first work of a transaction, also with a `Parse`, and again after `COMMIT` and `ROLLBACK` with `AND CHAIN`. It goes on while statements wait, run or sleep, and while the client is silent or slow to take its answer.
+* It stops when the commit begins, so a commit that was sent is never reported as timed out. It also stops at every error: a failed block has only the idle limit.
+* A `SET` inside the transaction starts it if none runs, and stops it with 0. Any other new value counts from the next transaction on.
+
+Those of the two idle limits:
+
+* They start when the client has taken its whole answer, and stop when its next message is complete. A pipeline without `Sync` is not idle.
+* A failed block counts as idle in a transaction.
+
+`statement_timeout` and `idle_in_transaction_session_timeout` count only if they are shorter than `transaction_timeout` or if that is 0.
+
+A session that ends this way gives up its transaction, its place and its position in the queue at once. Only its last rows and the error still wait for a slow client, for a limited time.
 
 ### The memory of statements
 

@@ -51,7 +51,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 * **The loop.** Call `next()` until it returns `Receive`, `Pause` or `Close`. `Send` and `Cancel` are done at once and followed by another `next()`. Call `push` only after `Receive`, or memory is no longer bounded.
 * **`Pause`** means that a statement sleeps. Call `resume()` when the time is over. `next()` repeats the same `Pause` until then, so keep the moment at which it ends.
-* **The time.** Call `tell_time(now)` before each `next()` and `run()`, and again at `statement_deadline()` while the statement waits or sleeps. Without it, `statement_timeout` does nothing.
+* **The time.** Call `tell_time(now)` before each `next()` and `run()`, again at `work_deadline()` while the statement waits or sleeps, and at `silence_deadline()` while the client is silent. Call `begin_silence(now)` when the client has taken everything and has to send something. Without them, the [time limits](server.md#time-limits-of-a-session) do nothing.
 * **At any time** a cancel, a shutdown, the end of `authentication_timeout` or a lost client may come: `cancel()`, `shut_down()`, `pass_deadline()`, `lose_client()`.
 * **The secret for cancel requests** is 32 random bytes. A client of protocol 3.0 is told only the first four, so after the login give `told_secret()` to `ServerSessions.replace_secret`.
 * **Users and databases** come from the service `Directory`. None of the calls above computes a password hash. Only `Verifier.make` is slow, and it is needed only when a password is set.
@@ -68,7 +68,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 * `pkg/settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand.
 * A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
-* Of the timeouts, `statement_timeout` works ([server.md](server.md#limits)). `lock_timeout`, `transaction_timeout` and `idle_in_transaction_session_timeout` are accepted and have no effect yet.
+* The timeouts work as [in PostgreSQL](server.md#time-limits-of-a-session). Only `lock_timeout` is accepted and has no effect yet.
 * Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).
 
 ## The session

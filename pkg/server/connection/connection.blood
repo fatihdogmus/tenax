@@ -63,7 +63,7 @@ priv struct Served {
     sizes: Sizes
     work: Option<wire.Work>
     pause: Option<u64>
-    clock: StatementClock
+    clocks: SessionClocks
     is_under_way: bool
     answers: u64
     reservation: Reservation
@@ -192,12 +192,22 @@ pub fn Connection.resume(mut c: Connection) needs { Databases } {
 
 pub fn Connection.tell_time(mut c: Connection, now: u64) needs { Databases } {
     let .Some(served) = std.mem.take(mut c.served) else { return }
-    if served.clock.runs_out(now) { let _ = served.feed(.Cancel, mut c.outbox) }
+    served.tell_time(now, mut c.outbox)
     c.keep(served)
 }
 
-pub fn Connection.statement_deadline(c: Connection) -> Option<u64> {
-    if c.served is .Some(served) && served.clock is .Running { until } { .Some(until) } else { .None }
+pub fn Connection.begin_silence(mut c: Connection, now: u64) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    served.clocks.idle.begin(now)
+    c.served = .Some(served)
+}
+
+pub fn Connection.work_deadline(c: Connection) -> Option<u64> {
+    if c.served is .Some(served) { served.clocks.work_deadline() } else { .None }
+}
+
+pub fn Connection.silence_deadline(c: Connection) -> Option<u64> {
+    if c.served is .Some(served) { served.clocks.silence_deadline() } else { .None }
 }
 
 pub fn Connection.ends_transaction(c: Connection) -> bool {
@@ -336,13 +346,13 @@ priv fn Connection.open(
         server_version: c.server_version.clone(),
     }
     c.secret.truncate(request.secret_length)
-    c.served = .Some(Served {
+    let served = Served {
         session: wire.Session.new(),
         backend: Backend.new(identity, known, c.sizes.largest_answer),
         sizes: c.sizes,
         work: .None,
         pause: .None,
-        clock: .Stopped,
+        clocks: SessionClocks {},
         is_under_way: false,
         answers: 0,
         reservation: .Unasked,
@@ -350,7 +360,9 @@ priv fn Connection.open(
         rows: 0,
         ends: [],
         is_closed: false,
-    })
+    }
+    served.await_message()
+    c.served = .Some(served)
     wire.LoginEvent.Opened { parameters, process: c.process, secret: c.secret.clone() }
 }
 
@@ -407,7 +419,8 @@ priv fn Served.advance(
         .Ok(.None) => return .Some(.Receive),
     }
     s.has_read_message = true
-    let told = if s.clock is .RanOut { timeout_instead_of(event) } else { event }
+    s.clocks.idle = .Stopped
+    let told = if s.clocks.statement is .RanOut { timeout_instead_of(event) } else { event }
     let _ = s.feed(told, mut outbox)
     Option.None
 }
@@ -433,8 +446,25 @@ priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
         s.work = .Some(work)
         return
     }
+    let is_too_late = s.clocks.is_transaction_first() && Interruption.cause() is .Some(.TimedOut)
+    if is_too_late { return s.end_late_work(mut outbox) }
     if work is .Prepare { .. } { s.backend.forget_parsed() }
+    if !(work is .Commit { .. }) { s.time_transaction() }
     s.take_answer(answer, mut outbox)
+}
+
+priv fn Served.end_late_work(mut s: Served, mut outbox: wire.Outbox) needs { Databases } {
+    let _ = s.feed(.TimedOut(.Transaction), mut outbox)
+    if !s.is_closed { let _ = s.feed(.Failed(canceled_by_timeout()), mut outbox) }
+}
+
+priv fn Served.time_transaction(mut s: Served) {
+    if !(s.session.status() is .Failed) { s.clocks.transaction.enable(s.backend.transaction_timeout()) }
+}
+
+priv fn Served.await_message(mut s: Served) {
+    s.clocks.idle = .Stopped
+    s.clocks.idle.enable(s.backend.idle_timeout(s.session.status()))
 }
 
 priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.Outbox) needs { Databases } {
@@ -452,6 +482,7 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
     let is_in_block = s.session.status() is .InTransaction
     let has_statement = s.session.has_statement()
     let is_message = event is .Message(_)
+    let has_committed = event is .Committed
     if event is .ConnectionLost && has_statement {
         if s.work is .Some(work) { s.backend.watch_for(work) }
         s.end_statement(CONNECTION_LOST)
@@ -463,6 +494,7 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
         },
     }
     if is_in_block && s.session.status() is .Failed { s.backend.fail() }
+    if has_committed && s.session.status() is .InTransaction { s.time_transaction() }
     if is_message && actions.any({ action => action is .Send(.ErrorResponse(_)) }) { s.backend.watch(.None) }
     let is_said = true
     let is_closing = actions.any({ action => action is .Close })
@@ -475,19 +507,26 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
                     s.is_under_way = !(status is .Idle)
                     s.backend.forget_parsed()
                     s.report_changes(mut outbox)
+                    if status is .Idle { s.clocks.transaction = .Stopped }
+                    s.await_message()
                 }
+                if message is .ErrorResponse(_) { s.clocks.transaction = .Stopped }
                 if has_statement || !is_closing {
                     let is_end = s.count(message)
                     has_statement = has_statement && !is_end
                 }
-                if stops_the_clock(message) { s.clock = .Stopped }
+                if stops_the_clock(message) { s.clocks.statement = .Stopped }
                 if !say(mut outbox, message) { is_said = false }
             },
             .Flush => outbox.flush(),
             .Settle => outbox.settle(),
             .Start(work) => s.start(work),
             .Interrupt => s.interrupt(mut outbox),
-            .Rollback { chain } => s.backend.roll_back(chain),
+            .Rollback { chain } => {
+                s.backend.roll_back(chain)
+                s.clocks.transaction = .Stopped
+                if chain { s.time_transaction() }
+            },
             .ForgetStatement(number) => s.backend.forget_statement(number),
             .ForgetPortal(number) => s.backend.forget_portal(number),
             .Close => { s.is_closed = true },
@@ -520,12 +559,24 @@ priv fn Served.report_changes(mut s: Served, mut outbox: wire.Outbox) {
 
 priv fn Served.start(mut s: Served, move work: wire.Work) {
     let limit: u64 = if s.backend.ends_transaction(work) { 0 } else { s.backend.statement_timeout() }
-    s.clock.enable(limit)
+    s.clocks.statement.enable(limit)
+    if work is .Commit { .. } { s.clocks.transaction = .Stopped } else { s.time_transaction() }
     s.work = .Some(work)
 }
 
+priv fn Served.tell_time(mut s: Served, now: u64, mut outbox: wire.Outbox) needs { Databases } {
+    s.clocks.statement.begin(now)
+    s.clocks.transaction.begin(now)
+    if s.clocks.statement.runs_out(now) { let _ = s.feed(.Cancel, mut outbox) }
+    if s.clocks.transaction.runs_out(now) { let _ = s.feed(.TimedOut(.Transaction), mut outbox) }
+    if s.clocks.idle.runs_out(now) {
+        let limit: wire.Timeout = if s.session.status() is .Idle { .IdleSession } else { .IdleInTransaction }
+        let _ = s.feed(.TimedOut(limit), mut outbox)
+    }
+}
+
 priv fn Served.interrupt(mut s: Served, mut outbox: wire.Outbox) needs { Databases } {
-    let report = if s.clock is .RanOut { canceled_by_timeout() } else { canceled_by_user() }
+    let report = if s.clocks.statement is .RanOut { canceled_by_timeout() } else { canceled_by_user() }
     let answer = if s.gives_up_work() { only(.Failed(report)) } else { s.backend.interrupt(report) }
     s.take_answer(answer, mut outbox)
 }

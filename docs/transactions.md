@@ -62,7 +62,7 @@ Rules that are easy to break:
 * The [write buffer](#writes-and-savepoints), savepoints and `now()` do not change. The `epoch_bucket` of the marker is chosen at the final commit.
 * One task finds the snapshots of a server that are due, and sends their helpers, eight at a time ([thread rule](foundationdb.md#the-client)). A transaction holds its results back only while its own helper is on its way. Its session then begins the new FDB transaction itself. Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
 * Neighbouring recorded ranges are merged, because every renewal sends all of them again.
-* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, as in PostgreSQL.
+* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, [as in PostgreSQL](server.md#time-limits-of-a-session).
 * After a recovery of FDB, every open transaction that has written or locked something is [lost](#a-lost-snapshot).
 
 ### A lost snapshot
