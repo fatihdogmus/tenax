@@ -216,6 +216,10 @@ list stays there.
 Never take a line off a list. If a change has to give a statement up, add an entry to `testkit/given_up.toml`, which only the
 project's owner approves. The line stays on its list. When the statement passes again, remove the entry.
 
+Some statements have two right answers. Rows of a table without a key come in a random order, so if several of them cause an error, the first
+one decides which error it is. The entry of such a statement names the second answer as `other_answer`. Then the statement may give PostgreSQL's
+answer or this one, and any other still fails the run.
+
 `check-history` fails if a list has ever held a line, in any commit before the current one or in it, that it does not hold now.
 So a line that was taken off stays visible. It also fails if [counted work](#counted-work) rose without a new reason. It needs Git and the whole
 history, so it fails in a shallow clone.
