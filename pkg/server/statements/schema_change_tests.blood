@@ -1,0 +1,477 @@
+namespace server
+
+priv const CASCADE_HINT: str = "hint Use DROP ... CASCADE to drop the dependent objects too."
+
+priv fn keys_of_table(database: u32, table: u32) -> u64 needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let scan = t.start_scan(storage.table_span(database, table), false, .Latest)?
+    let count: u64 = 0
+    loop {
+        let portion = t.next_rows(scan, ROWS_ASKED_FOR)?
+        count += portion.rows.len()
+        if portion.is_over { return count }
+    }
+}
+
+priv fn every_boot() -> Vec<catalog.BootTable> { [table.clone() for table in catalog.BOOT_TABLES] }
+
+priv fn shown_table(mut b: Backend, name: str) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let statements = parser.statements("SELECT * FROM $name")?
+    let lent = b.borrow_transaction()?
+    defer b.give_up_transaction()
+    defer b.return_transaction(move lent)
+    let tables = look_up_tables(mut lent, statements[0].body, surroundings(b)?)?
+    let .Some(found) = tables.wanted[0].clone() else { return "no table" }
+    let columns: Vec<str> = []
+    for column in found.relation.columns {
+        let null = if column.is_not_null { " not null" } else { "" }
+        let default = if column.default is .Some(text) { " default $text" } else { "" }
+        columns.push("${column.name} ${column.type_oid}/${column.modifier}$null$default")
+    }
+    std.text.join(columns, ", ")
+}
+
+test "a dropped table takes its rows out of the store, and a new one of the same name is empty" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let make = "CREATE TABLE animals (id int4 PRIMARY KEY, name text, legs int4 NOT NULL)"
+            std.test.assert_eq_str("made", client.ask(make), "CREATE TABLE | idle")
+            let found = animals_found(mut client.backend)?
+            let cat = Animal { id: .Some(2), name: .Some("cat"), legs: .Some(4) }
+            let hen = Animal { id: .Some(1), name: .Some("hen"), legs: .Some(2) }
+            let said = told_and_committed(inserted_animals(cache.database, found, [cat, hen]))?
+            std.test.assert_eq_str("inserted", said, "2,cat,4 | 1,hen,2")
+            std.test.assert_eq("keys before", keys_of_table(cache.database, found.oid)?, 2)
+            std.test.assert_eq_str("dropped", client.ask("DROP TABLE animals"), "DROP TABLE | idle")
+            std.test.assert_eq("keys after", keys_of_table(cache.database, found.oid)?, 0)
+            std.test.assert_eq_str("made again", client.ask(make), "CREATE TABLE | idle")
+            let newer = animals_found(mut client.backend)?
+            std.test.assert_eq_str("empty", told_and_committed(every_animal(cache.database, newer))?, "")
+        }
+    }
+}
+
+test "a truncated table is empty and still there" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn } {
+            let client = select_client(cache.database)?
+            let make = "CREATE TABLE animals (id int4 PRIMARY KEY, name text, legs int4 NOT NULL)"
+            std.test.assert_eq_str("made", client.ask(make), "CREATE TABLE | idle")
+            let found = animals_found(mut client.backend)?
+            let shown = shown_table(mut client.backend, "animals")?
+            let cat = Animal { id: .Some(2), name: .Some("cat"), legs: .Some(4) }
+            let hen = Animal { id: .Some(1), name: .Some("hen"), legs: .Some(2) }
+            let said = told_and_committed(inserted_animals(cache.database, found, [cat, hen]))?
+            std.test.assert_eq_str("inserted", said, "2,cat,4 | 1,hen,2")
+            std.test.assert_eq("keys before", keys_of_table(cache.database, found.oid)?, 2)
+            std.test.assert_eq_str("truncated", client.ask("TRUNCATE animals"), "TRUNCATE TABLE | idle")
+            std.test.assert_eq("keys after", keys_of_table(cache.database, found.oid)?, 0)
+            std.test.assert_eq_str("still there", shown_table(mut client.backend, "animals")?, shown)
+            let newer = animals_found(mut client.backend)?
+            std.test.assert_eq_str("empty", told_and_committed(every_animal(cache.database, newer))?, "")
+            let owl = Animal { id: .Some(2), name: .Some("owl"), legs: .Some(2) }
+            let again = told_and_committed(inserted_animals(cache.database, newer, [owl]))?
+            std.test.assert_eq_str("inserted again", again, "2,owl,2")
+            std.test.assert_eq_str("read again", told_and_committed(every_animal(cache.database, newer))?, "2,owl,2")
+        }
+    }
+}
+
+test "TRUNCATE refuses a view and an index of a user before it asks who owns them" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let oids = catalog.OidSource.new()
+        defer catalog.OidSource.release(move oids)
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = catalog.TxnCatalog.open(cache)
+        let made = try make_people(mut c, mut t, oids)
+        c.close()
+        assert committed(move t)
+        assert made is .Ok(_)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let owner = select_client(cache.database)?
+            let guest = select_client(cache.database)?
+            guest.backend.superuser = false
+            let of_view = "ERROR 42809 \"peek\" is not a table | idle"
+            let of_index = "ERROR 42809 \"people_a\" is not a table | idle"
+            expect_talk(mut owner, [("TRUNCATE peek", of_view.clone()), ("TRUNCATE people, people_a", of_index.clone())])
+            expect_talk(mut guest, [
+                ("TRUNCATE peek", of_view),
+                ("TRUNCATE people_a", of_index),
+                ("TRUNCATE people", "ERROR 42501 permission denied for table people | idle"),
+            ])
+            expect_talk(mut owner, [("TRUNCATE people", "TRUNCATE TABLE | idle")])
+        }
+    }
+}
+
+test "a default of NULL is kept only where a length or another type wraps it" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            for (column, is_kept) in [
+                ("int DEFAULT NULL", false),
+                ("int DEFAULT (NULL)", false),
+                ("int DEFAULT NULL::int", false),
+                ("name DEFAULT NULL", false),
+                ("varchar DEFAULT NULL", false),
+                ("text DEFAULT NULL::text", false),
+                ("varchar(5) DEFAULT NULL", true),
+                ("char DEFAULT NULL", true),
+                ("char(3) DEFAULT NULL", true),
+                ("int8 DEFAULT NULL::int4", true),
+                ("text DEFAULT NULL::varchar", true),
+                ("oid DEFAULT NULL::int4", true),
+                ("int4 DEFAULT NULL::oid", true),
+            ] {
+                std.test.assert_eq_str(column, client.ask("CREATE TABLE t (a $column)"), "CREATE TABLE | idle")
+                std.test.assert_eq(column, shown_table(mut client.backend, "t")?.contains(" default "), is_kept)
+                std.test.assert_eq_str(column, client.ask("DROP TABLE t"), "DROP TABLE | idle")
+            }
+        }
+    }
+}
+
+test "tables and schemas are made and dropped in PostgreSQL's words" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let make = "CREATE TABLE t (a int PRIMARY KEY, b varchar(3) NOT NULL DEFAULT 'x', c int DEFAULT NULL)"
+            std.test.assert_eq_str(make, client.ask(make), "CREATE TABLE | idle")
+            let made = "a 23/-1 not null, b 1043/7 not null default 'x', c 23/-1"
+            std.test.assert_eq_str("t", shown_table(mut client.backend, "t")?, made)
+            expect_talk(mut client, [
+                ("CREATE TABLE t (a int)", "ERROR 42P07 relation \"t\" already exists | idle"),
+                (
+                    "CREATE TABLE IF NOT EXISTS t (a foo)",
+                    "NOTICE 42P07 relation \"t\" already exists, skipping | CREATE TABLE | idle",
+                ),
+                ("CREATE TABLE u (a int, a int)", "ERROR 42701 column \"a\" specified more than once | idle"),
+                (
+                    "CREATE TABLE u (ctid int)",
+                    "ERROR 42701 column name \"ctid\" conflicts with a system column name | idle",
+                ),
+                (
+                    "CREATE TABLE u (a int DEFAULT b)",
+                    "ERROR 0A000 cannot use column reference in DEFAULT expression at 31 | idle",
+                ),
+                (
+                    "CREATE TABLE u (a int DEFAULT true)",
+                    "ERROR 42804 column \"a\" is of type integer but default expression is of type boolean hint You will need to rewrite or cast the expression. | idle",
+                ),
+                (
+                    "CREATE TABLE u (a int CONSTRAINT t_pkey PRIMARY KEY)",
+                    "ERROR 42P07 relation \"t_pkey\" already exists | idle",
+                ),
+                (
+                    "CREATE TABLE u (a int CONSTRAINT u PRIMARY KEY)",
+                    "ERROR 42P07 relation \"u\" already exists | idle",
+                ),
+                ("SELECT * FROM u", "ERROR 42P01 relation \"u\" does not exist at 15 | idle"),
+                (
+                    "CREATE TABLE pg_catalog.x (a int)",
+                    "ERROR 42501 permission denied to create \"pg_catalog.x\" detail System catalog modifications are currently disallowed. | idle",
+                ),
+                ("CREATE TABLE nos.x (a int)", "ERROR 3F000 schema \"nos\" does not exist at 14 | idle"),
+                ("CREATE SCHEMA s", "CREATE SCHEMA | idle"),
+                ("CREATE SCHEMA s", "ERROR 42P06 schema \"s\" already exists | idle"),
+                (
+                    "CREATE SCHEMA IF NOT EXISTS s",
+                    "NOTICE 42P06 schema \"s\" already exists, skipping | CREATE SCHEMA | idle",
+                ),
+                (
+                    "CREATE SCHEMA pg_x",
+                    "ERROR 42939 unacceptable schema name \"pg_x\" detail The prefix \"pg_\" is reserved for system schemas. | idle",
+                ),
+                ("CREATE TABLE s.\"A b\" (a int, b int, PRIMARY KEY (b, a))", "CREATE TABLE | idle"),
+                (
+                    "DROP SCHEMA s",
+                    "ERROR 2BP01 cannot drop schema s because other objects depend on it detail table s.\"A b\" depends on schema s ${CASCADE_HINT} | idle",
+                ),
+                (
+                    "DROP SCHEMA s, public",
+                    "ERROR 2BP01 cannot drop desired object(s) because other objects depend on them detail table t depends on schema public\ntable s.\"A b\" depends on schema s ${CASCADE_HINT} | idle",
+                ),
+                (
+                    "DROP SCHEMA s CASCADE",
+                    "NOTICE 00000 drop cascades to table s.\"A b\" | DROP SCHEMA | idle",
+                ),
+                (
+                    "DROP TABLE IF EXISTS nos, s.x",
+                    "NOTICE 00000 table \"nos\" does not exist, skipping | NOTICE 00000 schema \"s\" does not exist, skipping | DROP TABLE | idle",
+                ),
+                (
+                    "DROP TABLE IF EXISTS nos, t_pkey",
+                    "NOTICE 00000 table \"nos\" does not exist, skipping | ERROR 42809 \"t_pkey\" is not a table hint Use DROP INDEX to remove an index. | idle",
+                ),
+                ("DROP TABLE t, nos", "ERROR 42P01 table \"nos\" does not exist | idle"),
+                ("DROP TABLE pg_class", "ERROR 42501 permission denied: \"pg_class\" is a system catalog | idle"),
+                (
+                    "DROP SCHEMA pg_catalog",
+                    "ERROR 2BP01 cannot drop schema pg_catalog because it is required by the database system | idle",
+                ),
+                ("TRUNCATE nos", "ERROR 42P01 relation \"nos\" does not exist | idle"),
+                ("TRUNCATE public.nos", "ERROR 42P01 relation \"public.nos\" does not exist | idle"),
+                ("TRUNCATE postgres.public.nos", "ERROR 42P01 relation \"public.nos\" does not exist | idle"),
+                ("TRUNCATE nos.t", "ERROR 3F000 schema \"nos\" does not exist | idle"),
+                (
+                    "TRUNCATE other.public.t",
+                    "ERROR 0A000 cross-database references are not implemented: \"other.public.t\" | idle",
+                ),
+                ("TRUNCATE t_pkey", "ERROR 42809 \"t_pkey\" is not a table | idle"),
+                ("TRUNCATE pg_class", "ERROR 42501 permission denied: \"pg_class\" is a system catalog | idle"),
+                ("TRUNCATE t, nos, t_pkey", "ERROR 42P01 relation \"nos\" does not exist | idle"),
+                ("TRUNCATE t, t_pkey, nos", "ERROR 42809 \"t_pkey\" is not a table | idle"),
+                ("TRUNCATE t, public.t", "TRUNCATE TABLE | idle"),
+                ("DROP TABLE t, t", "DROP TABLE | idle"),
+                ("SELECT * FROM t", "ERROR 42P01 relation \"t\" does not exist at 15 | idle"),
+            ])
+        }
+    }
+}
+
+test "a user without rights changes nothing and is told why" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let owner = select_client(cache.database)?
+            expect_talk(mut owner, [("CREATE TABLE t (a int)", "CREATE TABLE | idle")])
+            let guest = select_client(cache.database)?
+            guest.backend.superuser = false
+            expect_talk(mut guest, [
+                ("CREATE SCHEMA IF NOT EXISTS public", "ERROR 42501 permission denied for database postgres | idle"),
+                ("CREATE TABLE IF NOT EXISTS t (a foo)", "ERROR 42501 permission denied for schema public at 28 | idle"),
+                ("DROP TABLE t, nos", "ERROR 42501 must be owner of table t | idle"),
+                ("DROP TABLE pg_class", "ERROR 42501 must be owner of table pg_class | idle"),
+                ("DROP SCHEMA public", "ERROR 42501 must be owner of schema public | idle"),
+                ("TRUNCATE t, nos", "ERROR 42501 permission denied for table t | idle"),
+                ("TRUNCATE public.t", "ERROR 42501 permission denied for table t | idle"),
+                ("TRUNCATE nos, t", "ERROR 42P01 relation \"nos\" does not exist | idle"),
+                ("TRUNCATE pg_class", "ERROR 42501 permission denied: \"pg_class\" is a system catalog | idle"),
+            ])
+            std.test.assert_eq_str("t is still there", shown_table(mut guest.backend, "t")?, "a 23/-1")
+        }
+    }
+}
+
+test "a read-only transaction refuses every schema change before it looks at anything else" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE t (a int)", "CREATE TABLE | idle"),
+                ("BEGIN READ ONLY", "BEGIN | open"),
+                ("DROP TABLE t", "ERROR 25006 cannot execute DROP TABLE in a read-only transaction | failed"),
+                ("ROLLBACK", "ROLLBACK | idle"),
+                ("SET default_transaction_read_only = on", "SET | idle"),
+            ])
+            for (change, tag) in [
+                ("CREATE TABLE IF NOT EXISTS t (a int)", "CREATE TABLE"),
+                ("CREATE TABLE nos.u (a foo)", "CREATE TABLE"),
+                ("CREATE SCHEMA IF NOT EXISTS public", "CREATE SCHEMA"),
+                ("DROP TABLE t", "DROP TABLE"),
+                ("DROP TABLE IF EXISTS nos", "DROP TABLE"),
+                ("DROP SCHEMA nos", "DROP SCHEMA"),
+                ("TRUNCATE t", "TRUNCATE TABLE"),
+                ("TRUNCATE nos", "TRUNCATE TABLE"),
+            ] {
+                let refusal = "ERROR 25006 cannot execute $tag in a read-only transaction | idle"
+                std.test.assert_eq_str(change, client.ask(change), refusal)
+            }
+            expect_talk(mut client, [
+                ("SET default_transaction_read_only = off", "SET | idle"),
+                ("DROP TABLE t", "DROP TABLE | idle"),
+            ])
+        }
+    }
+}
+
+test "a change of a pipeline stands only once Sync has committed it" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let watcher = select_client(cache.database)?
+            let missing = "ERROR 42P01 relation \"t\" does not exist at 15 | idle"
+            let make = parse_as("", "CREATE TABLE t (a int)", [])
+            let bind = bind_values([], [], [])
+            let failing = client.talk([make.clone(), bind.clone(), execute(0), parse_as("", "SELECT nope", []), .Sync])
+            let made = "parsed | bound | no columns | CREATE TABLE"
+            std.test.assert_eq_str(
+                "an error before Sync",
+                failing,
+                "parsed | bound | CREATE TABLE | ERROR 42703 column \"nope\" does not exist at 8 | idle",
+            )
+            std.test.assert_eq_str("nothing was made", client.ask("SELECT * FROM t"), missing)
+            std.test.assert_eq_str("before Sync", client.talk([make, bind, describe(.Portal), execute(0)]), made)
+            std.test.assert_eq_str("not yet there", watcher.ask("SELECT * FROM t"), missing)
+            std.test.assert_eq_str("Sync", client.talk([.Sync]), "idle")
+            std.test.assert_eq_str("it was made", shown_table(mut watcher.backend, "t")?, "a 23/-1")
+        }
+    }
+}
+
+test "a change that a rival makes impossible before the commit fails there and leaves the rival's work" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        let other = catalog.CatalogCache.open(cache.database, catalog.CatalogSettings {})?
+        defer catalog.CatalogCache.release(move other)
+        let open = OpenTransactions.new(txn.TxnSettings {})
+        defer OpenTransactions.release(move open)
+        let slow = select_client(cache.database)?
+        let quick = select_client(cache.database)?
+        let make = parse_as("", "CREATE TABLE t (a int)", [])
+        let skip = parse_as("", "CREATE TABLE IF NOT EXISTS v (a int)", [])
+        provide { GivenServer(cache, open, wire_facts()?) } {
+            let said = slow.talk([make, bind_values([], [], []), execute(0)])
+            std.test.assert_eq_str("tried", said, "parsed | bound | CREATE TABLE")
+        }
+        provide { GivenCatalog(other, wire_facts()?) } {
+            std.test.assert_eq_str("the rival", quick.ask("CREATE TABLE t (b text)"), "CREATE TABLE | idle")
+        }
+        provide { GivenServer(cache, open, wire_facts()?) } {
+            std.test.assert_eq_str("at Sync", slow.talk([.Sync]), "$REFUSED_COMMIT | idle")
+            std.test.assert_eq_str("the rival's table", shown_table(mut slow.backend, "t")?, "b 25/-1")
+            let _ = slow.talk([skip, bind_values([], [], []), execute(0)])
+        }
+        provide { GivenCatalog(other, wire_facts()?) } {
+            std.test.assert_eq_str("the rival again", quick.ask("CREATE TABLE v (b text)"), "CREATE TABLE | idle")
+        }
+        provide { GivenServer(cache, open, wire_facts()?) } {
+            std.test.assert_eq_str("IF NOT EXISTS, at Sync", slow.talk([.Sync]), "$REFUSED_COMMIT | idle")
+            std.test.assert_eq_str("the rival's second table", shown_table(mut slow.backend, "v")?, "b 25/-1")
+        }
+    }
+}
+
+priv struct SilentCommit { is_next: bool }
+
+priv layer LostAnswer(has_landed: bool, silent: std.sync.Shared<std.sync.Mutex<SilentCommit>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let is_silent = silent.with_mutex { mut held => std.mem.replace(mut held.is_next, false) }
+        if !is_silent { return storage.KvStore.commit(move tx)? }
+        if has_landed { let _ = storage.KvStore.commit(move tx)? } else { storage.KvStore.cancel(move tx) }
+        fail storage.CommitError { error: storage.KvError { code: 1021 }, conflicts: [] }
+    }
+    ..
+}
+
+test "a commit whose answer is lost is looked up, and the client is told what really happened" {
+    for (has_landed, answer, table, rows) in [
+        (true, "idle", "a 23/-1", "(a:23/4 with a table) | [7] | SELECT 1 | idle"),
+        (
+            false, "ERROR 40001 could not serialize access due to concurrent update | idle", "no table",
+            "ERROR 42P01 relation \"t\" does not exist at 15 | idle",
+        ),
+    ] {
+        let world = select_world()
+        defer std.sync.Shared.release_mutex(move world)
+        let silent = std.sync.Shared.new_mutex<SilentCommit>(SilentCommit { is_next: false })
+        defer std.sync.Shared.release_mutex(move silent)
+        provide {
+            std.sys.Clock.Test, storage.SimKvStore(world, 0), LostAnswer(has_landed, silent), ClusterRandom(1), NeverInterrupted,
+            parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        } {
+            let cache = opened_catalog(writing_boot())?
+            defer catalog.CatalogCache.release(move cache)
+            provide { GivenCatalogWithOids(cache, wire_facts()?, catalog.OidSource.new()) } {
+                let client = select_client(cache.database)?
+                let make = parse_as("", "CREATE TABLE t (a int)", [])
+                let fill = parse_as("", "INSERT INTO t VALUES (7)", [])
+                let bind = bind_values([], [], [])
+                let said = client.talk([make, bind.clone(), execute(0), fill, bind, execute(0)])
+                std.test.assert_eq_str("tried", said, "parsed | bound | CREATE TABLE | parsed | bound | INSERT 0 1")
+                silent.with_mutex { mut held => held.is_next = true }
+                std.test.assert_eq_str("at Sync", client.talk([.Sync]), answer)
+                assert !silent.with_mutex({ mut held => held.is_next })
+                std.test.assert_eq_str("the table", shown_table(mut client.backend, "t")?, table)
+                std.test.assert_eq_str("its rows", client.ask("SELECT a FROM t"), rows)
+            }
+        }
+    }
+}
+
+priv fn release_oids(move oids: catalog.OidSource) { catalog.OidSource.release(move oids) }
+
+priv layer GivenCatalogWithOids(
+    cache: catalog.CatalogCache,
+    move facts: std.sync.Shared<catalog.BuiltIns>,
+    move numbers: catalog.OidSource,
+): Databases {
+    let held: std.sync.Shared<catalog.BuiltIns> = move facts
+    defer release_facts(move held)
+    let source: catalog.OidSource = move numbers
+    defer release_oids(move source)
+    let own: OpenTransactions = OpenTransactions.new(txn.TxnSettings {})
+    defer OpenTransactions.release(move own)
+    fn named(name: [u8]) -> Option<u32> { .Some(cache.database) }
+    fn catalog(database: u32) -> Option<catalog.CatalogCache> { .Some(cache.share()) }
+    fn built_ins() -> std.sync.Shared<catalog.BuiltIns> { held.share() }
+    fn transactions() -> OpenTransactions { own.share() }
+    fn oids() -> catalog.OidSource { source.share() }
+}
+
+test "a second server sees a table that the first one makes, and that it is gone once dropped" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let first = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move first)
+        let second = catalog.CatalogCache.open(first.database, catalog.CatalogSettings {})?
+        defer catalog.CatalogCache.release(move second)
+        let here = select_client(first.database)?
+        let there = select_client(first.database)?
+        for (change, tag, table) in [
+            ("CREATE TABLE t (a int PRIMARY KEY)", "CREATE TABLE", "a 23/-1 not null"),
+            ("DROP TABLE t", "DROP TABLE", "no table"),
+        ] {
+            provide { GivenCatalog(first, wire_facts()?) } {
+                std.test.assert_eq_str(change, here.ask(change), "$tag | idle")
+            }
+            provide { GivenCatalog(second, wire_facts()?) } {
+                std.test.assert_eq_str("the second server", shown_table(mut there.backend, "t")?, table)
+            }
+        }
+    }
+}

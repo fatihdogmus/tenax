@@ -8,7 +8,9 @@ priv const PAIR_ALREADY_OPEN: str = "WARNING 25001 there is already a transactio
 priv const PAIR_ABORTED: str =
     "ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block"
 priv const PAIR_DIVISION: str = "ERROR 22012 division by zero"
-priv const PAIR_GOALS: [str; 13] = [
+priv const PAIR_TABLE: str =
+    "CREATE TABLE t (id int PRIMARY KEY, name varchar(3), n smallint NOT NULL, big bigint, b boolean, c char(4), nm name, o oid, x text)"
+priv const PAIR_GOALS: [str; 23] = [
     "a block read its own write",
     "a rollback took back a write",
     "an error in a text took back an earlier write",
@@ -22,6 +24,16 @@ priv const PAIR_GOALS: [str; 13] = [
     "a block committed after a commit that changed nothing it had read",
     "a block that only read committed although what it had read was changed",
     "a portal was gone after its transaction ended",
+    "a TRUNCATE took an own uncommitted row",
+    "a row was written after a TRUNCATE in one block",
+    "a rollback brought back truncated rows",
+    "a table was dropped and made again in one block",
+    "40001 because another session truncated the table",
+    "40001 because another session made the table again",
+    "a block that only read committed although the table was truncated",
+    "a remake committed over rows that another session had changed",
+    "a SELECT portal kept a table from being truncated",
+    "a SELECT portal kept a table from being dropped",
 ]
 
 @derive(Copy, Eq, Show)
@@ -33,6 +45,9 @@ priv enum PairSql {
     InsertFrom { shift: i64, rows: PairWhere }
     Delete { rows: PairWhere, returning: bool }
     Select { rows: PairWhere, descending: bool }
+    Truncate
+    DropTable
+    CreateTable
     Divide
     Begin
     Commit
@@ -69,6 +84,8 @@ priv struct PairStore {
     committed: std.BTreeMap<i64, i64>
     changed: std.BTreeMap<i64, u64>
     commits: u64
+    truncated: u64 = 0
+    remade: u64 = 0
 }
 
 priv struct PairOpen {
@@ -76,6 +93,10 @@ priv struct PairOpen {
     since: u64
     own: std.BTreeMap<i64, Option<i64>>
     looked_at: Vec<PairSpan>
+    is_truncated: bool = false
+    is_remade: bool = false
+    has_truncated_rows: bool = false
+    has_select_portal: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -108,6 +129,10 @@ priv fn pair_where(rows: PairWhere) -> str {
 
 priv fn pair_returning(returning: bool) -> str { if returning { " RETURNING id, n" } else { "" } }
 
+priv fn pair_in_use(command: str) -> str {
+    "ERROR 55006 cannot $command \"t\" because it is being used by active queries in this session"
+}
+
 priv fn pair_text(sql: PairSql) -> str {
     match sql {
         .Insert { ids, n, returning } => {
@@ -120,6 +145,9 @@ priv fn pair_text(sql: PairSql) -> str {
             let order: str = if descending { " ORDER BY id DESC" } else { "" }
             "SELECT id, n FROM t${pair_where(rows)}$order"
         },
+        .Truncate => "TRUNCATE t",
+        .DropTable => "DROP TABLE t",
+        .CreateTable => PAIR_TABLE.clone(),
         .Divide => "SELECT 1 / 0",
         .Begin => "BEGIN",
         .Commit => "COMMIT",
@@ -171,13 +199,27 @@ priv fn PairStore.has_changed_under(store: PairStore, open: PairOpen) -> bool {
     })
 }
 
-priv fn PairStore.apply(mut store: PairStore, own: std.BTreeMap<i64, Option<i64>>) {
+priv fn PairStore.apply(mut store: PairStore, open: PairOpen) {
     let number = store.commits + 1
     store.commits = number
-    for (id, change) in own.entries_cloned() {
+    if open.is_truncated { store.truncated = number }
+    if open.is_remade { store.remade = number }
+    if open.is_truncated || open.is_remade { store.committed = std.BTreeMap.new() }
+    for (id, change) in open.own.entries_cloned() {
         store.changed.insert(id, number)
         pair_change(mut store.committed, id, change)
     }
+}
+
+priv fn PairOpen.has_written(open: PairOpen) -> bool { !open.own.is_empty() || open.is_truncated || open.is_remade }
+
+priv fn PairOpen.look_at(mut open: PairOpen, span: PairSpan) {
+    if !open.is_remade { open.looked_at.push(span) }
+}
+
+priv fn PairOpen.empty_table(mut open: PairOpen) {
+    open.seen = std.BTreeMap.new()
+    open.own = std.BTreeMap.new()
 }
 
 priv fn PairRun.answer(mut run: PairRun, returns_rows: bool, rows: Vec<(i64, i64)>, tag: str) {
@@ -197,7 +239,9 @@ priv fn PairSession.taken_view(mut s: PairSession, store: PairStore) -> PairOpen
     }
 }
 
-priv fn PairSession.has_written(s: PairSession) -> bool { s.open is .Some(open) && !open.own.is_empty() }
+priv fn PairSession.has_written(s: PairSession) -> bool { s.open is .Some(open) && open.has_written() }
+
+priv fn PairSession.keeps_a_select_portal(s: PairSession) -> bool { s.open is .Some(open) && open.has_select_portal }
 
 priv fn PairSession.refuse(mut s: PairSession, report: str, mut run: PairRun) {
     run.told.push(report.clone())
@@ -217,17 +261,33 @@ priv fn PairSession.refuse(mut s: PairSession, report: str, mut run: PairRun) {
 priv fn PairSession.commit(mut s: PairSession, mut store: PairStore, mut run: PairRun) -> bool {
     let .Some(open) = std.mem.take(mut s.open) else { return true }
     let is_overtaken = store.has_changed_under(open)
-    if open.own.is_empty() {
+    let is_truncated_under = store.truncated > open.since
+    let is_remade_under = store.remade > open.since
+    if !open.has_written() {
         if is_overtaken && s.state is .Block {
             run.reached.push("a block that only read committed although what it had read was changed")
+        }
+        if is_truncated_under && s.state is .Block {
+            run.reached.push("a block that only read committed although the table was truncated")
         }
         return true
     }
     if is_overtaken { return false }
+    if is_truncated_under {
+        run.reached.push("40001 because another session truncated the table")
+        return false
+    }
+    if is_remade_under {
+        run.reached.push("40001 because another session made the table again")
+        return false
+    }
+    if open.is_remade && store.changed.entries_cloned().any({ change => change.1 > open.since }) {
+        run.reached.push("a remake committed over rows that another session had changed")
+    }
     if s.state is .Block && store.commits > open.since {
         run.reached.push("a block committed after a commit that changed nothing it had read")
     }
-    store.apply(open.own)
+    store.apply(open)
     true
 }
 
@@ -262,6 +322,7 @@ priv fn PairSession.rollback_statement(mut s: PairSession, mut run: PairRun) -> 
     run.has_ended_a_transaction = true
     if s.state is .Outside { run.told.push(PAIR_NOT_OPEN.clone()) }
     if s.has_written() { run.reached.push("a rollback took back a write") }
+    if s.open is .Some(open) && open.has_truncated_rows { run.reached.push("a rollback brought back truncated rows") }
     s.open = .None
     s.state = .Outside
     run.told.push("ROLLBACK")
@@ -286,7 +347,7 @@ priv fn PairSession.selects(
     if found != pair_rows_in(pair_laid_over(open.seen, open.own), span) {
         run.reached.push("a SELECT bound before a write did not show it")
     }
-    open.looked_at.push(span)
+    open.look_at(span)
     s.open = .Some(open)
     if descending { found.reverse() }
     run.answer(true, found, "SELECT ${found.len()}")
@@ -303,7 +364,7 @@ priv fn PairSession.deletes(
     let span = pair_span(rows)
     let open = s.taken_view(store)
     let gone = pair_rows_in(pair_laid_over(open.seen, open.own), span)
-    open.looked_at.push(span)
+    open.look_at(span)
     for (id, _) in gone { open.own.insert(id, .None) }
     s.open = .Some(open)
     run.answer(returning, gone, "DELETE ${gone.len()}")
@@ -322,7 +383,7 @@ priv fn PairSession.inserts(
     let added: Vec<i64> = []
     let taken: Option<i64> = .None
     for (id, n) in rows {
-        open.looked_at.push(PairSpan { low: id, high: id })
+        open.look_at(PairSpan { low: id, high: id })
         if pair_laid_over(open.seen, open.own).contains(id) {
             taken = .Some(id)
             break
@@ -344,6 +405,9 @@ priv fn PairSession.inserts(
         s.refuse("$violation detail Key (id)=($id) already exists.", mut run)
         return false
     }
+    if s.state is .Block && open.is_truncated && !added.is_empty() {
+        run.reached.push("a row was written after a TRUNCATE in one block")
+    }
     s.open = .Some(open)
     run.answer(returning, rows, "INSERT 0 ${rows.len()}")
     true
@@ -359,10 +423,49 @@ priv fn PairSession.copies(
     let span = pair_span(rows)
     let open = s.taken_view(store)
     let source = pair_rows_in(pair_laid_over(open.seen, open.own), span)
-    open.looked_at.push(span)
+    open.look_at(span)
     s.open = .Some(open)
     let copied: Vec<(i64, i64)> = [(row.0 + shift, row.1) for row in source]
     s.inserts(store, copied, false, mut run)
+}
+
+priv fn PairSession.truncates(mut s: PairSession, store: PairStore, mut run: PairRun) -> bool {
+    if s.keeps_a_select_portal() {
+        run.reached.push("a SELECT portal kept a table from being truncated")
+        s.refuse(pair_in_use("TRUNCATE"), mut run)
+        return false
+    }
+    let open = s.taken_view(store)
+    if open.own.entries_cloned().any({ change => change.1 is .Some(_) }) {
+        run.reached.push("a TRUNCATE took an own uncommitted row")
+    }
+    if !open.seen.is_empty() { open.has_truncated_rows = true }
+    open.look_at(pair_span(.All))
+    if !open.is_remade { open.is_truncated = true }
+    open.empty_table()
+    s.open = .Some(open)
+    run.told.push("TRUNCATE TABLE")
+    true
+}
+
+priv fn PairSession.drops_table(mut s: PairSession, store: PairStore, mut run: PairRun) -> bool {
+    if s.keeps_a_select_portal() {
+        run.reached.push("a SELECT portal kept a table from being dropped")
+        s.refuse(pair_in_use("DROP TABLE"), mut run)
+        return false
+    }
+    let open = s.taken_view(store)
+    open.is_remade = true
+    open.empty_table()
+    s.open = .Some(open)
+    run.told.push("DROP TABLE")
+    true
+}
+
+priv fn PairSession.creates_table(s: PairSession, mut run: PairRun) -> bool {
+    if s.state is .Block { run.reached.push("a table was dropped and made again in one block") }
+    run.told.push("CREATE TABLE")
+    true
 }
 
 priv fn PairSession.run_statement(mut s: PairSession, mut store: PairStore, sql: PairSql, mut run: PairRun) -> bool {
@@ -374,6 +477,9 @@ priv fn PairSession.run_statement(mut s: PairSession, mut store: PairStore, sql:
         .InsertFrom { shift, rows } => s.copies(store, shift, rows, mut run),
         .Delete { rows, returning } => s.deletes(store, rows, returning, mut run),
         .Select { rows, descending } => s.selects(store, rows, descending, mut run),
+        .Truncate => s.truncates(store, mut run),
+        .DropTable => s.drops_table(store, mut run),
+        .CreateTable => s.creates_table(mut run),
         .Divide => {
             s.refuse(PAIR_DIVISION.clone(), mut run)
             false
@@ -403,6 +509,7 @@ priv fn PairSession.prepare(mut s: PairSession, store: PairStore, sql: PairSql, 
     run.told.push("parsed")
     if sql is .Insert { .. } | .InsertFrom { .. } | .Delete { .. } | .Select { .. } {
         let open = s.taken_view(store)
+        if sql is .Select { .. } { open.has_select_portal = true }
         s.open = .Some(open)
     }
     true
@@ -629,16 +736,18 @@ priv fn drawn_pair_ids(mut t: std.Tape) -> Vec<i64> {
     ids
 }
 
-priv fn drawn_pair_sql(mut t: std.Tape, number: i64) -> PairSql {
-    match t.pick(16) {
-        0 | 1 | 2 | 3 => .Insert { ids: drawn_pair_ids(mut t), n: number, returning: t.pick(4) == 3 },
-        4 => .InsertFrom { shift: t.pick(4).to_i64(), rows: drawn_pair_where(mut t) },
-        5 | 6 => .Delete { rows: drawn_pair_where(mut t), returning: t.pick(4) == 3 },
-        7 | 8 | 9 => .Select { rows: drawn_pair_where(mut t), descending: t.pick(4) == 3 },
-        10 => .Divide,
-        11 | 12 => .Begin,
-        13 | 14 => .Commit,
-        _ => .Rollback,
+priv fn drawn_pair_sql(mut t: std.Tape, number: i64) -> Vec<PairSql> {
+    match t.pick(19) {
+        0 | 1 | 2 | 3 => [.Insert { ids: drawn_pair_ids(mut t), n: number, returning: t.pick(4) == 3 }],
+        4 => [.InsertFrom { shift: t.pick(4).to_i64(), rows: drawn_pair_where(mut t) }],
+        5 | 6 => [.Delete { rows: drawn_pair_where(mut t), returning: t.pick(4) == 3 }],
+        7 | 8 | 9 => [.Select { rows: drawn_pair_where(mut t), descending: t.pick(4) == 3 }],
+        10 => [.Divide],
+        11 | 12 => [.Begin],
+        13 | 14 => [.Commit],
+        15 => [.Rollback],
+        16 | 17 => [.Truncate],
+        _ => [.DropTable, .CreateTable],
     }
 }
 
@@ -652,7 +761,7 @@ priv fn drawn_pair_request(mut t: std.Tape, number: i64) -> PairRequest {
     let count_slot = t.at
     for place in 0..1 + t.pick(4) {
         let start = t.at
-        statements.push(drawn_pair_sql(mut t, number + place.to_i64() + 1))
+        statements.append_move(drawn_pair_sql(mut t, number + place.to_i64() + 1))
         t.mark(count_slot, start)
     }
     PairRequest { form, statements }
@@ -737,6 +846,52 @@ priv fn pair_stories() -> Vec<Vec<PairTurn>> {
         [
             pair_overtaken(.BoundFirst, [.Begin, pair_select(.All)], pair_insert(1)),
             pair_turn(0, .Text, [.Commit]),
+        ],
+        [
+            pair_turn(0, .Text, [.Begin, pair_insert(1), .Truncate, pair_insert(2), pair_select(.All)]),
+            pair_turn(0, .Text, [.Rollback]),
+        ],
+        [pair_turn(0, .BoundFirst, [pair_insert(1), pair_delete(.Key(2)), .Truncate, pair_insert(2)])],
+        [
+            pair_turn(0, .Text, [pair_delete(.All)]),
+            pair_turn(0, .Text, [.Begin, .Truncate]),
+            pair_turn(1, .Text, [pair_insert(1)]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [
+            pair_turn(0, .Text, [.Begin, pair_insert(1)]),
+            pair_turn(1, .Text, [.Truncate]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [pair_overtaken(.BoundFirst, [pair_insert(1)], .Truncate)],
+        [
+            pair_turn(0, .Text, [.Begin, pair_select(.All)]),
+            pair_turn(1, .Text, [.Truncate]),
+            pair_turn(0, .Text, [pair_select(.All), .Commit]),
+        ],
+        [
+            pair_turn(0, .Text, [.Begin, .DropTable, .CreateTable, pair_insert(1), pair_select(.All)]),
+            pair_turn(1, .Text, [pair_insert(3)]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [pair_overtaken(.Piped, [.DropTable, .CreateTable, pair_insert(1)], pair_insert(3))],
+        [pair_turn(0, .BoundFirst, [.DropTable, .CreateTable, pair_insert(2)])],
+        [
+            pair_turn(0, .Text, [.Begin, pair_insert(1)]),
+            pair_turn(1, .Text, [.DropTable, .CreateTable]),
+            pair_turn(0, .Text, [pair_select(.All), .Commit]),
+        ],
+        [pair_turn(0, .BoundFirst, [.Truncate, pair_select(.All)])],
+        [
+            pair_turn(0, .Piped, [.Begin, pair_select(.All)]),
+            pair_turn(0, .Text, [.Truncate]),
+            pair_turn(0, .Text, [.Commit]),
+            pair_turn(0, .Text, [.Truncate]),
+        ],
+        [
+            pair_turn(0, .Piped, [.Begin, pair_select(.All)]),
+            pair_turn(0, .Text, [.DropTable, .CreateTable]),
+            pair_turn(0, .Text, [.Rollback]),
         ],
     ]
 }
