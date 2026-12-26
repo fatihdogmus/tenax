@@ -616,6 +616,7 @@ fails if a value is out of its bound. All scenarios of a run share [one cluster]
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
 | `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
+| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error, and what the clients held is free again once they are gone |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
@@ -626,7 +627,7 @@ The large test belongs [before each milestone gate](../docs/workflow.md#ci). The
 one set for each size.
 
 The test needs Linux, because it reads the server's memory and threads from `/proc`. It raises its own limit of open files, and the server
-inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
+inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 8 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
 ## Two servers on one cluster

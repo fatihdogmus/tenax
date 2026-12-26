@@ -32,6 +32,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 * **An error ends the batch.** It holds the good rows before the error, and then the error. A limit that has enough rows drops it, so the answer is the same as row by row.
 * **A batch without rows is not the end.** The end is said separately. So an operator that finds nothing, or first reads everything, hands on empty batches, and the statement can pause or be cancelled in between.
 * Whoever asks for rows says how many it can use at most. Nothing is computed for rows beyond that.
+* **An operator that keeps rows says how many bytes they take,** in `Execution.held_bytes`. After each batch the server [reserves](server.md#the-memory-of-statements) that much. So such an operator must hand on a batch, even an empty one, for each batch that it takes in.
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 

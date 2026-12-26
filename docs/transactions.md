@@ -47,6 +47,7 @@ When the snapshot at version `R` is about 2.5 seconds old:
 Rules that are easy to break:
 
 * **A result is handed over and recorded in one step.** If a helper started between the two, it would not cover what the client has already seen. So a read that records something else than itself, as a [foreign key check](#foreign-keys) does, says so in the call that takes the result.
+* **Renewals must not keep a read going forever.** Each one asks for all open reads again, so an overloaded FoundationDB can be overtaken every time. A wait that brings no result for ten seconds ends with `58030`, also if renewals succeed in between.
 * The helper is never repeated by FDB's retry loop (`fdb_transaction_on_error`), which would take a new read version and forget the reads.
 * It never writes the rows that were read, those of `FOR UPDATE`, or the transaction's [marker](#unknown-commits). Every later commit of the transaction would fail. Write-conflict ranges of `FOR UPDATE` belong to the final commit only.
 * What was read **without** a conflict range is not covered by any helper:
