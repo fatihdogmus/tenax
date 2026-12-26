@@ -32,6 +32,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 * **An error ends the batch.** It holds the good rows before the error, and then the error. A limit that has enough rows drops it, so the answer is the same as row by row.
 * **A batch without rows is not the end.** The end is said separately. So an operator that finds nothing, or first reads everything, hands on empty batches, and the statement can pause or be cancelled in between.
 * Whoever asks for rows says how many it can use at most. Nothing is computed for rows beyond that.
+* **A filter may read ahead of what it is asked for,** or `LIMIT 1` would fetch the table row by row. It asks the scan below for as many rows as it has just dropped in a row, so it reads at most about twice the rows it needs. Those rows are part of what the transaction has read: a change to one of them is a conflict. A filter that can fail or is volatile, or that has no scan directly below it, never reads ahead.
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 
@@ -73,11 +74,18 @@ Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writ
 * **A comparison of a key column with a constant becomes a range of keys** if it cannot fail and compares as the key is sorted. It then leaves the filter. The range covers the leading key columns that are compared with `=` or `IN`, and a lower and an upper bound on the next one.
 * **`IN` becomes one range for each different value,** in the order of the key, and `a IN (1, 2) AND b IN (3, 4)` becomes four. `NULL` and values that no key can hold give no range. Nothing between two ranges is read, so nothing there can cause a conflict.
 * **The ranges of a statement have a limit in bytes, not in number,** because FoundationDB refuses a transaction whose conflict ranges are too large, and long keys fill it sooner than short ones. The limit leaves most of that room to the rest of the transaction. A list beyond it is read as one range from its smallest to its largest value and stays in the filter. Then a write to any key in between is a conflict too.
+* **The constants of an `IN` list are sorted once per statement** by the comparison function of the list itself, and each row searches in them. So a long list costs a row hardly more than a short one. They count as constants of the statement. Items that are not constant are compared one by one for each row.
 * **A scan of many ranges reads several of them at the same time,** but no more than it still needs rows. It doubles that number, up to a fixed limit, when ranges turn out to be empty or more rows are asked for. A range that was read ahead and not needed causes no conflict.
 * **A `LIMIT` makes the first page of every range as short as the rows it still needs,** those of the `OFFSET` included. That is a guess, never a reason to stop: a row can lie in several entries, and the transaction can have deleted rows itself. If rows are missing, whole pages follow. The guess passes through a projection. It does not pass through a filter, a sort or a projection with a volatile function, so `LIMIT 1` above a filter reads whole pages.
 * A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
 * **An `ORDER BY` that the key already gives needs no sort.** A key column fixed to one value may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
 * `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
+
+### Tests for NULL
+
+* **`IS NULL` on a `NOT NULL` column is false, and `IS NOT NULL` is true,** in the places where PostgreSQL knows it: a part of the top `AND` of a `WHERE`, or every part of an `OR` directly in it. It is decided after the constants are computed, so an error in a constant beside it stays.
+* If this leaves no row, the plan reads no table, and an open portal does not keep others from dropping the table.
+* **Such a plan is right only for the table as it is.** Execute checks the tables of a plan that reads them. A plan that reads none is checked when the portal is bound, because PostgreSQL has decided by then and the table may be dropped before Execute.
 
 ### Expressions that can fail
 
@@ -90,5 +98,5 @@ Record: [ADR-0073](decisions/0073-the-planner-causes-no-errors.md)
 * An expression whose value nobody needs is not computed, unless it is volatile. So Tenax may succeed where PostgreSQL fails.
 * **Constants follow PostgreSQL,** which computes them while planning. `CASE WHEN x > 0 THEN x ELSE 1/0 END` fails even if `x` is always positive, but `CASE WHEN 1=0 THEN 1/0 ELSE 1 END` does not, because that branch can never be reached.
 * **The query of an `INSERT` is merged with the casts to the columns,** as PostgreSQL does it, unless it has a limit, an order or a volatile target. So a constant that does not fit fails even if the query gives no rows, and constants fail in the order of the table's columns. Several rows of `VALUES` are computed in the written order.
-* **A long parameter is stored once per statement,** however often the statement uses it. Parameters of a type with variable length stay parameters in the plan, and the executor compares them where they lie. Otherwise one parameter of 1 MB that is used 6,400 times fills the memory of the server. For key ranges and the order of a scan they count as constants.
+* **A long parameter is stored once per statement,** however often the statement uses it. Parameters of more than a few bytes stay parameters in the plan, and the executor compares them where they lie. Otherwise one parameter of 1 MB that is used 6,400 times fills the memory of the server. For key ranges and the order of a scan they count as constants.
 * **Only memory that is held at the same time counts against the limit of a statement.** What a function needs for one row is free again for the next, so a filter may read any number of rows. Constants computed for the plan, values that wait inside an expression or an unfinished row, and the rows of a sort each have to fit into `tenax.result_buffer`. One long value may be used even if it alone is larger.

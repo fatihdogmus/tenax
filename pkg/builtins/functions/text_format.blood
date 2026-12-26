@@ -29,10 +29,11 @@ priv fn format_advance(bytes: [u8], at: u64) -> u64 fails { wire.Report } {
     next
 }
 
-priv fn format_unrecognized(bytes: [u8], at: u64) -> wire.Report {
-    let size = std.text.scalar_len(bytes[at])
-    let spec = std.text.from_utf8_lossy(bytes[at..at + size])
-    format_hint_error("22023", "unrecognized format() type specifier \"$spec\"", "For a single \"%\" use \"%%\".")
+priv fn format_unrecognized(bytes: [u8], at: u64) -> wire.Report fails { wire.Report } {
+    let found = bytes[at..character_end(bytes, at)?]
+    let report = quoting_error("22023", "unrecognized format() type specifier \"", found, "\"")
+    report.hint = .Some("For a single \"%\" use \"%%\".")
+    report
 }
 
 priv fn format_parse_digits(bytes: [u8], start: u64) -> (bool, i64, u64) fails { wire.Report } {
@@ -97,16 +98,21 @@ priv fn format_parse_specifier(bytes: [u8], start: u64) -> (FormatSpecifier, u64
     (FormatSpecifier { argpos, widthpos, width, align_left }, at)
 }
 
-priv fn format_width_from_text(text: str) -> i64 fails { wire.Report } {
-    try { types.int4_from_text(text)?.to_i64() } catch {
-        types.TypeError { sqlstate, message, .. } => fail function_error(sqlstate, message),
-    }
+priv fn format_width_from_text(bytes: [u8]) -> i64 fails { wire.Report } {
+    try { types.int4_from_bytes(bytes)?.to_i64() } catch { refused => fail type_report(refused, .None) }
 }
 
-priv fn format_width_from_value(given: plan.ValueList, place: u64) -> i64 fails { wire.Report } {
+priv fn format_width_from_value(
+    given: plan.ValueList,
+    place: u64,
+    mut widths: Vec<Option<i64>>,
+) -> i64 fails { wire.Report } {
     if given.at(place) is .Null { return 0 }
-    let bytes = bytes_argument(given, place)?
-    format_width_from_text(std.text.from_utf8_lossy(bytes))?
+    if widths.is_empty() { widths = Vec.filled(given.len(), .None) }
+    if widths[place] is .Some(width) { return width }
+    let width = format_width_from_text(types.until_zero_byte(bytes_argument(given, place)?))?
+    widths[place] = .Some(width)
+    width
 }
 
 priv fn format_normalised(width: i64, align_left: bool) -> (i64, bool) fails { wire.Report } {
@@ -117,30 +123,52 @@ priv fn format_normalised(width: i64, align_left: bool) -> (i64, bool) fails { w
     (width, align_left)
 }
 
-priv fn format_padding(width: i64, characters: u64) -> u64 {
-    let limit = width.to_u64()
-    if characters < limit { limit - characters } else { 0 }
+@derive(Copy)
+priv struct FormatContent {
+    size: u64
+    padding: u64
+    align_left: bool
 }
 
-priv fn format_conversion_size(conversion: u8, given: plan.ValueList, place: u64) -> (u64, u64) fails { wire.Report } {
-    match given.at(place) {
+priv fn format_content(
+    conversion: u8, given: plan.ValueList, place: u64, width: i64, align_left: bool
+) -> FormatContent fails { wire.Report } {
+    let bytes: [u8] = match given.at(place) {
         .Null => {
             if conversion == 'I' {
                 fail function_error("22004", "null values cannot be formatted as an SQL identifier")
             }
-            if conversion == 'L' { return (4, 4) }
-            (0, 0)
+            if conversion == 'L' { b"NULL" } else { b"" }
         },
-        value => {
-            let bytes = match value {
-                .Text(inside) | .Char(inside) => inside,
-                _ => fail unexpected_argument(place),
-            }
-            if conversion == 'L' { return searched_literal_shape(bytes) }
-            if conversion == 'I' { return searched_ident_shape(bytes) }
-            (bytes.len(), searched_characters(bytes))
-        },
+        .Text(inside) | .Char(inside) => types.until_zero_byte(inside),
+        _ => fail unexpected_argument(place),
     }
+    let extra: u64 = if conversion == 's' || given.at(place) is .Null {
+        0
+    } else if conversion == 'L' {
+        searched_literal_extra(bytes)
+    } else {
+        searched_ident_extra(bytes)
+    }
+    let size = bytes.len() + extra
+    let (wanted, align_left) = format_normalised(width, align_left)?
+    if wanted == 0 { return FormatContent { size, padding: 0, align_left } }
+    let characters = if extra == 0 || std.bytes.is_valid_utf8(bytes) {
+        count_characters(bytes)? + extra
+    } else {
+        count_characters(format_quoted(conversion, bytes))?
+    }
+    FormatContent { size, padding: wanted.to_u64().saturating_sub(characters), align_left }
+}
+
+priv fn format_quoted(conversion: u8, bytes: [u8]) -> Vec<u8> {
+    let quoted = std.bytes.Bytes.new()
+    if conversion == 'L' {
+        searched_append_quoted_literal(mut quoted, bytes)
+    } else {
+        searched_append_ident(mut quoted, bytes)
+    }
+    std.bytes.Bytes.into_vec(quoted)
 }
 
 priv fn format_append_content(
@@ -155,14 +183,13 @@ priv fn format_append_content(
         },
         value => {
             let bytes = match value {
-                .Text(inside) | .Char(inside) => inside,
+                .Text(inside) | .Char(inside) => types.until_zero_byte(inside),
                 _ => fail unexpected_argument(place),
             }
             if conversion == 'L' {
                 searched_append_quoted_literal(mut built, bytes)
             } else if conversion == 'I' {
-                let name = std.text.from_utf8_lossy(bytes)
-                built.push_str(settings.quoted_name(name))
+                searched_append_ident(mut built, bytes)
             } else {
                 built.push_bytes(bytes)
             }
@@ -170,12 +197,17 @@ priv fn format_append_content(
     }
 }
 
-priv fn format_measure(bytes: [u8], given: plan.ValueList) -> u64 fails { wire.Report } {
+priv fn format_measure(
+    bytes: [u8],
+    given: plan.ValueList,
+    room: u64,
+    mut widths: Vec<Option<i64>>,
+) -> u64 fails { wire.Report } {
     let total: u64 = 0
     let at: u64 = 0
     let arg: i64 = 1
     let count = given.len().to_i64()
-    while at < bytes.len() {
+    while at < bytes.len() && total <= room {
         if bytes[at] != '%' {
             total = total.saturating_add(1)
             at += 1
@@ -191,28 +223,30 @@ priv fn format_measure(bytes: [u8], given: plan.ValueList) -> u64 fails { wire.R
         at = next
         let conversion = bytes[at]
         if conversion != 's' && conversion != 'I' && conversion != 'L' {
-            fail format_unrecognized(bytes, at)
+            fail format_unrecognized(bytes, at)?
         }
         let width = spec.width
         if spec.widthpos >= 0 {
             if spec.widthpos > 0 { arg = spec.widthpos }
             if arg >= count { fail format_too_few_arguments() }
-            width = format_width_from_value(given, arg.to_u64())?
+            width = format_width_from_value(given, arg.to_u64(), mut widths)?
             arg += 1
         }
         if spec.argpos > 0 { arg = spec.argpos }
         if arg >= count { fail format_too_few_arguments() }
-        let (content_bytes, content_characters) = format_conversion_size(conversion, given, arg.to_u64())?
+        let content = format_content(conversion, given, arg.to_u64(), width, spec.align_left)?
         arg += 1
-        let (normal_width, _) = format_normalised(width, spec.align_left)?
-        let padding = format_padding(normal_width, content_characters)
-        total = total.saturating_add(content_bytes).saturating_add(padding)
+        total = total.saturating_add(content.size).saturating_add(content.padding)
         at += 1
     }
     total
 }
 
-priv fn format_build(bytes: [u8], given: plan.ValueList) -> Vec<u8> fails { wire.Report } {
+priv fn format_build(
+    bytes: [u8],
+    given: plan.ValueList,
+    mut widths: Vec<Option<i64>>,
+) -> Vec<u8> fails { wire.Report } {
     let built = std.bytes.Bytes.new()
     let at: u64 = 0
     let arg: i64 = 1
@@ -233,25 +267,23 @@ priv fn format_build(bytes: [u8], given: plan.ValueList) -> Vec<u8> fails { wire
         at = next
         let conversion = bytes[at]
         if conversion != 's' && conversion != 'I' && conversion != 'L' {
-            fail format_unrecognized(bytes, at)
+            fail format_unrecognized(bytes, at)?
         }
         let width = spec.width
         if spec.widthpos >= 0 {
             if spec.widthpos > 0 { arg = spec.widthpos }
             if arg >= count { fail format_too_few_arguments() }
-            width = format_width_from_value(given, arg.to_u64())?
+            width = format_width_from_value(given, arg.to_u64(), mut widths)?
             arg += 1
         }
         if spec.argpos > 0 { arg = spec.argpos }
         if arg >= count { fail format_too_few_arguments() }
         let place = arg.to_u64()
-        let (_, content_characters) = format_conversion_size(conversion, given, place)?
+        let content = format_content(conversion, given, place, width, spec.align_left)?
         arg += 1
-        let (normal_width, align_left) = format_normalised(width, spec.align_left)?
-        let padding = format_padding(normal_width, content_characters)
-        if !align_left && padding > 0 { built.resize(built.len() + padding, ' ') }
+        if !content.align_left && content.padding > 0 { built.resize(built.len() + content.padding, ' ') }
         format_append_content(mut built, conversion, given, place)?
-        if align_left && padding > 0 { built.resize(built.len() + padding, ' ') }
+        if content.align_left && content.padding > 0 { built.resize(built.len() + content.padding, ' ') }
         at += 1
     }
     std.bytes.Bytes.into_vec(built)
@@ -269,9 +301,11 @@ priv fn format_run(
                 .Text(inside) | .Char(inside) => inside,
                 _ => fail unexpected_argument(0),
             }
-            let size = format_measure(bytes, given)?
+            let widths: Vec<Option<i64>> = []
+            let room = context.memory_limit.saturating_sub(context.held)
+            let size = format_measure(bytes, given, room, mut widths)?
             context.expect_room(size)?
-            let built = format_build(bytes, given)?
+            let built = format_build(bytes, given, mut widths)?
             out.push(.Text(built))
         },
     }
