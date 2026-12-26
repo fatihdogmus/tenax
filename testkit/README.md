@@ -253,7 +253,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
@@ -348,7 +348,7 @@ message. Each is a step of its own, because the proof cannot be computed before 
 | Process numbers and secret keys | They get a name after their connection, such as `$a.pid` and `$a.secret_4_bytes`. The length of a key is compared. A script can send the names in a `CancelRequest` |
 | The nonce and salt in the server's first SCRAM message | Shown as `AuthenticationSASLContinue nonce=$a.nonce_32_bytes salt=$a.salt_24_bytes iterations=4096`. Their lengths and the iteration count are compared, and the nonce must begin with the client's. A message of any other form is shown as `data` |
 | The server's signature at the end of a SCRAM login | Shown as `signature=$a.signature_44_bytes`, but only if it is right for the password that `ScramProof` proved. Otherwise it is shown as `data` |
-| Object numbers from 16384 on, in `RowDescription` and `ParameterDescription` | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
+| Object numbers from 16384 on, in `RowDescription`, `ParameterDescription` and behind `with OID` in the message of an error or a notice | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
 | The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
 | The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
 | The replies to `login` | Only that it worked. `startup.wire` compares them with `connect` |
