@@ -110,7 +110,7 @@ priv fn some_column() -> Column {
 }
 
 priv fn prepare_with(mut s: Session, name: str, kind: StatementKind, parameters: u64, returns_rows: bool) fails { OutOfTurn } {
-    let _ = follow(mut s, [ask_parse(name, "?"), .Parsed([kind]), .Prepared { parameters, returns_rows }])?
+    let _ = follow(mut s, [ask_parse(name, "?"), .Parsed([kind.clone()]), .Prepared { parameters, returns_rows }])?
 }
 
 priv fn prepare_empty(mut s: Session, name: str) fails { OutOfTurn } {
@@ -376,7 +376,7 @@ test "a block that fails accepts only its end, and is rolled back only then" {
     for kind in [StatementKind.Other, StatementKind.Begin] {
         assert does(
             mut s,
-            [ask("a"), .Parsed([kind])],
+            [ask("a"), .Parsed([kind.clone()])],
             [started_parse("a"), sent_error("25P02", ABORTED_TEXT), .Flush, sent_ready(.Failed)],
         )
     }
@@ -404,6 +404,81 @@ test "ROLLBACK ends a block in every state" {
             [started_parse("ROLLBACK"), rolled_back(), sent_tag("ROLLBACK"), sent_ready(.Idle)],
         )
         assert s == prepared_session()?
+    }
+}
+
+test "ROLLBACK TO drops the portals behind its savepoint and brings a failed block back" {
+    let s = block_session()?
+    bind_to(mut s, "old", "rows")?
+    let two: Vec<StatementKind> = [.Savepoint { name: "a" }, .Savepoint { name: "a" }]
+    assert does(
+        mut s,
+        [ask("?"), .Parsed(two)],
+        [started_parse("?"), .Savepoint, sent_tag("SAVEPOINT"), .Savepoint, sent_tag("SAVEPOINT"), sent_ready(.InTransaction)],
+    )
+    bind_to(mut s, "new", "rows")?
+    fail_statement(mut s)?
+    assert does(
+        mut s,
+        [ask("?"), .Parsed([.RollbackTo { name: "b" }])],
+        [started_parse("?"), sent_error("3B001", "savepoint \"b\" does not exist"), .Flush, sent_ready(.Failed)],
+    )
+    assert does(
+        mut s,
+        [ask("?"), .Parsed([.RollbackTo { name: "a" }, .Release { name: "a" }, .Release { name: "a" }])],
+        [
+            started_parse("?"),
+            .ForgetPortal(1),
+            .RollbackTo { savepoint: 1 },
+            sent_tag("ROLLBACK"),
+            .Release { savepoint: 1 },
+            sent_tag("RELEASE"),
+            .Release { savepoint: 0 },
+            sent_tag("RELEASE"),
+            sent_ready(.InTransaction),
+        ],
+    )
+    assert does(mut s, [ask_execute("old", 1)], [.Settle, .Start(.RunPortal { portal: 0, max_rows: 1 })])
+}
+
+test "a portal bound after a failure and never run is warned about when its block or its savepoint ends" {
+    let s = block_session()?
+    bind_to(mut s, "old", "rows")?
+    let _ = follow(mut s, [ask("?"), .Parsed([.Savepoint { name: "a" }])])?
+    for command in [StatementKind.RollbackTo { name: "a" }, .Rollback { chain: false }] {
+        fail_statement(mut s)?
+        bind_to(mut s, "late", "rollback")?
+        let actions = follow(mut s, [ask("?"), .Parsed([command.clone()])])?
+        let warnings = actions.filter({ action => action is .Send(.NoticeResponse(_)) })
+        assert warnings == [sent_warning("01000", "skipping cleanup for portal \"late\"")]
+    }
+}
+
+test "one query with thousands of savepoint commands does not visit every open portal for each" {
+    let count: u64 = 4_000
+    provide { std.sys.Clock.Live } {
+        let s = block_session()?
+        let pairs: Vec<StatementKind> = []
+        let opened: Vec<StatementKind> = []
+        let undone: Vec<StatementKind> = []
+        let released: Vec<StatementKind> = []
+        for _ in 0..count {
+            pairs.push(.Savepoint { name: "a" })
+            pairs.push(.Release { name: "a" })
+            opened.push(.Savepoint { name: "a" })
+            undone.push(.RollbackTo { name: "a" })
+            released.push(.Release { name: "a" })
+        }
+        let began = std.sys.Clock.now()
+        for number in 0..count { bind_to(mut s, "outside $number", "rows")? }
+        let binding_ms = (std.sys.Clock.now() - began) / 1_000_000
+        let _ = follow(mut s, [ask("?"), .Parsed(pairs), ask("?"), .Parsed(opened)])?
+        for number in 0..count { bind_to(mut s, "inside $number", "rows")? }
+        let _ = follow(mut s, [ask("?"), .Parsed(released), ask("?"), .Parsed([.Savepoint { name: "a" }])])?
+        let _ = follow(mut s, [ask("?"), .Parsed(undone)])?
+        let took_ms = (std.sys.Clock.now() - began) / 1_000_000 - binding_ms
+        std.test.assert_msg(took_ms <= 20 * (binding_ms + 5), "$took_ms ms after $binding_ms ms")
+        assert s.portals.len() == 2 * count
     }
 }
 
@@ -1552,6 +1627,62 @@ test "a shutdown during a commit still tells how it ended" {
         [.Shutdown, .Committed],
         [sent_tag("COMMIT"), rolled_back(), sent_fatal("57P01", SHUTDOWN_TEXT), .Flush, .Close],
     )
+}
+
+priv fn session_limits() -> Vec<(Timeout, Action)> {
+    [
+        (.IdleSession, sent_fatal("57P05", "terminating connection due to idle-session timeout")),
+        (.IdleInTransaction, sent_fatal("25P03", "terminating connection due to idle-in-transaction timeout")),
+        (.Transaction, sent_fatal("25P04", "terminating connection due to transaction timeout")),
+    ]
+}
+
+test "a session limit that is over between messages ends the session with its own words" {
+    for (limit, farewell) in session_limits() {
+        let idle = Session.new()
+        assert does(mut idle, [.TimedOut(limit)], [farewell.clone(), .Flush, .Close])
+        let block = block_session()?
+        assert does(mut block, [.TimedOut(limit)], [rolled_back(), farewell.clone(), .Flush, .Close])
+        let skipping = failed_session()?
+        let _ = follow(mut skipping, [broken('P')])?
+        assert does(mut skipping, [.TimedOut(limit)], [rolled_back(), farewell.clone(), .Flush, .Close])
+    }
+}
+
+test "a session limit that is over during work takes the place of the answer" {
+    for (limit, farewell) in session_limits() {
+        let ends: Vec<Event> = [finished("A"), .Failed(engine_error())]
+        for end in ends {
+            let s = Session.new()
+            let _ = follow(mut s, [ask("a; b"), .Parsed([.Other, .Other])])?
+            assert does(mut s, [.TimedOut(limit), .TimedOut(limit), .Cancel], [.Interrupt])
+            assert does(mut s, [end.clone()], [rolled_back(), farewell.clone(), .Flush, .Close])
+        }
+        let canceled = Session.new()
+        let _ = follow(mut canceled, [ask("a"), .Cancel, .TimedOut(limit)])?
+        assert does(mut canceled, [.Parsed([.Other])], [farewell.clone(), .Flush, .Close])
+    }
+}
+
+test "a session limit does not touch a commit, a session that is shut down, or one without a client" {
+    for (limit, _) in session_limits() {
+        let committing = Session.new()
+        let _ = follow(mut committing, [ask("a"), .Parsed([.Other]), finished("A")])?
+        assert does(mut committing, [.TimedOut(limit), .Committed], [sent_tag("A"), sent_ready(.Idle)])
+        let stopping = Session.new()
+        let _ = follow(mut stopping, [ask("a"), .Shutdown])?
+        assert does(
+            mut stopping,
+            [.TimedOut(limit), .Failed(engine_error())],
+            [sent_fatal("57P01", SHUTDOWN_TEXT), .Flush, .Close],
+        )
+        let lost = Session.new()
+        let _ = follow(mut lost, [ask("a"), .ConnectionLost])?
+        assert does(mut lost, [.TimedOut(limit), .Failed(engine_error())], [.Close])
+        let over = Session.new()
+        let _ = follow(mut over, [.Message(.Terminate)])?
+        assert does(mut over, [.TimedOut(limit)], [])
+    }
 }
 
 test "a lost connection rolls back and sends nothing" {

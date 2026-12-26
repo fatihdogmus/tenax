@@ -6,9 +6,17 @@ priv const SLOTS: u64 = 4
 priv const FAMILY_OIDS: [str; 2] = ["397", "627"]
 priv const OPFAMILY_TABLE: u32 = 2753
 priv const TEST_ROW: str = "4242"
-priv const SESSION_GOALS: [str; 12] = [
+priv const SESSION_GOALS: [str; 20] = [
+    "ROLLBACK TO undid a write",
+    "ROLLBACK TO brought a failed block back, and what was written before the savepoint was committed",
+    "ROLLBACK TO an outer savepoint undid a write behind an inner one",
+    "a write behind a released savepoint was committed",
+    "40001 for a read that was rolled back",
     "a SQL read bound before a write did not show it",
     "a portal was gone after its transaction ended",
+    "a portal was gone after ROLLBACK TO",
+    "a portal outlived ROLLBACK TO",
+    "an unused portal was told about",
     "a read saw an earlier write of its own block",
     "a read did not see a foreign commit that came after the snapshot",
     "a write was undone by ROLLBACK",
@@ -32,6 +40,9 @@ priv enum Said {
     Begin
     Commit { chain: bool }
     Rollback { chain: bool }
+    Savepoint(u64)
+    RollbackTo(u64)
+    Release(u64)
 }
 
 @derive(Copy, Eq, Show)
@@ -73,10 +84,21 @@ priv struct PlainOpen {
     since: u64
     own: Vec<Option<u64>>
     looked_at: Vec<bool>
+    undone_looks: Vec<bool>
     is_widened: bool
 }
 
+priv struct PlainSavepoint {
+    name: u64
+    own: Vec<Option<u64>>
+    looked_at: Vec<bool>
+}
+
 priv struct PlainSession {
+    savepoints: Vec<PlainSavepoint>
+    was_brought_back: bool
+    has_released: bool
+    unused_portals: u64
     committed: Vec<u64>
     changed: Vec<u64>
     commits: u64
@@ -102,6 +124,9 @@ priv fn text_of(said: Said) -> str {
         .Begin => "BEGIN",
         .Commit { chain } => if chain { "COMMIT AND CHAIN" } else { "COMMIT" },
         .Rollback { chain } => if chain { "ROLLBACK AND CHAIN" } else { "ROLLBACK" },
+        .Savepoint(name) => "SAVEPOINT s$name",
+        .RollbackTo(name) => "ROLLBACK TO s$name",
+        .Release(name) => "RELEASE s$name",
     }
 }
 
@@ -112,7 +137,10 @@ priv fn drawn_change(mut t: std.Tape, number: u64) -> (u64, u64) {
 }
 
 priv fn drawn_said(mut t: std.Tape, number: u64) -> Said {
-    match t.pick(17) {
+    match t.pick(23) {
+        17 | 18 => .Savepoint(t.pick(2)),
+        19 | 20 | 21 => .RollbackTo(t.pick(2)),
+        22 => .Release(t.pick(2)),
         0 | 1 => .Read(t.pick(KEY_SLOTS)),
         2 | 3 => .Families,
         4 => .Set,
@@ -230,6 +258,10 @@ priv fn cut_of(turn: SessionTurn, length: u64) -> u64 {
 
 priv fn PlainSession.new() -> PlainSession {
     PlainSession {
+        savepoints: [],
+        was_brought_back: false,
+        has_released: false,
+        unused_portals: 0,
         committed: [0, 0, 1, 1],
         changed: Vec.filled<u64>(SLOTS, 0),
         commits: 0,
@@ -245,8 +277,82 @@ priv fn PlainSession.opened(mut m: PlainSession) -> PlainOpen {
         since: m.commits,
         own: Vec.filled<Option<u64>>(SLOTS, .None),
         looked_at: Vec.filled<bool>(SLOTS, false),
+        undone_looks: Vec.filled<bool>(SLOTS, false),
         is_widened: false,
     }
+}
+
+priv fn PlainSession.take_back(mut m: PlainSession, savepoint: u64) {
+    let .Some(open) = std.mem.take(mut m.open) else { return }
+    open.own = m.savepoints[savepoint].own.clone()
+    for slot in 0..SLOTS {
+        if open.looked_at[slot] && !m.savepoints[savepoint].looked_at[slot] { open.undone_looks[slot] = true }
+    }
+    m.open = .Some(open)
+}
+
+priv fn PlainSession.savepoint_named(m: PlainSession, name: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for at in 0..m.savepoints.len() {
+        if m.savepoints[at].name == name { found = .Some(at) }
+    }
+    found
+}
+
+priv fn PlainSession.tell_unused_portals(mut m: PlainSession, mut predicted: Predicted) {
+    if m.unused_portals > 0 { predicted.reached.push("an unused portal was told about") }
+    for _ in 0..m.unused_portals { predicted.told.push("notice 01000") }
+    m.unused_portals = 0
+}
+
+priv fn PlainSession.use_savepoint(mut m: PlainSession, said: Said, mut predicted: Predicted) -> bool {
+    if !(m.state is .Block | .Failed) {
+        predicted.told.push("error 25P01")
+        m.give_up()
+        return false
+    }
+    if said is .Savepoint(name) {
+        let fresh = PlainSavepoint { name, own: Vec.filled<Option<u64>>(SLOTS, .None), looked_at: Vec.filled<bool>(SLOTS, false) }
+        if m.open is .Some(open) {
+            fresh.own = open.own.clone()
+            fresh.looked_at = open.looked_at.clone()
+        }
+        m.savepoints.push(fresh)
+        predicted.told.push("SAVEPOINT")
+        return true
+    }
+    let name = if said is .RollbackTo(sought) | .Release(sought) { sought } else { 0 }
+    let .Some(at) = m.savepoint_named(name) else {
+        predicted.told.push("error 3B001")
+        m.give_up()
+        return false
+    }
+    if said is .Release(_) {
+        if m.has_written() { m.has_released = true }
+        m.savepoints.truncate(at)
+        predicted.told.push("RELEASE")
+        return true
+    }
+    let before = m.open.clone()
+    m.take_back(at)
+    if before is .Some(old) && m.open is .Some(open) && old.own != open.own {
+        predicted.reached.push("ROLLBACK TO undid a write")
+        if at + 1 < m.savepoints.len() {
+            predicted.reached.push("ROLLBACK TO an outer savepoint undid a write behind an inner one")
+        }
+    }
+    if m.state is .Failed && m.has_written() { m.was_brought_back = true }
+    m.savepoints.truncate(at + 1)
+    m.state = .Block
+    m.tell_unused_portals(mut predicted)
+    predicted.told.push("ROLLBACK")
+    true
+}
+
+priv fn PlainSession.forget_savepoints(mut m: PlainSession) {
+    m.savepoints = []
+    m.was_brought_back = false
+    m.has_released = false
 }
 
 priv fn PlainSession.write(mut m: PlainSession, slot: u64, value: u64) {
@@ -317,8 +423,15 @@ priv fn PlainSession.commit(mut m: PlainSession, mut predicted: Predicted) -> bo
     let .Some(open) = std.mem.take(mut m.open) else { return true }
     if open.own.all({ value => value is .None }) { return true }
     for slot in 0..SLOTS {
-        if open.looked_at[slot] && m.changed[slot] > open.since { return false }
+        if open.looked_at[slot] && m.changed[slot] > open.since {
+            if open.undone_looks[slot] { predicted.reached.push("40001 for a read that was rolled back") }
+            return false
+        }
     }
+    if m.was_brought_back {
+        predicted.reached.push("ROLLBACK TO brought a failed block back, and what was written before the savepoint was committed")
+    }
+    if m.has_released { predicted.reached.push("a write behind a released savepoint was committed") }
     m.commits += 1
     for slot in 0..SLOTS {
         if open.own[slot] is .Some(value) {
@@ -331,12 +444,14 @@ priv fn PlainSession.commit(mut m: PlainSession, mut predicted: Predicted) -> bo
 }
 
 priv fn PlainSession.give_up(mut m: PlainSession) {
-    m.open = .None
+    if m.savepoints.is_empty() { m.open = .None } else { m.take_back(m.savepoints.len() - 1) }
     m.state = if m.state is .Block | .Failed { .Failed } else { .Idle }
     m.is_chained = false
 }
 
 priv fn PlainSession.end_by_statement(mut m: PlainSession, chain: bool) {
+    m.open = .None
+    m.forget_savepoints()
     m.state = if chain { .Block } else { .Idle }
     m.is_chained = chain
 }
@@ -360,6 +475,7 @@ priv fn PlainSession.commit_statement(
 ) -> bool {
     if m.state is .Failed {
         m.end_by_statement(chain)
+        m.tell_unused_portals(mut predicted)
         predicted.told.push("ROLLBACK")
         return true
     }
@@ -396,6 +512,7 @@ priv fn PlainSession.rollback_statement(mut m: PlainSession, chain: bool, mut pr
     if m.has_written() { predicted.reached.push("a write was undone by ROLLBACK") }
     m.open = .None
     m.end_by_statement(chain)
+    m.tell_unused_portals(mut predicted)
     predicted.told.push("ROLLBACK")
     true
 }
@@ -421,9 +538,12 @@ priv fn PlainSession.fail_statement(mut m: PlainSession, is_in_a_query: bool, mu
 
 priv fn PlainSession.bind_all(mut m: PlainSession, said: Vec<Said>, mut predicted: Predicted) -> bool {
     for one in said {
-        if m.state is .Failed && !(one is .Commit { .. } | .Rollback { .. }) {
-            predicted.told.push("error 25P02")
-            return false
+        if m.state is .Failed {
+            if !(one is .Commit { .. } | .Rollback { .. } | .RollbackTo(_)) {
+                predicted.told.push("error 25P02")
+                return false
+            }
+            m.unused_portals += 1
         }
         if one is .Fail {
             m.fail_statement(false, mut predicted)
@@ -475,7 +595,7 @@ priv fn PlainSession.other_statement(
             for oid in shown { predicted.told.push("row $oid") }
             tag = "SELECT ${shown.len()}"
         },
-        .Begin | .Commit { .. } | .Rollback { .. } => (),
+        .Begin | .Commit { .. } | .Rollback { .. } | .Savepoint(_) | .RollbackTo(_) | .Release(_) => (),
     }
     if ends_a_query && m.state is .Implicit && !m.end_implicit(mut predicted) { return false }
     predicted.told.push(tag)
@@ -489,21 +609,24 @@ priv fn PlainSession.predict(mut m: PlainSession, request: Request) -> Predicted
     let is_bound_first = request is .Pipeline { binds_first: true, .. }
     let is_running = !is_bound_first || m.bind_all(said, mut predicted)
     let own_at_bind: Option<Vec<Option<u64>>> = if is_bound_first { .Some(m.own_changes()) } else { .None }
-    let has_ended_a_transaction = false
+    let bound_at_depth = m.savepoints.len()
+    let gone_after: Option<str> = .None
     let kept_in_the_middle = false
     for at in 0..said.len() {
         if !is_running { break }
         let one = said[at]
-        if is_bound_first && has_ended_a_transaction {
+        if is_bound_first && gone_after is .Some(cause) {
             predicted.told.push("error 34000")
-            predicted.reached.push("a portal was gone after its transaction ended")
+            predicted.reached.push("a portal was gone after $cause")
             m.give_up()
             break
         }
-        if m.state is .Failed && !(one is .Commit { .. } | .Rollback { .. }) {
+        if m.state is .Failed && !(one is .Commit { .. } | .Rollback { .. } | .RollbackTo(_)) {
             predicted.told.push("error 25P02")
             break
         }
+        if is_bound_first && m.state is .Failed { m.unused_portals -= 1 }
+        let savepoint: Option<u64> = if one is .RollbackTo(name) | .Release(name) { m.savepoint_named(name) } else { .None }
         let goes_on = match one {
             .Begin => {
                 m.begin(mut predicted)
@@ -511,10 +634,17 @@ priv fn PlainSession.predict(mut m: PlainSession, request: Request) -> Predicted
             },
             .Commit { chain } => m.commit_statement(chain, mut kept_in_the_middle, mut predicted),
             .Rollback { chain } => m.rollback_statement(chain, mut predicted),
+            .Savepoint(_) | .RollbackTo(_) | .Release(_) => m.use_savepoint(one, mut predicted),
             _ => m.other_statement(one, is_text, is_text && at + 1 == said.len(), own_at_bind, mut predicted),
         }
-        if one is .Commit { .. } | .Rollback { .. } { has_ended_a_transaction = true }
         if !goes_on { break }
+        if one is .Commit { .. } | .Rollback { .. } { gone_after = .Some("its transaction ended") }
+        if savepoint is .Some(found) {
+            if one is .Release(_) { bound_at_depth = std.num.min(bound_at_depth, found) }
+            if one is .RollbackTo(_) && found < bound_at_depth { gone_after = .Some("ROLLBACK TO") }
+            let outlives = one is .RollbackTo(_) && is_bound_first && gone_after is .None && at + 1 < said.len()
+            if outlives { predicted.reached.push("a portal outlived ROLLBACK TO") }
+        }
     }
     if !is_text && m.state is .Implicit { let _ = m.end_implicit(mut predicted) }
     if kept_in_the_middle && predicted.told.any({ line => line.starts_with("error ") }) {
@@ -735,8 +865,9 @@ priv fn holding_problem(counts: std.sync.Shared<std.sync.Mutex<TxnCounts>>, mode
 {
     let sessions = sessions_holding()
     let open = store_open(counts)
-    let has_data = model.state is .Block && model.open is .Some(_)
-    let is_undecided = model.state is .Block && model.open is .None
+    let may_go_on = model.state is .Block || !model.savepoints.is_empty()
+    let has_data = may_go_on && model.open is .Some(_)
+    let is_undecided = may_go_on && model.open is .None
     let wanted: u64 = if has_data { 1 } else { 0 }
     if open == 0 && (is_undecided || sessions == wanted) { return "" }
     "$sessions sessions and $open store transactions are held in the state ${model.state}, data touched: $has_data"
@@ -861,6 +992,48 @@ priv fn staged_stories() -> Vec<Vec<Vec<Said>>> {
         [
             [.Begin, .Read(0)],
             [.Foreign { slot: 0, value: 501 }],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin, .Write { slot: 0, value: 1 }, .Write { slot: 2, value: 0 }],
+            [.Savepoint(0)],
+            [.Write { slot: 0, value: 2 }, .Write { slot: 1, value: 3 }, .Write { slot: 2, value: 1 }, .Families, .Fail],
+            [.Read(0)],
+            [.RollbackTo(0)],
+            [.Read(0), .Read(1), .Families],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin, .Savepoint(0), .Write { slot: 0, value: 1 }],
+            [.Savepoint(1), .Write { slot: 0, value: 2 }, .Fail],
+            [.RollbackTo(0)],
+            [.Read(0), .Write { slot: 1, value: 3 }, .Savepoint(1), .Write { slot: 0, value: 4 }, .Release(0)],
+            [.RollbackTo(1)],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin, .Savepoint(0), .Write { slot: 0, value: 1 }, .Release(0), .Write { slot: 1, value: 2 }],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin, .Write { slot: 1, value: 1 }, .Savepoint(0), .Read(0)],
+            [.RollbackTo(0), .Foreign { slot: 0, value: 501 }],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin, .Read(1), .Savepoint(0), .Read(0), .Fail],
+            [.RollbackTo(0), .Foreign { slot: 0, value: 501 }, .Read(0), .Write { slot: 1, value: 1 }],
+            [.Commit { chain: true }],
+            [.Read(1), .RollbackTo(0)],
+        ],
+        [
+            [.Begin, .Savepoint(0), .Fail],
+            [.RollbackTo(0), .RollbackTo(0)],
+            [.Commit { chain: false }],
+        ],
+        [
+            [.Begin],
+            [.Savepoint(0), .Write { slot: 2, value: 0 }, .RollbackTo(0), .Families],
             [.Commit { chain: false }],
         ],
         [
@@ -992,13 +1165,16 @@ test "a session that ends or gives up its statement inside a block with a write 
                 ("shutdown", true, ["error 57P01"]),
                 ("cancel", true, ["error 57014", "ready E"]),
                 ("timeout", true, ["error 57014", "ready E"]),
+                ("transaction_timeout", true, ["error 25P04"]),
+                ("transaction_timeout", false, ["error 25P04"]),
+                ("idle_in_transaction_session_timeout", false, ["error 25P03"]),
             ]
             let untouched: Vec<u64> = [0, 0, 1, 1]
             for (cause, is_running, wanted) in cases {
                 assert commit_as_another(renewals, places, [(0, 0), (1, 0), (2, 1), (3, 1)])
                 let connection = logged_in_session(renewals, places)
-                let limit = query_bytes("SET statement_timeout = 200")
-                let _ = exchanged(mut connection, renewals, places, limit)
+                let limited = if cause.ends_with("_timeout") { cause } else { "statement_timeout" }
+                let _ = exchanged(mut connection, renewals, places, query_bytes("SET $limited = 200"))
                 let block = bytes_of(request_saying(0, [.Begin, .Write { slot: 0, value: 1 }, .Write { slot: 2, value: 0 }]), 0)
                 let _ = exchanged(mut connection, renewals, places, block)
                 std.test.assert_eq("sessions in a transaction before $cause", sessions_holding(), 1)
@@ -1012,7 +1188,8 @@ test "a session that ends or gives up its statement inside a block with a write 
                     "lost client" => connection.lose_client(),
                     "shutdown" => connection.shut_down(),
                     "cancel" => connection.cancel(),
-                    "timeout" => {
+                    "timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" => {
+                        connection.begin_silence(0)
                         connection.tell_time(0)
                         connection.tell_time(200 * MILLISECOND)
                     },

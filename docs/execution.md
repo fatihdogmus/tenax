@@ -33,6 +33,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 * **A batch without rows is not the end.** The end is said separately. So an operator that finds nothing, or first reads everything, hands on empty batches, and the statement can pause or be cancelled in between.
 * Whoever asks for rows says how many it can use at most. Nothing is computed for rows beyond that.
 * **A filter may read ahead of what it is asked for,** or `LIMIT 1` would fetch the table row by row. It asks the scan below for as many rows as it has just dropped in a row, so it reads at most about twice the rows it needs. Those rows are part of what the transaction has read: a change to one of them is a conflict. A filter that can fail or is volatile, or that has no scan directly below it, never reads ahead.
+* **An operator that keeps rows says how many bytes they take,** in `Execution.held_bytes`. After each batch the server [reserves](server.md#the-memory-of-statements) that much. So such an operator must hand on a batch, even an empty one, for each batch that it takes in.
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 

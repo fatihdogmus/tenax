@@ -1,0 +1,98 @@
+namespace server
+
+priv struct TimedVisit {
+    queries: Vec<str>
+    pause: u64 = 0
+}
+
+@derive(Show)
+priv struct TimedEnding {
+    heard: str
+    took: u64
+}
+
+priv fn stay_until_closed(port: u16, visit: TimedVisit) -> TimedEnding needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let client = dialed(port)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, startup_for("postgres"))?
+        let _ = hear_until(client, .Ready)
+        let heard: Vec<u8> = []
+        let last = visit.queries.len() - 1
+        for query in visit.queries[..last] {
+            std.sys.Net.send(client, query_bytes(query))?
+            heard.push_bytes(hear_until(client, .Ready))
+            std.sys.Clock.sleep(std.time.nanos(visit.pause))
+        }
+        let began = std.sys.Clock.now()
+        std.sys.Net.send(client, query_bytes(visit.queries[last]))?
+        heard.push_bytes(hear_until(client, .Closed))
+        TimedEnding { heard: shown_bytes(heard, 0), took: std.sys.Clock.now() - began }
+    } catch {
+        std.sys.IoError { kind, .. } => TimedEnding { heard: "failed: $kind", took: 0 },
+    }
+}
+
+priv fn stay_in_turn(visits: Vec<TimedVisit>, ports: std.sync.Channel<u16>, stops: std.sync.Channel<std.sys.Signal>) -> Vec<TimedEnding>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let port = ports.recv_timeout(SECOND).ok() ?? 0
+    let health_port = ports.recv_timeout(SECOND).ok() ?? 0
+    let _ = becomes_ready(health_port)
+    let endings = visits.map({ visit => stay_until_closed(port, visit) })
+    let _ = stops.try_send(.Term)
+    endings
+}
+
+test "a real client that outlives a session limit hears why and is disconnected, and one that does not stays" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let ports = std.sync.Channel.unbounded<u16>()
+                defer std.sync.Channel.release(move ports)
+                let stops = std.sync.Channel.unbounded<std.sys.Signal>()
+                defer std.sync.Channel.release(move stops)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let visits: Vec<TimedVisit> = [
+                    TimedVisit { queries: ["SET idle_session_timeout = 100", "SELECT 1"] },
+                    TimedVisit { queries: ["SET idle_in_transaction_session_timeout = 100", "BEGIN"] },
+                    TimedVisit { queries: ["SET idle_in_transaction_session_timeout = 100", "BEGIN; SELECT 1 / 0"] },
+                    TimedVisit { queries: ["SET transaction_timeout = 100", "BEGIN"] },
+                    TimedVisit { queries: ["SET transaction_timeout = 100", "BEGIN; SELECT pg_sleep(60)"] },
+                    TimedVisit {
+                        queries: ["SET idle_in_transaction_session_timeout = 400", "BEGIN", "SELECT 1", "SELECT 1", "SELECT 1", "SELECT 1", "ROLLBACK"],
+                        pause: 120 * MILLISECOND,
+                    },
+                ]
+                let failed = "ERROR 22012 division by zero"
+                let wanted: Vec<str> = [
+                    "SET | ready I | ${ONE_ROW} | ${IDLE_SESSION}",
+                    "SET | ready I | BEGIN | ready T | ${IDLE_IN_TRANSACTION}",
+                    "SET | ready I | BEGIN | ${failed} | ready E | ${IDLE_IN_TRANSACTION}",
+                    "SET | ready I | BEGIN | ready T | ${TRANSACTION_OVER}",
+                    "SET | ready I | BEGIN | columns | ${TRANSACTION_OVER}",
+                ]
+                scope {
+                    let clients = fork { stay_in_turn(visits, ports, stops) }
+                    let ending = provide { storage.SimKvStore(world, 0) } {
+                        provide { PortsTold(ports), StopsFrom(stops), types.Zones.Drawn } { try serve_live(live_start(2), small_boot()) }
+                    }
+                    let endings = clients.join_ok()
+                    std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
+                    for at in 0..wanted.len() {
+                        std.test.assert_eq_str("client $at", endings[at].heard, wanted[at])
+                        let took = endings[at].took
+                        std.test.assert_msg(took >= 100 * MILLISECOND && took < 900 * MILLISECOND, "client $at stays $took ns")
+                    }
+                    let patient = endings[wanted.len()].heard
+                    std.test.assert_msg(patient.ends_with("ROLLBACK | ready I"), patient)
+                    let written = std.sys.Stdio.Capture.stderr_text()?
+                    std.test.assert_msg(written.contains("\"sqlstate\":\"25P04\""), written)
+                    std.test.assert_msg(written.contains("\"reason\":\"session_timeout\""), written)
+                }
+            }
+        }
+    }
+}

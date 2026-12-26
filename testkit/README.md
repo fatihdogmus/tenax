@@ -38,7 +38,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -74,6 +74,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
+| `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
@@ -252,7 +253,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
@@ -291,13 +292,13 @@ or worse, or if the program does not end with exit code 0 after `SIGTERM`. With 
 
 ### Scripts from the session model
 
-The session model (`session_model*.blood`) says what a server answers to each message in each state. It has five small models. The files
+The session model (`session_model*.blood`) says what a server answers to each message in each state. It has several small models. The files
 `testkit/wire/session_*.wire` take every step of them, so that PostgreSQL can judge the model:
 
 | Files | Steps | Tables |
 |---|---|---|
-| `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds` | All that need no table | None |
-| `session_strings_deferred`, `session_blocks_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
+| `session_strings`, `session_blocks`, `session_statements`, `session_portals`, `session_portal_kinds`, `session_savepoints`, `session_savepoint_messages`, `session_savepoint_portals`, `session_savepoint_commands` | All that need no table | None |
+| `session_strings_deferred`, `session_blocks_deferred`, `session_savepoints_deferred` | The rest: those with an `INSERT` that breaks a deferred foreign key, or after one in the same transaction | Two, created by the first two steps |
 
 One step of the models is in no file, because PostgreSQL [loses a commit](../docs/postgres-compatibility.md#the-session) there. The files have more steps than that, because the way to a new step often repeats old ones.
 
@@ -308,8 +309,8 @@ A test compares every recorded reply with the model's. Never edit these files by
 3. `testkit/out/testkit record-wire testkit/wire/session_*.wire`
 4. `blood test`. The first reply that differs from the model's is shown with its file, line and messages.
 
-Recording all seven takes more than 20 minutes: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
-server skips after an error. Replaying them takes a few seconds.
+Recording them all takes more than an hour: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
+server skips after an error. Never record two files at the same time, because all scripts share one database. Replaying them takes a few seconds.
 
 ### The format
 
@@ -347,7 +348,7 @@ message. Each is a step of its own, because the proof cannot be computed before 
 | Process numbers and secret keys | They get a name after their connection, such as `$a.pid` and `$a.secret_4_bytes`. The length of a key is compared. A script can send the names in a `CancelRequest` |
 | The nonce and salt in the server's first SCRAM message | Shown as `AuthenticationSASLContinue nonce=$a.nonce_32_bytes salt=$a.salt_24_bytes iterations=4096`. Their lengths and the iteration count are compared, and the nonce must begin with the client's. A message of any other form is shown as `data` |
 | The server's signature at the end of a SCRAM login | Shown as `signature=$a.signature_44_bytes`, but only if it is right for the password that `ScramProof` proved. Otherwise it is shown as `data` |
-| Object numbers from 16384 on, in `RowDescription` and `ParameterDescription` | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
+| Object numbers from 16384 on, in `RowDescription`, `ParameterDescription` and behind `with OID` in the message of an error or a notice | They are called `$oid1`, `$oid2` and so on, in the order in which they appear in a script. The same number always gets the same name, so a wrong table is still found. A script can send the names in `types` |
 | The fields `file` and `line` of an error or notice | Left out. They are places in PostgreSQL's C code |
 | The field `routine` of an error or notice | Left out as well, except `RevalidateCachedQuery`, which [drivers look for](../docs/catalog.md) |
 | The replies to `login` | Only that it worked. `startup.wire` compares them with `connect` |
@@ -556,6 +557,37 @@ What it cannot see:
 - Sessions that overlap, cancelled statements and large results.
 - How long a query takes, unless it needs more than ten seconds.
 
+## Timeouts
+
+`timeouts` checks `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout`.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+docker compose up --build --detach --wait oracle
+testkit/out/testkit timeouts --tenax testkit/out/tenax
+testkit/out/testkit timeouts --tenax testkit/out/tenax --seed 7 --cases 2000
+```
+
+A small model says what a session with these settings hears, and when it is closed. The command draws sessions from a seed and plays each one in real
+time, first against PostgreSQL, which judges the model, and then against Tenax. Without `--tenax` only PostgreSQL judges the model.
+
+A tick is 200 ms. Silences and sleeps are whole ticks, and limits are a whole number of ticks and a half. So a limit never runs out when something else
+happens. A case in which two limits would run out at the same moment is cut short before that. 50 sessions run side by side.
+
+Compared are the ends of commands, errors, `ReadyForQuery` and the end of the connection, which must come within half a tick of the model. Rows and
+notices are not compared. A busy computer can disturb a case, so a case that differs is played again alone and counts only if it differs again. More
+than 5 % of the cases played again is a failure too.
+
+Two differences are not drawn:
+
+- In PostgreSQL `statement_timeout` also ends the `Parse` and `Bind` of a `COMMIT` or `ROLLBACK` whose client is slow. In Tenax
+  [the end of a transaction has no limit](../docs/server.md#time-limits-of-a-session).
+- PostgreSQL sends the answers of an open pipeline early when it adds a warning. Tenax keeps them until `Flush` or `Sync`, because it cannot
+  [retry](../docs/transactions.md#automatic-retry) what it has sent.
+
+`blood test` plays such cases against Tenax's `Connection` with a clock that does not wait (`timeouts/connection_timeouts_tests.blood`).
+
 ## Real drivers
 
 Five small programs use real drivers, as an application would: `psql`, `libpq` (C), `psycopg` (Python), `jdbc` (Java) and `tokio-postgres` (Rust).
@@ -621,6 +653,7 @@ fails if a value is out of its bound. All scenarios of a run share [one cluster]
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
 | `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
+| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error, and what the clients held is free again once they are gone |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
@@ -631,7 +664,7 @@ The large test belongs [before each milestone gate](../docs/workflow.md#ci). The
 one set for each size.
 
 The test needs Linux, because it reads the server's memory and threads from `/proc`. It raises its own limit of open files, and the server
-inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 12 GB of free memory. It stops a scenario
+inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 8 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
 ## Two servers on one cluster

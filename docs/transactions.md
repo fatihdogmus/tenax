@@ -47,6 +47,7 @@ When the snapshot at version `R` is about 2.5 seconds old:
 Rules that are easy to break:
 
 * **A result is handed over and recorded in one step.** If a helper started between the two, it would not cover what the client has already seen. So a read that records something else than itself, as a [foreign key check](#foreign-keys) does, says so in the call that takes the result.
+* **Renewals must not keep a read going forever.** Each one asks for all open reads again, so an overloaded FoundationDB can be overtaken every time. A wait that brings no result for ten seconds ends with `58030`, also if renewals succeed in between.
 * The helper is never repeated by FDB's retry loop (`fdb_transaction_on_error`), which would take a new read version and forget the reads.
 * It never writes the rows that were read, those of `FOR UPDATE`, or the transaction's [marker](#unknown-commits). Every later commit of the transaction would fail. Write-conflict ranges of `FOR UPDATE` belong to the final commit only.
 * What was read **without** a conflict range is not covered by any helper:
@@ -61,7 +62,7 @@ Rules that are easy to break:
 * The [write buffer](#writes-and-savepoints), savepoints and `now()` do not change. The `epoch_bucket` of the marker is chosen at the final commit.
 * One task finds the snapshots of a server that are due, and sends their helpers, eight at a time ([thread rule](foundationdb.md#the-client)). A transaction holds its results back only while its own helper is on its way. Its session then begins the new FDB transaction itself. Helpers do not wait in the [statement queue](foundationdb.md#overload), do not run with batch priority, and are spread over time.
 * Neighbouring recorded ranges are merged, because every renewal sends all of them again.
-* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, as in PostgreSQL.
+* `transaction_timeout` and `idle_in_transaction_session_timeout` limit how long this goes on, [as in PostgreSQL](server.md#time-limits-of-a-session).
 * After a recovery of FDB, every open transaction that has written or locked something is [lost](#a-lost-snapshot).
 
 ### A lost snapshot
@@ -157,10 +158,12 @@ All mutations wait inside the SQL node, in an ordered in-memory map. Each write 
 
 * **Commands.** One counter per transaction. A statement of the client, a referential action (`CASCADE`, `SET NULL`) and each statement inside a function or trigger is a command of its own. All parts of one `WITH` share one number.
 * **Queries** see what FoundationDB holds, together with the writes whose number is lower than their own. So `INSERT INTO t SELECT * FROM t` ends, and a failed statement leaves no partial writes. A portal or cursor keeps the number it began with. A `STABLE` function uses the number of its caller, a query in a `VOLATILE` function takes a new one.
+* **A write whose portal is suspended is held.** It has stored all its rows at its first `Execute`, but PostgreSQL raises its counter only when a command ends. So commands that begin meanwhile see only what the held write saw. Their numbers still grow, so that a savepoint can tell the writes apart. `Parse`, `SAVEPOINT`, `RELEASE`, `Sync` and any other command that runs to its end show the held writes. Binding, describing or closing a portal and the empty query do not.
 * **Checks** see the latest write, also one of their own command: unique keys, `ON CONFLICT`, and foreign keys. Unique keys are checked when the row is written, foreign keys after all rows of the command.
-* **Changing a row** starts from its latest version. If the command itself wrote that version, the row is skipped, and `ON CONFLICT DO UPDATE` and `MERGE` fail with `21000`. If a later command wrote it, as a trigger can, the statement fails with `27000`.
+* **Changing a row** starts from its latest version. If the command itself or a held write wrote that version, the row is skipped, and `ON CONFLICT DO UPDATE` and `MERGE` fail with `21000`. If a later command wrote it, as a trigger can, the statement fails with `27000`.
 * **A savepoint is a value of the counter.** `ROLLBACK TO SAVEPOINT` drops the writes with that number or a higher one, **but never read-conflict ranges:** the client has already seen those values and may act on them, so forgetting the reads would allow wrong results. Row locks and other write-conflict ranges stay too, which can only cause a needless `40001`.
-* An older version of a key stays in the buffer as long as a running query or a savepoint can need it.
+* An older version of a key stays in the buffer as long as a running query, an open portal, a held write or a savepoint can need it, and no longer. The buffer lists it under the oldest of them, so that ending a command or releasing a savepoint looks only at what was kept for it. It counts for the [memory of the server](server.md#the-memory-of-statements), but not for the [limit of 9,000,000 bytes](#limits-and-copy), because it is never sent.
+* **Whoever stops using a command number ends it,** also after an error and when a portal is dropped. Behind a savepoint the transaction lives on, so a number or a read left open would hold old versions until it ends.
 
 ## Unknown commits
 
@@ -206,6 +209,8 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. A sta
 | Begin and end | `ActiveTxn.begin`, `commit`, `roll_back`. The last two consume the handle |
 | Keep it while no statement runs | `rest` ends its FoundationDB transaction and gives a `RestingTxn`, which is still renewed. `wake` gives the `ActiveTxn` back, `give_up` ends it |
 | Run a command | `begin_command` gives its number, `end_command` says that nobody reads with that number any more |
+| Hide a write from later commands, as for a suspended portal | `hold_writes`, called before the command writes, and `show_writes` |
+| Ask whether a row was changed by a write that the command does not see | `is_changed_unseen` |
 | Read a key | `start_get`, then `take_value`. Several reads can be on their way at once |
 | Scan a range | `start_scan`, `next_rows` for each portion, `stop_read` at the end |
 | Read what is recorded differently | `take_value_declaring` and `next_rows_declaring`: a function says which ranges to record for this result |
@@ -214,11 +219,11 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. A sta
 | Write the versionstamp of the commit into a key | `stamp` |
 | Clear a whole range, as for `TRUNCATE` or a dropped table. Reads see it, and later writes stay | `clear_range` |
 | Lock | `lock`, `declare_read`, `declare_written` |
-| Savepoints | `savepoint`, `rollback_to`, `release` |
+| Savepoints | `savepoint`, `rollback_to`, `release`. A `RestingTxn` has them too |
 | Settle an unknown commit | `CommitUnknownToken.resolve`, with a time limit |
 | Sweep old markers | `sweep_markers`. Every server calls it [regularly](server.md#tasks) |
 
 * **A version for declared reads.** `declare_reads_at` takes the read version the caller's copy came from. A renewal between the lookup and the declaration checked nothing about those keys, so the call returns `false` and the caller must look again.
-* **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
+* **Sight.** Every read says what it sees of the transaction's own writes: `sight(command)` for a query, `.Latest` for a check.
 * **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, `XX000` for an unknown format version, and `XX001` for damaged data.
 * **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

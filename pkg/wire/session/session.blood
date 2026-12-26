@@ -2,11 +2,14 @@ namespace wire
 
 priv const LONGEST_NAME: u64 = 63
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum StatementKind {
     Begin
     Commit { chain: bool }
     Rollback { chain: bool }
+    Savepoint { name: str }
+    RollbackTo { name: str }
+    Release { name: str }
     Other
     Alone
 }
@@ -36,12 +39,20 @@ pub enum Work {
     Commit { chain: bool }
 }
 
+@derive(Copy, Eq, Show)
+pub enum Timeout {
+    IdleSession
+    IdleInTransaction
+    Transaction
+}
+
 @derive(Eq)
 pub enum Event {
     Message(ClientMessage)
     BadMessage(BadMessage)
     Cancel
     Shutdown
+    TimedOut(Timeout)
     ConnectionLost
     Columns(Vec<Column>)
     Row(Vec<Option<Vec<u8>>>)
@@ -66,6 +77,9 @@ pub enum Action {
     Start(Work)
     Interrupt
     Rollback { chain: bool }
+    Savepoint
+    RollbackTo { savepoint: u64 }
+    Release { savepoint: u64 }
     ForgetStatement(u64)
     ForgetPortal(u64)
     Close
@@ -92,7 +106,7 @@ priv enum Repeat {
     Settled
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv struct StatementEntry {
     number: u64
     kind: Option<StatementKind>
@@ -100,20 +114,27 @@ priv struct StatementEntry {
     returns_rows: bool
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv struct BoundPortal {
     number: u64
     kind: Option<StatementKind>
     returns_rows: bool
-    has_run: bool
+    can_run: bool
     after_failure: bool
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv enum PortalEntry {
     WithoutQuery
     Dead { returns_rows: bool }
+    Spent
     Bound(BoundPortal)
+}
+
+@derive(Eq)
+priv struct OpenSavepoint {
+    name: str
+    portals: std.BTreeSet<Vec<u8>>
 }
 
 @derive(Eq)
@@ -133,7 +154,7 @@ priv enum SessionStep {
     Bind { name: Vec<u8>, portal: BoundPortal }
     DescribeStatement
     DescribePortal
-    RunPortal { kind: StatementKind, can_suspend: bool }
+    RunPortal { name: Vec<u8>, kind: StatementKind, can_suspend: bool }
     CallFunction
     Commit { chain: bool, next: AfterCommit }
 }
@@ -142,6 +163,7 @@ priv enum SessionStep {
 priv enum Disturbance {
     Undisturbed
     Interrupted
+    TimedOut(Timeout)
     ShuttingDown
     Lost
 }
@@ -170,6 +192,7 @@ priv struct NumberPool {
 pub struct Session {
     priv phase: SessionPhase
     priv transaction: TransactionState
+    priv savepoints: Vec<OpenSavepoint>
     priv repeat: Repeat
     priv statements: std.BTreeMap<Vec<u8>, StatementEntry>
     priv statement_numbers: NumberPool
@@ -181,6 +204,7 @@ pub fn Session.new() -> Session {
     Session {
         phase: .Ready,
         transaction: .Idle,
+        savepoints: [],
         repeat: .Possible,
         statements: std.BTreeMap.new(),
         statement_numbers: NumberPool.new(),
@@ -211,6 +235,7 @@ pub fn Session.handle(mut s: Session, move event: Event) -> Vec<Action> fails { 
         .BadMessage(error) => s.receive_bad(error, mut out),
         .Cancel => s.cancel(mut out),
         .Shutdown => s.shut_down(mut out),
+        .TimedOut(limit) => s.time_out(limit, mut out),
         .ConnectionLost => s.lose_connection(mut out),
         .Columns(columns) => if s.shows_columns() { out.push(.Send(.RowDescription(columns))) },
         .Row(values) => if s.shows_rows() { out.push(.Send(.DataRow(values))) },
@@ -224,11 +249,11 @@ priv fn Session.expects(s: Session, event: Event) -> bool {
     match s.phase {
         .Ready | .Skipping => match event {
             .Message(message) => !belongs_to_login(message),
-            .BadMessage(_) | .Cancel | .Shutdown | .ConnectionLost => true,
+            .BadMessage(_) | .Cancel | .Shutdown | .TimedOut(_) | .ConnectionLost => true,
             _ => false,
         },
         .Working { step, .. } => step.accepts(event),
-        .Closed => event is .Cancel | .Shutdown | .ConnectionLost,
+        .Closed => event is .Cancel | .Shutdown | .TimedOut(_) | .ConnectionLost,
     }
 }
 
@@ -243,7 +268,7 @@ priv fn belongs_to_login(message: ClientMessage) -> bool {
 priv fn SessionStep.accepts(step: SessionStep, event: Event) -> bool {
     match event {
         .Message(_) | .BadMessage(_) => false,
-        .Cancel | .Shutdown | .ConnectionLost | .Notice(_) | .Failed(_) => true,
+        .Cancel | .Shutdown | .TimedOut(_) | .ConnectionLost | .Notice(_) | .Failed(_) => true,
         .Columns(_) | .Row(_) => step is .RunQuery { .. } | .RunPortal { .. } | .CallFunction,
         .Parsed(_) => step is .ParseQuery | .ParseStatement { .. },
         .Prepared { .. } => step is .Prepare { .. },
@@ -348,6 +373,12 @@ priv fn Session.shut_down(mut s: Session, mut out: Vec<Action>) {
     if !s.is_lost() { s.disturb(.ShuttingDown, mut out) }
 }
 
+priv fn Session.time_out(mut s: Session, limit: Timeout, mut out: Vec<Action>) {
+    if s.wants_message() { return s.close(.Some(timed_out(limit)), mut out) }
+    if s.phase is .Working { step: .Commit { .. }, .. } { return }
+    if s.phase is .Working { disturbance: .Undisturbed | .Interrupted, .. } { s.disturb(.TimedOut(limit), mut out) }
+}
+
 priv fn Session.lose_connection(mut s: Session, mut out: Vec<Action>) {
     if s.wants_message() { return s.close(.None, mut out) }
     s.disturb(.Lost, mut out)
@@ -366,6 +397,7 @@ priv fn Session.finish(mut s: Session, move result: Event, mut out: Vec<Action>)
     if is_fatal && !(disturbance is .Lost) { return s.close(report_in(result), mut out) }
     match disturbance {
         .Undisturbed | .Interrupted => s.advance(step, result, mut out),
+        .TimedOut(limit) => s.close(.Some(timed_out(limit)), mut out),
         .ShuttingDown => {
             let answer = commit_answer(step, result)
             match move answer {
@@ -392,7 +424,7 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
             s.keep_statement(name, StatementEntry { number, kind, parameters, returns_rows }, mut out)
         },
         (.Bind { name, portal }, .Bound) => {
-            s.portals.insert(name, .Bound(portal))
+            s.keep_portal(name, .Bound(portal))
             out.push(.Send(.BindComplete))
         },
         (.DescribeStatement, .Described { parameters, columns }) => {
@@ -400,15 +432,17 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
             out.push(.Send(description_of(columns)))
         },
         (.DescribePortal, .Described { columns, .. }) => out.push(.Send(description_of(columns))),
-        (.RunPortal { kind, .. }, .Finished { tag }) => {
+        (.RunPortal { name, kind, .. }, .Finished { tag }) => {
             if kind is .Alone {
                 s.rule_out_repeat()
                 return s.commit(false, .Execute { tag }, mut out)
             }
+            s.let_run_again(name)
             if kind is .Begin { s.transaction = .Block } else { s.keep_pipeline_open() }
             out.push(.Send(.CommandComplete(tag)))
         },
-        (.RunPortal { .. }, .Suspended) => {
+        (.RunPortal { name, .. }, .Suspended) => {
+            s.let_run_again(name)
             s.keep_pipeline_open()
             out.push(.Send(.PortalSuspended))
         },
@@ -424,17 +458,17 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
         (.Bind { name, portal }, .Failed(report)) => {
             s.drop_portal_number(portal.number, mut out)
             s.fail_command(report, mut out)
-            if s.transaction is .Failed { s.portals.insert(name, .WithoutQuery) }
+            if s.transaction is .Failed { s.keep_portal(name, .WithoutQuery) }
         },
         (.Bind { name, portal }, .FailedAfterPlanning { report, returns_rows }) => {
             s.drop_portal_number(portal.number, mut out)
             s.fail_command(report, mut out)
-            if s.transaction is .Failed { s.portals.insert(name, .Dead { returns_rows }) }
+            if s.transaction is .Failed { s.keep_portal(name, .Dead { returns_rows }) }
         },
         (.RunQuery { .. }, .FailedAfterPlanning { report, returns_rows }) => {
             s.forget_portal("", mut out)
             s.fail_query(report, mut out)
-            if s.transaction is .Failed { s.portals.insert(stored_name(""), .Dead { returns_rows }) }
+            if s.transaction is .Failed { s.keep_portal(stored_name(""), .Dead { returns_rows }) }
         },
         (_, .Failed(report)) => {
             if ends_with_ready { s.fail_query(report, mut out) } else { s.fail_command(report, mut out) }
@@ -462,11 +496,13 @@ priv fn Session.begin_query(mut s: Session, move kinds: Vec<StatementKind>, mut 
 priv fn Session.run_query(mut s: Session, move kinds: Vec<StatementKind>, from: u64, mut out: Vec<Action>) {
     let index = from
     while index < kinds.len() {
-        let is_allowed = !(s.transaction is .Failed) || ends_transaction(kinds[index])
+        let is_allowed = !(s.transaction is .Failed) || leaves_failure(kinds[index])
         if !is_allowed { return s.fail_query(transaction_is_aborted(), mut out) }
+        if !(kinds[index] is .Begin | .Other | .Alone) { s.forget_portal("", mut out) }
         let start: StatementStart = try { s.begin_statement(kinds[index], mut out)? } catch {
             report => {
                 s.fail_query(report, mut out)
+                if s.transaction is .Failed { s.keep_portal(stored_name(""), .Dead { returns_rows: false }) }
                 return
             },
         }
@@ -500,7 +536,7 @@ priv fn Session.end_statement(
     s.run_query(kinds, index + 1, mut out)
 }
 
-priv fn ends_transaction(kind: StatementKind) -> bool { kind is .Commit { .. } | .Rollback { .. } }
+priv fn leaves_failure(kind: StatementKind) -> bool { kind is .Commit { .. } | .Rollback { .. } | .RollbackTo { .. } }
 
 priv fn Session.begin_statement(
     mut s: Session,
@@ -515,7 +551,7 @@ priv fn Session.begin_statement(
                 return .Answered("ROLLBACK")
             }
             if !is_in_block {
-                if chain { fail chain_outside_block("COMMIT") }
+                if chain { fail outside_block("COMMIT AND CHAIN") }
                 out.push(.Send(.NoticeResponse(no_transaction())))
             }
             if s.transaction is .Idle { return .Answered("COMMIT") }
@@ -524,11 +560,32 @@ priv fn Session.begin_statement(
         },
         .Rollback { chain } => {
             if !is_in_block {
-                if chain { fail chain_outside_block("ROLLBACK") }
+                if chain { fail outside_block("ROLLBACK AND CHAIN") }
                 out.push(.Send(.NoticeResponse(no_transaction())))
             }
             s.roll_back(chain, mut out)
             StatementStart.Answered("ROLLBACK")
+        },
+        .Savepoint { name } => {
+            if !is_in_block { fail outside_block("SAVEPOINT") }
+            s.savepoints.push(OpenSavepoint { name: name.clone(), portals: std.BTreeSet.new() })
+            out.push(.Savepoint)
+            StatementStart.Answered("SAVEPOINT")
+        },
+        .RollbackTo { name } => {
+            if !is_in_block { fail outside_block("ROLLBACK TO SAVEPOINT") }
+            let savepoint = s.savepoint_named(name)?
+            s.forget_portals_behind(savepoint, mut out)
+            s.transaction = .Block
+            out.push(.RollbackTo { savepoint })
+            StatementStart.Answered("ROLLBACK")
+        },
+        .Release { name } => {
+            if !is_in_block { fail outside_block("RELEASE SAVEPOINT") }
+            let savepoint = s.savepoint_named(name)?
+            s.release_savepoint(savepoint)
+            out.push(.Release { savepoint })
+            StatementStart.Answered("RELEASE")
         },
         .Begin | .Other | .Alone => {
             if kind is .Begin && is_in_block { out.push(.Send(.NoticeResponse(transaction_is_open()))) }
@@ -536,6 +593,15 @@ priv fn Session.begin_statement(
             StatementStart.Run
         },
     }
+}
+
+priv fn Session.savepoint_named(s: Session, name: str) -> u64 fails { Report } {
+    let i = s.savepoints.len()
+    while i > 0 {
+        i -= 1
+        if s.savepoints[i].name == name { return i }
+    }
+    fail missing_savepoint(name)
 }
 
 priv fn Session.parse_statement(
@@ -558,14 +624,14 @@ priv fn Session.prepare(
     mut out: Vec<Action>,
 ) {
     if kinds.len() > 1 { return s.fail_command(several_commands(), mut out) }
-    let kind: Option<StatementKind> = if kinds.is_empty() { .None } else { .Some(kinds[0]) }
-    let is_allowed = !(s.transaction is .Failed) || kinds.is_empty() || ends_transaction(kinds[0])
+    let kind = kinds.get_cloned(0)
+    let is_allowed = !(s.transaction is .Failed) || kinds.is_empty() || leaves_failure(kinds[0])
     if !is_allowed { return s.fail_command(transaction_is_aborted(), mut out) }
     let number = s.statement_numbers.take()
     s.start(.Prepare { statement: number, types }, .Prepare { name, number, kind }, mut out)
 }
 
-priv fn Session.keep_statement(mut s: Session, name: str, entry: StatementEntry, mut out: Vec<Action>) {
+priv fn Session.keep_statement(mut s: Session, name: str, move entry: StatementEntry, mut out: Vec<Action>) {
     let key = stored_name(name)
     if s.statements.contains(key) {
         s.drop_statement_number(entry.number, mut out)
@@ -595,7 +661,7 @@ priv fn Session.bind(
         return s.fail_command(wrong_parameter_count(given, statement, entry.parameters), mut out)
     }
     let after_failure = s.transaction is .Failed
-    if after_failure && !(given == 0 && is_transaction_end(entry.kind)) {
+    if after_failure && !(given == 0 && may_leave_failure(entry.kind)) {
         return s.fail_command(transaction_is_aborted(), mut out)
     }
     let name = stored_name(portal)
@@ -615,17 +681,17 @@ priv fn Session.bind(
     }
     let bound = BoundPortal {
         number,
-        kind: entry.kind,
+        kind: entry.kind.clone(),
         returns_rows: entry.returns_rows,
-        has_run: false,
+        can_run: true,
         after_failure,
     }
     s.start(work, .Bind { name, portal: bound }, mut out)
 }
 
-priv fn is_transaction_end(kind: Option<StatementKind>) -> bool {
+priv fn may_leave_failure(kind: Option<StatementKind>) -> bool {
     match kind {
-        .Some(known) => ends_transaction(known),
+        .Some(known) => leaves_failure(known),
         .None => false,
     }
 }
@@ -645,7 +711,7 @@ priv fn Session.describe_portal(mut s: Session, name: str, mut out: Vec<Action>)
     }
     s.join_pipeline()
     match entry {
-        .WithoutQuery | .Dead { returns_rows: false } => out.push(.Send(.NoData)),
+        .WithoutQuery | .Spent | .Dead { returns_rows: false } => out.push(.Send(.NoData)),
         .Dead { returns_rows: true } => s.fail_command(transaction_is_aborted(), mut out),
         .Bound(portal) => {
             let is_aborted = s.transaction is .Failed && portal.returns_rows
@@ -668,12 +734,17 @@ priv fn Session.execute(mut s: Session, name: str, max_rows: i32, mut out: Vec<A
         return s.fail_command(missing_portal(name), mut out)
     }
     if entry is .Dead { .. } { return s.fail_command(transaction_is_aborted(), mut out) }
+    if entry is .Spent { return s.fail_command(portal_cannot_run(key), mut out) }
     let .Bound(portal) = entry else { return out.push(.Send(.EmptyQueryResponse)) }
-    let .Some(kind) = portal.kind else { return out.push(.Send(.EmptyQueryResponse)) }
+    let .Some(kind) = portal.kind.clone() else { return out.push(.Send(.EmptyQueryResponse)) }
     s.join_pipeline()
-    let is_aborted = s.transaction is .Failed && !portal.after_failure
+    let survived = portal.after_failure || s.is_older_than_savepoint(key)
+    let is_aborted = s.transaction is .Failed && !(survived && leaves_failure(kind))
     if is_aborted { return s.fail_command(transaction_is_aborted(), mut out) }
-    if portal.has_run && !portal.returns_rows { return s.fail_command(portal_cannot_run(key), mut out) }
+    if !portal.can_run { return s.fail_command(portal_cannot_run(key), mut out) }
+    let can_suspend = portal.returns_rows && max_rows > 0
+    let number = portal.number
+    s.portals.insert(key.clone(), .Bound(BoundPortal { can_run: false, ..portal }))
     let start: StatementStart = try { s.begin_statement(kind, mut out)? } catch {
         report => {
             s.fail_command(report, mut out)
@@ -684,11 +755,15 @@ priv fn Session.execute(mut s: Session, name: str, max_rows: i32, mut out: Vec<A
         .Answered(tag) => out.push(.Send(.CommandComplete(tag))),
         .Commit { chain } => s.commit(chain, .Execute { tag: "COMMIT" }, mut out),
         .Run => {
-            s.portals.insert(key, .Bound(BoundPortal { has_run: true, ..portal }))
-            let can_suspend = portal.returns_rows && max_rows > 0
-            let step: SessionStep = .RunPortal { kind, can_suspend }
-            s.start(.RunPortal { portal: portal.number, max_rows }, step, mut out)
+            let step: SessionStep = .RunPortal { name: key, kind, can_suspend }
+            s.start(.RunPortal { portal: number, max_rows }, step, mut out)
         },
+    }
+}
+
+priv fn Session.let_run_again(mut s: Session, name: Vec<u8>) {
+    if s.portals.get_cloned(name) is .Some(.Bound(portal)) {
+        s.portals.insert(name.clone(), .Bound(BoundPortal { can_run: portal.returns_rows, ..portal }))
     }
 }
 
@@ -738,7 +813,7 @@ priv fn Session.join_pipeline(mut s: Session) {
 }
 
 priv fn Session.commit(mut s: Session, chain: bool, move next: AfterCommit, mut out: Vec<Action>) {
-    s.forget_portals(mut out)
+    s.forget_transaction(mut out)
     s.start(.Commit { chain }, .Commit { chain, next }, mut out)
 }
 
@@ -776,7 +851,7 @@ priv fn commit_answer(step: SessionStep, result: Event) -> Option<ServerMessage>
 
 priv fn Session.roll_back(mut s: Session, chain: bool, mut out: Vec<Action>) {
     if s.transaction is .Idle { return }
-    s.forget_portals(mut out)
+    s.forget_transaction(mut out)
     out.push(.Rollback { chain })
     s.transaction = if chain { .Block } else { .Idle }
 }
@@ -827,8 +902,26 @@ priv fn Session.drop_statement_number(mut s: Session, number: u64, mut out: Vec<
     out.push(.ForgetStatement(number))
 }
 
+priv fn Session.keep_portal(mut s: Session, move name: Vec<u8>, move entry: PortalEntry) {
+    let open = s.savepoints.len()
+    if open > 0 { let _ = s.savepoints[open - 1].portals.insert(name.clone()) }
+    s.portals.insert(name, entry)
+}
+
+priv fn Session.is_older_than_savepoint(s: Session, portal: Vec<u8>) -> bool {
+    let open = s.savepoints.len()
+    open > 0 && !s.savepoints[open - 1].portals.contains(portal)
+}
+
 priv fn Session.forget_portal(mut s: Session, name: str, mut out: Vec<Action>) {
-    if s.portals.remove(stored_name(name)) is .Some(.Bound(portal)) { s.drop_portal_number(portal.number, mut out) }
+    let key = stored_name(name)
+    let .Some(entry) = s.portals.remove(key) else { return }
+    let i = s.savepoints.len()
+    while i > 0 {
+        i -= 1
+        if s.savepoints[i].portals.remove(key) { break }
+    }
+    if entry is .Bound(portal) { s.drop_portal_number(portal.number, mut out) }
 }
 
 priv fn Session.drop_portal_number(mut s: Session, number: u64, mut out: Vec<Action>) {
@@ -836,12 +929,45 @@ priv fn Session.drop_portal_number(mut s: Session, number: u64, mut out: Vec<Act
     out.push(.ForgetPortal(number))
 }
 
-priv fn Session.forget_portals(mut s: Session, mut out: Vec<Action>) {
-    s.portals.for_each { _, entry =>
-        if entry is .Bound(portal) { out.push(.ForgetPortal(portal.number)) }
+priv fn Session.forget_transaction(mut s: Session, mut out: Vec<Action>) {
+    s.portals.for_each { name, entry =>
+        if entry is .Bound(portal) {
+            warn_if_unused(name, portal, mut out)
+            out.push(.ForgetPortal(portal.number))
+        }
     }
     s.portals = std.BTreeMap.new()
     s.portal_numbers = NumberPool.new()
+    s.savepoints = []
+}
+
+priv fn Session.forget_portals_behind(mut s: Session, savepoint: u64, mut out: Vec<Action>) {
+    for i in savepoint..s.savepoints.len() {
+        while s.savepoints[i].portals.pop_first() is .Some(name) {
+            if s.portals.remove(name) is .Some(.Bound(portal)) {
+                warn_if_unused(name, portal, mut out)
+                s.drop_portal_number(portal.number, mut out)
+            }
+        }
+    }
+    s.savepoints.truncate(savepoint + 1)
+}
+
+priv fn warn_if_unused(name: Vec<u8>, portal: BoundPortal, mut out: Vec<Action>) {
+    if portal.after_failure && portal.can_run { out.push(.Send(.NoticeResponse(portal_was_unused(name)))) }
+}
+
+priv fn Session.release_savepoint(mut s: Session, savepoint: u64) {
+    while s.savepoints.len() > savepoint {
+        let .Some(inner) = s.savepoints.try_pop() else { return }
+        let open = s.savepoints.len()
+        if open == 0 { return }
+        let portals = inner.portals
+        if portals.len() > s.savepoints[open - 1].portals.len() {
+            portals = std.mem.replace(mut s.savepoints[open - 1].portals, portals)
+        }
+        while portals.pop_first() is .Some(name) { let _ = s.savepoints[open - 1].portals.insert(name) }
+    }
 }
 
 priv fn NumberPool.new() -> NumberPool { NumberPool { next: 0, holes: std.BTreeSet.new() } }

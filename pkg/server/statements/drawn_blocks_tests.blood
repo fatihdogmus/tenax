@@ -10,7 +10,10 @@ priv const PAIR_ABORTED: str =
 priv const PAIR_DIVISION: str = "ERROR 22012 division by zero"
 priv const PAIR_TABLE: str =
     "CREATE TABLE t (id int PRIMARY KEY, name varchar(3), n smallint NOT NULL, big bigint, b boolean, c char(4), nm name, o oid, x text)"
-priv const PAIR_GOALS: [str; 23] = [
+priv const PAIR_TABLE_GONE: str = "ERROR 42P01 relation with OID # does not exist"
+priv const PAIR_GOALS: [str; 25] = [
+    "a write bound before its table was made again was refused",
+    "an unused portal was told about",
     "a block read its own write",
     "a rollback took back a write",
     "an error in a text took back an earlier write",
@@ -105,6 +108,7 @@ priv enum PairState { Outside, Block, Failed }
 priv struct PairSession {
     state: PairState = .Outside
     open: Option<PairOpen> = .None
+    unused_portals: Vec<str> = []
 }
 
 priv struct PairRun {
@@ -117,6 +121,7 @@ priv struct PairRun {
     own_at_bind: Option<std.BTreeMap<i64, Option<i64>>> = .None
     is_skipping: bool = false
     has_ended_a_transaction: bool = false
+    has_dropped_the_table: bool = false
 }
 
 priv fn pair_where(rows: PairWhere) -> str {
@@ -298,10 +303,18 @@ priv fn PairSession.begin(mut s: PairSession, mut run: PairRun) -> bool {
     true
 }
 
+priv fn PairSession.tell_unused_portals(mut s: PairSession, mut run: PairRun) {
+    for name in std.mem.take(mut s.unused_portals) {
+        run.told.push("WARNING 01000 skipping cleanup for portal \"$name\"")
+        run.reached.push("an unused portal was told about")
+    }
+}
+
 priv fn PairSession.commit_statement(mut s: PairSession, mut store: PairStore, mut run: PairRun) -> bool {
     run.has_ended_a_transaction = true
     if s.state is .Failed {
         s.state = .Outside
+        s.tell_unused_portals(mut run)
         run.told.push("ROLLBACK")
         return true
     }
@@ -325,6 +338,7 @@ priv fn PairSession.rollback_statement(mut s: PairSession, mut run: PairRun) -> 
     if s.open is .Some(open) && open.has_truncated_rows { run.reached.push("a rollback brought back truncated rows") }
     s.open = .None
     s.state = .Outside
+    s.tell_unused_portals(mut run)
     run.told.push("ROLLBACK")
     true
 }
@@ -459,6 +473,7 @@ priv fn PairSession.drops_table(mut s: PairSession, store: PairStore, mut run: P
     open.empty_table()
     s.open = .Some(open)
     run.told.push("DROP TABLE")
+    run.has_dropped_the_table = true
     true
 }
 
@@ -515,19 +530,27 @@ priv fn PairSession.prepare(mut s: PairSession, store: PairStore, sql: PairSql, 
     true
 }
 
-priv fn PairSession.bind(mut s: PairSession, sql: PairSql, mut run: PairRun) -> bool {
+priv fn PairSession.bind(mut s: PairSession, at: u64, sql: PairSql, mut run: PairRun) -> bool {
     if sql is .Divide {
         s.refuse(PAIR_DIVISION.clone(), mut run)
         return false
     }
+    if s.state is .Failed { s.unused_portals.push("${run.prefix}_$at") }
     run.told.push("bound")
     true
 }
 
+priv fn PairSession.run_portal(mut s: PairSession, mut store: PairStore, at: u64, sql: PairSql, mut run: PairRun) {
+    let name = "${run.prefix}_$at"
+    s.unused_portals = s.unused_portals.filter({ unused => unused != name })
+    let _ = s.run_statement(mut store, sql, mut run)
+}
+
 priv fn PairSession.bind_all(mut s: PairSession, store: PairStore, mut run: PairRun) {
     let statements = run.request.statements.clone()
-    for sql in statements {
-        if !s.prepare(store, sql, mut run) || !s.bind(sql, mut run) { return }
+    for at in 0..statements.len() {
+        let sql = statements[at].clone()
+        if !s.prepare(store, sql, mut run) || !s.bind(at, sql, mut run) { return }
     }
     let own: std.BTreeMap<i64, Option<i64>> = if s.open is .Some(open) { open.own.clone() } else { std.BTreeMap.new() }
     run.own_at_bind = .Some(own)
@@ -536,9 +559,7 @@ priv fn PairSession.bind_all(mut s: PairSession, store: PairStore, mut run: Pair
 priv fn PairSession.piped(mut s: PairSession, mut store: PairStore, at: u64, mut run: PairRun) {
     if run.is_skipping { return }
     let sql = run.request.statements[at].clone()
-    if s.prepare(store, sql, mut run) && s.bind(sql, mut run) {
-        let _ = s.run_statement(mut store, sql, mut run)
-    }
+    if s.prepare(store, sql, mut run) && s.bind(at, sql, mut run) { s.run_portal(mut store, at, sql, mut run) }
 }
 
 priv fn PairSession.execute_portal(mut s: PairSession, mut store: PairStore, at: u64, mut run: PairRun) {
@@ -550,7 +571,12 @@ priv fn PairSession.execute_portal(mut s: PairSession, mut store: PairStore, at:
         return
     }
     let sql = run.request.statements[at].clone()
-    let _ = s.run_statement(mut store, sql, mut run)
+    if run.has_dropped_the_table && sql is .Insert { .. } | .InsertFrom { .. } | .Delete { .. } {
+        run.reached.push("a write bound before its table was made again was refused")
+        s.refuse(PAIR_TABLE_GONE.clone(), mut run)
+        return
+    }
+    s.run_portal(mut store, at, sql, mut run)
 }
 
 priv fn PairSession.end_request(mut s: PairSession, mut store: PairStore, mut run: PairRun) {
@@ -602,7 +628,7 @@ priv fn pair_group_count(request: PairRequest) -> u64 {
 }
 
 priv fn pair_bound(name: str, sql: PairSql) -> Vec<wire.ClientMessage> {
-    [parse_as(name, pair_text(sql), []), bind_named(name)]
+    [parse_as(name, pair_text(sql), []), bind_same(name)]
 }
 
 priv fn pair_groups(request: PairRequest, prefix: str) -> Vec<Vec<wire.ClientMessage>> {
@@ -634,13 +660,23 @@ priv fn pair_groups(request: PairRequest, prefix: str) -> Vec<Vec<wire.ClientMes
     groups
 }
 
+priv fn pair_without_oids(said: str) -> str {
+    let parts = said.split(" with OID ")
+    for at in 1..parts.len() {
+        let words = parts[at].split(" ")
+        words[0] = "#"
+        parts[at] = std.text.join(words, " ")
+    }
+    std.text.join(parts, " with OID ")
+}
+
 priv fn pair_advance(mut c: Client, mut s: PairSession, mut store: PairStore, until: u64, mut run: PairRun)
     needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
     let groups = pair_groups(run.request, run.prefix)
     for at in run.sent..until {
         let said = c.talk(groups[at])
-        if !said.is_empty() { run.heard.push(said) }
+        if !said.is_empty() { run.heard.push(pair_without_oids(said)) }
         s.hear(mut store, at, mut run)
     }
     run.sent = until
@@ -882,6 +918,7 @@ priv fn pair_stories() -> Vec<Vec<PairTurn>> {
             pair_turn(0, .Text, [pair_select(.All), .Commit]),
         ],
         [pair_turn(0, .BoundFirst, [.Truncate, pair_select(.All)])],
+        [pair_turn(0, .Text, [.Begin, .Divide]), pair_turn(0, .BoundFirst, [.Rollback, .Commit])],
         [
             pair_turn(0, .Piped, [.Begin, pair_select(.All)]),
             pair_turn(0, .Text, [.Truncate]),

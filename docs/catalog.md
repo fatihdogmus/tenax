@@ -19,6 +19,7 @@ All catalog tables are stored in FDB.
 * Cached prepared statements and query plans record the version of every object and name they were bound to, and the `search_path`. They are used only if all of these are the same in the catalog of the transaction. Otherwise they are bound again.
   * They also re-bind when the transaction's own catalog overlay changes, through DDL or `ROLLBACK TO SAVEPOINT`. Uncommitted DDL does not move `metadataVersion`.
   * If a prepared statement would now return other columns, it fails with `0A000`, "cached plan must not change result type", as in PostgreSQL. The error also carries the routine name `RevalidateCachedQuery`, on this error only. pgJDBC and Rails prepare the statement again only if they see it.
+  * **A portal belongs to the tables of its `Bind`,** also when other tables have their names by the time it runs. `Bind` does not check a statement against the catalog unless the transaction has changed the schema itself. So before the first such change, every open portal looks its tables up by name once more, with the `search_path` of its `Bind`. From then on it finds them by OID. If one is gone, it fails with `42P01`, "relation with OID ... does not exist".
 * **Reloading.** When `metadataVersion` has moved, the server reads the range of [schema keys](storage.md#key-layout), `(db, "v", "o")`, at the transaction's read version, and loads only the objects whose versionstamp differs from the cached one. If the rows of such an object are gone, it was dropped and leaves the cache.
   * An object without a schema key is as it was when the database was created. The key of a dropped object stays, so that its next reader sees the drop.
   * It works in both directions: an older transaction gets the older catalog back, also if the server has already forgotten it.
@@ -62,7 +63,7 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 | Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
 | Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_schema`, `drop`, `drop_relation`, `drop_schema`, each with the number of its command |
 | Empty tables | `truncate`. It changes no catalog row, but counts as a change of each table: who only looked a table up may have written to it. It also declares all their rows as read, so a writer that commits first aborts it |
-| Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn` |
+| Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn`. While the transaction rests: `forget_since` beside `RestingTxn.rollback_to` |
 | Raise the format version | `raise_format_version` |
 
 * **Every lookup is declared as a use by `look_up`.** What it returns holds until the next `look_up` or `refresh`. An object is an unchangeable version that the caller releases.
