@@ -19,6 +19,7 @@ Records: [ADR-0037](decisions/0037-generated-input-and-simulation.md), [test fir
 **Test first:** Write the failing test before the code, and see it fail for the expected reason. The `tdd` skill gives the steps, and shows where to start for each kind of change.
 
 **The repository is tested too:** `testkit/architecture_tests.blood` checks how packages may use each other, what their manifests list and what only some of them may use, and `testkit/comments_tests.blood` that our own code holds no comment.
+`testkit/sleep_call_tests.blood` checks that Blood code gets a statement that sleeps only from `wire.sleep_call`, because some network filters cut every connection that carries one.
 
 ## Simulation, generated input and model checking
 
