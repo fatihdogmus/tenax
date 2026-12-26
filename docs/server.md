@@ -97,7 +97,7 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | Task | How many | What it does |
 |---|---|---|
 | **Watching task** | 1 | Owns every socket, connection, queue and counter. Accepts, reads, sends, logs clients in, decides who may run, keeps all deadlines. It never waits for a client, never parses SQL and never runs a statement. |
-| **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, and gives it back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. |
+| **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, and gives it back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. The task that became free last gets the next work, because its memory is still in the processor's caches. |
 | **Log task** | 1 | Writes log lines to standard error. |
 | **Number task** | 1 | Takes, keeps and gives up the [server number](#the-server-number), and reads this server's [mailbox](#cancel-requests). |
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
@@ -334,7 +334,7 @@ One line of JSON for each event, on standard error:
 
 A line never holds the text of a statement, its parameters, a message, a password or a secret. The types in `pkg/server/log/server_log.blood` have no field for them, and a test in `pkg/server/live/live_secrets_tests.blood` sends a secret on every path and searches the log for it. A new path for text from a client belongs into that test. The fingerprint comes from `libpg_query` and does not contain constants.
 
-Writing never blocks a statement. If the log task cannot keep up, lines are dropped and counted, and a later line says how many.
+Writing never blocks a statement. The log task collects lines for 5 ms and writes them at once, so a server that is killed can lose the last ones. If the log task cannot keep up, lines are dropped and counted, and a later line says how many.
 
 ## Simulation
 

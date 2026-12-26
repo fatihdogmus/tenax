@@ -29,6 +29,7 @@
 
 #define CLIENT_FUNCTIONS(EACH)                     \
 	EACH(select_api_version_impl)              \
+	EACH(network_set_option)                   \
 	EACH(setup_network)                        \
 	EACH(run_network)                          \
 	EACH(stop_network)                         \
@@ -100,6 +101,7 @@ struct inbox {
 	struct requests open;
 	struct requests done;
 	uint64_t callbacks;
+	uint64_t quiet_for;
 	bool has_rung;
 	bool is_closed;
 	int bell;
@@ -238,10 +240,23 @@ static bool start_network_without_signals(struct client *client)
 	return has_started;
 }
 
+static fdb_error_t set_knobs(struct client *client)
+{
+	static const char *const knobs[] = {"run_loop_profiling_interval=0", "grv_batch_timeout=0"};
+	fdb_error_t error = 0;
+
+	for (size_t at = 0; error == 0 && at < sizeof knobs / sizeof *knobs; at++)
+		error = client->fdb.network_set_option(FDB_NET_OPTION_KNOB, (const uint8_t *) knobs[at],
+						       as_length(strlen(knobs[at])));
+	return error;
+}
+
 static fdb_error_t start_client(struct client *client, const char *cluster)
 {
 	fdb_error_t error = client->fdb.select_api_version_impl(FDB_API_VERSION, FDB_API_VERSION);
 
+	if (error == 0)
+		error = set_knobs(client);
 	if (error == 0)
 		error = client->fdb.setup_network();
 	if (error != 0)
@@ -325,18 +340,6 @@ static void free_inbox(struct inbox *inbox)
 	free(inbox);
 }
 
-static bool is_followed_by_metadata(const struct inbox *inbox, const struct request *request)
-{
-	const struct request *open;
-
-	if (request->kind != VERSION)
-		return false;
-	TAILQ_FOREACH(open, &inbox->open, link)
-		if (open->kind == METADATA)
-			return true;
-	return false;
-}
-
 static void on_ready(FDBFuture *future, void *argument)
 {
 	struct request *request = argument;
@@ -351,7 +354,9 @@ static void on_ready(FDBFuture *future, void *argument)
 	} else {
 		TAILQ_REMOVE(&inbox->open, request, link);
 		TAILQ_INSERT_TAIL(&inbox->done, request, link);
-		if (!inbox->has_rung && !is_followed_by_metadata(inbox, request)) {
+		if (inbox->quiet_for > 0)
+			inbox->quiet_for--;
+		if (!inbox->has_rung && inbox->quiet_for == 0) {
 			inbox->has_rung = true;
 			ring(inbox->bell);
 		}
@@ -471,12 +476,21 @@ void tenax_fdb_free(struct request *request)
 	free(request);
 }
 
-static struct request *take_done(struct inbox *inbox, const uint64_t *tag)
+void tenax_fdb_ring_after(struct inbox *inbox, uint64_t answers)
+{
+	pthread_mutex_lock(&inbox->lock);
+	inbox->quiet_for = answers;
+	pthread_mutex_unlock(&inbox->lock);
+}
+
+static struct request *take_done_if(struct inbox *inbox, const uint64_t *tag, const int32_t *kind)
 {
 	struct request *request;
 
 	pthread_mutex_lock(&inbox->lock);
-	request = find(&inbox->done, tag);
+	TAILQ_FOREACH(request, &inbox->done, link)
+		if ((tag == NULL || request->tag == *tag) && (kind == NULL || request->kind == *kind))
+			break;
 	if (request != NULL)
 		TAILQ_REMOVE(&inbox->done, request, link);
 	if (TAILQ_EMPTY(&inbox->done))
@@ -487,7 +501,7 @@ static struct request *take_done(struct inbox *inbox, const uint64_t *tag)
 
 static bool drop_done(struct inbox *inbox, const uint64_t *tag)
 {
-	struct request *request = take_done(inbox, tag);
+	struct request *request = take_done_if(inbox, tag, NULL);
 
 	if (request == NULL)
 		return false;
@@ -534,6 +548,7 @@ bool tenax_fdb_empty(struct inbox *inbox)
 	inbox->stamp = NULL;
 	inbox->transaction = NULL;
 	pthread_mutex_lock(&inbox->lock);
+	inbox->quiet_for = 0;
 	is_reusable = inbox->callbacks == 0;
 	pthread_mutex_unlock(&inbox->lock);
 	return is_reusable;
@@ -594,10 +609,8 @@ static fdb_error_t read_result(struct request *request, struct finished *out)
 	}
 }
 
-struct request *tenax_fdb_next(struct inbox *inbox, struct finished *out)
+static struct request *read_out(struct request *request, struct finished *out)
 {
-	struct request *request = take_done(inbox, NULL);
-
 	if (request == NULL)
 		return NULL;
 	*out = (struct finished){.tag = request->tag, .kind = request->kind};
@@ -607,6 +620,16 @@ struct request *tenax_fdb_next(struct inbox *inbox, struct finished *out)
 	for (int row = 0; row < request->row_count; row++)
 		out->bytes += (uint64_t) request->rows[row].key_length + request->rows[row].value_length;
 	return request;
+}
+
+struct request *tenax_fdb_next(struct inbox *inbox, struct finished *out)
+{
+	return read_out(take_done_if(inbox, NULL, NULL), out);
+}
+
+struct request *tenax_fdb_next_of(struct inbox *inbox, int32_t kind, struct finished *out)
+{
+	return read_out(take_done_if(inbox, NULL, &kind), out);
 }
 
 static size_t append(uint8_t *out, size_t at, const uint8_t *bytes, int length)

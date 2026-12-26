@@ -36,14 +36,23 @@ own connections and its own database object. It costs about 16 MB of memory.
 - **A copy refuses a version that is older than all that it has fetched itself,** with 1007, and one that has fetched none
   refuses all. So a transaction with a given version goes to a copy that has fetched one at least as old.
 
+## Changed knobs of the client
+
+`set_knobs` changes two internal settings of FoundationDB's client. Check them again when its version changes.
+
+- `run_loop_profiling_interval=0`: otherwise the client blocks and unblocks a signal in every turn of its loop, for a
+  profiler that never runs in a client.
+- `grv_batch_timeout=0`: otherwise the client holds a request for a read version back, so that others can join it. With
+  few clients that is a good part of a short statement. With many clients they still share requests.
+
 ## Waiting
 
 - Each open transaction and each `Watcher` has one `inbox` in C, with one `eventfd`, its bell. FoundationDB calls
   `on_ready` on its network thread when a read ends. That moves the read from the list `open` to the list `done`, and
   rings the bell unless it has rung since `done` was last empty. The task waits for the bell through `std.sys.Poll`. So one
   task waits for any number of reads, and taking an answer looks at the first entry only.
-- A read version does not ring if the metadata version is still to come. Both are asked for together and
-  come right after each other, so the task would wake up twice.
+- During `begin` the bell rings only for the last answer. The read version, the metadata version and the reads in
+  `Begin.early` are asked for together, so the task wakes up once for all of them.
 - Nothing rings the bell for an [interruption](../../docs/foundationdb.md#the-capability-kvstore). A wait that can be
   interrupted ends its poll at the latest after the time that `storage.Interrupts.patience` allows, and asks again. Every
   other wait polls without an end.
