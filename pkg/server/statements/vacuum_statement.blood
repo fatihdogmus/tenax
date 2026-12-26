@@ -1,0 +1,177 @@
+namespace server
+
+priv const COMMON_VACUUM_OPTIONS: [str; 3] = ["verbose", "skip_locked", "buffer_usage_limit"]
+priv const MOST_PARALLEL_WORKERS: i32 = 1024
+priv const SMALLEST_VACUUM_RING: i64 = 128
+priv const LARGEST_VACUUM_RING: i64 = 16_777_216
+
+priv fn is_vacuum_statement(body: parser.StatementBody) -> bool { body is .Vacuum(_) }
+
+priv fn vacuum_tag(body: parser.StatementBody) -> str {
+    if body is .Vacuum(wanted) { if wanted.is_vacuum { "VACUUM" } else { "ANALYZE" } } else { "" }
+}
+
+priv fn run_vacuum_statement(mut b: Backend, body: parser.StatementBody, in_block: bool)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    match body {
+        .Vacuum(wanted) => run_vacuum(mut b, wanted, in_block)?,
+        _ => (),
+    }
+}
+
+priv fn run_vacuum(mut b: Backend, wanted: parser.Vacuum, in_block: bool)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    b.has_queried = true
+    check_vacuum_options(wanted)?
+    if wanted.is_vacuum && in_block { fail server_error("25001", "VACUUM cannot run inside a transaction block") }
+    if wanted.relations.is_empty() { return }
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let around = surroundings(b)?
+    let is_owner = b.superuser
+    let found = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.check_vacuum(held, mut uses, wanted, around, is_owner)
+    }) catch { error => fail store_report(error) }
+    for notice in found.notices { b.context.notices.push(notice.clone()) }
+    if found.refusal is .Some(report) { fail report.clone() }
+}
+
+priv fn check_vacuum_options(wanted: parser.Vacuum) fails { wire.Report } {
+    let skip_locked = false
+    let analyze = false
+    let freeze = false
+    let full = false
+    let disable_page_skipping = false
+    let process_toast = true
+    let buffer_specified = false
+    let skip_database_stats = false
+    let only_database_stats = false
+    let parallel_workers: i32 = 0
+    for option in wanted.options {
+        if !wanted.is_vacuum && !COMMON_VACUUM_OPTIONS.any({ known => known == option.name }) {
+            fail at_vacuum_option(option, server_error("42601", "unrecognized ANALYZE option \"${option.name}\""))
+        }
+        match option.name {
+            "verbose" => { let _ = vacuum_boolean(option)? },
+            "skip_locked" => skip_locked = vacuum_boolean(option)?,
+            "buffer_usage_limit" => {
+                let _ = vacuum_buffer_size(option)?
+                buffer_specified = true
+            },
+            "analyze" => analyze = vacuum_boolean(option)?,
+            "freeze" => freeze = vacuum_boolean(option)?,
+            "full" => full = vacuum_boolean(option)?,
+            "disable_page_skipping" => disable_page_skipping = vacuum_boolean(option)?,
+            "index_cleanup" => check_index_cleanup(option)?,
+            "process_main" => { let _ = vacuum_boolean(option)? },
+            "process_toast" => process_toast = vacuum_boolean(option)?,
+            "truncate" => { let _ = vacuum_boolean(option)? },
+            "parallel" => parallel_workers = vacuum_parallel_workers(option)?,
+            "skip_database_stats" => skip_database_stats = vacuum_boolean(option)?,
+            "only_database_stats" => only_database_stats = vacuum_boolean(option)?,
+            _ => fail at_vacuum_option(option, server_error("42601", "unrecognized VACUUM option \"${option.name}\"")),
+        }
+    }
+    if full && parallel_workers > 0 {
+        fail server_error("0A000", "VACUUM FULL cannot be performed in parallel")
+    }
+    if buffer_specified && full && !analyze {
+        fail server_error("0A000", "BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL")
+    }
+    if wanted.is_vacuum && !analyze {
+        for relation in wanted.relations {
+            if !relation.columns.is_empty() {
+                fail server_error("0A000", "ANALYZE option must be specified when a column list is provided")
+            }
+        }
+    }
+    if full && disable_page_skipping {
+        fail server_error("0A000", "VACUUM option DISABLE_PAGE_SKIPPING cannot be used with FULL")
+    }
+    if full && !process_toast {
+        fail server_error("0A000", "PROCESS_TOAST required with VACUUM FULL")
+    }
+    if only_database_stats {
+        if !wanted.relations.is_empty() {
+            fail server_error("0A000", "ONLY_DATABASE_STATS cannot be specified with a list of tables")
+        }
+        if skip_locked || analyze || freeze || full || disable_page_skipping || skip_database_stats {
+            fail server_error("0A000", "ONLY_DATABASE_STATS cannot be specified with other VACUUM options")
+        }
+    }
+}
+
+priv fn vacuum_boolean(option: parser.VacuumOption) -> bool fails { wire.Report } {
+    match option.argument {
+        .None => true,
+        .Integer(number) => {
+            if number == 0 { false } else if number == 1 { true } else { fail boolean_vacuum_option(option.name) }
+        },
+        .Text(given) => {
+            let word = std.text.ascii_lower_str(given)
+            if word == "true" || word == "on" {
+                true
+            } else if word == "false" || word == "off" {
+                false
+            } else {
+                fail boolean_vacuum_option(option.name)
+            }
+        },
+    }
+}
+
+priv fn boolean_vacuum_option(name: str) -> wire.Report {
+    server_error("42601", "$name requires a Boolean value")
+}
+
+priv fn check_index_cleanup(option: parser.VacuumOption) fails { wire.Report } {
+    if option.argument is .None { return }
+    if option.argument is .Text(given) {
+        if std.text.eq_ignore_ascii_case(given, "auto") { return }
+    }
+    let _ = vacuum_boolean(option)?
+}
+
+priv fn vacuum_buffer_size(option: parser.VacuumOption) -> i64 fails { wire.Report } {
+    let text: str = match option.argument {
+        .None => fail server_error("42601", "buffer_usage_limit requires a parameter"),
+        .Integer(number) => "$number",
+        .Text(given) => given.clone(),
+    }
+    let size = try {
+        settings.read_amount("buffer_usage_limit", text, "kB", 0, LARGEST_VACUUM_RING)?
+    } catch { problem => fail buffer_limit_error(problem.hint.clone()) }
+    if size != 0 && size < SMALLEST_VACUUM_RING { fail buffer_limit_error(.None) }
+    size
+}
+
+priv fn buffer_limit_error(move hint: Option<str>) -> wire.Report {
+    let message: str =
+        "BUFFER_USAGE_LIMIT option must be 0 or between $SMALLEST_VACUUM_RING kB and $LARGEST_VACUUM_RING kB"
+    wire.Report { hint, ..server_error("22023", message) }
+}
+
+priv fn vacuum_parallel_workers(option: parser.VacuumOption) -> i32 fails { wire.Report } {
+    match option.argument {
+        .None => fail at_vacuum_option(
+            option,
+            server_error("42601", "parallel option requires a value between 0 and $MOST_PARALLEL_WORKERS"),
+        ),
+        .Text(_) => fail server_error("42601", "parallel requires an integer value"),
+        .Integer(workers) => {
+            if workers < 0 || workers > MOST_PARALLEL_WORKERS {
+                let message = "parallel workers for vacuum must be between 0 and $MOST_PARALLEL_WORKERS"
+                fail at_vacuum_option(option, server_error("42601", message))
+            }
+            if workers == 0 { -1 } else { workers }
+        },
+    }
+}
+
+priv fn at_vacuum_option(option: parser.VacuumOption, move report: wire.Report) -> wire.Report {
+    wire.Report { position: .Some(option.at), ..report }
+}
