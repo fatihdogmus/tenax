@@ -350,15 +350,28 @@ bool tenax_fdb_give_up(struct inbox *inbox, uint64_t *tag)
 	return request != NULL && drop_open(inbox, tag);
 }
 
-void tenax_fdb_close(struct inbox *inbox)
+bool tenax_fdb_empty(struct inbox *inbox)
 {
-	bool is_unused;
+	bool is_reusable;
 
 	drop_all(inbox, NULL);
 	if (inbox->stamp != NULL)
 		fdb.future_destroy(inbox->stamp);
 	if (inbox->transaction != NULL)
 		fdb.transaction_destroy(inbox->transaction);
+	inbox->stamp = NULL;
+	inbox->transaction = NULL;
+	pthread_mutex_lock(&inbox->lock);
+	is_reusable = inbox->callbacks == 0;
+	pthread_mutex_unlock(&inbox->lock);
+	return is_reusable;
+}
+
+void tenax_fdb_close(struct inbox *inbox)
+{
+	bool is_unused;
+
+	tenax_fdb_empty(inbox);
 	pthread_mutex_lock(&inbox->lock);
 	close(inbox->bell);
 	inbox->is_closed = true;
