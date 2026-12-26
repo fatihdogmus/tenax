@@ -110,12 +110,14 @@ One task owns all state, so there are no locks and no races on it. A `Connection
 
 A statement that waits for FoundationDB does not wait until then. The watching task also notes the interruption in a small table, `storage.Interrupts`, which has one entry for each connection that is away. The waits of the statement task [look into it](foundationdb.md#the-capability-kvstore) and end within about 50 ms. The table is locked only for a look, never during a wait.
 
+A statement that computes looks into the same table, also while the planner computes constants. It counts its work (`types.Effort`) and looks only after a certain amount, between two function calls and inside the long loops of `numeric`. The packages below the server know only the service `types.StopSign`. A function whose work can grow faster than its input must count it there. A single call that only passes over its text once does not look before it ends.
+
 * A cancel request ends the statement with `57014`. It counts as done with that, so it is not applied again when the connection returns.
 * After a lost client, or at the end of the shutdown time, nobody waits for the answer. The statement task drops it and gives the connection back as if the work had not begun. The session then ends as usual: `08006` in the log, or `57P01` for the client, without a `57014` before it.
 * An entry belongs to one job and is gone when the job is done. So an interruption that comes too late finds nothing, and never hits the next statement or another client.
 * `COMMIT` and `ROLLBACK` are never interrupted.
 
-The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that stands in the queue or sleeps. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. A statement that is computing cannot be interrupted. If a cancel and the timeout both happen during a wait, the error names the first one. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
+The watching task also keeps the deadline of [`statement_timeout`](#limits) for a statement that stands in the queue or sleeps. While a statement is with its task, the task looks at the deadline before each piece of work, and every wait for FoundationDB ends at it. If a cancel and the timeout both happen during a wait, the error names the first one. A `Connection` has no clock: its caller tells it the time (`tell_time`), and it answers with the deadline (`statement_deadline`).
 
 A socket event names its client by a number that is never used twice. An event that was reported before its client left therefore finds nobody. The session number of a client that left is free again only at the end of the turn.
 
