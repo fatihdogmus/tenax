@@ -49,7 +49,7 @@ docker compose build oracle
    blood build testkit.main -o testkit/out/testkit-bench
    ```
 
-3. Stop other work on the machine: builds, tests, other containers. The runner refuses to start if the load of the last minute is above 4. `uptime` shows it.
+3. Stop other work on the machine: builds, tests, other containers. The runner refuses to start if the load of the last minute is above a quarter of the processors, which is 8 of 32. `uptime` shows it.
 4. Run all benchmarks, or one of them with `--only keys`:
 
    ```sh
