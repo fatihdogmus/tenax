@@ -199,12 +199,12 @@ Record: [ADR-0022](decisions/0022-sequence-blocks.md)
 
 ## Using `tenax-txn`
 
-A server has one `Renewals`, and one task that runs `keep_renewing` on it. A statement gets its transaction from `Databases.begin_transaction`, so that it is on that list. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
+A server has one `Renewals`, and one task that runs `keep_renewing` on it. A statement gets the transaction [of its session](server.md#the-transaction-of-a-session), which is on that list. Every SQL transaction is an `ActiveTxn`. All of them need only the capabilities `KvStore`, `Clock`, `Random` and `Tasks`.
 
 | To | Call |
 |---|---|
 | Begin and end | `ActiveTxn.begin`, `commit`, `roll_back`. The last two consume the handle |
-| Commit later | `hold` consumes the handle and gives a `HeldCommit`: plain data that needs no release and can be dropped. Its `commit` sends it |
+| Keep it while no statement runs | `rest` ends its FoundationDB transaction and gives a `RestingTxn`, which is still renewed. `wake` gives the `ActiveTxn` back, `give_up` ends it |
 | Run a command | `begin_command` gives its number, `end_command` says that nobody reads with that number any more |
 | Read a key | `start_get`, then `take_value`. Several reads can be on their way at once |
 | Scan a range | `start_scan`, `next_rows` for each portion, `stop_read` at the end |
@@ -218,7 +218,6 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. A sta
 | Sweep old markers | `sweep_markers`. Every server calls it [regularly](server.md#tasks) |
 
 * **A version for declared reads.** `declare_reads_at` takes the read version the caller's copy came from. A renewal between the lookup and the declaration checked nothing about those keys, so the call returns `false` and the caller must look again.
-* **A held commit is not renewed.** The server holds the writes of a statement until its `Sync`, because a later message can still fail. If the client waits longer than FoundationDB keeps a read version, the commit is refused with `40001`.
 * **Sight.** Every read says what it sees of the transaction's own writes: `.Before(command)` for a query, `.Latest` for a check.
 * **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, `XX000` for an unknown format version, and `XX001` for damaged data.
 * **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

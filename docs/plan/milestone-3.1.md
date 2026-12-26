@@ -2,7 +2,7 @@
 
 [Back to Milestone 3](milestone-3.md)
 
-The thinnest complete path through all packages: a statement is bound, planned, run and committed. It has few types and no transactions of several statements, but nothing in it is thrown away later.
+The thinnest complete path through all packages: a statement is bound, planned, run and committed. It has few types and no savepoints, but nothing in it is thrown away later.
 
 **Everything after it waits for this part,** so it stays small and is cut for work side by side:
 
@@ -19,7 +19,7 @@ For the batch of rows, look at the [fast loops](https://github.com/pauldix/blood
 * **Types:** `bool`, `int2`, `int4`, `int8`, `text`, `varchar`, `char(n)`, `name` and `oid`. Any other type is a clear `0A000`.
 * **Schema:** `CREATE` and `DROP` of `TABLE`, `SCHEMA` and `DATABASE`, with `PRIMARY KEY`, `NOT NULL` and `DEFAULT`. `DROP` and `TRUNCATE` also remove the rows, by clearing their range.
 * **Data:** `INSERT` (`VALUES` and `SELECT`), `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`, `RETURNING`, and `VALUES` as a query.
-* **One statement, one transaction.** It is repeated by itself after a conflict when the [rules](../transactions.md#automatic-retry) allow it. Until [3.2](milestone-3.2.md), a statement on a table inside `BEGIN`, or together with others before one `Sync`, is `0A000`. It must never be committed on its own while the client believes in a transaction.
+* **[One transaction for a whole block](../server.md#the-transaction-of-a-session),** for all statements of one simple query, and for all before one `Sync`. A statement must never be committed on its own while the client believes in a transaction. A single statement is repeated by itself after a conflict when the [rules](../transactions.md#automatic-retry) allow it. Savepoints follow in [3.2](milestone-3.2.md).
 
 ## Exit criteria
 
@@ -28,4 +28,4 @@ For the batch of rows, look at the [fast loops](https://github.com/pauldix/blood
 * [ ] A statement that reads many rows waits in one task only, `LIMIT 1` starts only a few reads, and answers in any order give the same result ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
 * [ ] Generated statements on one table give the same rows, command tag, error and SQLSTATE as PostgreSQL 18, for the types of this part.
 * [ ] A statement that needs more memory than its budget fails with `53200`, also while it is parsed, and other clients notice nothing. In the simulation, [the Nth reservation is refused](../testing.md#simulation-generated-input-and-model-checking), and nothing is left over.
-* [ ] A statement on a table inside `BEGIN` is refused and writes nothing.
+* [ ] The statements of a block commit together or not at all. After an error, `ROLLBACK`, a lost client, a cancel or a shutdown, nothing of the block is in FoundationDB and no transaction is left open.

@@ -1,0 +1,192 @@
+namespace txn
+
+@derive(Copy, Eq, Show)
+priv struct LiveRestCounts {
+    begun: u64
+    ended: u64
+}
+
+priv layer LiveRestCountedStore(counts: std.sync.Shared<std.sync.Mutex<LiveRestCounts>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin(options)?
+        counts.with_mutex { mut held => held.begun += 1 }
+        move tx
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        counts.with_mutex { mut held => held.ended += 1 }
+        storage.KvStore.commit(move tx)?
+    }
+    fn cancel(move tx: storage.Transaction) {
+        counts.with_mutex { mut held => held.ended += 1 }
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}
+
+priv fn live_rest_counts(counts: std.sync.Shared<std.sync.Mutex<LiveRestCounts>>) -> (u64, u64) {
+    counts.with_mutex { mut held => (held.begun, held.ended) }
+}
+
+priv fn live_rest_entries(renewals: Renewals) -> u64 {
+    renewals.list.with_mutex { mut list => list.entries.len() }
+}
+
+priv fn live_rest_put(key: [u8], value: [u8]) -> bool needs { storage.KvStore } {
+    let put: Option<()> = try live_put(key, value)
+    put is .Some(_)
+}
+
+priv fn live_rest_get(mut t: ActiveTxn, key: [u8]) -> Option<Vec<u8>>
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match (try live_get(mut t, key)) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+test "resting closes the store transaction that a transaction had open" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let counts = std.sync.Shared.new_mutex<LiveRestCounts>(LiveRestCounts { begun: 0, ended: 0 })
+    defer std.sync.Shared.release_mutex<LiveRestCounts>(move counts)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveRestCountedStore(counts) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let read = live_rest_get(mut t, "a") == .Some(b"1")
+        let (begun_before, ended_before) = live_rest_counts(counts)
+        let has_open = begun_before == ended_before + 1
+        let resting = t.rest()
+        let (rest_begun, rest_ended) = live_rest_counts(counts)
+        let closed = rest_begun == rest_ended
+        let awake = resting.wake()
+        let (wake_begun, wake_ended) = live_rest_counts(counts)
+        let stays_closed = wake_begun == wake_ended
+        awake.roll_back()
+        assert read && has_open && closed && stays_closed
+    }
+}
+
+test "a read after resting still sees the snapshot from before the rest" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let first = live_rest_get(mut t, "a")
+        let resting = t.rest()
+        let changed = live_rest_put("a", "2")
+        let awake = resting.wake()
+        let second = live_rest_get(mut awake, "a")
+        let end = live_end(move awake)
+        assert first == .Some(b"1")
+        assert changed && second == .Some(b"1")
+        std.test.assert_eq_str("the end", end, "nothing sent")
+    }
+}
+
+test "a transaction that wrote, rested and woke commits its write, while one that is given up leaves nothing" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let listed_before = live_rest_entries(renewals) == 0
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let listed = live_rest_entries(renewals) == 1
+        let wrote = live_write_code(mut t, "b") == "fine"
+        let resting = t.rest()
+        let kept = live_rest_entries(renewals) == 1
+        let awake = resting.wake()
+        let end = live_end(move awake)
+        assert listed_before && listed && wrote && kept
+        std.test.assert_eq_str("the end", end, "committed")
+        assert live_stored(world, "b") == .Some(b"1")
+        assert live_rest_entries(renewals) == 0
+        let given = ActiveTxn.begin(renewals, TxnSettings {})
+        let listed_again = live_rest_entries(renewals) == 1
+        let wrote_given = live_write_code(mut given, "c") == "fine"
+        let resting_given = given.rest()
+        let kept_given = live_rest_entries(renewals) == 1
+        resting_given.give_up()
+        assert listed_again && wrote_given && kept_given
+        assert live_rest_entries(renewals) == 0
+        assert live_stored(world, "c") is .None
+        assert live_stored(world, "b") == .Some(b"1")
+    }
+}
+
+test "a resting transaction that has read and written is renewed and still reads and commits after more than five seconds" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let first = live_rest_get(mut t, "a") == .Some(b"1")
+        let wrote = live_write_code(mut t, "b") == "fine"
+        let resting = t.rest()
+        let moved = live_renew(renewals, 4)
+        let long_enough = std.sys.Clock.now() > 5_000_000_000
+        let awake = resting.wake()
+        let second = live_rest_get(mut awake, "a") == .Some(b"1")
+        let end = live_end(move awake)
+        assert first && wrote && moved == 4
+        assert long_enough && second
+        std.test.assert_eq_str("the end", end, "committed")
+        assert live_stored(world, "b") == .Some(b"1")
+    }
+}
+
+test "a resting writer whose read changes is lost by the next renewal, and after waking reads and commits with 40001" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let first = live_rest_get(mut t, "a") == .Some(b"1")
+        let wrote = live_write_code(mut t, "b") == "fine"
+        let resting = t.rest()
+        let changed = live_rest_put("a", "2")
+        let moved = live_renew(renewals, 1)
+        let awake = resting.wake()
+        let read_after = live_get_code(mut awake, "c")
+        let end = live_end(move awake)
+        assert first && wrote && changed && moved == 0
+        std.test.assert_eq_str("a read after waking", read_after, "40001")
+        std.test.assert_eq_str("the end", end, "40001")
+        assert live_stored(world, "b") is .None
+        assert live_stored(world, "a") == .Some(b"2")
+    }
+}
+
+test "resting before the first read opens nothing and the view begins at the first read after waking" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let counts = std.sync.Shared.new_mutex<LiveRestCounts>(LiveRestCounts { begun: 0, ended: 0 })
+    defer std.sync.Shared.release_mutex<LiveRestCounts>(move counts)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveRestCountedStore(counts) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        let (begun_before, _) = live_rest_counts(counts)
+        let resting = t.rest()
+        let (begun_after, _) = live_rest_counts(counts)
+        let opened_nothing = begun_after == begun_before
+        let changed = live_rest_put("a", "2")
+        let awake = resting.wake()
+        let seen = live_rest_get(mut awake, "a")
+        let end = live_end(move awake)
+        assert opened_nothing && changed && seen == .Some(b"2")
+        std.test.assert_eq_str("the end", end, "nothing sent")
+    }
+}

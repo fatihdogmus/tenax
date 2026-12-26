@@ -21,7 +21,7 @@ Nothing.
 
 | Problem | Issue | What we do instead |
 |---|---|---|
-| A linear value that an `errdefer` gives back cannot be moved elsewhere if anything after that can still fail. That is a rule of the language, but the hint of the error misleads | [#1041](https://github.com/anomalyco/blood/issues/1041) | Move it in the last step of a function of its own (`run_and_commit` in `pkg/executor/operators/delete_rows_tests.blood`), or match the result (`keep_writes` in `pkg/server/statements/writing.blood`) |
+| A linear value that an `errdefer` gives back cannot be moved elsewhere if anything after that can still fail. That is a rule of the language, but the hint of the error misleads | [#1041](https://github.com/anomalyco/blood/issues/1041) | Move it in the last step of a function of its own (`run_and_commit` in `pkg/executor/operators/delete_rows_tests.blood`) |
 | If a call with `?` gives a `Vec<u8>` where a variant holds a `[u8]`, the error says that "`?` needs a call that can fail" | [#5777](https://github.com/anomalyco/blood/issues/5777) | A `let` in between |
 | Code outside `std` cannot run a piece of work under a `CancelSource`, so a task cannot stop the work of another one | [#6205](https://github.com/anomalyco/blood/issues/6205) | `storage.Interrupts` in `pkg/storage/kv/interrupts.blood` is a table that another task writes to. Every wait of a store that can be interrupted ends after at most 20 ms to look into it |
 | `syntax.lex_line` takes text inside a string for a comment, after a quote inside `${ }` or in a string over several lines | [#5498](https://github.com/anomalyco/blood/issues/5498) | `literal_end` and `hole_end` in `testkit/comments_tests.blood` find where a string ends |

@@ -1,0 +1,549 @@
+namespace server
+
+priv const OVERLAP_MOST_STEPS: u64 = 10_000
+priv const OVERLAP_OUTPUT_BYTES: u64 = 1_000_000
+priv const OVERLAP_ONE_PIECE_NS: u64 = 0
+priv const OVERLAP_LONG_TURN_NS: u64 = 1_000_000_000_000
+priv const OVERLAP_RESOLVE_MS: u64 = 10_000
+priv const OVERLAP_CHECK_LOOK_MS: i64 = 50
+
+priv const OVERLAP_LOST_WAITING: str = "a client was lost while its statement waited for the store"
+priv const OVERLAP_LOST_IDLE: str = "a client was lost while its block was idle"
+priv const OVERLAP_LOST_IN_COMMIT: str = "a client was lost during its commit"
+priv const OVERLAP_CANCEL_IN_BLOCK: str = "a cancel hit a statement in a block"
+priv const OVERLAP_SHUT_WHILE_IDLE: str = "a shutdown ended an idle block that had written"
+priv const OVERLAP_UNKNOWN_COMMITTED: str = "an unknown commit was told as committed"
+priv const OVERLAP_UNKNOWN_NOT_COMMITTED: str = "an unknown commit was told as not committed"
+
+@derive(Copy)
+priv struct OverlapArm {
+    order: OverlapOrder
+    at_commit: bool
+}
+
+priv struct OverlapDesk {
+    armed: Vec<Option<OverlapArm>>
+    struck: Vec<Option<OverlapArm>>
+    done: u64 = 0
+    is_checked: bool = false
+}
+
+@derive(Copy)
+priv struct OverlapDone {
+    seat: u64
+    is_block: bool
+    is_long_idle: bool
+    has_write: bool
+    told: history.Told
+    began: u64
+    ended: u64
+    implicit_commit: Option<u64>
+}
+
+priv struct OverlapStory {
+    transactions: Vec<history.Transaction> = []
+    units: Vec<OverlapDone> = []
+    excused: Vec<u64> = []
+    upkeep: Vec<u64> = []
+    reached: Vec<str> = []
+    leaks: Vec<str> = []
+}
+
+priv struct OverlapRun {
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>
+    log: std.sync.Shared<std.sync.Mutex<txn.SimulatedLog>>
+    desk: std.sync.Shared<std.sync.Mutex<OverlapDesk>>
+    counts: std.sync.Shared<std.sync.Mutex<TxnCounts>>
+    story: std.sync.Shared<std.sync.Mutex<OverlapStory>>
+    interrupts: storage.Interrupts
+}
+
+priv struct OverlapClient {
+    connection: Connection
+    memory: txn.SimulatedMemory
+    waiting: Vec<OverlapDeed> = []
+    heard: Vec<u8> = []
+    alone: Vec<u64> = []
+    version: Option<i64> = .None
+    statements: u64 = 0
+    is_excused: bool = false
+    is_ending_run: bool = false
+    struck_at_commit: bool = false
+    is_lost: bool = false
+    is_over: bool = false
+    is_kept: bool = false
+}
+
+priv layer OverlapDatabases(
+    cache: catalog.CatalogCache,
+    move facts: std.sync.Shared<catalog.BuiltIns>,
+    move open: OpenTransactions,
+): Databases {
+    let held: std.sync.Shared<catalog.BuiltIns> = move facts
+    defer release_facts(move held)
+    let kept: OpenTransactions = move open
+    defer OpenTransactions.release(move kept)
+    fn named(name: [u8]) -> Option<u32> { .Some(cache.database) }
+    fn catalog(database: u32) -> Option<catalog.CatalogCache> {
+        if database == cache.database { .Some(cache.share()) } else { .None }
+    }
+    fn built_ins() -> std.sync.Shared<catalog.BuiltIns> { held.share() }
+    fn transactions() -> OpenTransactions { kept.share() }
+}
+
+priv layer OverlapAsks(
+    desk: std.sync.Shared<std.sync.Mutex<OverlapDesk>>,
+    interrupts: storage.Interrupts,
+    seat: u64,
+): storage.KvStore needs { storage.KvStore, std.sys.Clock } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        overlap_strike(desk, interrupts, seat, false)
+        storage.KvStore.begin(options)?
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        overlap_strike(desk, interrupts, seat, false)
+        storage.KvStore.wait_answer(tx)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        overlap_strike(desk, interrupts, seat, true)
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv fn overlap_strike(
+    desk: std.sync.Shared<std.sync.Mutex<OverlapDesk>>,
+    interrupts: storage.Interrupts,
+    seat: u64,
+    at_commit: bool,
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let struck: Option<OverlapArm> = desk.with_mutex { mut held => overlap_take_arm(mut held, seat, at_commit) }
+    let .Some(arm) = struck else { return }
+    let by: storage.InterruptedBy = if arm.order is .Cancel { .Request } else { .Abandonment }
+    interrupts.ask(seat, by, now)
+}
+
+priv fn overlap_take_arm(mut held: OverlapDesk, seat: u64, at_commit: bool) -> Option<OverlapArm> {
+    let .Some(arm) = held.armed[seat] else { return .None }
+    if arm.at_commit != at_commit { return .None }
+    held.armed[seat] = .None
+    held.struck[seat] = .Some(arm)
+    .Some(arm)
+}
+
+priv fn overlap_reach(run: OverlapRun, goal: str) {
+    run.story.with_mutex { mut held => held.reached.push(goal.clone()) }
+}
+
+priv fn overlap_leak(run: OverlapRun, leak: str) {
+    run.story.with_mutex { mut held => held.leaks.push(leak.clone()) }
+}
+
+priv fn overlap_is_checked(run: OverlapRun) -> bool { run.desk.with_mutex { mut held => held.is_checked } }
+
+priv fn overlap_memory() -> txn.SimulatedMemory { txn.SimulatedMemory { look_ns: 0, is_rows_only: false } }
+
+priv fn overlap_is_statement(c: Connection) -> bool {
+    c.served is .Some(served) && served.work is .Some(work) && overlap_runs_statement(served.backend, work)
+}
+
+priv fn overlap_runs_statement(b: Backend, work: wire.Work) -> bool {
+    match work {
+        .RunPortal { .. } => true,
+        .RunParsed { index } => b.parsed[index].body is .Select { .. },
+        _ => false,
+    }
+}
+
+priv fn overlap_job(mut connection: Connection, key: u64, longest_turn: u64) -> Vec<u8>
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let job = Job {
+        key,
+        connection: std.mem.replace(mut connection, new_connection()),
+        has_place: true,
+        longest_turn,
+        largest_output: OVERLAP_OUTPUT_BYTES,
+        output: std.bytes.Bytes.new(),
+        ends: [],
+    }
+    job.run()
+    let Job { connection: answered, output, .. } = move job
+    let _ = std.mem.replace(mut connection, move answered)
+    output.view_of().to_vec()
+}
+
+priv fn overlap_failure(error: txn.Error) -> wire.Report needs { Interruption } {
+    if Interruption.cause() is .Some(_) { return canceled_by_user() }
+    match error {
+        .Serialization => server_error("40001", "could not serialize access due to concurrent update"),
+        .Cancelled => canceled_by_user(),
+        _ => server_error("58030", "the store failed"),
+    }
+}
+
+priv fn overlap_touch(
+    run: OverlapRun,
+    mut client: OverlapClient,
+    deed: txn.SimulatedDeed,
+    value: str,
+) -> Option<wire.Report> needs { Databases, storage.KvStore, std.sys.Clock, Interruption } {
+    let .Some(served) = std.mem.take(mut client.connection.served) else { return .None }
+    let lent = served.backend.borrow_transaction() catch {
+        report => {
+            client.connection.served = .Some(served)
+            return .Some(report.clone())
+        },
+    }
+    let seen = try {
+        txn.simulated_do(mut lent.t, mut client.memory, run.log, deed, value)?
+        lent.t.open_view()?
+    }
+    served.backend.return_transaction(move lent)
+    client.connection.served = .Some(served)
+    match seen {
+        .Ok(version) => {
+            client.version = .Some(version)
+            .None
+        },
+        .Err(error) => .Some(overlap_failure(error.clone())),
+    }
+}
+
+priv fn overlap_touch_alone(
+    run: OverlapRun,
+    seat: u64,
+    mut client: OverlapClient,
+    deed: txn.SimulatedDeed,
+    value: str,
+) needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let own = Databases.transactions()
+    let t = txn.ActiveTxn.begin(own.renewals, own.settings)
+    let seen = try {
+        txn.simulated_do(mut t, mut client.memory, run.log, deed, value)?
+        t.open_view()?
+    }
+    if seen is .Ok(version) { client.version = .Some(version) }
+    let ending: txn.SimulatedEnding = txn.simulated_commit(move t, run.log, own.settings, OVERLAP_RESOLVE_MS, 0, seat)
+    for id in ending.sent { client.alone.push(id) }
+    own.release()
+}
+
+priv fn overlap_do(
+    run: OverlapRun,
+    setup: OverlapSetup,
+    seat: u64,
+    mut client: OverlapClient,
+    deed: OverlapDeed,
+) -> Option<wire.Report> needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    client.statements += 1
+    let value = "w${seat}.${client.statements}"
+    let done: txn.SimulatedDeed = match deed {
+        .Read(key) => .Read(key),
+        .Write(key) => .Write(key),
+        .Fail => return .None,
+    }
+    if setup.mistake is .NewPerStatement {
+        overlap_touch_alone(run, seat, mut client, done, value)
+        return .None
+    }
+    overlap_touch(run, mut client, done, value)
+}
+
+priv fn overlap_work(run: OverlapRun, setup: OverlapSetup, seat: u64, mut client: OverlapClient)
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let next: Option<OverlapDeed> = if overlap_is_statement(client.connection) { client.waiting.try_remove(0) } else { .None }
+    let answers = client.connection.answers()
+    let turn: u64 = if client.waiting.is_empty() { OVERLAP_LONG_TURN_NS } else { OVERLAP_ONE_PIECE_NS }
+    run.interrupts.enter(seat)
+    let report: Option<wire.Report> = .None
+    if next is .Some(deed) {
+        Interruption.start_work(client.connection.statement_deadline(), false)
+        report = overlap_do(run, setup, seat, mut client, deed)
+    }
+    let is_abandoned = Interruption.is_abandoned()
+    let is_cut = is_abandoned || report is .Some(_)
+    let output: Vec<u8> = []
+    if !is_abandoned {
+        match move report {
+            .Some(failed) => client.connection.refuse_work(move failed),
+            .None => {
+                if client.connection.ends_transaction() { client.is_ending_run = true }
+                output = overlap_job(mut client.connection, seat, turn)
+                is_cut = Interruption.is_abandoned()
+            },
+        }
+    }
+    run.interrupts.leave(seat)
+    let struck: Option<OverlapArm> = run.desk.with_mutex { mut held => std.mem.take(mut held.struck[seat]) }
+    let .Some(arm) = struck else {
+        client.heard.push_bytes(output)
+        return
+    }
+    client.is_excused = true
+    match arm.order {
+        .Lose => {
+            if arm.at_commit {
+                overlap_reach(run, OVERLAP_LOST_IN_COMMIT)
+            } else if is_cut {
+                overlap_reach(run, OVERLAP_LOST_WAITING)
+            }
+            if arm.at_commit { client.struck_at_commit = true }
+            client.is_lost = true
+            client.connection.lose_client()
+        },
+        .ShutDown => {
+            client.heard.push_bytes(output)
+            client.connection.shut_down()
+        },
+        .Cancel => {
+            client.heard.push_bytes(output)
+            if arm.at_commit { client.struck_at_commit = true }
+            if client.connection.answers() == answers { client.connection.cancel() }
+        },
+    }
+}
+
+priv fn overlap_drive(run: OverlapRun, setup: OverlapSetup, seat: u64, mut client: OverlapClient)
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    for _ in 0..OVERLAP_MOST_STEPS {
+        let step = client.connection.next()
+        match step {
+            .Run(_) => overlap_work(run, setup, seat, mut client),
+            .Send(bytes) => client.heard.push_bytes(bytes),
+            .Reserve(_) => client.connection.answer_reservation(true),
+            .Pause(_) => client.connection.resume(),
+            .Receive => {
+                if client.is_lost { client.is_over = true }
+                return
+            },
+            .Close => {
+                client.is_over = true
+                return
+            },
+            .FindDatabase(_) | .Cancel { .. } => (),
+        }
+    }
+    overlap_leak(run, "the connection of session ${seat} does not come to rest")
+}
+
+priv fn overlap_at_home(
+    run: OverlapRun,
+    setup: OverlapSetup,
+    seat: u64,
+    unit: OverlapUnit,
+    fault: OverlapFault,
+    has_written: bool,
+    mut client: OverlapClient,
+)
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    match fault.order {
+        .Cancel => client.connection.cancel(),
+        .ShutDown => {
+            if unit.shape is .Block && has_written { overlap_reach(run, OVERLAP_SHUT_WHILE_IDLE) }
+            client.is_excused = true
+            client.connection.shut_down()
+            overlap_drive(run, setup, seat, mut client)
+            client.is_over = true
+        },
+        .Lose => {
+            if unit.shape is .Block && fault.request > 0 { overlap_reach(run, OVERLAP_LOST_IDLE) }
+            client.is_excused = true
+            client.is_over = true
+            if setup.mistake is .KeepsLost {
+                client.is_kept = true
+                return
+            }
+            client.is_lost = true
+            client.connection.lose_client()
+            overlap_drive(run, setup, seat, mut client)
+        },
+    }
+}
+
+priv fn overlap_start_unit(mut client: OverlapClient) {
+    client.memory = overlap_memory()
+    client.waiting = []
+    client.heard = []
+    client.alone = []
+    client.version = .None
+    client.is_excused = false
+    client.is_ending_run = false
+    client.struck_at_commit = false
+}
+
+priv fn overlap_error(heard: [u8]) -> Option<str> {
+    for frame in frames_in(heard, 0) {
+        if frame.kind != 'E' { continue }
+        for field in texts_of(frame.body) {
+            if field.starts_with("C") && field != "C57P01" { return .Some(field[1..].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn overlap_has_tag(frames: Vec<Frame>, tag: str) -> bool {
+    frames.any({ frame => frame.kind == 'C' && texts_of(frame.body)[0] == tag })
+}
+
+priv fn overlap_told(unit: OverlapUnit, heard: [u8], met: Vec<history.Trouble>, has_reached_commit: bool) -> history.Told {
+    if overlap_error(heard) is .Some(code) {
+        return match code {
+            "40001" => if met.contains(.CommitInDoubt) { .NotCommitted } else { .Conflict },
+            "08007" => .Unknown,
+            _ => .Failed,
+        }
+    }
+    let frames = frames_in(heard, 0)
+    let is_block = unit.shape is .Block
+    if is_block && overlap_has_tag(frames, "ROLLBACK") { return .RolledBack }
+    let is_done = if is_block { overlap_has_tag(frames, "COMMIT") } else { frames.any({ frame => frame.kind == 'Z' }) }
+    if is_done { return .Committed }
+    if has_reached_commit { .Unknown } else { .Failed }
+}
+
+priv fn overlap_met(held: txn.SimulatedLog, actor: u64, noted: u64) -> Vec<history.Trouble> {
+    let met: Vec<history.Trouble> = []
+    for at in noted..held.notes.len() {
+        if held.notes[at].actor == actor { met.push(held.notes[at].trouble) }
+    }
+    met
+}
+
+priv fn overlap_unit(run: OverlapRun, setup: OverlapSetup, seat: u64, number: u64, mut client: OverlapClient)
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let unit = setup.scripts[seat][number].clone()
+    let fault: Option<OverlapFault> = if setup.faults[seat] is .Some(given) && given.unit == number { .Some(given) } else { .None }
+    let noted = run.log.with_mutex { mut held =>
+        held.sent[seat] = []
+        held.notes.len()
+    }
+    overlap_start_unit(mut client)
+    let began: Option<u64> = .None
+    let is_asked = false
+    let is_long_idle = false
+    let has_written = false
+    for at in 0..overlap_requests(unit) {
+        if client.is_over { break }
+        let pause = unit.pauses[at]
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        if at >= 2 && pause >= OVERLAP_LONG_IDLE_MS { is_long_idle = true }
+        if fault is .Some(given) && given.moment is .Idle && given.request == at {
+            overlap_at_home(run, setup, seat, unit, given, has_written, mut client)
+            if !(given.order is .Cancel) { break }
+        }
+        if began is .None { began = .Some(std.sys.Clock.now()) }
+        if overlap_is_closing(unit, at) { is_asked = true }
+        if fault is .Some(given) && !(given.moment is .Idle) && given.request == at {
+            let arm = OverlapArm { order: given.order, at_commit: given.moment is .Committing }
+            run.desk.with_mutex { mut held => held.armed[seat] = .Some(arm) }
+        }
+        client.waiting = overlap_request_deeds(unit, at)
+        if client.waiting.any({ deed => deed is .Write(_) }) { has_written = true }
+        if client.waiting.any({ deed => deed is .Fail }) { client.is_excused = true }
+        client.connection.push(overlap_request_bytes(unit, at))
+        overlap_drive(run, setup, seat, mut client)
+        run.desk.with_mutex { mut held => held.armed[seat] = .None }
+    }
+    let .Some(began_at) = began else { return }
+    let ended = std.sys.Clock.now()
+    let is_block = unit.shape is .Block
+    let is_cancel_heard = fault is .Some(given) && given.order is .Cancel && overlap_error(client.heard) == .Some("57014")
+    if is_block && is_cancel_heard { overlap_reach(run, OVERLAP_CANCEL_IN_BLOCK) }
+    let sent = run.log.with_mutex { mut held => std.mem.take(mut held.sent[seat]) }
+    let own = client.alone.clone()
+    if !sent.is_empty() { own.push(sent[0]) }
+    let met = run.log.with_mutex { mut held => overlap_met(held, seat, noted) }
+    let has_reached_commit = !own.is_empty() || (client.is_ending_run && !unit.is_rolled_back)
+    let told = overlap_told(unit, client.heard, met, has_reached_commit)
+    if met.contains(.CommitInDoubt) && told is .Committed { overlap_reach(run, OVERLAP_UNKNOWN_COMMITTED) }
+    if met.contains(.CommitInDoubt) && told is .NotCommitted { overlap_reach(run, OVERLAP_UNKNOWN_NOT_COMMITTED) }
+    let implicit_commit: Option<u64> = if !is_block && client.struck_at_commit && !sent.is_empty() {
+        .Some(sent[0])
+    } else {
+        .None
+    }
+    let done = OverlapDone {
+        seat,
+        is_block,
+        is_long_idle,
+        has_write: has_written,
+        told,
+        began: began_at,
+        ended,
+        implicit_commit,
+    }
+    let transaction = history.Transaction {
+        session: seat,
+        began: began_at,
+        ended,
+        version: client.version,
+        steps: client.memory.steps.clone(),
+        sent: own.clone(),
+        told,
+        met: met.clone(),
+    }
+    run.story.with_mutex { mut held =>
+        for at in 0..sent.len() {
+            if at > 0 { held.upkeep.push(sent[at]) }
+        }
+        let who = held.transactions.len()
+        if client.is_excused { held.excused.push(who) }
+        if !is_asked && !own.is_empty() { held.leaks.push("session ${seat} committed without being asked to") }
+        held.transactions.push(transaction.clone())
+        held.units.push(done)
+    }
+}
+
+priv fn overlap_converse(run: OverlapRun, setup: OverlapSetup, seat: u64)
+    needs { Directory, parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let client = OverlapClient { connection: new_connection(), memory: overlap_memory() }
+    client.connection.push(startup_for("postgres"))
+    overlap_drive(run, setup, seat, mut client)
+    for number in 0..setup.scripts[seat].len() {
+        if client.is_over { break }
+        overlap_unit(run, setup, seat, number, mut client)
+    }
+    if !client.is_over {
+        client.connection.push(framed('X', []))
+        overlap_drive(run, setup, seat, mut client)
+    }
+    run.desk.with_mutex { mut held => held.done += 1 }
+    if !client.is_kept { return }
+    while !overlap_is_checked(run) { std.sys.Clock.sleep(std.time.millis(OVERLAP_CHECK_LOOK_MS)) }
+    client.is_lost = true
+    client.connection.lose_client()
+    overlap_drive(run, setup, seat, mut client)
+}
+
+priv fn overlap_seat(
+    run: OverlapRun,
+    setup: OverlapSetup,
+    cache: catalog.CatalogCache,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    open: OpenTransactions,
+    seat: u64,
+) needs { std.sys.Clock, parser_ffi.SqlParser } {
+    provide { storage.SimKvStore(run.world, seat) } {
+        provide { Interruption.Live(run.interrupts, seat), storage.Interruptible(run.interrupts, seat) } {
+            provide { CountedTxns(run.counts) } {
+                provide { OverlapAsks(run.desk, run.interrupts, seat) } {
+                    provide { txn.SimulatedRecorder(run.log, seat, false) } {
+                        provide {
+                            OverlapDatabases(cache, facts.share(), open.share()), Directory.Listed, types.Zones.Drawn,
+                            ClusterRandom(setup.schedule * 100 + seat),
+                        } {
+                            overlap_converse(run, setup, seat)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,10 +4,9 @@
 
 `tenax-txn` can do all of this since Milestone 2. This part connects it to sessions, and lets PostgreSQL judge the result.
 
-* **The full transaction lifecycle:** `BEGIN`, `COMMIT`, `ROLLBACK`, savepoints, an error that ends the transaction, implicit transactions of several statements, and unknown commits ([transactions.md](../transactions.md)).
-* **Portals** that stay open in a transaction read at the command number they [began with](../transactions.md#writes-and-savepoints).
+* **Savepoints.** The rest of the transaction lifecycle [came with 3.1](../server.md#the-transaction-of-a-session).
 * **[Automatic retry](../transactions.md#automatic-retry)** with all its rules, now that several statements can share a transaction.
-* **[Renewal of snapshots](../transactions.md#renewing-the-snapshot)** for SQL sessions ([ADR-0061](../decisions/0061-renew-the-snapshot.md)). `transaction_timeout` and `idle_in_transaction_session_timeout`, which are only accepted before, now work.
+* **The timeouts** `transaction_timeout` and `idle_in_transaction_session_timeout`, which are only accepted before, now work. They limit how long the server [renews the snapshot](../transactions.md#renewing-the-snapshot) of a session ([ADR-0061](../decisions/0061-renew-the-snapshot.md)).
 * **Slow clients:** read results ahead, and pause without a thread ([ADR-0066](../decisions/0066-slow-clients-hold-memory-not-threads.md)).
 * **Row locks** as conflict ranges, with `0A000` for `NOWAIT` and `SKIP LOCKED`, and the setting `tenax.skip_locked` ([ADR-0016](../decisions/0016-row-locks-conflict.md), [ADR-0046](../decisions/0046-skip-locked-opt-in.md)).
 * **Replay on PostgreSQL:** [generated SQL](../testing.md#generated-sql) of several sessions runs again on PostgreSQL in the order of the commits ([ADR-0068](../decisions/0068-replay-sql-histories-on-postgresql.md)). It grows with every later feature.

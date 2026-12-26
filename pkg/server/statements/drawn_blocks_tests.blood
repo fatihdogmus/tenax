@@ -1,0 +1,766 @@
+namespace server
+
+priv const PAIR_TRIALS: u64 = 1_000
+priv const PAIR_IDS: u64 = 6
+priv const PAIR_COLUMNS: str = "(id:23/4 with a table,n:21/2 with a table)"
+priv const PAIR_NOT_OPEN: str = "WARNING 25P01 there is no transaction in progress"
+priv const PAIR_ALREADY_OPEN: str = "WARNING 25001 there is already a transaction in progress"
+priv const PAIR_ABORTED: str =
+    "ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block"
+priv const PAIR_DIVISION: str = "ERROR 22012 division by zero"
+priv const PAIR_GOALS: [str; 13] = [
+    "a block read its own write",
+    "a rollback took back a write",
+    "an error in a text took back an earlier write",
+    "an error in a pipeline took back an earlier write",
+    "a SELECT bound before a write did not show it",
+    "a unique violation against an own uncommitted row",
+    "a unique violation inside one INSERT",
+    "a row was deleted and inserted again in one block",
+    "40001 at COMMIT",
+    "40001 at the end of an implicit transaction",
+    "a block committed after a commit that changed nothing it had read",
+    "a block that only read committed although what it had read was changed",
+    "a portal was gone after its transaction ended",
+]
+
+@derive(Copy, Eq, Show)
+priv enum PairWhere { All, Key(i64), Above(i64) }
+
+@derive(Eq, Show)
+priv enum PairSql {
+    Insert { ids: Vec<i64>, n: i64, returning: bool }
+    InsertFrom { shift: i64, rows: PairWhere }
+    Delete { rows: PairWhere, returning: bool }
+    Select { rows: PairWhere, descending: bool }
+    Divide
+    Begin
+    Commit
+    Rollback
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairForm { Text, Piped, BoundFirst }
+
+@derive(Eq, Show)
+priv struct PairRequest {
+    form: PairForm
+    statements: Vec<PairSql>
+}
+
+priv struct PairBetween {
+    after: u64
+    request: PairRequest
+}
+
+priv struct PairTurn {
+    session: u64
+    request: PairRequest
+    between: Option<PairBetween>
+}
+
+@derive(Copy)
+priv struct PairSpan {
+    low: i64
+    high: i64
+}
+
+priv struct PairStore {
+    committed: std.BTreeMap<i64, i64>
+    changed: std.BTreeMap<i64, u64>
+    commits: u64
+}
+
+priv struct PairOpen {
+    seen: std.BTreeMap<i64, i64>
+    since: u64
+    own: std.BTreeMap<i64, Option<i64>>
+    looked_at: Vec<PairSpan>
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairState { Outside, Block, Failed }
+
+priv struct PairSession {
+    state: PairState = .Outside
+    open: Option<PairOpen> = .None
+}
+
+priv struct PairRun {
+    request: PairRequest
+    prefix: str
+    sent: u64 = 0
+    heard: Vec<str> = []
+    told: Vec<str> = []
+    reached: Vec<str> = []
+    own_at_bind: Option<std.BTreeMap<i64, Option<i64>>> = .None
+    is_skipping: bool = false
+    has_ended_a_transaction: bool = false
+}
+
+priv fn pair_where(rows: PairWhere) -> str {
+    match rows {
+        .All => "",
+        .Key(id) => " WHERE id = $id",
+        .Above(id) => " WHERE id > $id",
+    }
+}
+
+priv fn pair_returning(returning: bool) -> str { if returning { " RETURNING id, n" } else { "" } }
+
+priv fn pair_text(sql: PairSql) -> str {
+    match sql {
+        .Insert { ids, n, returning } => {
+            let values: Vec<str> = ["($id, $n)" for id in ids]
+            "INSERT INTO t (id, n) VALUES ${std.text.join(values, ", ")}${pair_returning(returning)}"
+        },
+        .InsertFrom { shift, rows } => "INSERT INTO t (id, n) SELECT id + $shift, n FROM t${pair_where(rows)}",
+        .Delete { rows, returning } => "DELETE FROM t${pair_where(rows)}${pair_returning(returning)}",
+        .Select { rows, descending } => {
+            let order: str = if descending { " ORDER BY id DESC" } else { "" }
+            "SELECT id, n FROM t${pair_where(rows)}$order"
+        },
+        .Divide => "SELECT 1 / 0",
+        .Begin => "BEGIN",
+        .Commit => "COMMIT",
+        .Rollback => "ROLLBACK",
+    }
+}
+
+priv fn pair_ends_a_block(sql: PairSql) -> bool { sql is .Commit | .Rollback }
+
+priv fn pair_span(rows: PairWhere) -> PairSpan {
+    match rows {
+        .All => PairSpan { low: std.i64.MIN, high: std.i64.MAX },
+        .Key(id) => PairSpan { low: id, high: id },
+        .Above(id) => PairSpan { low: id + 1, high: std.i64.MAX },
+    }
+}
+
+priv fn pair_change(mut rows: std.BTreeMap<i64, i64>, id: i64, change: Option<i64>) {
+    if change is .Some(n) {
+        rows.insert(id, n)
+    } else {
+        let _ = rows.remove(id)
+    }
+}
+
+priv fn pair_laid_over(
+    seen: std.BTreeMap<i64, i64>,
+    own: std.BTreeMap<i64, Option<i64>>,
+) -> std.BTreeMap<i64, i64> {
+    let rows = seen.clone()
+    for (id, change) in own.entries_cloned() { pair_change(mut rows, id, change) }
+    rows
+}
+
+priv fn pair_rows_in(rows: std.BTreeMap<i64, i64>, span: PairSpan) -> Vec<(i64, i64)> {
+    rows.entries_cloned().filter({ row => row.0 >= span.low && row.0 <= span.high })
+}
+
+priv fn PairStore.filled() -> PairStore {
+    let committed: std.BTreeMap<i64, i64> = std.BTreeMap.new()
+    committed.insert(2, 20)
+    committed.insert(4, 40)
+    PairStore { committed, changed: std.BTreeMap.new(), commits: 0 }
+}
+
+priv fn PairStore.has_changed_under(store: PairStore, open: PairOpen) -> bool {
+    store.changed.entries_cloned().any({ change =>
+        change.1 > open.since && open.looked_at.any({ span => change.0 >= span.low && change.0 <= span.high })
+    })
+}
+
+priv fn PairStore.apply(mut store: PairStore, own: std.BTreeMap<i64, Option<i64>>) {
+    let number = store.commits + 1
+    store.commits = number
+    for (id, change) in own.entries_cloned() {
+        store.changed.insert(id, number)
+        pair_change(mut store.committed, id, change)
+    }
+}
+
+priv fn PairRun.answer(mut run: PairRun, returns_rows: bool, rows: Vec<(i64, i64)>, tag: str) {
+    if returns_rows {
+        if run.request.form is .Text { run.told.push(PAIR_COLUMNS.clone()) }
+        for (id, n) in rows { run.told.push("[$id,$n]") }
+    }
+    run.told.push(tag.clone())
+}
+
+priv fn PairSession.taken_view(mut s: PairSession, store: PairStore) -> PairOpen {
+    std.mem.take(mut s.open) ?? PairOpen {
+        seen: store.committed.clone(),
+        since: store.commits,
+        own: std.BTreeMap.new(),
+        looked_at: [],
+    }
+}
+
+priv fn PairSession.has_written(s: PairSession) -> bool { s.open is .Some(open) && !open.own.is_empty() }
+
+priv fn PairSession.refuse(mut s: PairSession, report: str, mut run: PairRun) {
+    run.told.push(report.clone())
+    if s.has_written() {
+        let goal: str = if run.request.form is .Text {
+            "an error in a text took back an earlier write"
+        } else {
+            "an error in a pipeline took back an earlier write"
+        }
+        run.reached.push(goal)
+    }
+    s.open = .None
+    s.state = if s.state is .Outside { .Outside } else { .Failed }
+    run.is_skipping = true
+}
+
+priv fn PairSession.commit(mut s: PairSession, mut store: PairStore, mut run: PairRun) -> bool {
+    let .Some(open) = std.mem.take(mut s.open) else { return true }
+    let is_overtaken = store.has_changed_under(open)
+    if open.own.is_empty() {
+        if is_overtaken && s.state is .Block {
+            run.reached.push("a block that only read committed although what it had read was changed")
+        }
+        return true
+    }
+    if is_overtaken { return false }
+    if s.state is .Block && store.commits > open.since {
+        run.reached.push("a block committed after a commit that changed nothing it had read")
+    }
+    store.apply(open.own)
+    true
+}
+
+priv fn PairSession.begin(mut s: PairSession, mut run: PairRun) -> bool {
+    if s.state is .Block { run.told.push(PAIR_ALREADY_OPEN.clone()) }
+    s.state = .Block
+    run.told.push("BEGIN")
+    true
+}
+
+priv fn PairSession.commit_statement(mut s: PairSession, mut store: PairStore, mut run: PairRun) -> bool {
+    run.has_ended_a_transaction = true
+    if s.state is .Failed {
+        s.state = .Outside
+        run.told.push("ROLLBACK")
+        return true
+    }
+    if s.state is .Outside { run.told.push(PAIR_NOT_OPEN.clone()) }
+    let is_committed = s.commit(mut store, mut run)
+    s.state = .Outside
+    if is_committed {
+        run.told.push("COMMIT")
+    } else {
+        run.told.push(REFUSED_COMMIT.clone())
+        run.reached.push("40001 at COMMIT")
+        run.is_skipping = true
+    }
+    is_committed
+}
+
+priv fn PairSession.rollback_statement(mut s: PairSession, mut run: PairRun) -> bool {
+    run.has_ended_a_transaction = true
+    if s.state is .Outside { run.told.push(PAIR_NOT_OPEN.clone()) }
+    if s.has_written() { run.reached.push("a rollback took back a write") }
+    s.open = .None
+    s.state = .Outside
+    run.told.push("ROLLBACK")
+    true
+}
+
+priv fn PairSession.selects(
+    mut s: PairSession,
+    store: PairStore,
+    rows: PairWhere,
+    descending: bool,
+    mut run: PairRun,
+) -> bool {
+    let span = pair_span(rows)
+    let open = s.taken_view(store)
+    let sight = match run.own_at_bind {
+        .Some(kept) => kept.clone(),
+        .None => open.own.clone(),
+    }
+    let found = pair_rows_in(pair_laid_over(open.seen, sight), span)
+    if s.state is .Block && found != pair_rows_in(open.seen, span) { run.reached.push("a block read its own write") }
+    if found != pair_rows_in(pair_laid_over(open.seen, open.own), span) {
+        run.reached.push("a SELECT bound before a write did not show it")
+    }
+    open.looked_at.push(span)
+    s.open = .Some(open)
+    if descending { found.reverse() }
+    run.answer(true, found, "SELECT ${found.len()}")
+    true
+}
+
+priv fn PairSession.deletes(
+    mut s: PairSession,
+    store: PairStore,
+    rows: PairWhere,
+    returning: bool,
+    mut run: PairRun,
+) -> bool {
+    let span = pair_span(rows)
+    let open = s.taken_view(store)
+    let gone = pair_rows_in(pair_laid_over(open.seen, open.own), span)
+    open.looked_at.push(span)
+    for (id, _) in gone { open.own.insert(id, .None) }
+    s.open = .Some(open)
+    run.answer(returning, gone, "DELETE ${gone.len()}")
+    true
+}
+
+priv fn PairSession.inserts(
+    mut s: PairSession,
+    store: PairStore,
+    rows: Vec<(i64, i64)>,
+    returning: bool,
+    mut run: PairRun,
+) -> bool {
+    let open = s.taken_view(store)
+    let before = open.own.clone()
+    let added: Vec<i64> = []
+    let taken: Option<i64> = .None
+    for (id, n) in rows {
+        open.looked_at.push(PairSpan { low: id, high: id })
+        if pair_laid_over(open.seen, open.own).contains(id) {
+            taken = .Some(id)
+            break
+        }
+        if s.state is .Block && before.get_cloned(id) is .Some(.None) {
+            run.reached.push("a row was deleted and inserted again in one block")
+        }
+        open.own.insert(id, .Some(n))
+        added.push(id)
+    }
+    if taken is .Some(id) {
+        if added.contains(id) { run.reached.push("a unique violation inside one INSERT") }
+        if before.get_cloned(id) is .Some(.Some(_)) {
+            run.reached.push("a unique violation against an own uncommitted row")
+        }
+        open.own = before.clone()
+        s.open = .Some(open)
+        let violation = "ERROR 23505 duplicate key value violates unique constraint \"t_pkey\""
+        s.refuse("$violation detail Key (id)=($id) already exists.", mut run)
+        return false
+    }
+    s.open = .Some(open)
+    run.answer(returning, rows, "INSERT 0 ${rows.len()}")
+    true
+}
+
+priv fn PairSession.copies(
+    mut s: PairSession,
+    store: PairStore,
+    shift: i64,
+    rows: PairWhere,
+    mut run: PairRun,
+) -> bool {
+    let span = pair_span(rows)
+    let open = s.taken_view(store)
+    let source = pair_rows_in(pair_laid_over(open.seen, open.own), span)
+    open.looked_at.push(span)
+    s.open = .Some(open)
+    let copied: Vec<(i64, i64)> = [(row.0 + shift, row.1) for row in source]
+    s.inserts(store, copied, false, mut run)
+}
+
+priv fn PairSession.run_statement(mut s: PairSession, mut store: PairStore, sql: PairSql, mut run: PairRun) -> bool {
+    match sql {
+        .Insert { ids, n, returning } => {
+            let rows: Vec<(i64, i64)> = [(id, n) for id in ids]
+            s.inserts(store, rows, returning, mut run)
+        },
+        .InsertFrom { shift, rows } => s.copies(store, shift, rows, mut run),
+        .Delete { rows, returning } => s.deletes(store, rows, returning, mut run),
+        .Select { rows, descending } => s.selects(store, rows, descending, mut run),
+        .Divide => {
+            s.refuse(PAIR_DIVISION.clone(), mut run)
+            false
+        },
+        .Begin => s.begin(mut run),
+        .Commit => s.commit_statement(mut store, mut run),
+        .Rollback => s.rollback_statement(mut run),
+    }
+}
+
+priv fn PairSession.query(mut s: PairSession, mut store: PairStore, mut run: PairRun) {
+    let statements = run.request.statements.clone()
+    for sql in statements {
+        if s.state is .Failed && !pair_ends_a_block(sql) {
+            s.refuse(PAIR_ABORTED.clone(), mut run)
+            return
+        }
+        if !s.run_statement(mut store, sql, mut run) { return }
+    }
+}
+
+priv fn PairSession.prepare(mut s: PairSession, store: PairStore, sql: PairSql, mut run: PairRun) -> bool {
+    if s.state is .Failed && !pair_ends_a_block(sql) {
+        s.refuse(PAIR_ABORTED.clone(), mut run)
+        return false
+    }
+    run.told.push("parsed")
+    if sql is .Insert { .. } | .InsertFrom { .. } | .Delete { .. } | .Select { .. } {
+        let open = s.taken_view(store)
+        s.open = .Some(open)
+    }
+    true
+}
+
+priv fn PairSession.bind(mut s: PairSession, sql: PairSql, mut run: PairRun) -> bool {
+    if sql is .Divide {
+        s.refuse(PAIR_DIVISION.clone(), mut run)
+        return false
+    }
+    run.told.push("bound")
+    true
+}
+
+priv fn PairSession.bind_all(mut s: PairSession, store: PairStore, mut run: PairRun) {
+    let statements = run.request.statements.clone()
+    for sql in statements {
+        if !s.prepare(store, sql, mut run) || !s.bind(sql, mut run) { return }
+    }
+    let own: std.BTreeMap<i64, Option<i64>> = if s.open is .Some(open) { open.own.clone() } else { std.BTreeMap.new() }
+    run.own_at_bind = .Some(own)
+}
+
+priv fn PairSession.piped(mut s: PairSession, mut store: PairStore, at: u64, mut run: PairRun) {
+    if run.is_skipping { return }
+    let sql = run.request.statements[at].clone()
+    if s.prepare(store, sql, mut run) && s.bind(sql, mut run) {
+        let _ = s.run_statement(mut store, sql, mut run)
+    }
+}
+
+priv fn PairSession.execute_portal(mut s: PairSession, mut store: PairStore, at: u64, mut run: PairRun) {
+    if run.is_skipping { return }
+    if run.has_ended_a_transaction {
+        run.reached.push("a portal was gone after its transaction ended")
+        let missing = "ERROR 34000 portal \"${run.prefix}_$at\" does not exist"
+        s.refuse(missing, mut run)
+        return
+    }
+    let sql = run.request.statements[at].clone()
+    let _ = s.run_statement(mut store, sql, mut run)
+}
+
+priv fn PairSession.end_request(mut s: PairSession, mut store: PairStore, mut run: PairRun) {
+    if s.state is .Outside && !s.commit(mut store, mut run) {
+        run.told.push(REFUSED_COMMIT.clone())
+        run.reached.push("40001 at the end of an implicit transaction")
+    }
+    let status: str = match s.state {
+        .Outside => "idle",
+        .Block => "open",
+        .Failed => "failed",
+    }
+    run.told.push(status)
+}
+
+priv fn PairSession.hear(mut s: PairSession, mut store: PairStore, group: u64, mut run: PairRun) {
+    let count = run.request.statements.len()
+    let form = run.request.form
+    match form {
+        .Text => {
+            s.query(mut store, mut run)
+            s.end_request(mut store, mut run)
+        },
+        .Piped => {
+            if group < count {
+                s.piped(mut store, group, mut run)
+            } else {
+                s.end_request(mut store, mut run)
+            }
+        },
+        .BoundFirst => {
+            if group == 0 {
+                s.bind_all(store, mut run)
+            } else if group <= count {
+                s.execute_portal(mut store, group - 1, mut run)
+            } else {
+                s.end_request(mut store, mut run)
+            }
+        },
+    }
+}
+
+priv fn pair_group_count(request: PairRequest) -> u64 {
+    match request.form {
+        .Text => 1,
+        .Piped => request.statements.len() + 1,
+        .BoundFirst => request.statements.len() + 2,
+    }
+}
+
+priv fn pair_bound(name: str, sql: PairSql) -> Vec<wire.ClientMessage> {
+    [parse_as(name, pair_text(sql), []), bind_named(name)]
+}
+
+priv fn pair_groups(request: PairRequest, prefix: str) -> Vec<Vec<wire.ClientMessage>> {
+    let groups: Vec<Vec<wire.ClientMessage>> = []
+    match request.form {
+        .Text => {
+            let texts: Vec<str> = [pair_text(sql) for sql in request.statements]
+            groups.push([.Query(std.text.join(texts, "; "))])
+            return groups
+        },
+        .Piped => {
+            for at in 0..request.statements.len() {
+                let name = "${prefix}_$at"
+                let group = pair_bound(name, request.statements[at])
+                group.push(execute_named(name))
+                groups.push(group)
+            }
+        },
+        .BoundFirst => {
+            let first: Vec<wire.ClientMessage> = []
+            for at in 0..request.statements.len() {
+                first.append_move(pair_bound("${prefix}_$at", request.statements[at]))
+            }
+            groups.push(first)
+            for at in 0..request.statements.len() { groups.push([execute_named("${prefix}_$at")]) }
+        },
+    }
+    groups.push([.Sync])
+    groups
+}
+
+priv fn pair_advance(mut c: Client, mut s: PairSession, mut store: PairStore, until: u64, mut run: PairRun)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let groups = pair_groups(run.request, run.prefix)
+    for at in run.sent..until {
+        let said = c.talk(groups[at])
+        if !said.is_empty() { run.heard.push(said) }
+        s.hear(mut store, at, mut run)
+    }
+    run.sent = until
+}
+
+priv fn pair_difference(run: PairRun, mut reached: verify.ReachTracker) -> str {
+    for goal in PAIR_GOALS { let _ = reached.sometimes(goal, run.reached.contains(goal)) }
+    let heard = std.text.join(run.heard, " | ")
+    let wanted = std.text.join(run.told, " | ")
+    if heard == wanted { "" } else { "${run.request}: heard $heard, wanted $wanted" }
+}
+
+priv fn pair_turn_problem(
+    mut clients: Vec<Client>,
+    mut sessions: Vec<PairSession>,
+    mut store: PairStore,
+    turn: PairTurn,
+    number: u64,
+    mut reached: verify.ReachTracker,
+) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let one = turn.session
+    let run = PairRun { request: turn.request.clone(), prefix: "s$number" }
+    let problem = ""
+    if turn.between is .Some(between) {
+        pair_advance(mut clients[one], mut sessions[one], mut store, between.after, mut run)
+        let other = 1 - one
+        let meanwhile = PairRun { request: between.request.clone(), prefix: "s$number" }
+        let whole = pair_group_count(between.request)
+        pair_advance(mut clients[other], mut sessions[other], mut store, whole, mut meanwhile)
+        problem = pair_difference(meanwhile, mut reached)
+    }
+    let whole = pair_group_count(turn.request)
+    pair_advance(mut clients[one], mut sessions[one], mut store, whole, mut run)
+    let later = pair_difference(run, mut reached)
+    if problem.is_empty() { later } else { problem }
+}
+
+priv fn pair_shown(store: PairStore) -> str {
+    let parts: Vec<str> = [PAIR_COLUMNS.clone()]
+    for (id, n) in store.committed.entries_cloned() { parts.push("[$id,$n]") }
+    parts.push("SELECT ${store.committed.len()}")
+    parts.push("idle")
+    std.text.join(parts, " | ")
+}
+
+priv fn pair_played(database: u32, turns: Vec<PairTurn>, mut reached: verify.ReachTracker) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let watcher = select_client(database)?
+    let _ = watcher.ask("DELETE FROM t")
+    let filled = watcher.ask("INSERT INTO t (id, n) VALUES (2, 20), (4, 40)")
+    if filled != "INSERT 0 2 | idle" { return "the table was not made ready: $filled" }
+    let clients: Vec<Client> = [select_client(database)?, select_client(database)?]
+    let sessions: Vec<PairSession> = [PairSession {}, PairSession {}]
+    let store = PairStore.filled()
+    let problem = ""
+    for at in 0..turns.len() {
+        problem = pair_turn_problem(mut clients, mut sessions, mut store, turns[at], at, mut reached)
+        let left = watcher.ask("SELECT id, n FROM t")
+        if problem.is_empty() && left != pair_shown(store) {
+            problem = "after turn $at the table holds $left, wanted ${pair_shown(store)}"
+        }
+        if !problem.is_empty() { break }
+    }
+    for at in 0..clients.len() { let _ = clients[at].ask("ROLLBACK") }
+    if !problem.is_empty() { return problem }
+    let left = watcher.ask("SELECT id, n FROM t")
+    if left != pair_shown(store) { return "the end of the sessions changed the table to $left" }
+    ""
+}
+
+priv fn drawn_pair_id(mut t: std.Tape) -> i64 { 1 + t.pick(PAIR_IDS).to_i64() }
+
+priv fn drawn_pair_where(mut t: std.Tape) -> PairWhere {
+    match t.pick(3) {
+        0 => .All,
+        1 => .Key(drawn_pair_id(mut t)),
+        _ => .Above(t.pick(PAIR_IDS).to_i64()),
+    }
+}
+
+priv fn drawn_pair_ids(mut t: std.Tape) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    let count_slot = t.at
+    for _ in 0..1 + t.pick(3) {
+        let start = t.at
+        ids.push(drawn_pair_id(mut t))
+        t.mark(count_slot, start)
+    }
+    ids
+}
+
+priv fn drawn_pair_sql(mut t: std.Tape, number: i64) -> PairSql {
+    match t.pick(16) {
+        0 | 1 | 2 | 3 => .Insert { ids: drawn_pair_ids(mut t), n: number, returning: t.pick(4) == 3 },
+        4 => .InsertFrom { shift: t.pick(4).to_i64(), rows: drawn_pair_where(mut t) },
+        5 | 6 => .Delete { rows: drawn_pair_where(mut t), returning: t.pick(4) == 3 },
+        7 | 8 | 9 => .Select { rows: drawn_pair_where(mut t), descending: t.pick(4) == 3 },
+        10 => .Divide,
+        11 | 12 => .Begin,
+        13 | 14 => .Commit,
+        _ => .Rollback,
+    }
+}
+
+priv fn drawn_pair_request(mut t: std.Tape, number: i64) -> PairRequest {
+    let form: PairForm = match t.pick(3) {
+        0 => .Text,
+        1 => .Piped,
+        _ => .BoundFirst,
+    }
+    let statements: Vec<PairSql> = []
+    let count_slot = t.at
+    for place in 0..1 + t.pick(4) {
+        let start = t.at
+        statements.push(drawn_pair_sql(mut t, number + place.to_i64() + 1))
+        t.mark(count_slot, start)
+    }
+    PairRequest { form, statements }
+}
+
+priv fn drawn_pair_turn(mut t: std.Tape, turn: u64) -> PairTurn {
+    let session = t.pick(2)
+    let request = drawn_pair_request(mut t, turn.to_i64() * 100)
+    let between: Option<PairBetween> = if !(request.form is .Text) && t.pick(3) == 2 {
+        let after = 1 + t.pick(pair_group_count(request) - 1)
+        .Some(PairBetween { after, request: drawn_pair_request(mut t, turn.to_i64() * 100 + 50) })
+    } else {
+        .None
+    }
+    PairTurn { session, request, between }
+}
+
+priv fn drawn_pair_turns(mut t: std.Tape) -> Vec<PairTurn> {
+    let turns: Vec<PairTurn> = []
+    let count_slot = t.at
+    for turn in 0..1 + t.pick(8) {
+        let start = t.at
+        turns.push(drawn_pair_turn(mut t, turn))
+        t.mark(count_slot, start)
+    }
+    turns
+}
+
+priv fn pair_insert(id: i64) -> PairSql { .Insert { ids: [id], n: 7, returning: true } }
+
+priv fn pair_select(rows: PairWhere) -> PairSql { .Select { rows, descending: false } }
+
+priv fn pair_delete(rows: PairWhere) -> PairSql { .Delete { rows, returning: false } }
+
+priv fn pair_turn(session: u64, form: PairForm, move statements: Vec<PairSql>) -> PairTurn {
+    PairTurn { session, request: PairRequest { form, statements }, between: .None }
+}
+
+priv fn pair_overtaken(form: PairForm, move statements: Vec<PairSql>, move meanwhile: PairSql) -> PairTurn {
+    let between = PairBetween { after: 1, request: PairRequest { form: .Text, statements: [meanwhile] } }
+    PairTurn { session: 0, request: PairRequest { form, statements }, between: .Some(between) }
+}
+
+priv fn pair_stories() -> Vec<Vec<PairTurn>> {
+    [
+        [
+            pair_turn(0, .Text, [.Begin, pair_insert(1), pair_select(.All)]),
+            pair_turn(0, .Text, [.Rollback]),
+        ],
+        [pair_turn(0, .Text, [pair_insert(1), .Divide])],
+        [pair_turn(0, .Piped, [pair_insert(1), .Divide])],
+        [pair_turn(0, .BoundFirst, [pair_insert(1), pair_select(.All)])],
+        [
+            pair_turn(0, .Text, [.Begin, pair_insert(1)]),
+            pair_turn(0, .Text, [pair_insert(1)]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [pair_turn(0, .Text, [.Insert { ids: [1, 1], n: 7, returning: true }])],
+        [pair_turn(0, .Text, [.Begin, pair_delete(.Key(2)), pair_insert(2), pair_select(.All), .Commit])],
+        [
+            pair_turn(0, .Text, [.Begin, pair_select(.Key(2)), pair_insert(1)]),
+            pair_turn(1, .Text, [pair_delete(.Key(2))]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [pair_overtaken(.Piped, [pair_select(.Key(2)), pair_insert(1)], pair_delete(.Key(2)))],
+        [
+            pair_turn(0, .Text, [.Begin, pair_select(.Key(2)), pair_insert(1)]),
+            pair_turn(1, .Text, [pair_delete(.Key(4))]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [
+            pair_turn(0, .Text, [.Begin, pair_select(.All)]),
+            pair_turn(1, .Text, [pair_insert(1)]),
+            pair_turn(0, .Text, [pair_select(.All), .Commit]),
+        ],
+        [
+            pair_turn(0, .Text, [.Begin, pair_select(.Key(1)), pair_insert(5)]),
+            pair_turn(1, .Text, [pair_insert(3)]),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+        [pair_turn(0, .BoundFirst, [.Begin, pair_insert(1), .Commit, pair_select(.All)])],
+        [
+            pair_overtaken(.BoundFirst, [.Begin, pair_select(.All)], pair_insert(1)),
+            pair_turn(0, .Text, [.Commit]),
+        ],
+    ]
+}
+
+test "drawn SQL of two overlapping sessions reads, writes and commits real rows exactly as a plain model says" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let reached = verify.ReachTracker.new()
+    for goal in PAIR_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            for story in pair_stories() {
+                std.test.assert_eq_str("a staged story", pair_played(cache.database, story, mut reached)?, "")
+            }
+            verify.property(trials: PAIR_TRIALS, seed: 1414) { mut t =>
+                let turns = drawn_pair_turns(mut t)
+                let problem = pair_played(cache.database, turns, mut reached) ?? "no client could be made"
+                if !problem.is_empty() { t.show("problem", problem.clone()) }
+                problem.is_empty()
+            }
+        }
+    }
+    reached.assert_all()
+}

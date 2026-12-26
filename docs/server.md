@@ -103,7 +103,7 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). |
 | **Catalog task** | 1 | Checks or writes the stored format at the start, creates and opens the databases of `--database`, and later looks up [databases](#databases) that a client names. |
-| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all statements that run for long. |
+| **Snapshot task** | 1, and up to 8 helpers for a moment | [Renews the snapshots](transactions.md#renewing-the-snapshot) of all transactions that stay open for long, also while their client is idle. |
 
 Only the last five wait for FoundationDB on behalf of the server. All but the snapshot task tell the watching task what happened and wake it, as a statement task does. The watching task itself never waits for FoundationDB.
 
@@ -185,6 +185,15 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 7. **Sending.** Bytes that the client has not taken yet stay in memory. The watching task sends them when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 
 While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
+
+## The transaction of a session
+
+All statements between `BEGIN` and `COMMIT`, of one simple query, or before one `Sync` share one transaction and one view of the catalog.
+
+* **A statement borrows both** with `Backend.borrow_transaction`, and gives them back with `return_transaction`. The first one that asks begins them. **A statement never commits.** The session does, with work of its own at `COMMIT` or at the end of an implicit transaction, and this work is never interrupted.
+* **Between two statements the transaction rests.** It then has no transaction open in FoundationDB. What stays is data: its version, what it has read and what it has written. The snapshot task goes on renewing it. So a client that is idle inside a block costs no place, no task and no FoundationDB transaction, only memory.
+* **It is kept in a table of the server,** `OpenTransactions`, and the connection knows only its place there. A failed statement, `ROLLBACK` and every end of the session give it up at once, without a call to FoundationDB.
+* **An unknown end of the commit** is [settled](transactions.md#unknown-commits) before the client gets an answer. If that fails, the client gets `08007` and the connection is closed.
 
 ## The statement queue
 

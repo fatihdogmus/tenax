@@ -509,7 +509,7 @@ testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and one to four steps, or up to ten with writes. The same seed and number
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
 too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.
@@ -715,7 +715,7 @@ round, and `--rounds` makes the run longer.
 | `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
 | `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
 
-The writers use `tenax-txn` directly, since SQL has no transactions of several statements yet. They move money between accounts and append to lists. The SQL clients only ask for values.
+The writers use `tenax-txn` directly. They move money between accounts and append to lists. The SQL clients only ask for values.
 
 | What is checked | What must hold |
 |---|---|
