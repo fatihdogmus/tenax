@@ -10,7 +10,9 @@ Each benchmark has a folder of its own. We run them again and again, so that a t
 | [writes](writes/README.md) | How fast are inserts and deletes? | [trend](writes/trend.md), [PostgreSQL](writes/postgres.md) |
 | [clients](clients/README.md) | How much do 1, 8 and 32 clients get done at once? | [trend](clients/trend.md), [PostgreSQL](clients/postgres.md) |
 
-In each folder:
+**[Tenax beside CockroachDB, YugabyteDB and PostgreSQL](others/README.md)** has the numbers that we want to beat. It is run by hand, with the commands on that page.
+
+In each of the other folders:
 
 | File | What it holds | Who writes it |
 |---|---|---|
@@ -81,7 +83,7 @@ Records: [published benchmarks](../choices.md#published-benchmarks) on which ben
 ## 1. Rules
 
 1. **Correct first.** A run counts only if its consistency checks pass afterwards. A fast run that loses or duplicates data is a failed run.
-2. **Published numbers are a reference, not a target.** The owner sets targets after Milestone 7, from measured data. Nobody tunes for a benchmark before then.
+2. **The target is to beat CockroachDB and YugabyteDB** on the same machine ([why these two](../choices.md#the-databases-to-beat), [results](others/README.md)). PostgreSQL shows how fast one server can be. The numbers that others publish are only a reference. The owner sets targets in numbers after Milestone 7, from measured data.
 3. **No special cases.** Never detect a benchmark's tables or queries in engine code. Anything tuned for a run must be a documented setting any user can change.
 4. **Compare like with like.** Only put two results side by side if machine type, machine count, copies of the data, data size and client settings match, or the differences are listed next to the numbers. Count FoundationDB's machines as part of Tenax's cluster: the other systems store data on the same machines that run SQL.
 5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](../choices.md#rocksdb-for-fault-tests-and-benchmarks), exact commands, raw output, and runs that went badly.
@@ -107,7 +109,7 @@ Records: [published benchmarks](../choices.md#published-benchmarks) on which ben
 
 * Run nodes as containers, and cap each one's CPU, memory **and disk I/O**. Without a disk cap, all nodes compete for the one disk and adding a node shows nothing. These sizes are starting points; confirm that FoundationDB is stable at them in Milestone 4.
 * Stop other work on the machine during a run. Repeat each run at least three times and report the spread, because other virtual machines on the same host can affect it.
-* Run vanilla PostgreSQL 18 and YugabyteDB on the same machine, one at a time, with the same tools, limits and number of data copies (PostgreSQL has one node; say so). This is the comparison that counts.
+* Run vanilla PostgreSQL 18, CockroachDB and YugabyteDB on the same machine, one at a time, with the same tools, limits and number of data copies (PostgreSQL has one node; say so). `pgbench` measures the time for all of them. Each one waits for the disk at every commit; if that is not its default, say so. This is the comparison that counts.
 * Say in every report that all nodes shared one machine and one disk. Such runs do not show real network cost, behaviour at large scale, or survival of hardware failure.
 
 FoundationDB's `triple` mode keeps three copies, like the published results, but needs at least four machines to survive losing one, and is recommended for five or more. Use `triple` on three machines only for throughput comparisons, and say that it is not fault tolerant there. Fault runs use at least five, which may be containers.
@@ -144,7 +146,7 @@ Notes:
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
-**CockroachDB's benchmark code** may be used from `v23.2.15` only ([CockroachDB's code](../choices.md#code-from-cockroachdb)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions have a licence that sets conditions on running CockroachDB and on disclosing benchmarks of it, so compare against its published numbers unless the owner decides otherwise.
+**CockroachDB's benchmark code** may be used from `v23.2.15` only ([CockroachDB's code](../choices.md#code-from-cockroachdb)). `pkg/workload/tpch` contains code from the TPC's own generator and must not be copied. Newer versions may be run and measured, but not read, under [the conditions of their licence](../choices.md#the-databases-to-beat).
 
 Pins go in `docs/VERSIONS.md`. `tenax-testkit` holds the configuration files and the runner that starts a cluster, loads data, runs the workload, checks consistency and writes one result file per run.
 

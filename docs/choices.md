@@ -64,7 +64,7 @@ The Business Source License below changed to the Apache License 2.0 on 2026-10-0
 | 39 of the 43 wire scripts in `pkg/sql/pgwire/testdata/pgtest`. The other four test only what CockroachDB or PostGIS has | They test the protocol message by message, as drivers use it. `psql` cannot | Milestone 1 |
 | Eight files of `pkg/sql/logictest/testdata/logic_test`: `partial_index`, `upsert`, `lookup_join`, `select_index`, `union`, `order_by`, `check_constraints`, `decimal` | Odd values as index keys. CockroachDB also turns values into sorted bytes, so it breaks in the same places | Milestone 5 |
 
-CockroachDB's licence also sets conditions on running it and on publishing benchmarks of it. So we compare with the numbers it publishes, unless the owner decides otherwise.
+Running it is another matter than using its code: see [the databases to beat](#the-databases-to-beat).
 
 *Before:* nothing at all from CockroachDB, because its licence was source-available. (0005, 0062)
 
@@ -149,7 +149,7 @@ The [plan](plan/README.md) has the milestones.
 
 ### Correct first, fast later
 
-Make it work, make it right, make it fast, in that order. Speed is measured from Phase 1 on, but the owner sets targets only after Milestone 7, because targets at the start would be guesses.
+Make it work, make it right, make it fast, in that order. Speed is measured from Phase 1 on, but the owner sets targets in numbers only after Milestone 7, because at the start they would be guesses. Until then the direction is to beat [CockroachDB and YugabyteDB](#the-databases-to-beat).
 Work stops for the owner's approval only at the [gates of the plan](plan/README.md#when-the-owner-approves), and no document gives time estimates. The cost: TLS, permissions and backups come late.
 
 **One round of speed comes early,** as soon as one table can be created, written and read through SQL, and before `UPDATE` and later features. The first [benchmarks](benchmarks/README.md) showed that
@@ -246,16 +246,29 @@ nothing else with it.
 
 *Turned down:* all of JSON in Phase 1, which is large, and only 171 of 15,982 recorded queries need it. (0114)
 
+### The databases to beat
+
+**CockroachDB and YugabyteDB are the target.** They solve the same problem as Tenax: PostgreSQL's protocol on data that is spread over several machines. The goal is to be faster than both, on the same machine, with the same statements and the same number of copies.
+
+PostgreSQL stays in every comparison, as the mark of how fast a statement can be when all data is in the memory of one server. It is not the target, because it does not pay for spreading the data.
+
+* **We run both ourselves and publish the results,** with the exact commands, so that anybody can repeat them. The page is [others](benchmarks/others/README.md).
+* **CockroachDB's licence** allows one node for tests without a key. Whoever runs a benchmark must publish everything that is needed to repeat it, must give it to Cockroach Labs too, and must let them benchmark Tenax. Tenax is open source, so we lose nothing by that. This is a reading of the licence, not legal advice. More than one node needs a key after seven days.
+* **`pgbench` measures the time** for all databases, also for large queries. `testkit` checks the answers. Times from two tools cannot be compared.
+* Being correct still comes first: no isolation level, check or wait for the disk is given up to win.
+
+*Before:* PostgreSQL was the only reference, and CockroachDB was compared only with the numbers it publishes.
+
 ### Published benchmarks
 
 We run the same kinds of benchmarks that CockroachDB and YugabyteDB publish, so that results can be read next to theirs, and one of our own for speed while things break
-([benchmarks](benchmarks/README.md)). Published numbers are a reference and not a target. A run counts only if its data is consistent afterwards.
+([benchmarks](benchmarks/README.md)). The numbers that others publish are a reference and not a target, because they come from other machines. A run counts only if its data is consistent afterwards.
 
 *Turned down:* TPC-E, TPC-DS and vector benchmarks, because they test things that v1.0 does not aim at. (0060)
 
 ### One development machine
 
-Everything that v1.0 needs runs on the development machine, because this is one person's project without a budget for hardware. PostgreSQL 18 and YugabyteDB run there too, one at a time, with the same
+Everything that v1.0 needs runs on the development machine, because this is one person's project without a budget for hardware. PostgreSQL 18, CockroachDB and YugabyteDB run there too, one at a time, with the same
 limits. The cost: all nodes share one machine and disk, so such runs show no real network cost, no large scale and no hardware failure, and every report says so.
 
 *Before:* comparisons on rented machines. They stay optional, and the owner approves the cost first. (0061, 0063)
