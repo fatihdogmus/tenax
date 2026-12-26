@@ -30,7 +30,11 @@ priv fn live_draw_scan(mut t: std.Tape) -> LiveScanCase {
         from,
         to: from + t.pick(8 - from),
         is_reverse: t.bool(),
-        page_bytes: if t.bool() { 1 } else { 80_000 },
+        page_bytes: match t.pick(3) {
+            0 => 1,
+            1 => 60,
+            _ => 80_000,
+        },
         most: 1 + t.pick(4),
         expected: if t.bool() { .Some(1 + t.pick(4)) } else { .None },
         renews_after: t.pick(6),
@@ -139,6 +143,26 @@ priv layer LiveAsked(asked: std.sync.Shared<std.sync.Mutex<Vec<u32>>>): storage.
     ..
 }
 
+priv layer LiveSpans(spans: std.sync.Shared<std.sync.Mutex<Vec<storage.Span>>>): storage.KvStore needs { storage.KvStore } {
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        if read is .Range { span, .. } {
+            spans.with_mutex { mut held =>
+                held.push(storage.Span { begin: span.begin.clone(), end: span.end.clone() })
+            }
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    ..
+}
+
+priv fn live_span_count(spans: std.sync.Shared<std.sync.Mutex<Vec<storage.Span>>>) -> u64 {
+    spans.with_mutex { mut held => held.len() }
+}
+
+priv fn live_span_at(spans: std.sync.Shared<std.sync.Mutex<Vec<storage.Span>>>, at: u64) -> storage.Span {
+    spans.with_mutex { mut held => held[at].clone() }
+}
+
 priv struct LiveExpectedCase {
     label: str
     expected: Option<u64>
@@ -175,6 +199,21 @@ test "a scan asks first for the rows that it expects, and for whole pages if mor
         LiveExpectedCase { label: "one", expected: .Some(1), portions: [1], rows: "a", asked: [1] },
         LiveExpectedCase { label: "one backwards", expected: .Some(1), is_reverse: true, portions: [1], rows: "h", asked: [1] },
         LiveExpectedCase { label: "three, one by one", expected: .Some(3), portions: [1, 1, 1], rows: "a b c", asked: [3] },
+        LiveExpectedCase {
+            label: "three, one by one and then one more",
+            expected: .Some(3),
+            portions: [1, 1, 1, 1],
+            rows: "a b c d",
+            asked: [3, 0],
+        },
+        LiveExpectedCase {
+            label: "three backwards, two taken and left",
+            expected: .Some(3),
+            is_reverse: true,
+            portions: [1, 1],
+            rows: "h g",
+            asked: [3],
+        },
         LiveExpectedCase { label: "more than expected", expected: .Some(2), portions: [2, 1, 1], rows: "a b c d", asked: [2, 0] },
         LiveExpectedCase {
             label: "the expected ones are hidden",
@@ -341,6 +380,351 @@ test "a cancelled scope ends a read with 57014" {
         scope {
             std.tasks.scope_token().cancel()
             std.test.assert_eq_str("a read", live_get_code(mut t, "a"), "57014")
+        }
+    }
+}
+
+test "while rows of a page are taken the next page is asked for, and never one more" {
+    for is_reverse in [false, true] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let spans = std.sync.Shared.new_mutex<Vec<storage.Span>>([])
+        defer std.sync.Shared.release_mutex<Vec<storage.Span>>(move spans)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveSpans(spans) } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            let scan = t.start_scan(live_span("a", "i"), is_reverse, .Latest)?
+            let first = t.next_rows(scan, 1)?
+            assert !first.rows.is_empty()
+            assert live_span_count(spans) == 2
+            let second = t.next_rows(scan, 1)?
+            assert !second.rows.is_empty()
+            assert live_span_count(spans) == 2
+            let third = t.next_rows(scan, 1)?
+            assert !third.rows.is_empty()
+            assert live_span_count(spans) == 2
+            let fourth = t.next_rows(scan, 1)?
+            assert !fourth.rows.is_empty()
+            assert live_span_count(spans) == 3
+            t.stop_read(scan)
+            t.roll_back()
+        }
+    }
+}
+
+test "when a page is used up its rest is the span that was asked ahead" {
+    for is_reverse in [false, true] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let spans = std.sync.Shared.new_mutex<Vec<storage.Span>>([])
+        defer std.sync.Shared.release_mutex<Vec<storage.Span>>(move spans)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveSpans(spans) } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            let scan = t.start_scan(live_span("a", "i"), is_reverse, .Latest)?
+            let at = read_place(t, scan)
+            let _ = t.next_rows(scan, 1)?
+            while t.reads[at].passed < t.reads[at].page.len() {
+                let _ = t.next_rows(scan, 1)?
+            }
+            assert live_span_count(spans) == 2
+            let asked = live_span_at(spans, 1)
+            assert t.reads[at].rest == asked
+            t.stop_read(scan)
+            t.roll_back()
+        }
+    }
+}
+
+test "a page ahead that own clears cover wholly is not asked for" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let spans = std.sync.Shared.new_mutex<Vec<storage.Span>>([])
+    defer std.sync.Shared.release_mutex<Vec<storage.Span>>(move spans)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveSpans(spans) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+        errdefer ActiveTxn.roll_back(move t)
+        let clearing = t.begin_command()
+        t.clear_range(clearing, live_span("c", "i"))?
+        t.end_command(clearing)
+        let scan = t.start_scan(live_span("a", "i"), false, .Latest)?
+        let at = read_place(t, scan)
+        let first = t.next_rows(scan, 1)?
+        assert live_text(first.rows.key(0)) == "a"
+        assert t.reads[at].ahead is .NotAsked
+        assert live_span_count(spans) == 1
+        t.stop_read(scan)
+        t.roll_back()
+    }
+}
+
+priv struct LiveReadWatch {
+    open: Vec<u64> = []
+    stopped: Vec<u64> = []
+    answers: Vec<u64> = []
+}
+
+priv layer LiveWatchedReads(watch: std.sync.Shared<std.sync.Mutex<LiveReadWatch>>): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        watch.with_mutex { mut held => held.open.push(tag) }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn stop_read(tx: storage.Transaction, tag: u64) {
+        watch.with_mutex { mut held =>
+            held.stopped.push(tag)
+            held.open.retain({ open => open != tag })
+        }
+        storage.KvStore.stop_read(tx, tag)
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        if answer is .Some(heard) {
+            let tag = heard.tag
+            watch.with_mutex { mut held =>
+                held.answers.push(tag)
+                held.open.retain({ open => open != tag })
+            }
+        }
+        answer
+    }
+    ..
+}
+
+test "stopping a scan with a page ahead closes it, and another read still gets its own answer" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let watch = std.sync.Shared.new_mutex<LiveReadWatch>(LiveReadWatch {})
+    defer std.sync.Shared.release_mutex<LiveReadWatch>(move watch)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveWatchedReads(watch) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+        errdefer ActiveTxn.roll_back(move t)
+        let scan = t.start_scan(live_span("a", "i"), false, .Latest)?
+        let first = t.next_rows(scan, 1)?
+        assert live_text(first.rows.key(0)) == "a"
+        let other = t.start_get("e", .Latest)?
+        let opened = watch.with_mutex { mut held => held.open.clone() }
+        assert opened == [scan, other]
+        t.stop_read(scan)
+        let left = watch.with_mutex { mut held => held.open.clone() }
+        assert left == [other]
+        assert t.take_value(other)? == .Some(b"1")
+        let answers = watch.with_mutex { mut held => held.answers.clone() }
+        assert answers == [scan, other]
+        let after = watch.with_mutex { mut held => held.open.clone() }
+        assert after.is_empty()
+        let stopped = watch.with_mutex { mut held => held.stopped.clone() }
+        assert stopped == [scan]
+        t.roll_back()
+    }
+}
+
+priv struct LiveAheadRenewalCase {
+    is_reverse: bool
+    own_at: u64
+    cleared_at: u64
+    changed_at: u64
+    expected: str
+}
+
+test "a renewal while the page ahead is asked or has arrived reads it again with own writes and clears" {
+    let cases: Vec<LiveAheadRenewalCase> = [
+        LiveAheadRenewalCase {
+            is_reverse: false,
+            own_at: 3,
+            cleared_at: 7,
+            changed_at: 4,
+            expected: "a=1 b=1 c=1 d=own e=2 f=1 g=1",
+        },
+        LiveAheadRenewalCase {
+            is_reverse: true,
+            own_at: 4,
+            cleared_at: 1,
+            changed_at: 2,
+            expected: "h=1 g=1 f=1 e=own d=1 c=2 a=1",
+        },
+    ]
+    for number in 0..2 * cases.len() {
+        let c = cases[number / 2].clone()
+        let has_arrived = number % 2 == 1
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, LIVE_KEYS[c.own_at], "own")?
+            let clearing = t.begin_command()
+            t.write(clearing, LIVE_KEYS[c.cleared_at], .Clear)?
+            t.end_command(clearing)
+            let scan = t.start_scan(live_span("a", "i"), c.is_reverse, .Latest)?
+            let first = t.next_rows(scan, 1)?
+            assert first.rows.len() == 1
+            let shown: Vec<str> = []
+            shown.push("${live_text(first.rows.key(0))}=${live_text(first.rows.value(0))}")
+            let at = read_place(t, scan)
+            assert t.reads[at].ahead is .Asked
+            if has_arrived {
+                let _ = live_get(mut t, "zz")?
+                assert t.reads[at].ahead is .Arrived
+            }
+            live_put(LIVE_KEYS[c.changed_at], "2")?
+            assert live_renew(renewals, 1) == 1
+            let is_over = false
+            let portions: u64 = 0
+            while !is_over && portions < LIVE_MOST_PORTIONS {
+                let portion = t.next_rows(scan, 1)?
+                for row in 0..portion.rows.len() {
+                    shown.push("${live_text(portion.rows.key(row))}=${live_text(portion.rows.value(row))}")
+                }
+                is_over = portion.is_over
+                portions += 1
+            }
+            assert is_over
+            std.test.assert_eq_str("rows", std.text.join(shown, " "), c.expected)
+            t.stop_read(scan)
+            std.test.assert_eq_str("the end", live_end(move t), "committed")
+        }
+    }
+}
+
+priv struct LiveStaleState {
+    stale_at: u64
+    seen: u64 = 0
+    stale_tag: Option<u64> = .None
+}
+
+priv layer LiveStaleReads(state: std.sync.Shared<std.sync.Mutex<LiveStaleState>>): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        let hold: bool = state.with_mutex { mut held =>
+            let is_range = read is .Range
+            if is_range { held.seen += 1 }
+            let matched = is_range && held.seen == held.stale_at
+            if matched { held.stale_tag = .Some(tag) }
+            matched
+        }
+        if !hold { storage.KvStore.start_read(tx, tag, read) }
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let stale: Option<storage.Answer> = state.with_mutex { mut held =>
+            let recorded = held.stale_tag
+            if recorded is .Some(tag) {
+                held.stale_tag = .None
+                .Some(storage.Answer { tag, found: .Failed(storage.KvError { code: SNAPSHOT_TOO_OLD }) })
+            } else {
+                .None
+            }
+        }
+        match move stale {
+            .Some(answer) => .Some(answer),
+            .None => storage.KvStore.wait_answer(tx),
+        }
+    }
+    ..
+}
+
+priv struct LiveStaleCase {
+    label: str
+    fail_at: u64
+    page_bytes: u32
+    expected: Option<u64>
+    span_end: str
+    shown: str
+    reads_other: bool = false
+}
+
+priv fn live_stale_seen(c: LiveStaleCase, renewals: Renewals) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: c.page_bytes, ..TxnSettings {} })
+    errdefer ActiveTxn.roll_back(move t)
+    let scan = t.start_scan_expecting(live_span("a", c.span_end), false, .Latest, c.expected)?
+    let shown: Vec<str> = []
+    let portions: u64 = 0
+    let is_over = false
+    let is_failed = false
+    while !is_over && !is_failed && portions < 10 {
+        let next = try t.next_rows(scan, 1)
+        match next {
+            .Ok(portion) => {
+                for at in 0..portion.rows.len() {
+                    shown.push("${live_text(portion.rows.key(at))}=${live_text(portion.rows.value(at))}")
+                }
+                is_over = portion.is_over
+            },
+            .Err(error) => {
+                shown.push(error.sqlstate())
+                is_failed = true
+            },
+        }
+        portions += 1
+        if c.reads_other && portions == 1 {
+            let other = t.start_get("zz", .Latest)?
+            let _ = t.take_value(other)?
+        }
+    }
+    t.stop_read(scan)
+    shown.push(live_get_code(mut t, "a"))
+    shown.push(live_end(move t))
+    std.text.join(shown, " ")
+}
+
+test "a page ahead that is too old ends a scan as a main page that is too old does" {
+    let cases: Vec<LiveStaleCase> = [
+        LiveStaleCase {
+            label: "a main page too old",
+            fail_at: 1,
+            page_bytes: 60,
+            expected: .None,
+            span_end: "i",
+            shown: "40001 40001 40001",
+        },
+        LiveStaleCase {
+            label: "a page ahead too old",
+            fail_at: 2,
+            page_bytes: 60,
+            expected: .None,
+            span_end: "i",
+            shown: "a=1 b=1 c=1 40001 40001 40001",
+            reads_other: true,
+        },
+        LiveStaleCase {
+            label: "the next main page too old",
+            fail_at: 2,
+            page_bytes: 60,
+            expected: .Some(3),
+            span_end: "i",
+            shown: "a=1 b=1 c=1 40001 40001 40001",
+        },
+    ]
+    for c in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let state = std.sync.Shared.new_mutex<LiveStaleState>(LiveStaleState { stale_at: c.fail_at })
+        defer std.sync.Shared.release_mutex<LiveStaleState>(move state)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveStaleReads(state) } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            std.test.assert_eq_str(c.label, live_stale_seen(c, renewals)?, c.shown)
         }
     }
 }
