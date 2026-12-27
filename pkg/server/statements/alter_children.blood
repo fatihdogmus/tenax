@@ -1,0 +1,742 @@
+namespace server
+
+priv fn table_is_in_inheritance(found: binder.FoundTable, edges: Vec<catalog.InheritEdge>) -> bool {
+    if !found.descendants.is_empty() { return true }
+    for edge in edges {
+        if edge.child == found.oid { return true }
+    }
+    false
+}
+
+priv fn direct_children(parent: u32, edges: Vec<catalog.InheritEdge>) -> Vec<u32> {
+    let children: Vec<u32> = []
+    for edge in edges {
+        if edge.parent == parent && !children.contains(edge.child) { children.push(edge.child) }
+    }
+    children.sort()
+    children
+}
+
+priv fn find_descendant(found: binder.FoundTable, oid: u32) -> Option<binder.FoundDescendant> {
+    for child in found.descendants.clone() {
+        if child.oid == oid { return .Some(child.clone()) }
+    }
+    Option.None
+}
+
+priv fn fresh_found(
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    oid: u32,
+) -> binder.FoundTable needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let relation = current_relation(mut lent, oid)?
+    if oid == found.oid {
+        return binder.FoundTable { relation, ..found.clone() }
+    }
+    let .Some(child) = find_descendant(found, oid) else {
+        fail server_error("XX001", "the altered relation is missing")
+    }
+    binder.FoundTable {
+        oid,
+        schema: child.schema.clone(),
+        relation,
+        version: child.version.clone(),
+        key_name: child.key_name.clone(),
+        indexes: child.indexes.clone(),
+        is_temporary: child.is_temporary,
+        descendants: [],
+    }
+}
+
+priv fn tree_oids(found: binder.FoundTable, is_only: bool) -> Vec<u32> {
+    let oids: Vec<u32> = [found.oid]
+    if is_only { return oids }
+    for child in found.descendants.clone() { oids.push(child.oid) }
+    oids
+}
+
+priv fn tree_parents(child: u32, tree: Vec<u32>, edges: Vec<catalog.InheritEdge>) -> i16 {
+    let count: i16 = 0
+    for edge in edges {
+        if edge.child == child && tree.contains(edge.parent) { count += 1 }
+    }
+    count
+}
+
+priv fn parent_name_of(mut lent: SessionTransaction, oid: u32, edges: Vec<catalog.InheritEdge>) -> str
+    needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    for edge in edges {
+        if edge.child == oid {
+            let parent = current_relation(mut lent, edge.parent)?
+            return parent.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn run_inherited_change(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    table: parser.TableName,
+    at: u32,
+    change: parser.TableChange,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    match change {
+        .SetDefault { name, value } => {
+            set_default_inherited(mut b, mut lent, command, found, oid, name, value, is_only)?
+        },
+        .SetNotNull { name } => {
+            set_not_null_inherited(mut b, mut lent, command, found, oid, name, true, is_only, edges)?
+        },
+        .DropNotNull { name } => {
+            set_not_null_inherited(mut b, mut lent, command, found, oid, name, false, is_only, edges)?
+        },
+        .AddColumn { column, is_existing_ok } => {
+            add_column_inherited(mut b, mut lent, command, found, oid, column, is_existing_ok, is_only, edges)?
+        },
+        .DropColumn { name, is_missing_ok, .. } => {
+            drop_column_inherited(mut b, mut lent, command, found, oid, at, name, is_missing_ok, is_only, edges)?
+        },
+        .SetType { name, type, using } => {
+            set_type_inherited(mut b, mut lent, command, found, oid, table, at, name, type, using, is_only, edges)?
+        },
+        .AddCheck { name, value, at: check_at } => {
+            add_check_inherited(mut b, mut lent, command, found, oid, name, value, check_at, is_only, edges)?
+        },
+        .DropConstraint { .. } => {
+            refuse_inherited_alter(mut lent, found)?
+        },
+    }
+}
+
+priv fn set_default_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: str,
+    value: Option<parser.Expression>,
+    is_only: bool,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let targets = tree_oids(found, is_only)
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    for target in targets {
+        let relation = current_relation(mut lent, target)?
+        let number = binder.find_alter_column(relation, name.clone())?
+        let column = relation.columns[number.to_u64() - 1].clone()
+        let definition: Option<str> = match value.clone() {
+            .None => .None,
+            .Some(expression) => {
+                match facts.with({ known =>
+                    try binder.bind_column_default(expression.clone(), column.clone(), around.clone(), known)
+                }) {
+                    .Ok(text) => text,
+                    .Err(report) => {
+                        let answer = stored_function_refusal(
+                            mut lent, expression_body(expression.clone()), report.clone(), around.clone()
+                        )?
+                        fail answer
+                    },
+                }
+            },
+        }
+        lent.held.set_column_default(mut lent.t, oids, command, target, number, definition) catch {
+            error => fail change_report(error),
+        }
+    }
+}
+
+priv fn set_not_null_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: str,
+    is_not_null: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number = binder.find_alter_column(relation, name.clone())?
+    let column = relation.columns[number.to_u64() - 1].clone()
+    if !is_not_null {
+        if binder.is_key_column(relation, number) {
+            fail server_error("42P16", "column \"${column.name}\" is in a primary key")
+        }
+        if !column.is_not_null { return }
+        if column.inh_count > 0 {
+            let parent = parent_name_of(mut lent, oid, edges)?
+            let constraint = "${parent}_${column.name}_not_null"
+            fail server_error("42P16", "cannot drop inherited constraint \"$constraint\" of relation \"${relation.name}\"")
+        }
+        lent.held.set_column_not_null(mut lent.t, command, oid, number, false) catch {
+            error => fail change_report(error),
+        }
+        if is_only { return }
+        for child in found.descendants.clone() {
+            let child_relation = current_relation(mut lent, child.oid)?
+            let .Some(child_column) = live_named(child_relation.clone(), name.clone()) else { continue }
+            if !child_column.is_not_null { continue }
+            lent.held.set_column_not_null(mut lent.t, command, child.oid, child_column.number, false) catch {
+                error => fail change_report(error),
+            }
+        }
+        return
+    }
+    let targets = tree_oids(found, is_only)
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    for target in targets {
+        let around = surroundings(b)?
+        let table = fresh_found(mut lent, found.clone(), target)?
+        let target_relation = table.relation.clone()
+        let target_number = binder.find_alter_column(target_relation.clone(), name.clone())?
+        let target_column = target_relation.columns[target_number.to_u64() - 1].clone()
+        if target_column.is_not_null { continue }
+        let nulls = facts.with({ known =>
+            binder.null_check_query(table.clone(), target_relation.clone(), around.clone(), target_number, known)
+        })
+        if finds_a_row(mut b, mut lent, nulls)? {
+            fail contained_nulls(table, target_column.name.clone())
+        }
+        lent.held.set_column_not_null(mut lent.t, command, target, target_number, true) catch {
+            error => fail change_report(error),
+        }
+    }
+}
+
+priv fn live_named(relation: catalog.Relation, name: str) -> Option<catalog.Column> {
+    for column in relation.columns {
+        if !column.is_dropped && column.name == name { return .Some(column.clone()) }
+    }
+    Option.None
+}
+
+priv fn add_column_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    definition: parser.ColumnDefinition,
+    is_existing_ok: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let name = definition.name.clone()
+    let exists = relation.columns.any({ column => !column.is_dropped && column.name == name })
+    if exists {
+        let described = "column \"$name\" of relation \"${relation.name}\""
+        if is_existing_ok {
+            b.context.notices.push(already_there("42701", described))
+            return
+        }
+        fail server_error("42701", "$described already exists")
+    }
+    if is_only && !direct_children(oid, edges.clone()).is_empty() {
+        fail server_error("42P16", "column must be added to child tables too")
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    add_column_to_one(mut b, mut lent, command, oids, found, oid, definition, true, is_only, edges)?
+}
+
+priv fn add_column_to_one(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oids: catalog.OidSource,
+    found: binder.FoundTable,
+    oid: u32,
+    definition: parser.ColumnDefinition,
+    is_target: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let table = fresh_found(mut lent, found.clone(), oid)?
+    let relation = table.relation.clone()
+    let name = definition.name.clone()
+    if !is_target {
+        let .Some(existing) = live_named(relation.clone(), name.clone()) else {
+            add_here(mut b, mut lent, command, oids, found.clone(), oid, definition.clone(), is_target, is_only, edges)?
+            return
+        }
+        let around = surroundings(b)?
+        let facts = Databases.built_ins()
+        defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+        let expected = match facts.with({ known =>
+            try binder.bind_added_column(relation.name.clone(), relation.clone(), definition.clone(), around.clone(), known)
+        }) {
+            .Ok(added) => added.column.clone(),
+            .Err(report) => {
+                let answer = stored_function_refusal(
+                    mut lent, definition_body(relation.name.clone(), definition.clone()), report.clone(), around.clone()
+                )?
+                fail answer
+            },
+        }
+        let child_oid = oid
+        let child_name = relation.name.clone()
+        let existing_oid = existing.type_oid
+        let existing_modifier = existing.modifier
+        if expected.type_oid != existing_oid || expected.modifier != existing_modifier {
+            fail server_error("42804", "child table \"$child_name\" has different type for column \"$name\"")
+        }
+        if expected.is_not_null && !existing.is_not_null {
+            fail unsupported("adding a NOT NULL column that a child has as a nullable one")
+        }
+        if existing.inh_count >= 32_767 { fail server_error("54000", "too many inheritance parents") }
+        lent.held.set_column_inheritance(
+            mut lent.t, command, child_oid, existing.number, existing.is_local, existing.inh_count + 1
+        ) catch { error => fail change_report(error) }
+        b.context.notices.push(notice("merging definition of column \"$name\" for child \"$child_name\""))
+        return
+    }
+    add_here(mut b, mut lent, command, oids, found.clone(), oid, definition, is_target, is_only, edges)?
+}
+
+priv fn add_here(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oids: catalog.OidSource,
+    found: binder.FoundTable,
+    oid: u32,
+    definition: parser.ColumnDefinition,
+    is_target: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let table = fresh_found(mut lent, found.clone(), oid)?
+    let relation = table.relation.clone()
+    let name = definition.name.clone()
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let added = match facts.with({ known =>
+        try binder.bind_added_column(relation.name.clone(), relation.clone(), definition.clone(), around.clone(), known)
+    }) {
+        .Ok(added) => added,
+        .Err(report) => {
+            let answer = stored_function_refusal(
+                mut lent, definition_body(relation.name.clone(), definition.clone()), report.clone(), around.clone()
+            )?
+            fail answer
+        },
+    }
+    let binder.AddedColumn { column, value, is_volatile, checks } = move added
+    let stored_column = catalog.NewColumn {
+        is_local: is_target,
+        inh_count: if is_target { 0 } else { 1 },
+        ..column
+    }
+    let is_not_null = stored_column.is_not_null
+    match value {
+        .None => {
+            if is_not_null {
+                let nulls = binder.first_row_query(table.clone(), relation.clone(), around.clone())
+                if finds_a_row(mut b, mut lent, nulls)? {
+                    fail contained_nulls(table.clone(), name.clone())
+                }
+            }
+            lent.held.add_column(mut lent.t, oids, command, oid, stored_column.clone(), false) catch {
+                error => fail change_report(error),
+            }
+        },
+        .Some(expression) => {
+            if is_volatile {
+                let update = facts.with({ known =>
+                    binder.rewrite_added_column(table.clone(), relation.clone(), around.clone(), stored_column.clone(), expression, known)
+                })
+                run_rewrite(mut b, mut lent, update)?
+                let kept = catalog.NewColumn { has_missing: false, missing: .None, ..stored_column.clone() }
+                lent.held.add_column(mut lent.t, oids, command, oid, kept, true) catch {
+                    error => fail change_report(error),
+                }
+                if is_not_null {
+                    let updated = current_relation(mut lent, oid)?
+                    let number = updated.columns.len().to_u16()
+                    let still_around = surroundings(b)?
+                    let nulls = facts.with({ known =>
+                        binder.null_check_query(table.clone(), updated, still_around, number, known)
+                    })
+                    if finds_a_row(mut b, mut lent, nulls)? {
+                        fail contained_nulls(table.clone(), name.clone())
+                    }
+                }
+            } else {
+                let no_input: Vec<u32> = []
+                let (is_null, stored_bytes) = provide { StopWhenInterrupted } {
+                    let ready = builtins.ready(expression, no_input, mut b.context)?
+                    let parameters = plan.ValueList.new()
+                    let input = plan.Batch.new(0)
+                    let out = plan.ValueList.new()
+                    ready.evaluate(parameters, input, 0, mut out, mut b.context)?
+                    let evaluated = out.at(0)
+                    let is_null = evaluated is .Null
+                    let stored_bytes: Vec<u8> = []
+                    if !is_null { evaluated.write(mut stored_bytes) }
+                    (is_null, stored_bytes)
+                }
+                if is_not_null && is_null {
+                    let nulls = binder.first_row_query(table.clone(), relation.clone(), surroundings(b)?)
+                    if finds_a_row(mut b, mut lent, nulls)? {
+                        fail contained_nulls(table.clone(), name.clone())
+                    }
+                }
+                let stored = stored_column.clone()
+                if !is_null {
+                    stored.has_missing = true
+                    stored.missing = .Some(stored_bytes)
+                }
+                lent.held.add_column(mut lent.t, oids, command, oid, stored, false) catch {
+                    error => fail change_report(error),
+                }
+            }
+        },
+    }
+    if !checks.is_empty() {
+        let updated = current_relation(mut lent, oid)?
+        for check in checks.clone() {
+            let still_around = surroundings(b)?
+            let outcome = facts.with({ known =>
+                try binder.stored_check_rows_query(table.clone(), updated.clone(), still_around, check.clone(), known)
+            })
+            let query = match move outcome {
+                .Ok(found_query) => found_query,
+                .Err(report) => fail report,
+            }
+            if finds_a_row(mut b, mut lent, query)? {
+                fail violated_check_row(table.clone(), check.name.clone())
+            }
+        }
+        for check in checks.clone() {
+            lent.held.add_check(mut lent.t, oids, command, oid, check.clone()) catch {
+                error => fail change_report(error),
+            }
+        }
+    }
+    if is_only { return }
+    for child in direct_children(oid, edges.clone()) {
+        add_column_to_one(
+            mut b, mut lent, command, oids, found.clone(), child, definition.clone(), false, is_only, edges.clone()
+        )?
+    }
+}
+
+priv fn add_check_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: Option<str>,
+    value: parser.Expression,
+    at: u32,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let _ = at
+    if is_only && !direct_children(oid, edges).is_empty() {
+        fail server_error("42P16", "constraint must be added to child tables too")
+    }
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let relation = current_relation(mut lent, oid)?
+    let taken = relation.checks.map({ one => one.name.clone() })
+    let bound_result = facts.with({ known =>
+        try binder.bind_relation_check(relation.clone(), taken, name, value.clone(), around.clone(), known, false)
+    })
+    let bound = match move bound_result {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let check = catalog.CheckConstraint { name: bound.name.clone(), text: bound.text.clone() }
+    let query = binder.check_rows_query(found.clone(), relation.clone(), around.clone(), bound)
+    if finds_a_row(mut b, mut lent, query)? {
+        fail violated_check_row(found.clone(), check.name.clone())
+    }
+    lent.held.add_check(mut lent.t, oids, command, oid, check.clone()) catch {
+        error => fail change_report(error),
+    }
+    if is_only { return }
+    for descendant in found.descendants.clone() {
+        let around = surroundings(b)?
+        let child_found = fresh_found(mut lent, found.clone(), descendant.oid)?
+        let child_relation = child_found.relation.clone()
+        let child_taken = child_relation.checks.map({ one => one.name.clone() })
+        let child_result = facts.with({ known =>
+            try binder.bind_relation_check(
+                child_relation.clone(), child_taken, .Some(check.name.clone()), value.clone(),
+                around.clone(), known, false,
+            )
+        })
+        let child_bound = match move child_result {
+            .Ok(child_check) => child_check,
+            .Err(report) => fail report,
+        }
+        let child_query = binder.check_rows_query(child_found.clone(), child_relation.clone(), around.clone(), child_bound)
+        if finds_a_row(mut b, mut lent, child_query)? {
+            fail violated_check_row(child_found, check.name.clone())
+        }
+        lent.held.add_check(mut lent.t, oids, command, descendant.oid, check.clone()) catch {
+            error => fail change_report(error),
+        }
+    }
+}
+
+priv fn drop_column_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    at: u32,
+    name: str,
+    is_missing_ok: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let maybe_column = live_named(relation.clone(), name.clone())
+    if maybe_column is .None {
+        if is_missing_ok {
+            let text = "column \"$name\" of relation \"${relation.name}\" does not exist, skipping"
+            b.context.notices.push(wire.Report { severity: "NOTICE", ..server_error("00000", text) })
+            return
+        }
+        fail server_error("42703", "column \"$name\" of relation \"${relation.name}\" does not exist")
+    }
+    let .Some(column) = maybe_column else {
+        fail server_error("XX001", "the dropped column is missing")
+    }
+    if column.inh_count > 0 {
+        fail server_error("42P16", "cannot drop inherited column \"$name\"")
+    }
+    check_column_may_go(relation, column, at)?
+    drop_column_children(mut lent, command, oid, at, name.clone(), !is_only, edges)?
+    lent.held.drop_column(mut lent.t, command, oid, column.number) catch { error => fail change_report(error) }
+}
+
+priv fn check_column_may_go(relation: catalog.Relation, column: catalog.Column, at: u32)
+    needs { parser_ffi.SqlParser }
+    fails { wire.Report }
+{
+    if binder.checks_use_column(relation.checks.clone(), column.name.clone()) {
+        fail unsupported("a column with a CHECK constraint")
+    }
+    if binder.is_key_column(relation, column.number) {
+        fail wire.Report { position: .Some(at), ..unsupported("dropping a primary key column") }
+    }
+}
+
+priv fn drop_column_children(
+    mut lent: SessionTransaction,
+    command: u32,
+    parent: u32,
+    at: u32,
+    name: str,
+    recurse: bool,
+    edges: Vec<catalog.InheritEdge>,
+) needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    for child in direct_children(parent, edges.clone()) {
+        let relation = current_relation(mut lent, child)?
+        let .Some(column) = live_named(relation, name.clone()) else { continue }
+        if !recurse {
+            lent.held.set_column_inheritance(
+                mut lent.t, command, child, column.number, true, column.inh_count - 1
+            ) catch { error => fail change_report(error) }
+            continue
+        }
+        if column.inh_count == 1 && !column.is_local {
+            check_column_may_go(relation, column, at)?
+            drop_column_children(mut lent, command, child, at, name.clone(), true, edges.clone())?
+            lent.held.drop_column(mut lent.t, command, child, column.number) catch { error => fail change_report(error) }
+        } else {
+            lent.held.set_column_inheritance(
+                mut lent.t, command, child, column.number, column.is_local, column.inh_count - 1
+            ) catch { error => fail change_report(error) }
+        }
+    }
+}
+
+priv fn rename_column_tree(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    wanted: parser.RenameColumn,
+    found: binder.FoundTable,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let oid = found.oid
+    let relation = current_relation(mut lent, oid)?
+    if wanted.is_only && !direct_children(oid, edges.clone()).is_empty() {
+        fail server_error(
+            "42P16", "inherited column \"${wanted.from}\" must be renamed in child tables too"
+        )
+    }
+    let number = binder.find_renamed_column(relation.clone(), wanted.from.clone())?
+    let column = relation.columns[number.to_u64() - 1].clone()
+    if column.inh_count > 0 {
+        fail server_error("42P16", "cannot rename inherited column \"${wanted.from}\"")
+    }
+    if binder.checks_use_column(relation.checks.clone(), wanted.from.clone()) {
+        fail unsupported("a column with a CHECK constraint")
+    }
+    if !wanted.is_only {
+        let tree = tree_oids(found.clone(), false)
+        for child in found.descendants.clone() {
+            let child_relation = current_relation(mut lent, child.oid)?
+            let child_number = binder.find_renamed_column(child_relation.clone(), wanted.from.clone())?
+            let child_column = child_relation.columns[child_number.to_u64() - 1].clone()
+            if child_column.inh_count > tree_parents(child.oid, tree.clone(), edges.clone()) {
+                fail server_error("42P16", "cannot rename inherited column \"${wanted.from}\"")
+            }
+            if binder.checks_use_column(child_relation.checks.clone(), wanted.from.clone()) {
+                fail unsupported("a column with a CHECK constraint")
+            }
+            lent.held.rename_column(mut lent.t, command, child.oid, child_number, wanted.to.clone()) catch {
+                error => fail change_report(error),
+            }
+        }
+    }
+    lent.held.rename_column(mut lent.t, command, oid, number, wanted.to) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn set_type_inherited(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    table: parser.TableName,
+    at: u32,
+    name: str,
+    wanted_type: parser.TypeName,
+    using: Option<parser.Expression>,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let target_number = binder.find_alter_column(relation.clone(), name.clone())?
+    let target_column = relation.columns[target_number.to_u64() - 1].clone()
+    if target_column.inh_count > 0 {
+        fail wire.Report {
+            position: .Some(wanted_type.at),
+            ..server_error("42P16", "cannot alter inherited column \"$name\"")
+        }
+    }
+    if is_only && !direct_children(oid, edges.clone()).is_empty() {
+        fail server_error("42P16", "type of inherited column \"$name\" must be changed in child tables too")
+    }
+    let targets = tree_oids(found.clone(), is_only)
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let tree = tree_oids(found.clone(), false)
+    for target in targets {
+        let around = surroundings(b)?
+        let target_found = fresh_found(mut lent, found.clone(), target)?
+        let target_relation = target_found.relation.clone()
+        let target_number = binder.find_alter_column(target_relation.clone(), name.clone())?
+        let target_column = target_relation.columns[target_number.to_u64() - 1].clone()
+        if target != oid {
+            if target_column.inh_count > tree_parents(target, tree.clone(), edges.clone()) {
+                fail server_error(
+                    "42P16", "cannot alter inherited column \"$name\" of relation \"${target_relation.name}\""
+                )
+            }
+        }
+        if target_relation.columns.any({ column => !column.is_dropped && column.name == name })
+            && binder.checks_use_column(target_relation.checks.clone(), name.clone())
+        {
+            fail unsupported("a column with a CHECK constraint")
+        }
+        let bound = match facts.with({ known =>
+            try binder.bind_column_type(
+                table.clone(), target_found.clone(), target_relation.clone(), name.clone(),
+                wanted_type.clone(), using.clone(), around.clone(), known, at,
+            )
+        }) {
+            .Ok(type_bound) => type_bound,
+            .Err(report) => {
+                let body = match using.clone() {
+                    .Some(expression) => expression_body(expression),
+                    .None => empty_select_body(),
+                }
+                let answer = stored_function_refusal(mut lent, body, report.clone(), around.clone())?
+                fail answer
+            },
+        }
+        let number = bound.number
+        let column = target_relation.columns[number.to_u64() - 1].clone()
+        let type_oid = bound.type_oid
+        let modifier = bound.modifier
+        let definition = match facts.with({ known =>
+            try binder.changed_default(column.clone(), type_oid, modifier, known)
+        }) {
+            .Ok(text) => text,
+            .Err(report) => fail report.clone(),
+        }
+        run_rewrite(mut b, mut lent, bound.update)?
+        lent.held.change_column_type(mut lent.t, command, target, number, type_oid, modifier, definition) catch {
+            error => fail change_report(error),
+        }
+        if column.is_not_null {
+            let updated = current_relation(mut lent, target)?
+            let still_around = surroundings(b)?
+            let nulls = facts.with({ known =>
+                binder.null_check_query(target_found.clone(), updated, still_around, number, known)
+            })
+            if finds_a_row(mut b, mut lent, nulls)? {
+                fail contained_nulls(target_found, column.name.clone())
+            }
+        }
+    }
+}
