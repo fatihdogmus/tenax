@@ -8,46 +8,269 @@ pub struct NewKey {
     pub columns: Vec<u16>
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct NewColumns {
-    pub columns: Vec<catalog.NewColumn>
-    pub key: Option<NewKey>
+    pub columns: Vec<catalog.NewColumn> = []
+    pub key: Option<NewKey> = .None
+    pub notices: Vec<wire.Report> = []
+    pub refusal: Option<wire.Report> = .None
+    pub conflicting_defaults: Vec<u64> = []
+    pub own_places: Vec<u64> = []
 }
 
-pub fn bind_new_columns(table: parser.CreateTable, built_ins: catalog.BuiltIns) -> NewColumns fails { wire.Report } {
+priv struct OwnColumn {
+    column: catalog.NewColumn
+    has_default: bool
+}
+
+priv struct MergedColumn {
+    column: catalog.NewColumn
+    is_conflict: bool = false
+}
+
+pub fn bind_new_columns(table: parser.CreateTable, parents: Vec<catalog.Relation>, built_ins: catalog.BuiltIns) -> NewColumns {
+    let notices: Vec<wire.Report> = []
+    let result: Result<NewColumns, wire.Report> = try {
+        columns_bound(table, parents, built_ins, mut notices)?
+    }
+    match move result {
+        .Ok(found) => NewColumns { notices, ..found },
+        .Err(report) => NewColumns { notices, refusal: .Some(report) },
+    }
+}
+
+priv fn columns_bound(
+    table: parser.CreateTable,
+    parents: Vec<catalog.Relation>,
+    built_ins: catalog.BuiltIns,
+    mut notices: Vec<wire.Report>,
+) -> NewColumns fails { wire.Report } {
     let name = table.name.names[table.name.names.len() - 1].clone()
-    let columns: Vec<catalog.NewColumn> = []
+    let own: Vec<OwnColumn> = []
+    for at in 0..table.columns.len() {
+        let column = table.columns[at].clone()
+        let has_default = column.constraints.any({ constraint => constraint is .Default { .. } })
+        own.push(OwnColumn { column: new_column(column, name.clone(), built_ins)?, has_default })
+    }
     let keys = table.keys.clone()
-    for column in table.columns {
-        columns.push(new_column(column, name, built_ins)?)
+    for at in 0..table.columns.len() {
+        let column = table.columns[at].clone()
         for constraint in column.constraints {
-            let .Key { name: key_name, at } = constraint else { continue }
-            keys.push(parser.KeyDefinition { name: key_name.clone(), columns: [column.name.clone()], at })
+            let .Key { name: key_name, at: key_at } = constraint else { continue }
+            keys.push(parser.KeyDefinition { name: key_name.clone(), columns: [column.name.clone()], at: key_at })
         }
     }
-    if columns.len() > MOST_COLUMNS { fail too_many_columns() }
-    keys.sort_by({ a, b => a.at.cmp(b.at) })
-    let key: Option<NewKey> = .None
-    for wanted in keys {
-        if key is .Some(_) { fail several_keys(name, wanted.at) }
-        key = .Some(new_key(wanted, columns)?)
+    if parents.is_empty() {
+        let columns: Vec<catalog.NewColumn> = []
+        for at in 0..own.len() { columns.push(own[at].column.clone()) }
+        let places: Vec<u64> = []
+        for at in 0..columns.len() { places.push(at) }
+        let key = chosen_key(name, keys, columns.clone())?
+        return NewColumns { columns, key, own_places: places }
     }
-    NewColumns { columns, key }
+    let own_names: Set<str> = Set.new()
+    for at in 0..table.columns.len() {
+        let given = table.columns[at].name.clone()
+        if !own_names.insert(given.clone()) {
+            fail binder_error("42701", "column \"$given\" specified more than once", .None)
+        }
+    }
+    let merged: Vec<MergedColumn> = []
+    for parent in parents {
+        for column in parent.columns {
+            if column.is_dropped { continue }
+            let given = catalog.NewColumn {
+                name: column.name.clone(),
+                type_oid: column.type_oid,
+                modifier: column.modifier,
+                is_not_null: column.is_not_null,
+                default: column.default.clone(),
+                is_local: false,
+                inh_count: 1,
+            }
+            let .Some(at) = merged.find_index({ one => one.column.name == given.name }) else {
+                merged.push(MergedColumn { column: given })
+                continue
+            }
+            notices.push(merge_notice("merging multiple inherited definitions of column \"${given.name}\""))
+            let previous = merged[at].column.clone()
+            merge_types(built_ins, previous.clone(), given.clone(), true)?
+            let conflict = merged[at].is_conflict || conflicting_defaults_of(previous.clone(), given.clone())
+            let default: Option<str> = if previous.default is .None { given.default.clone() } else { previous.default.clone() }
+            merged[at] = MergedColumn {
+                column: catalog.NewColumn {
+                    is_not_null: previous.is_not_null || given.is_not_null,
+                    inh_count: previous.inh_count + 1,
+                    default,
+                    ..previous
+                },
+                is_conflict: conflict,
+            }
+        }
+    }
+    let own_places: Vec<u64> = []
+    for at in 0..own.len() {
+        let own_column = own[at].column.clone()
+        let place: u64 = match merged.find_index({ one => one.column.name == own_column.name }) {
+            .Some(found) => found,
+            .None => {
+                let at_new = merged.len()
+                merged.push(MergedColumn { column: own_column.clone() })
+                at_new
+            },
+        }
+        own_places.push(place)
+        let previous = merged[place].column.clone()
+        if previous.is_local {
+            continue
+        }
+        if place == at {
+            notices.push(merge_notice("merging column \"${own_column.name}\" with inherited definition"))
+        } else {
+            notices.push(merge_moved_notice("moving and merging column \"${own_column.name}\" with inherited definition"))
+        }
+        merge_types(built_ins, previous.clone(), own_column.clone(), false)?
+        let conflict = merged[place].is_conflict && !own[at].has_default
+        merged[place] = MergedColumn {
+            column: catalog.NewColumn {
+                is_not_null: previous.is_not_null || own_column.is_not_null,
+                is_local: true,
+                ..previous
+            },
+            is_conflict: conflict,
+        }
+    }
+    let columns: Vec<catalog.NewColumn> = []
+    let conflicts: Vec<u64> = []
+    for at in 0..merged.len() {
+        columns.push(merged[at].column.clone())
+        if merged[at].is_conflict { conflicts.push(at) }
+    }
+    let key = chosen_key(name, keys, columns.clone())?
+    NewColumns { columns, key, conflicting_defaults: conflicts, own_places }
+}
+
+priv fn chosen_key(name: str, keys: Vec<parser.KeyDefinition>, columns: Vec<catalog.NewColumn>) -> Option<NewKey> fails { wire.Report } {
+    if columns.len() > MOST_COLUMNS { fail too_many_columns() }
+    let ordered = keys.clone()
+    ordered.sort_by({ a, b => a.at.cmp(b.at) })
+    let key: Option<NewKey> = .None
+    for wanted in ordered {
+        if key is .Some(_) { fail several_keys(name.clone(), wanted.at) }
+        key = .Some(new_key(wanted, columns.clone())?)
+    }
+    key
+}
+
+priv fn merge_types(
+    built_ins: catalog.BuiltIns,
+    previous: catalog.NewColumn,
+    given: catalog.NewColumn,
+    is_inherited: bool,
+) fails { wire.Report } {
+    if previous.type_oid == given.type_oid && previous.modifier == given.modifier { return }
+    let before = type_label_with_modifier(built_ins, previous.type_oid, previous.modifier)
+    let after = type_label_with_modifier(built_ins, given.type_oid, given.modifier)
+    if is_inherited { fail inherited_type_conflict(given.name, before, after) }
+    fail type_conflict(given.name, before, after)
+}
+
+priv fn conflicting_defaults_of(previous: catalog.NewColumn, given: catalog.NewColumn) -> bool {
+    if previous.default is .Some(old) && given.default is .Some(now) { return old != now }
+    false
+}
+
+priv fn merge_notice(message: str) -> wire.Report {
+    wire.Report { severity: "NOTICE", ..binder_error("00000", message, .None) }
+}
+
+priv fn merge_moved_notice(message: str) -> wire.Report {
+    let detail = "User-specified column moved to the position of the inherited column."
+    wire.Report { severity: "NOTICE", detail: .Some(detail), ..binder_error("00000", message, .None) }
+}
+
+pub fn find_inherited_parents(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    parents: Vec<parser.TableName>,
+    around: Surroundings,
+    child_is_temporary: bool,
+) -> Vec<FoundTable> fails { wire.Report } {
+    let found: Vec<FoundTable> = []
+    for parent in parents {
+        let count = parent.names.len()
+        if count > 3 { fail overlong_name(std.text.join(parent.names, ".")) }
+        if names_other_database(parent, around.database) {
+            let whole = std.text.join(parent.names, ".")
+            fail binder_error("0A000", "cross-database references are not implemented: \"$whole\"", .None)
+        }
+        let name = parent.names[count - 1].clone()
+        let looked: Option<FoundTable> = .None
+        let schema_missing: Option<str> = .None
+        for schema in schemas_to_search(parent, around) {
+            let .Some(schema_oid) = oid_named(held, mut uses, catalog.schema_name(schema)) else {
+                if count > 1 { schema_missing = .Some(schema.clone()) }
+                continue
+            }
+            let .Some(version) = held.named(catalog.relation_name(schema_oid, name.clone()), mut uses) else { continue }
+            looked = opened_table(held, mut uses, move version, schema.clone())
+            if looked is .Some(_) { break }
+        }
+        let .Some(table) = looked else {
+            if schema_missing is .Some(missing) { fail missing_schema(missing.clone(), .None) }
+            fail unfound_relation(written_name(parent))
+        }
+        match table.relation.body {
+            .View { .. } => fail inherited_not_table(table.relation.name),
+            .Index { .. } => fail inherited_index(table.relation.name),
+            .Table { .. } => (),
+        }
+        if table.is_temporary && !child_is_temporary {
+            fail binder_error("42809", "cannot inherit from temporary relation \"${table.relation.name}\"", .None)
+        }
+        found.push(table)
+    }
+    for at in 0..found.len() {
+        for later in at + 1..found.len() {
+            if found[at].oid == found[later].oid {
+                fail duplicate_parent(found[at].relation.name)
+            }
+        }
+    }
+    if child_is_temporary {
+        fail unsupported("inheritance by a temporary table", .None)
+    }
+    found
 }
 
 pub fn bind_defaults(
     table: parser.CreateTable,
     columns: Vec<catalog.NewColumn>,
+    conflicting: Vec<u64>,
+    places: Vec<u64>,
     around: Surroundings,
     built_ins: catalog.BuiltIns,
 ) -> Vec<catalog.NewColumn> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
-    let with_defaults: Vec<catalog.NewColumn> = []
-    for at in 0..columns.len() {
-        let column = columns[at].clone()
-        for constraint in table.columns[at].constraints {
-            if constraint is .Default { value, .. } { column.default = kept_default(value, column, around, built_ins)? }
+    let defaults: Vec<(u64, parser.Expression)> = []
+    for at in 0..table.columns.len() {
+        let definition = table.columns[at].clone()
+        let place = if at < places.len() { places[at] } else { at }
+        for constraint in definition.constraints {
+            if constraint is .Default { value, .. } { defaults.push((place, value.clone())) }
         }
-        with_defaults.push(column)
+    }
+    for place in conflicting {
+        let is_resolved = defaults.any({ one => one.0 == place })
+        if !is_resolved {
+            let name = columns[place].name.clone()
+            fail defaults_conflict(name)
+        }
+    }
+    let with_defaults = columns.clone()
+    for at in 0..defaults.len() {
+        let place = defaults[at].0
+        let column = with_defaults[place].clone()
+        with_defaults[place].default = kept_default(defaults[at].1.clone(), column, around, built_ins)?
     }
     with_defaults
 }
