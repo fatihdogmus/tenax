@@ -1,0 +1,452 @@
+namespace executor
+
+priv const SET_ROW_WORK: u64 = 1_024
+priv const SET_MAP_ENTRY_BYTES: u64 = 32
+priv const SET_ROW_BYTES: u64 = 8
+
+priv struct OpenedSetRows {
+    left: Opened
+    right: Opened
+    width: u64
+    state: u64
+    kind: plan.SetKind
+    keeps_duplicates: bool
+    passes_through: bool
+}
+
+@derive(Copy, Eq)
+priv enum SetRowsPhase {
+    Left
+    Right
+    Output
+    Done
+}
+
+@derive(Copy, Eq)
+priv struct SetRowEntry {
+    left_count: u64 = 0
+    right_count: u64 = 0
+}
+
+priv struct SetRowsRun {
+    kept: plan.Batch
+    phase: SetRowsPhase
+    key_map: std.SecureMap<Vec<u8>, SetRowEntry>
+    map_bytes: u64 = 0
+    keys_are_salted: bool = false
+    output_row: u64 = 0
+    copies_left: u64 = 0
+    effort: types.Effort
+    is_done: bool = false
+}
+
+priv fn empty_set_map() -> std.SecureMap<Vec<u8>, SetRowEntry> {
+    let map: std.SecureMap<Vec<u8>, SetRowEntry> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    map
+}
+
+priv fn empty_set_rows() -> SetRowsRun {
+    SetRowsRun {
+        kept: plan.Batch.new(0),
+        phase: .Done,
+        key_map: empty_set_map(),
+        effort: types.Effort.new(),
+        is_done: true,
+    }
+}
+
+priv fn open_set_rows(
+    rows: plan.SetRows,
+    limit_above: Option<u64>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedSetRows needs { types.StopSign } fails { wire.Report } {
+    let passes_through = set_passes_through(rows.kind, rows.keeps_duplicates)
+    let passed: Option<u64> = if passes_through { limit_above } else { .None }
+    let left = open_operator(rows.left, passed, mut run, mut context)?
+    let right = open_operator(rows.right, passed, mut run, mut context)?
+    let width = rows.numbers.len()
+    run.set_rows.push(SetRowsRun {
+        kept: plan.Batch.new(width),
+        phase: .Left,
+        key_map: empty_set_map(),
+        effort: types.Effort.new(),
+    })
+    OpenedSetRows {
+        left,
+        right,
+        width,
+        state: run.set_rows.len() - 1,
+        kind: rows.kind,
+        keeps_duplicates: rows.keeps_duplicates,
+        passes_through,
+    }
+}
+
+priv fn set_passes_through(kind: plan.SetKind, keeps_duplicates: bool) -> bool {
+    match kind {
+        .Union => keeps_duplicates,
+        _ => false,
+    }
+}
+
+priv fn step_set_rows(
+    opened: OpenedSetRows,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if run.set_rows[opened.state].is_done { return .None }
+    let sizes = run.sizes
+    let state = std.mem.replace(mut run.set_rows[opened.state], empty_set_rows())
+    let answer = if opened.passes_through {
+        step_set_union_all(opened, mut state, mut run, mut t, mut context, most)?
+    } else {
+        step_set_deduplicating(opened, mut state, mut run, mut t, mut context, most, sizes)?
+    }
+    run.set_rows[opened.state] = state
+    answer
+}
+
+priv fn step_set_union_all(
+    opened: OpenedSetRows,
+    mut state: SetRowsRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if state.phase is .Left {
+        let pulled = next_batch(opened.left, mut run, mut t, mut context, most)?
+        match move pulled {
+            .Some(batch) => {
+                if batch.has_trouble() { drop_set_rows(opened, mut state) }
+                return .Some(batch)
+            },
+            .None => {
+                state.phase = .Right
+                return .Some(plan.Batch.new(opened.width))
+            },
+        }
+    }
+    if state.phase is .Right {
+        let pulled = next_batch(opened.right, mut run, mut t, mut context, most)?
+        match move pulled {
+            .Some(batch) => {
+                if batch.has_trouble() { drop_set_rows(opened, mut state) }
+                return .Some(batch)
+            },
+            .None => {
+                drop_set_rows(opened, mut state)
+                return .None
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn step_set_deduplicating(
+    opened: OpenedSetRows,
+    mut state: SetRowsRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+    sizes: Sizes,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if state.phase is .Output {
+        return emit_set_batch(opened, mut state, most, sizes)
+    }
+    if state.phase is .Done { return .None }
+    let is_left = state.phase is .Left
+    let pulled = if is_left {
+        next_batch(opened.left, mut run, mut t, mut context, sizes.batch_rows)?
+    } else {
+        next_batch(opened.right, mut run, mut t, mut context, sizes.batch_rows)?
+    }
+    match move pulled {
+        .Some(batch) => .Some(accept_set_batch(opened, mut state, is_left, mut batch, mut context)),
+        .None => {
+            if is_left { state.phase = .Right } else { state.phase = .Output }
+            .Some(plan.Batch.new(opened.width))
+        },
+    }
+}
+
+priv fn accept_set_batch(
+    opened: OpenedSetRows,
+    mut state: SetRowsRun,
+    is_left: bool,
+    mut input: plan.Batch,
+    mut context: builtins.Context,
+) -> plan.Batch needs { types.StopSign, std.sys.Random } {
+    let trouble = input.take_trouble()
+    if move trouble is .Some(report) { return refuse_set_rows(opened, mut state, move report) }
+    if !state.keys_are_salted {
+        let chosen: Option<std.crypto.SipKey> = try {
+            Option.Some(std.crypto.SipKey.random()?)
+        } catch {
+            std.os.Errno { .. } => Option.None,
+        }
+        let .Some(sip_key) = chosen else {
+            return refuse_set_rows(
+                opened, mut state, executor_error("XX000", "could not draw a random key")
+            )
+        }
+        state.key_map = std.SecureMap.with_key(sip_key)
+        state.keys_are_salted = true
+    }
+    for row in 0..input.count() {
+        let stopped = set_rows_look_for_stop(mut state, SET_ROW_WORK)
+        if move stopped is .Some(report) { return refuse_set_rows(opened, mut state, move report) }
+        let key = set_row_key(input, row)
+        add_set_row(opened, mut state, is_left, input, row, move key)
+    }
+    context.expect_room(kept_by_set_rows(state)) catch {
+        report => return refuse_set_rows(opened, mut state, move report),
+    }
+    plan.Batch.new(opened.width)
+}
+
+priv fn add_set_row(
+    opened: OpenedSetRows,
+    mut state: SetRowsRun,
+    is_left: bool,
+    input: plan.Batch,
+    row: u64,
+    move key: Vec<u8>,
+) {
+    let found = state.key_map.index_of_slice_opt(key.view_of())
+    if opened.kind is .Union {
+        if found is .None {
+            append_row(mut state.kept, input, row)
+            state.map_bytes += key.len() + SET_MAP_ENTRY_BYTES + SET_ROW_BYTES
+            state.key_map.insert(move key, SetRowEntry {})
+        }
+        return
+    }
+    if is_left {
+        if found is .Some(index) {
+            let entries = state.key_map.values_view_mut()
+            entries[index].left_count += 1
+        } else {
+            append_row(mut state.kept, input, row)
+            state.map_bytes += key.len() + SET_MAP_ENTRY_BYTES + SET_ROW_BYTES
+            state.key_map.insert(move key, SetRowEntry { left_count: 1 })
+        }
+    } else if found is .Some(index) {
+        let entries = state.key_map.values_view_mut()
+        entries[index].right_count += 1
+    }
+}
+
+priv fn emit_set_batch(
+    opened: OpenedSetRows,
+    mut state: SetRowsRun,
+    most: u64,
+    sizes: Sizes,
+) -> Option<plan.Batch> needs { types.StopSign } {
+    let batch = plan.Batch.new(opened.width)
+    while takes_more(batch, most, sizes) {
+        if state.copies_left == 0 {
+            if state.output_row >= state.kept.count() { break }
+            state.copies_left = set_row_copies(opened, state, state.output_row)
+            if state.copies_left == 0 {
+                state.output_row += 1
+                continue
+            }
+        }
+        append_row(mut batch, state.kept, state.output_row)
+        state.copies_left -= 1
+        if state.copies_left == 0 { state.output_row += 1 }
+        let stopped = set_rows_look_for_stop(mut state, SET_ROW_WORK)
+        if move stopped is .Some(report) {
+            batch.stop(report)
+            drop_set_rows(opened, mut state)
+            return .Some(batch)
+        }
+    }
+    if state.output_row >= state.kept.count() && state.copies_left == 0 {
+        let has_rows = batch.count() > 0
+        drop_set_rows(opened, mut state)
+        if !has_rows { return .None }
+    }
+    .Some(batch)
+}
+
+priv fn set_row_copies(opened: OpenedSetRows, state: SetRowsRun, row: u64) -> u64 {
+    if opened.kind is .Union { return 1 }
+    let entries = state.key_map.values_view()
+    let entry = entries[row]
+    if opened.kind is .Intersect {
+        if opened.keeps_duplicates { return std.num.min(entry.left_count, entry.right_count) }
+        if entry.left_count > 0 && entry.right_count > 0 { return 1 }
+        return 0
+    }
+    if opened.keeps_duplicates {
+        if entry.left_count > entry.right_count { return entry.left_count - entry.right_count }
+        return 0
+    }
+    if entry.left_count > 0 && entry.right_count == 0 { 1 } else { 0 }
+}
+
+priv fn set_rows_look_for_stop(mut state: SetRowsRun, work: u64) -> Option<wire.Report> needs { types.StopSign } {
+    let stopped: Option<wire.Report> = try {
+        state.effort.spend(work)?
+        Option.None
+    } catch {
+        error => .Some(builtins.type_report(error, .None)),
+    }
+    stopped
+}
+
+priv fn refuse_set_rows(opened: OpenedSetRows, mut state: SetRowsRun, move report: wire.Report) -> plan.Batch {
+    let batch = plan.Batch.new(opened.width)
+    batch.stop(report)
+    drop_set_rows(opened, mut state)
+    batch
+}
+
+priv fn drop_set_rows(opened: OpenedSetRows, mut state: SetRowsRun) {
+    state.kept = plan.Batch.new(opened.width)
+    state.phase = .Done
+    state.key_map = empty_set_map()
+    state.map_bytes = 0
+    state.keys_are_salted = false
+    state.output_row = 0
+    state.copies_left = 0
+    state.is_done = true
+}
+
+priv fn kept_by_set_rows(state: SetRowsRun) -> u64 {
+    state.kept.held_bytes() + state.map_bytes
+}
+
+priv fn set_row_key(batch: plan.Batch, row: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for column in 0..batch.width() { append_set_value_key(mut out, batch.value(row, column)) }
+    out
+}
+
+priv fn append_set_value_key(mut out: Vec<u8>, value: types.Value) {
+    match value {
+        .Null => out.push(0),
+        .Bool(is_true) => {
+            out.push(1)
+            out.push(if is_true { 1 } else { 0 })
+        },
+        .Int2(number) => {
+            out.push(2)
+            out.push_u16_be(number.to_u16())
+        },
+        .Int4(number) => {
+            out.push(3)
+            out.push_u32_be(number.to_u32())
+        },
+        .Int8(number) => {
+            out.push(4)
+            out.push_u64_be(number.to_u64())
+        },
+        .Oid(number) => {
+            out.push(5)
+            out.push_u32_be(number)
+        },
+        .Float4(number) => {
+            out.push(6)
+            out.push_u32_be(normalized_f32(number))
+        },
+        .Float8(number) => {
+            out.push(7)
+            out.push_u64_be(normalized_f64(number))
+        },
+        .Numeric(number) => append_set_numeric_key(mut out, number),
+        .Text(bytes) => append_set_bytes_key(mut out, 9, bytes),
+        .Char(bytes) => append_set_bytes_key(mut out, 10, types.without_padding(bytes)),
+        .Bytea(bytes) => append_set_bytes_key(mut out, 11, bytes),
+        .Date(day) => {
+            out.push(12)
+            out.push_u32_be(day.to_u32())
+        },
+        .Time(time) => {
+            out.push(13)
+            out.push_u64_be(time.to_u64())
+        },
+        .TimeTz(time) => {
+            out.push(14)
+            out.push_u64_be(time.in_greenwich().to_u64())
+            out.push_u32_be(time.seconds_west.to_u32())
+        },
+        .Timestamp(stamp) => {
+            out.push(15)
+            out.push_u64_be(stamp.to_u64())
+        },
+        .Interval(interval) => {
+            let span = interval.span()
+            out.push(16)
+            out.push_u64_be(span.days.to_u64())
+            out.push_u64_be(span.microseconds)
+        },
+        .Uuid(bytes) => append_set_bytes_key(mut out, 17, bytes),
+        .Point(point) => {
+            out.push(18)
+            out.push_u64_be(point.x.to_bits())
+            out.push_u64_be(point.y.to_bits())
+        },
+        .Path(path) => {
+            out.push(19)
+            out.push(if path.closed { 1 } else { 0 })
+            out.push_u64_be(path.points.len())
+            out.push_bytes(path.points)
+        },
+    }
+}
+
+priv fn append_set_bytes_key(mut out: Vec<u8>, tag: u8, bytes: [u8]) {
+    out.push(tag)
+    out.push_u64_be(bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn append_set_numeric_key(mut out: Vec<u8>, number: types.Numeric) {
+    out.push(8)
+    match number.class {
+        .Zero => out.push(0),
+        .PositiveInfinity => out.push(1),
+        .NegativeInfinity => out.push(2),
+        .NotANumber => out.push(3),
+        .Positive => {
+            out.push(4)
+            out.push_u16_be(number.weight.to_u16())
+            out.push_u64_be(number.digits.len())
+            out.push_bytes(number.digits)
+        },
+        .Negative => {
+            out.push(5)
+            out.push_u16_be(number.weight.to_u16())
+            out.push_u64_be(number.digits.len())
+            out.push_bytes(number.digits)
+        },
+    }
+}
+
+priv fn normalized_f32(number: f32) -> u32 {
+    if number.is_nan() { return 0x7fc00000 }
+    if number == 0.0 { return 0 }
+    number.to_bits()
+}
+
+priv fn normalized_f64(number: f64) -> u64 {
+    if number.is_nan() { return 0x7ff8000000000000 }
+    if number == 0.0 { return 0 }
+    number.to_bits()
+}

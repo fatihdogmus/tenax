@@ -1,0 +1,443 @@
+// Parts are ported to Blood from src/backend/parser/analyze.c and parse_coerce.c of PostgreSQL 18.6, and modified by the Tenax authors.
+// Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+// Portions Copyright (c) 1994, Regents of the University of California
+
+namespace binder
+
+@derive(Eq)
+priv struct SetOutput {
+    name: str
+    type: plan.ColumnType
+    at: Option<u32>
+    origin: Option<plan.Origin>
+}
+
+priv struct BoundSetSide {
+    query: plan.Query
+    columns: Vec<SetOutput>
+    next_table: u64
+}
+
+priv fn bind_set_operation_statement(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    operation: parser.SetOperation,
+    tables: Tables,
+    around: Surroundings,
+) -> plan.BoundStatement needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let (query, columns, _) = bind_set_operation_query(mut b, built_ins, operation, tables, around, 0)?
+    let output: Vec<plan.OutputColumn> = []
+    for column in columns {
+        output.push(plan.OutputColumn { name: column.name.clone(), type: column.type, origin: column.origin })
+    }
+    plan.BoundStatement { body: .Query(query), output: .Some(output) }
+}
+
+priv fn bind_set_operation_query(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    operation: parser.SetOperation,
+    tables: Tables,
+    around: Surroundings,
+    first_table: u64,
+) -> (plan.Query, Vec<plan.OutputColumn>, u64) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let (query, columns, next_table) = bind_set_operation(
+        mut b, built_ins, operation, tables, around, first_table
+    )?
+    let output: Vec<plan.OutputColumn> = []
+    for column in columns {
+        output.push(plan.OutputColumn { name: column.name.clone(), type: column.type, origin: column.origin })
+    }
+    (query, output, next_table)
+}
+
+priv fn bind_set_operation(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    operation: parser.SetOperation,
+    tables: Tables,
+    around: Surroundings,
+    first_table: u64,
+) -> (plan.Query, Vec<SetOutput>, u64) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let left = bind_set_side(mut b, built_ins, operation.left, tables, around, first_table)?
+    let right = bind_set_side(mut b, built_ins, operation.right, tables, around, left.next_table)?
+    let context = set_kind_word(operation.kind)
+    if left.columns.len() != right.columns.len() {
+        let at: Option<u32> = if right.columns.is_empty() { .None } else { right.columns[0].at }
+        fail column_count_mismatch(context, at)
+    }
+    let deduplicates = match operation.kind {
+        .Union => !operation.keeps_duplicates,
+        _ => true,
+    }
+    let columns: Vec<SetOutput> = []
+    for at in 0..left.columns.len() {
+        let lcol = left.columns[at].clone()
+        let rcol = right.columns[at].clone()
+        let given: Vec<u32> = [lcol.type.oid, rcol.type.oid]
+        let common = common_type(built_ins, given) catch {
+            Mismatch { common: first, next, at: which } => fail unmatched_types(
+                context,
+                type_label(built_ins, first),
+                type_label(built_ins, next),
+                if which == 1 { rcol.at } else { lcol.at },
+            ),
+        }
+        let best_at = set_best_at(built_ins, lcol, rcol)
+        let modifier = set_common_modifier(common, lcol.type, rcol.type)
+        let collation = stronger_collation(lcol.type.collation, rcol.type.collation)
+        let converted_left = convert_set_column(
+            mut b, built_ins, left.query.targets[at].value.clone(), lcol.type, common, context, lcol.at
+        )?
+        let left_target = plan.Target {
+            value: converted_left,
+            ..left.query.targets[at].clone()
+        }
+        left.query.targets[at] = left_target
+        let converted_right = convert_set_column(
+            mut b, built_ins, right.query.targets[at].value.clone(), rcol.type, common, context, rcol.at
+        )?
+        let right_target = plan.Target {
+            value: converted_right,
+            ..right.query.targets[at].clone()
+        }
+        right.query.targets[at] = right_target
+        if deduplicates {
+            let .Some(value_kind) = types.kind_of(common, -1) else {
+                fail unsupported("the type ${type_label(built_ins, common)}", best_at)
+            }
+            if !types.has_order(value_kind) {
+                fail missing_equality(type_label(built_ins, common), best_at)
+            }
+        }
+        columns.push(SetOutput {
+            name: lcol.name.clone(),
+            type: plan.ColumnType { oid: common, modifier, collation },
+            at: best_at,
+            origin: .None,
+        })
+    }
+    let source_numbers: Vec<u32> = []
+    let names: Vec<str> = []
+    let target_numbers: Vec<u32> = []
+    let values: Vec<plan.Expression> = []
+    for at in 0..columns.len() {
+        let column = columns[at].clone()
+        let source_number = next_number(mut b)
+        source_numbers.push(source_number)
+        names.push(column.name.clone())
+        target_numbers.push(next_number(mut b))
+        values.push(.Column { number: source_number, type: column.type, at: .None })
+    }
+    let last_table = right.next_table
+    let source = plan.SetSource {
+        numbers: source_numbers,
+        kind: set_kind_of(operation.kind),
+        keeps_duplicates: operation.keeps_duplicates,
+        left: left.query,
+        right: right.query,
+    }
+    let targets = BoundTargets { names, values, numbers: target_numbers }
+    let ended = bind_set_ending(mut b, built_ins, operation.ending, targets)?
+    let query = ended_query([.SetOperation(source)], .None, targets, ended, [], .None)
+    (query, columns, last_table)
+}
+
+priv fn bind_set_side(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    side: parser.SetQuery,
+    tables: Tables,
+    around: Surroundings,
+    first_table: u64,
+) -> BoundSetSide needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match side {
+        .Operation(operation) => {
+            let (query, columns, next_table) = bind_set_operation(
+                mut b, built_ins, operation, tables, around, first_table
+            )?
+            BoundSetSide { query, columns, next_table }
+        },
+        .Select(body) => bind_set_leaf(mut b, built_ins, body, tables, around, first_table)?,
+    }
+}
+
+priv fn bind_set_leaf(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    body: parser.StatementBody,
+    tables: Tables,
+    around: Surroundings,
+    first_table: u64,
+) -> BoundSetSide needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let previous_from = std.mem.replace(mut b.from, [])
+    let previous_behind = std.mem.replace(mut b.behind, [])
+    let previous_columns = std.mem.replace(mut b.columns, [])
+    let previous_aggregates: Vec<plan.AggregateCall> = std.mem.replace(mut b.aggregates, [])
+    let previous_resolve = b.resolve_unknowns
+    b.resolve_unknowns = false
+    let used_table = first_table
+    let bound: plan.BoundStatement = match body {
+        .Select { targets, filter, ending } => {
+            let conditions: Vec<plan.Expression> = []
+            bind_select(mut b, built_ins, targets, filter, ending, around.database_oid, move conditions)?
+        },
+        .SelectFrom { targets, from, filter, ending } => {
+            let BoundFrom { entries, conditions, next_table } = bind_from(
+                mut b, built_ins, from, tables, first_table, around
+            )?
+            used_table = next_table
+            b.from = entries
+            bind_select(mut b, built_ins, targets, filter, ending, around.database_oid, move conditions)?
+        },
+        .Values { rows, ending } => bind_values(mut b, built_ins, rows, ending)?,
+        _ => fail unknown_statement(),
+    }
+    let plan.BoundStatement { body, output, .. } = bound
+    let .Query(query) = body else { fail unknown_statement() }
+    let .Some(outputs) = output else { fail unknown_statement() }
+    let columns: Vec<SetOutput> = []
+    for at in 0..outputs.len() {
+        let place: Option<u32> = if at < query.targets.len() { start_of(query.targets[at].value) } else { .None }
+        columns.push(SetOutput {
+            name: outputs[at].name.clone(),
+            type: outputs[at].type,
+            at: place,
+            origin: outputs[at].origin,
+        })
+    }
+    b.from = previous_from
+    b.behind = previous_behind
+    b.columns = previous_columns
+    b.aggregates = previous_aggregates
+    b.resolve_unknowns = previous_resolve
+    BoundSetSide { query, columns, next_table: used_table }
+}
+
+priv fn set_best_at(built_ins: catalog.BuiltIns, left: SetOutput, right: SetOutput) -> Option<u32> {
+    if left.type.oid == UNKNOWN_TYPE {
+        if right.type.oid == UNKNOWN_TYPE { return left.at }
+        return right.at
+    }
+    if right.type.oid != UNKNOWN_TYPE && left.type.oid != right.type.oid {
+        let grade = grade_of(built_ins, left.type.oid)
+        if !grade.is_preferred && only_widens(built_ins, left.type.oid, right.type.oid) {
+            return right.at
+        }
+    }
+    left.at
+}
+
+priv fn set_common_modifier(common: u32, left: plan.ColumnType, right: plan.ColumnType) -> i32 {
+    if left.oid == common && right.oid == common && left.modifier == right.modifier {
+        return left.modifier
+    }
+    -1
+}
+
+priv fn convert_set_column(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move value: plan.Expression,
+    given: plan.ColumnType,
+    common: u32,
+    context: str,
+    at: Option<u32>,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if given.oid == common { return value }
+    if given.oid == UNKNOWN_TYPE {
+        if value is .Constant { .. } {
+            return coerced(mut b, built_ins, value, own_type(built_ins, common), Coercion {})?
+        }
+        if value is .Parameter { .. } {
+            return coerced(mut b, built_ins, value, own_type(built_ins, common), Coercion {})?
+        }
+        return value
+    }
+    if cast_pathway(built_ins, given.oid, common, .Implicit) is .None {
+        fail could_not_convert(context, type_label(built_ins, given.oid), type_label(built_ins, common), at)
+    }
+    coerced(mut b, built_ins, value, own_type(built_ins, common), Coercion {})?
+}
+
+priv fn bind_set_ending(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    ending: parser.Ending,
+    targets: BoundTargets,
+) -> BoundEnding needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if targets.values.len() > MOST_TARGETS { fail too_many_targets() }
+    let keys = bind_set_order(mut b, built_ins, ending.order, targets)?
+    let offset = bind_row_count(mut b, built_ins, ending.offset, "OFFSET")?
+    let limit = bind_row_count(mut b, built_ins, ending.limit, "LIMIT")?
+    BoundEnding { order: keys, limit, offset }
+}
+
+priv fn bind_set_order(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.SortItem>,
+    targets: BoundTargets,
+) -> Vec<plan.OrderKey> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let keys: Vec<plan.OrderKey> = []
+    for item in items {
+        let (place, at) = set_order_place(b, built_ins, item.value, targets)?
+        let type = targets.values[place].result_type().oid
+        let is_descending = sorts_downwards(built_ins, item.direction, type, at)?
+        if types.SqlType.of(type) is .None {
+            fail unsupported("ORDER BY on the type ${type_label(built_ins, type)}", at)
+        }
+        if types.kind_of(type, -1) is .Some(kind) && !types.has_order(kind) {
+            fail missing_ordering(type_label(built_ins, type), at)
+        }
+        keys.push(plan.OrderKey {
+            number: targets.numbers[place],
+            is_descending,
+            puts_nulls_first: item.puts_nulls_first ?? is_descending,
+        })
+    }
+    keys
+}
+
+priv fn set_order_place(
+    b: Binding,
+    built_ins: catalog.BuiltIns,
+    value: parser.Expression,
+    targets: BoundTargets,
+) -> (u64, Option<u32>) fails { wire.Report } {
+    match value {
+        .Integer { value: position, at } => {
+            if position < 1 || position.to_u64() > targets.names.len() { fail missing_position(position, at) }
+            (position.to_u64() - 1, .Some(at))
+        },
+        .Decimal { at, .. } => fail non_integer_position(at),
+        .Text { at, .. } => fail non_integer_position(at),
+        .Boolean { at, .. } => fail non_integer_position(at),
+        .Null { at } => fail non_integer_position(at),
+        .Column { names, at } => set_order_column(b, names, at, targets)?,
+        other => fail invalid_set_order(set_expression_start(other)),
+    }
+}
+
+priv fn set_order_column(
+    b: Binding,
+    names: Vec<str>,
+    at: u32,
+    targets: BoundTargets,
+) -> (u64, Option<u32>) fails { wire.Report } {
+    if names.len() != 1 { fail missing_column(names, b.database.clone(), at) }
+    let name = names[0].clone()
+    let found: Option<u64> = .None
+    for place in 0..targets.names.len() {
+        if targets.names[place] != name { continue }
+        if found is .Some(_) { fail ambiguous_order(name, at) }
+        found = .Some(place)
+    }
+    let .Some(place) = found else { fail missing_column(names, b.database.clone(), at) }
+    (place, .Some(at))
+}
+
+priv fn set_expression_start(expression: parser.Expression) -> Option<u32> {
+    match expression {
+        .Null { at } | .Boolean { at, .. } | .Integer { at, .. } | .Decimal { at, .. } | .Text { at, .. }
+        | .Parameter { at, .. } | .Column { at, .. } | .Star { at, .. } | .Keyword { at, .. } => .Some(at),
+        .Cast { value, at, .. } => leftmost(.Some(at), set_expression_start(value)),
+        .Call { arguments, at, .. } => set_expression_parts_start(arguments, .Some(at)),
+        .Operator { left, right, at, .. } => {
+            let start = leftmost(.Some(at), set_expression_start(left))
+            leftmost(start, set_expression_start(right))
+        },
+        .Prefix { operand, at, .. } => leftmost(.Some(at), set_expression_start(operand)),
+        .Junction { parts, at, .. } => set_expression_parts_start(parts, .Some(at)),
+        .Not { operand, at } => leftmost(.Some(at), set_expression_start(operand)),
+        .IsNull { operand, at, .. } => leftmost(.Some(at), set_expression_start(operand)),
+        .InList { operand, items, at, .. } => {
+            let start = leftmost(.Some(at), set_expression_start(operand))
+            set_expression_parts_start(items, start)
+        },
+        .Between { operand, low, high, at, .. } => {
+            let start = leftmost(.Some(at), set_expression_start(operand))
+            let start = leftmost(start, set_expression_start(low))
+            leftmost(start, set_expression_start(high))
+        },
+        .Distinct { left, right, at, .. } => {
+            let start = leftmost(.Some(at), set_expression_start(left))
+            leftmost(start, set_expression_start(right))
+        },
+        .TruthTest { operand, at, .. } => leftmost(.Some(at), set_expression_start(operand)),
+        .Case { operand, branches, otherwise, at } => {
+            let start = leftmost(.Some(at), set_expression_optional_start(operand))
+            let start = set_expression_branches_start(branches, start)
+            leftmost(start, set_expression_optional_start(otherwise))
+        },
+        .Coalesce { arguments, at } => set_expression_parts_start(arguments, .Some(at)),
+        .Extreme { arguments, at, .. } => set_expression_parts_start(arguments, .Some(at)),
+        .NullIf { left, right, at } => {
+            let start = leftmost(.Some(at), set_expression_start(left))
+            leftmost(start, set_expression_start(right))
+        },
+    }
+}
+
+priv fn set_expression_parts_start(parts: Vec<parser.Expression>, first: Option<u32>) -> Option<u32> {
+    let start = first
+    for part in parts { start = leftmost(start, set_expression_start(part)) }
+    start
+}
+
+priv fn set_expression_optional_start(value: Option<parser.Expression>) -> Option<u32> {
+    let .Some(expression) = value else { return .None }
+    set_expression_start(expression)
+}
+
+priv fn set_expression_branches_start(branches: Vec<parser.CaseBranch>, first: Option<u32>) -> Option<u32> {
+    let start = first
+    for branch in branches {
+        start = leftmost(start, .Some(branch.at))
+        start = leftmost(start, set_expression_start(branch.condition))
+        start = leftmost(start, set_expression_start(branch.result))
+    }
+    start
+}
+
+priv fn set_kind_word(kind: parser.SetOperationKind) -> str {
+    match kind {
+        .Union => "UNION",
+        .Intersect => "INTERSECT",
+        .Except => "EXCEPT",
+    }
+}
+
+priv fn set_kind_of(kind: parser.SetOperationKind) -> plan.SetKind {
+    match kind {
+        .Union => .Union,
+        .Intersect => .Intersect,
+        .Except => .Except,
+    }
+}
+
+priv fn column_count_mismatch(context: str, at: Option<u32>) -> wire.Report {
+    binder_error("42601", "each $context query must have the same number of columns", at)
+}
+
+priv fn unmatched_types(context: str, first: str, next: str, at: Option<u32>) -> wire.Report {
+    binder_error("42804", "$context types $first and $next cannot be matched", at)
+}
+
+priv fn could_not_convert(context: str, given: str, target: str, at: Option<u32>) -> wire.Report {
+    binder_error("42846", "$context could not convert type $given to $target", at)
+}
+
+priv fn missing_equality(type: str, at: Option<u32>) -> wire.Report {
+    binder_error("42883", "could not identify an equality operator for type $type", at)
+}
+
+priv fn invalid_set_order(at: Option<u32>) -> wire.Report {
+    let detail = "Only result column names can be used, not expressions or functions."
+    let hint = "Add the expression/function to every SELECT, or move the UNION into a FROM clause."
+    wire.Report {
+        detail: .Some(detail),
+        hint: .Some(hint),
+        ..binder_error("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", at)
+    }
+}
