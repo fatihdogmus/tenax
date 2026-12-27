@@ -108,13 +108,13 @@ Red, with the smallest failing input and its token:
 
 ```text
 property failed at trial 4 of 200: draws [1, 0, 0, 0]
-replay token: bt1_8_property_6402547591711310987_1_0_0_0
+replay token: bt1_8_property_6402547591711310987_1_z3
 ```
 
 Keep the case, then fix the code by flipping the sign bit:
 
 ```blood
-verify.property(trials: 200, regress: ["bt1_8_property_6402547591711310987_1_0_0_0"]) { mut t =>
+verify.property(trials: 200, regress: ["bt1_8_property_6402547591711310987_1_z3"]) { mut t =>
 ```
 
 ```blood
