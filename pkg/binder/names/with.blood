@@ -1,0 +1,222 @@
+namespace binder
+
+priv const MOST_WITH_EXPANSIONS: u64 = 1_000
+
+priv struct WithEntry {
+    name: str
+    columns: Vec<str>
+    body: parser.StatementBody
+    tables: Vec<Option<FoundTable>>
+    uses: u64
+    is_volatile: bool
+}
+
+priv struct WithFrame {
+    items: Vec<WithEntry>
+    future: Vec<str>
+    active: u64 = 0
+}
+
+priv fn repeated_with_name(name: str, at: u32) -> wire.Report {
+    binder_error("42712", "WITH query name \"$name\" specified more than once", .Some(at))
+}
+
+priv fn with_query_column_count(name: str, available: u64, specified: u64, at: u32) -> wire.Report {
+    binder_error(
+        "42P10",
+        "WITH query \"$name\" has $available columns available but $specified columns specified",
+        .Some(at),
+    )
+}
+
+priv fn future_with_relation(name: str, at: u32) -> wire.Report {
+    let detail = "There is a WITH item named \"$name\", but it cannot be referenced from this part of the query."
+    let hint = "Use WITH RECURSIVE, or re-order the WITH items to remove forward references."
+    wire.Report {
+        detail: .Some(detail),
+        hint: .Some(hint),
+        ..binder_error("42P01", "relation \"$name\" does not exist", .Some(at))
+    }
+}
+
+priv fn body_with_items(body: parser.StatementBody) -> Vec<parser.WithItem> {
+    match body {
+        .Select { with, .. } => with.clone(),
+        .SelectFrom { with, .. } => with.clone(),
+        .Values { with, .. } => with.clone(),
+        .SetOperation(operation) => operation.with.clone(),
+        .Insert(insert) => insert.with.clone(),
+        .Delete(delete) => delete.with.clone(),
+        .Update(update) => update.with.clone(),
+        _ => [],
+    }
+}
+
+priv fn source_is_volatile(source: plan.Source) -> bool {
+    match source {
+        .Table(_) => false,
+        .Values(values) => values.rows.any({ row => row.any({ value => value.is_volatile() }) }),
+        .Function(function) => function.arguments.any({ argument => argument.is_volatile() }),
+        .Query(query) => query_is_volatile(query.query),
+        .Join(join) => {
+            source_is_volatile(join.left) || source_is_volatile(join.right) || part_is_volatile(join.condition)
+        },
+        .SetOperation(operation) => query_is_volatile(operation.left) || query_is_volatile(operation.right),
+    }
+}
+
+priv fn part_is_volatile(part: Option<plan.Expression>) -> bool {
+    part is .Some(value) && value.is_volatile()
+}
+
+priv fn query_is_volatile(query: plan.Query) -> bool {
+    query.targets.any({ target => target.value.is_volatile() })
+        || part_is_volatile(query.filter)
+        || part_is_volatile(query.having)
+        || part_is_volatile(query.limit)
+        || part_is_volatile(query.offset)
+        || query.groups.any({ key => key.value.is_volatile() })
+        || query.distinct_on.any({ key => key.value.is_volatile() })
+        || query.aggregates.any({ call =>
+            call.arguments.any({ argument => argument.is_volatile() })
+                || call.order.any({ key => key.value.is_volatile() })
+                || part_is_volatile(call.filter)
+        })
+        || query.sources.any({ source => source_is_volatile(source) })
+}
+
+priv fn check_with_names(items: Vec<parser.WithItem>) fails { wire.Report } {
+    for at in 0..items.len() {
+        for earlier in 0..at {
+            if items[earlier].name == items[at].name {
+                fail repeated_with_name(items[at].name.clone(), items[at].at)
+            }
+        }
+    }
+}
+
+priv fn bind_with_start(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.WithItem>,
+    tables: Tables,
+    first_table: u64,
+    around: Surroundings,
+) -> u64 needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if items.is_empty() { return first_table }
+    check_with_names(items)?
+    b.withs.push(WithFrame { items: [], future: [item.name.clone() for item in items] })
+    let frame = b.withs.len() - 1
+    let next_table = first_table
+    for at in 0..items.len() {
+        let item = items[at].clone()
+        let start = next_table
+        let previous_from = std.mem.replace(mut b.from, [])
+        let previous_columns = std.mem.replace(mut b.columns, [])
+        let previous_aggregates = std.mem.replace(mut b.aggregates, [])
+        let previous_tree = std.mem.replace(mut b.from_tree, .None)
+        let previous_behind = b.behind.clone()
+        let previous_resolve = b.resolve_unknowns
+        b.resolve_unknowns = true
+        refuse_locked_subquery(item.query)?
+        let BoundQueryBody { statement, next_table: after } = bind_query_body(
+            mut b, built_ins, item.query, tables, start, around
+        )?
+        let (query, output) = query_of(statement)?
+        b.from = previous_from
+        b.columns = previous_columns
+        b.aggregates = previous_aggregates
+        b.from_tree = previous_tree
+        b.behind = previous_behind
+        b.resolve_unknowns = previous_resolve
+        next_table = after
+        if item.columns.len() > output.len() {
+            fail with_query_column_count(item.name.clone(), output.len(), item.columns.len(), item.at)
+        }
+        let known = std.num.min(next_table, tables.wanted.len())
+        b.withs[frame].items.push(WithEntry {
+            name: item.name.clone(),
+            columns: item.columns.clone(),
+            body: item.query.clone(),
+            tables: if start < known { tables.wanted.slice(start, known) } else { [] },
+            uses: 0,
+            is_volatile: query_is_volatile(query),
+        })
+        b.withs[frame].active = at + 1
+        b.withs[frame].future = [items[later].name.clone() for later in at + 1..items.len()]
+    }
+    next_table
+}
+
+priv fn bind_with_finish(mut b: Binding, items: Vec<parser.WithItem>) {
+    if !items.is_empty() { let _ = last_frame(mut b) }
+}
+
+priv fn last_frame(mut b: Binding) -> Option<WithFrame> {
+    let frame = b.withs.pop() catch { NotFound => return .None }
+    .Some(frame)
+}
+
+priv fn with_named(b: Binding, table: parser.TableName) -> Option<(u64, u64)> {
+    if table.names.len() != 1 { return .None }
+    let frame = b.withs.len()
+    while frame > 0 {
+        frame -= 1
+        for at in 0..b.withs[frame].active {
+            if b.withs[frame].items[at].name == table.names[0] { return .Some((frame, at)) }
+        }
+    }
+    Option.None
+}
+
+priv fn with_is_future(b: Binding, name: str) -> bool {
+    b.withs.any({ frame => frame.future.any({ known => known == name }) })
+}
+
+priv fn bind_from_with_item(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    table: parser.TableName,
+    frame: u64,
+    item_at: u64,
+    source: u32,
+    around: Surroundings,
+    neighbours: Vec<FromTable>,
+) -> FromTable needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let entry = b.withs[frame].items[item_at].clone()
+    b.with_expansions += 1
+    if b.with_expansions > MOST_WITH_EXPANSIONS {
+        fail unsupported("a WITH query that is used more than $MOST_WITH_EXPANSIONS times", .Some(table.at))
+    }
+    if b.count_with_uses {
+        if entry.uses > 0 && entry.is_volatile {
+            fail unsupported("a WITH query with a volatile function used more than once", .Some(table.at))
+        }
+        b.withs[frame].items[item_at].uses += 1
+    }
+    let hidden: Vec<WithFrame> = []
+    while b.withs.len() > frame + 1 {
+        let .Some(inner) = last_frame(mut b) else { break }
+        hidden.push(inner)
+    }
+    let previous_counting = b.count_with_uses
+    let previous_active = b.withs[frame].active
+    b.count_with_uses = false
+    b.withs[frame].active = item_at
+    let next_table: u64 = 0
+    let found = bind_from_subquery(
+        mut b, built_ins, entry.body, table.alias.clone(), entry.name.clone(),
+        entry.columns.clone(), table.columns.clone(), source, Tables { wanted: entry.tables.clone() }, around,
+        mut next_table, neighbours, true,
+    )?
+    b.count_with_uses = previous_counting
+    b.withs[frame].active = previous_active
+    for at in 0..hidden.len() { b.withs.push(hidden[hidden.len() - 1 - at].clone()) }
+    found
+}
+
+priv fn refuse_locked_subquery(body: parser.StatementBody) fails { wire.Report } {
+    if body is .SelectFrom { ending, .. } && !ending.locking.is_empty() {
+        fail unsupported("a locking clause in a subquery", ending.locking[0].at)
+    }
+}
