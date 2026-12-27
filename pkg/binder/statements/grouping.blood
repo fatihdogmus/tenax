@@ -1,0 +1,634 @@
+namespace binder
+
+priv struct Clauses {
+    targets: Vec<parser.Target>
+    filter: Option<parser.Expression>
+    groups: Vec<parser.Expression>
+    having: Option<parser.Expression>
+    is_distinct: bool
+    ending: parser.Ending
+}
+
+priv struct Grouping {
+    groups: Vec<plan.GroupKey>
+    having: Option<plan.Expression>
+    is_distinct: bool
+    locking: Option<plan.Locking>
+}
+
+priv fn bind_grouping(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.Expression>,
+    written_having: Option<plan.Expression>,
+    is_distinct: bool,
+    locking_clauses: Vec<parser.LockingClause>,
+    mut bound: BoundTargets,
+) -> Grouping needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let explicit_groups = bind_groups(mut b, built_ins, items, bound)?
+    let having = grouping_rewrite_option(written_having, explicit_groups)
+    grouping_rewrite_targets(mut bound, explicit_groups)
+    let groups = grouping_add_dependent_keys(mut b, explicit_groups, bound, having)
+    if groups.len() > explicit_groups.len() {
+        grouping_rewrite_targets(mut bound, groups)
+        having = grouping_rewrite_option(having, groups)
+    }
+    let has_having = having is .Some(_)
+    let has_aggregates = !b.aggregates.is_empty()
+    if is_distinct { grouping_check_distinct(built_ins, bound)? }
+    let locking = bring_locking(
+        mut b, locking_clauses, is_distinct, !groups.is_empty(), has_having, has_aggregates,
+    )?
+    if !groups.is_empty() || has_having || has_aggregates { grouping_check_ungrouped(b, groups, bound, having)? }
+    Grouping { groups, having, is_distinct, locking }
+}
+
+priv fn grouping_rewrite_targets(mut bound: BoundTargets, groups: Vec<plan.GroupKey>) {
+    for place in 0..bound.values.len() {
+        bound.values[place] = grouping_replace(bound.values[place].clone(), groups)
+    }
+}
+
+priv fn grouped_query(
+    sources: Vec<plan.Source>,
+    filter: Option<plan.Expression>,
+    targets: BoundTargets,
+    ending: BoundEnding,
+    move aggregates: Vec<plan.AggregateCall>,
+    move grouping: Grouping,
+) -> plan.Query {
+    let Grouping { groups, having, is_distinct, locking } = move grouping
+    plan.Query { groups, having, is_distinct, ..ended_query(sources, filter, targets, ending, move aggregates, move locking) }
+}
+
+priv struct MadeGroupKey {
+    key: plan.GroupKey
+    at: Option<u32>
+}
+
+fn missing_equality(type: str, at: Option<u32>) -> wire.Report {
+    binder_error("42883", "could not identify an equality operator for type $type", at)
+}
+
+priv fn missing_group_position(position: i32, at: u32) -> wire.Report {
+    binder_error("42P10", "GROUP BY position $position is not in select list", .Some(at))
+}
+
+priv fn non_integer_group(at: u32) -> wire.Report {
+    binder_error("42601", "non-integer constant in GROUP BY", .Some(at))
+}
+
+priv fn ambiguous_group(name: str, at: u32) -> wire.Report {
+    binder_error("42702", "GROUP BY \"$name\" is ambiguous", .Some(at))
+}
+
+priv fn distinct_order_expression(at: Option<u32>) -> wire.Report {
+    binder_error("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list", at)
+}
+
+priv fn grouping_has_equality(built_ins: catalog.BuiltIns, oid: u32) -> bool {
+    for facts in built_ins.operators_named("=") {
+        if facts.kind is .Binary && facts.schema == catalog.PG_CATALOG_SCHEMA && facts.left == oid
+            && facts.right == oid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grouping_require_equality(
+    built_ins: catalog.BuiltIns,
+    type: plan.ColumnType,
+    at: Option<u32>,
+) fails { wire.Report } {
+    if grouping_has_equality(built_ins, type.oid) { return }
+    fail missing_equality(type_label(built_ins, type.oid), at)
+}
+
+priv fn remember_aggregate_column(part: plan.Expression, numbers: Vec<u32>, mut at: Option<u32>) -> bool {
+    let .Column { number, at: place, .. } = part else { return false }
+    if !numbers.contains(number) { return false }
+    at = place
+    true
+}
+
+priv fn grouping_aggregate_at(value: plan.Expression, aggregates: Vec<plan.AggregateCall>) -> Option<u32> {
+    let numbers: Vec<u32> = aggregates.map({ call => call.number })
+    let at: Option<u32> = .None
+    let _ = value.any({ part => remember_aggregate_column(part, numbers, mut at) })
+    at
+}
+
+priv fn grouping_has_input_column(b: Binding, name: str, at: u32) -> bool fails { wire.Report } {
+    for entry in b.from {
+        if own_column(entry, name, at)? is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn grouping_named_target(targets: BoundTargets, name: str, at: u32) -> Option<u64> fails { wire.Report } {
+    let found: Option<u64> = .None
+    for place in 0..targets.names.len() {
+        if targets.names[place] != name { continue }
+        if found is .Some(first) {
+            if !targets.values[first].is_same_value(targets.values[place]) { fail ambiguous_group(name, at) }
+        } else {
+            found = .Some(place)
+        }
+    }
+    found
+}
+
+priv fn grouping_same_target(targets: BoundTargets, value: plan.Expression) -> Option<u64> {
+    for place in 0..targets.values.len() {
+        if targets.values[place].is_same_value(value) { return .Some(place) }
+    }
+    Option.None
+}
+
+priv fn grouping_bind_expression(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    written: parser.Expression,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let previous = forbid_aggregates(mut b, "GROUP BY")
+    let bound = bind_expression(mut b, built_ins, written)?
+    restore_aggregates(mut b, previous)
+    bound
+}
+
+priv fn grouping_target_key(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    targets: BoundTargets,
+    place: u64,
+    at: Option<u32>,
+) -> MadeGroupKey needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let value = targets.values[place].clone()
+    if grouping_aggregate_at(value.clone(), b.aggregates.clone()) is .Some(aggregate_at) {
+        fail aggregate_not_allowed("GROUP BY", aggregate_at)
+    }
+    if value.result_type().oid == UNKNOWN_TYPE {
+        value = with_type(mut b, built_ins, value, TEXT_TYPE, Coercion {})?
+    }
+    MadeGroupKey { key: plan.GroupKey { number: targets.numbers[place], value }, at }
+}
+
+priv fn grouping_make_key(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    written: parser.Expression,
+    targets: BoundTargets,
+) -> MadeGroupKey needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match written {
+        .Integer { value: position, at } => {
+            if position < 1 || position.to_u64() > targets.names.len() { fail missing_group_position(position, at) }
+            return grouping_target_key(mut b, built_ins, targets, position.to_u64() - 1, .Some(at))?
+        },
+        .Decimal { at, .. } | .Text { at, .. } | .Boolean { at, .. } | .Null { at } => {
+            fail non_integer_group(at)
+        },
+        .Column { names, at } if names.len() == 1 => {
+            let name = names[0].clone()
+            if !grouping_has_input_column(b, name, at)? {
+                if grouping_named_target(targets, name, at)? is .Some(place) {
+                    return grouping_target_key(mut b, built_ins, targets, place, .Some(at))?
+                }
+            }
+        },
+        _ => {},
+    }
+    let bound = grouping_bind_expression(mut b, built_ins, written)?
+    let start = start_of(bound)
+    if grouping_same_target(targets, bound.clone()) is .Some(place) {
+        return grouping_target_key(mut b, built_ins, targets, place, start)?
+    }
+    if bound.result_type().oid == UNKNOWN_TYPE {
+        bound = with_type(mut b, built_ins, bound, TEXT_TYPE, Coercion {})?
+    }
+    let number = next_number(mut b)
+    MadeGroupKey { key: plan.GroupKey { number, value: bound }, at: start }
+}
+
+priv fn grouping_key_present(groups: Vec<plan.GroupKey>, key: plan.GroupKey) -> bool {
+    for known in groups {
+        if known.number == key.number || known.value.is_same_value(key.value) { return true }
+    }
+    false
+}
+
+priv fn bind_groups(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.Expression>,
+    targets: BoundTargets,
+) -> Vec<plan.GroupKey> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let groups: Vec<plan.GroupKey> = []
+    for item in items {
+        let made = grouping_make_key(mut b, built_ins, item, targets)?
+        if grouping_key_present(groups, made.key) { continue }
+        grouping_require_equality(built_ins, made.key.value.result_type(), made.at)?
+        groups.push(made.key)
+    }
+    groups
+}
+
+priv fn bind_having(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    written: Option<parser.Expression>,
+) -> Option<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .Some(written) = written else { return .None }
+    let bound = bind_expression(mut b, built_ins, written)?
+    Option.Some(fitting_argument(mut b, built_ins, bound, BOOL.oid, "HAVING")?)
+}
+
+priv fn grouping_replace_list(
+    expressions: Vec<plan.Expression>,
+    groups: Vec<plan.GroupKey>,
+) -> Vec<plan.Expression> {
+    let replaced: Vec<plan.Expression> = Vec.with_capacity(expressions.len())
+    for expression in expressions { replaced.push(grouping_replace(expression, groups)) }
+    replaced
+}
+
+priv fn grouping_replace(expression: plan.Expression, groups: Vec<plan.GroupKey>) -> plan.Expression {
+    for key in groups {
+        if expression.is_same_value(key.value) {
+            let at = start_of(expression)
+            return .Column { number: key.number, type: key.value.result_type(), at }
+        }
+    }
+    match expression {
+        .Constant { .. } | .Parameter { .. } | .Column { .. } | .CaseTest { .. } => expression.clone(),
+        .Call(call) => {
+            let arguments = grouping_replace_list(call.arguments.clone(), groups)
+            plan.Expression.Call(plan.Call { arguments, ..call.clone() })
+        },
+        .Relabel { operand, type, is_explicit, at } => {
+            let replaced = grouping_replace(operand, groups)
+            plan.Expression.Relabel { operand: replaced, type, is_explicit, at }
+        },
+        .ViaText { operand, type, is_explicit, at } => {
+            let replaced = grouping_replace(operand, groups)
+            plan.Expression.ViaText { operand: replaced, type, is_explicit, at }
+        },
+        .And { parts, at } => plan.Expression.And { parts: grouping_replace_list(parts, groups), at },
+        .Or { parts, at } => plan.Expression.Or { parts: grouping_replace_list(parts, groups), at },
+        .Not { operand, at } => plan.Expression.Not { operand: grouping_replace(operand, groups), at },
+        .IsNull { operand, is_negated, at } => {
+            plan.Expression.IsNull { operand: grouping_replace(operand, groups), is_negated, at }
+        },
+        .Case { operand, branches, otherwise, type, at } => {
+            let replaced_operand: Option<plan.Expression> = .None
+            if operand is .Some(inside) { replaced_operand = .Some(grouping_replace(inside, groups)) }
+            let replaced_branches: Vec<plan.CaseBranch> = Vec.with_capacity(branches.len())
+            for branch in branches {
+                replaced_branches.push(plan.CaseBranch {
+                    condition: grouping_replace(branch.condition, groups),
+                    result: grouping_replace(branch.result, groups),
+                })
+            }
+            plan.Expression.Case {
+                operand: replaced_operand,
+                branches: replaced_branches,
+                otherwise: grouping_replace(otherwise, groups),
+                type,
+                at,
+            }
+        },
+        .Coalesce { choices, type, at } => {
+            plan.Expression.Coalesce { choices: grouping_replace_list(choices, groups), type, at }
+        },
+        .Extreme { is_greatest, arguments, function, type, at } => plan.Expression.Extreme {
+            is_greatest,
+            arguments: grouping_replace_list(arguments, groups),
+            function,
+            type,
+            at,
+        },
+        .IsDistinct(call) => {
+            let arguments = grouping_replace_list(call.arguments.clone(), groups)
+            plan.Expression.IsDistinct(plan.Call { arguments, ..call.clone() })
+        },
+        .InList(list) => {
+            let operand = grouping_replace(list.operand.clone(), groups)
+            let items = grouping_replace_list(list.items.clone(), groups)
+            plan.Expression.InList(plan.InList { operand, items, ..list.clone() })
+        },
+    }
+}
+
+priv fn grouping_rewrite_option(
+    value: Option<plan.Expression>,
+    groups: Vec<plan.GroupKey>,
+) -> Option<plan.Expression> {
+    let .Some(expression) = value else { return .None }
+    Option.Some(grouping_replace(expression, groups))
+}
+
+priv fn grouping_column_number(b: Binding, source: u32, column: u16) -> Option<u32> {
+    for used in b.columns {
+        if used.source == source && used.column == column { return .Some(used.number) }
+    }
+    Option.None
+}
+
+priv fn grouping_grouped_number(groups: Vec<plan.GroupKey>, number: u32) -> bool {
+    for key in groups {
+        if key.number == number { return true }
+        if key.value is .Column { number: held, .. } && held == number { return true }
+    }
+    false
+}
+
+priv fn grouping_source_dependent(b: Binding, groups: Vec<plan.GroupKey>, used: plan.TableColumn) -> bool {
+    let .Some(entry) = entry_of_source(b, used.source) else { return false }
+    let .Table { layout, .. } = entry.found.relation.body else { return false }
+    if layout.parts.is_empty() { return false }
+    for part in layout.parts {
+        let .Column(catalog_number) = part.source else { return false }
+        let .Some(plan_number) = grouping_column_number(b, used.source, catalog_number) else { return false }
+        if !grouping_grouped_number(groups, plan_number) { return false }
+    }
+    true
+}
+
+priv fn grouping_column_allowed_by_key(b: Binding, groups: Vec<plan.GroupKey>, number: u32) -> bool {
+    let .Some(used) = used_column(b, number) else { return true }
+    grouping_source_dependent(b, groups, used)
+}
+
+priv fn grouping_collect_dependent_list(
+    b: Binding,
+    groups: Vec<plan.GroupKey>,
+    values: Vec<plan.Expression>,
+    mut numbers: Vec<u32>,
+) {
+    for value in values { grouping_collect_dependent(b, groups, value, mut numbers) }
+}
+
+priv fn grouping_collect_dependent(
+    b: Binding,
+    groups: Vec<plan.GroupKey>,
+    value: plan.Expression,
+    mut numbers: Vec<u32>,
+) {
+    match value {
+        .Column { number, .. } => {
+            if numbers.contains(number) { return }
+            let .Some(used) = used_column(b, number) else { return }
+            if grouping_source_dependent(b, groups, used) { numbers.push(number) }
+        },
+        .Constant { .. } | .Parameter { .. } | .CaseTest { .. } => (),
+        .Call(call) => grouping_collect_dependent_list(b, groups, call.arguments, mut numbers),
+        .IsDistinct(call) => grouping_collect_dependent_list(b, groups, call.arguments, mut numbers),
+        .InList(list) => {
+            grouping_collect_dependent(b, groups, list.operand, mut numbers)
+            grouping_collect_dependent_list(b, groups, list.items, mut numbers)
+        },
+        .Relabel { operand, .. } | .ViaText { operand, .. } | .Not { operand, .. } | .IsNull { operand, .. } => {
+            grouping_collect_dependent(b, groups, operand, mut numbers)
+        },
+        .And { parts, .. } | .Or { parts, .. } => grouping_collect_dependent_list(b, groups, parts, mut numbers),
+        .Coalesce { choices, .. } => grouping_collect_dependent_list(b, groups, choices, mut numbers),
+        .Extreme { arguments, .. } => grouping_collect_dependent_list(b, groups, arguments, mut numbers),
+        .Case { operand, branches, otherwise, .. } => {
+            if operand is .Some(inside) { grouping_collect_dependent(b, groups, inside, mut numbers) }
+            for branch in branches {
+                grouping_collect_dependent(b, groups, branch.condition, mut numbers)
+                grouping_collect_dependent(b, groups, branch.result, mut numbers)
+            }
+            grouping_collect_dependent(b, groups, otherwise, mut numbers)
+        },
+    }
+}
+
+priv fn grouping_add_dependent_keys(
+    mut b: Binding,
+    groups: Vec<plan.GroupKey>,
+    targets: BoundTargets,
+    having: Option<plan.Expression>,
+) -> Vec<plan.GroupKey> {
+    let numbers: Vec<u32> = []
+    for value in targets.values { grouping_collect_dependent(b, groups, value, mut numbers) }
+    if having is .Some(condition) { grouping_collect_dependent(b, groups, condition, mut numbers) }
+    let extended: Vec<plan.GroupKey> = groups.clone()
+    for number in numbers {
+        let .Some(used) = used_column(b, number) else { continue }
+        let key_number = next_number(mut b)
+        let value = plan.Expression.Column { number, type: used.type, at: .None }
+        extended.push(plan.GroupKey { number: key_number, value })
+    }
+    extended
+}
+
+priv fn grouping_check_column(
+    b: Binding,
+    groups: Vec<plan.GroupKey>,
+    number: u32,
+    at: Option<u32>,
+) fails { wire.Report } {
+    if grouping_grouped_number(groups, number) { return }
+    let .Some(used) = used_column(b, number) else { return }
+    if grouping_column_allowed_by_key(b, groups, number) { return }
+    let name = column_name_of(b, used.clone())
+    let table = if entry_of_source(b, used.source) is .Some(entry) { entry.reference.clone() } else { "" }
+    fail ungrouped_column(table, name, at)
+}
+
+priv fn grouping_check_list(
+    b: Binding,
+    groups: Vec<plan.GroupKey>,
+    values: Vec<plan.Expression>,
+) fails { wire.Report } {
+    for value in values { grouping_check_value(b, groups, value)? }
+}
+
+priv fn grouping_check_value(b: Binding, groups: Vec<plan.GroupKey>, value: plan.Expression) fails { wire.Report } {
+    match value {
+        .Column { number, at, .. } => grouping_check_column(b, groups, number, at)?,
+        .Constant { .. } | .Parameter { .. } | .CaseTest { .. } => (),
+        .Call(call) => grouping_check_list(b, groups, call.arguments)?,
+        .IsDistinct(call) => grouping_check_list(b, groups, call.arguments)?,
+        .InList(list) => {
+            grouping_check_value(b, groups, list.operand)?
+            grouping_check_list(b, groups, list.items)?
+        },
+        .Relabel { operand, .. } | .ViaText { operand, .. } | .Not { operand, .. } | .IsNull { operand, .. } => {
+            grouping_check_value(b, groups, operand)?
+        },
+        .And { parts, .. } | .Or { parts, .. } => grouping_check_list(b, groups, parts)?,
+        .Coalesce { choices, .. } => grouping_check_list(b, groups, choices)?,
+        .Extreme { arguments, .. } => grouping_check_list(b, groups, arguments)?,
+        .Case { operand, branches, otherwise, .. } => {
+            if operand is .Some(inside) { grouping_check_value(b, groups, inside)? }
+            for branch in branches {
+                grouping_check_value(b, groups, branch.condition)?
+                grouping_check_value(b, groups, branch.result)?
+            }
+            grouping_check_value(b, groups, otherwise)?
+        },
+    }
+}
+
+priv fn grouping_check_ungrouped(
+    b: Binding,
+    groups: Vec<plan.GroupKey>,
+    targets: BoundTargets,
+    having: Option<plan.Expression>,
+) fails { wire.Report } {
+    for value in targets.values { grouping_check_value(b, groups, value)? }
+    let .Some(condition) = having else { return }
+    grouping_check_value(b, groups, condition)?
+}
+
+priv fn grouping_call_of(aggregates: Vec<plan.AggregateCall>, number: u32) -> Option<plan.AggregateCall> {
+    for call in aggregates {
+        if call.number == number { return .Some(call.clone()) }
+    }
+    Option.None
+}
+
+priv fn grouping_same_optional(
+    aggregates: Vec<plan.AggregateCall>,
+    first: Option<plan.Expression>,
+    second: Option<plan.Expression>,
+) -> bool {
+    match (first, second) {
+        (.None, .None) => true,
+        (.Some(one), .Some(other)) => grouping_same_distinct(aggregates, one, other),
+        _ => false,
+    }
+}
+
+priv fn grouping_same_list(
+    aggregates: Vec<plan.AggregateCall>,
+    list: Vec<plan.Expression>,
+    other: Vec<plan.Expression>,
+) -> bool {
+    if list.len() != other.len() { return false }
+    for at in 0..list.len() {
+        if !grouping_same_distinct(aggregates, list[at], other[at]) { return false }
+    }
+    true
+}
+
+priv fn grouping_same_written(first: plan.Written, second: plan.Written) -> bool {
+    let one: Option<u32> = if first is .Operator(oid) { .Some(oid) } else { .None }
+    let two: Option<u32> = if second is .Operator(oid) { .Some(oid) } else { .None }
+    one == two
+}
+
+priv fn grouping_same_arguments(
+    aggregates: Vec<plan.AggregateCall>,
+    first: plan.Call,
+    second: plan.Call,
+) -> bool {
+    first.function == second.function && first.type == second.type && first.collation == second.collation
+        && grouping_same_written(first.written, second.written)
+        && grouping_same_list(aggregates, first.arguments, second.arguments)
+}
+
+priv fn grouping_same_distinct(
+    aggregates: Vec<plan.AggregateCall>,
+    left: plan.Expression,
+    right: plan.Expression,
+) -> bool {
+    if left.is_same_value(right) { return true }
+    if left is .Column { number: left_number, type: left_type, .. }
+        && right is .Column { number: right_number, type: right_type, .. } {
+        if left_type != right_type { return false }
+        let .Some(left_call) = grouping_call_of(aggregates, left_number) else { return false }
+        let .Some(right_call) = grouping_call_of(aggregates, right_number) else { return false }
+        if left_call.oid != right_call.oid || left_call.type != right_call.type
+            || left_call.collation != right_call.collation || left_call.arguments.len() != right_call.arguments.len() {
+            return false
+        }
+        return grouping_same_list(aggregates, left_call.arguments, right_call.arguments)
+    }
+    match (left, right) {
+        (.Call(one), .Call(other)) => grouping_same_arguments(aggregates, one, other),
+        (.Relabel { operand: first, type: first_type, .. }, .Relabel { operand: second, type: second_type, .. }) => {
+            first_type == second_type && grouping_same_distinct(aggregates, first, second)
+        },
+        (.ViaText { operand: first, type: first_type, .. }, .ViaText { operand: second, type: second_type, .. }) => {
+            first_type == second_type && grouping_same_distinct(aggregates, first, second)
+        },
+        (.And { parts: first, .. }, .And { parts: second, .. }) => {
+            grouping_same_list(aggregates, first, second)
+        },
+        (.Or { parts: first, .. }, .Or { parts: second, .. }) => {
+            grouping_same_list(aggregates, first, second)
+        },
+        (.Not { operand: first, .. }, .Not { operand: second, .. }) => {
+            grouping_same_distinct(aggregates, first, second)
+        },
+        (
+            .IsNull { operand: first, is_negated: first_negated, .. },
+            .IsNull { operand: second, is_negated: second_negated, .. },
+        ) => first_negated == second_negated && grouping_same_distinct(aggregates, first, second),
+        (
+            .Case { operand: first_operand, branches: first_branches, otherwise: first_otherwise, type: first_type, .. },
+            .Case {
+                operand: second_operand,
+                branches: second_branches,
+                otherwise: second_otherwise,
+                type: second_type,
+                ..
+            },
+        ) => {
+            if first_type != second_type || !grouping_same_optional(aggregates, first_operand, second_operand)
+                || first_branches.len() != second_branches.len()
+                || !grouping_same_distinct(aggregates, first_otherwise, second_otherwise) {
+                return false
+            }
+            for at in 0..first_branches.len() {
+                if !grouping_same_distinct(aggregates, first_branches[at].condition, second_branches[at].condition)
+                    || !grouping_same_distinct(aggregates, first_branches[at].result, second_branches[at].result) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Coalesce { choices: first, type: first_type, .. }, .Coalesce { choices: second, type: second_type, .. }) => {
+            first_type == second_type && grouping_same_list(aggregates, first, second)
+        },
+        (
+            .Extreme {
+                is_greatest: first_greatest,
+                arguments: first_arguments,
+                function: first_function,
+                type: first_type,
+                ..
+            },
+            .Extreme {
+                is_greatest: second_greatest,
+                arguments: second_arguments,
+                function: second_function,
+                type: second_type,
+                ..
+            },
+        ) => {
+            first_greatest == second_greatest && first_function == second_function && first_type == second_type
+                && grouping_same_list(aggregates, first_arguments, second_arguments)
+        },
+        (.IsDistinct(first), .IsDistinct(second)) => grouping_same_arguments(aggregates, first, second),
+        (.InList(first), .InList(second)) => {
+            first.function == second.function && first.is_negated == second.is_negated
+                && first.collation == second.collation
+                && grouping_same_distinct(aggregates, first.operand, second.operand)
+                && grouping_same_list(aggregates, first.items, second.items)
+        },
+        _ => false,
+    }
+}
+
+priv fn grouping_check_distinct(built_ins: catalog.BuiltIns, targets: BoundTargets) fails { wire.Report } {
+    if targets.values.len() > targets.names.len() {
+        fail distinct_order_expression(start_of(targets.values[targets.names.len()]))
+    }
+    for place in 0..targets.names.len() {
+        grouping_require_equality(built_ins, targets.values[place].result_type(), start_of(targets.values[place]))?
+    }
+}
