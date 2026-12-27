@@ -1,7 +1,7 @@
 namespace server
 
 priv fn is_schema_change(body: parser.StatementBody) -> bool {
-    body is .CreateSchema(_) | .CreateTable(_) | .Drop(_) | .Truncate(_)
+    body is .CreateSchema(_) | .CreateTable(_) | .CreateTableAs(_) | .Drop(_) | .Truncate(_)
         | .AlterTable(_) | .RenameColumn(_) | .RenameTable(_) | .SetTableSchema(_)
 }
 
@@ -9,6 +9,7 @@ priv fn change_tag(body: parser.StatementBody) -> str {
     match body {
         .CreateSchema(_) => "CREATE SCHEMA",
         .CreateTable(_) => "CREATE TABLE",
+        .CreateTableAs(wanted) => if wanted.is_select_into { "SELECT INTO" } else { "CREATE TABLE AS" },
         .Drop(drop) => if drop.kind is .Schema { "DROP SCHEMA" } else { "DROP TABLE" },
         .Truncate(_) => "TRUNCATE TABLE",
         .AlterTable(_) | .RenameColumn(_) | .RenameTable(_) | .SetTableSchema(_) => "ALTER TABLE",
@@ -16,31 +17,57 @@ priv fn change_tag(body: parser.StatementBody) -> str {
     }
 }
 
-priv fn run_schema_change(mut b: Backend, body: parser.StatementBody)
+priv fn run_schema_change(mut b: Backend, body: parser.StatementBody) -> Option<str>
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
     b.has_queried = true
-    check_writable(b.context.settings, change_tag(body))?
+    if !(body is .CreateTableAs(_)) { check_writable(b.context.settings, change_tag(body))? }
     let lent = b.borrow_transaction()?
     defer b.return_transaction(move lent)
     settle_portals(mut b, mut lent)
     let command = lent.t.begin_command()
     errdefer lent.t.end_command(command)
-    match body {
-        .CreateSchema(wanted) => make_schema(mut b, mut lent, command, wanted)?,
-        .CreateTable(wanted) => make_table(mut b, mut lent, command, wanted)?,
-        .Drop(wanted) => drop_objects(mut b, mut lent, command, wanted)?,
-        .Truncate(wanted) => truncate_tables(mut b, mut lent, command, wanted)?,
-        .RenameTable(wanted) => rename_table(mut b, mut lent, command, wanted)?,
-        .RenameColumn(wanted) => rename_column(mut b, mut lent, command, wanted)?,
-        .SetTableSchema(wanted) => move_table_schema(mut b, mut lent, command, wanted)?,
-        .AlterTable(wanted) => alter_table(mut b, mut lent, wanted)?,
-        _ => (),
+    let tag: Option<str> = match body {
+        .CreateSchema(wanted) => {
+            make_schema(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .CreateTable(wanted) => {
+            make_table(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .CreateTableAs(wanted) => .Some(make_table_as(mut b, mut lent, command, wanted)?),
+        .Drop(wanted) => {
+            drop_objects(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .Truncate(wanted) => {
+            truncate_tables(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .RenameTable(wanted) => {
+            rename_table(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .RenameColumn(wanted) => {
+            rename_column(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .SetTableSchema(wanted) => {
+            move_table_schema(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .AlterTable(wanted) => {
+            alter_table(mut b, mut lent, wanted)?
+            .None
+        },
+        _ => .None,
     }
     lent.t.end_command(command)
     b.has_changed_schema = true
     b.memory.grow(lent.t.held_bytes())?
+    tag
 }
 
 priv fn make_schema(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateSchema)
@@ -70,9 +97,7 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         b.context.notices.push(already_there("42P07", "relation \"$name\""))
         return
     }
-    if asks_on_commit(wanted) && !place.is_temporary {
-        fail server_error("42P16", "ON COMMIT can only be used on temporary tables")
-    }
+    let on_commit = planned_on_commit(wanted.on_commit, place)?
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     let plain = match facts.with({ known => try binder.bind_new_columns(wanted, known) }) {
@@ -82,32 +107,42 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
     let with_defaults = facts.with({ known => try binder.bind_defaults(wanted, plain.columns, around, known) })
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    let schema = if place.schema != 0 {
-        place.schema
-    } else {
-        let made = lent.held.create_temporary_schema(oids, command, around.temporary) catch {
-            error => fail change_report(error),
-        }
-        let key = storage.temporary_owner_key(around.server, around.session)
-        let value = storage.temporary_owner_value(made)
-        lent.t.write(command, key, .Set(value)) catch { error => fail store_report(.Txn(move error)) }
-        made
-    }
+    let schema = place_schema(mut lent, oids, command, place, around)?
     let table = catalog.NewTable {
         schema,
         name,
         columns: if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() },
         key: if plain.key is .Some(key) { key.columns.clone() } else { [] },
         temporary: place.is_temporary,
-        on_commit: on_commit_of(wanted),
+        on_commit,
     }
     let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
     if with_defaults is .Err(report) { fail report.clone() }
     if plain.key is .Some(key) { make_key(mut lent, oids, command, table, oid, key)? }
 }
 
-priv fn on_commit_of(wanted: parser.CreateTable) -> catalog.OnCommit {
-    match wanted.on_commit {
+priv fn place_schema(
+    mut lent: SessionTransaction,
+    oids: catalog.OidSource,
+    command: u32,
+    place: binder.NewPlace,
+    around: binder.Surroundings,
+) -> u32 needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    if place.schema != 0 { return place.schema }
+    let made = lent.held.create_temporary_schema(oids, command, around.temporary) catch {
+        error => fail change_report(error),
+    }
+    let key = storage.temporary_owner_key(around.server, around.session)
+    let value = storage.temporary_owner_value(made)
+    lent.t.write(command, key, .Set(value)) catch { error => fail store_report(.Txn(move error)) }
+    made
+}
+
+priv fn planned_on_commit(wanted: parser.OnCommit, place: binder.NewPlace) -> catalog.OnCommit fails { wire.Report } {
+    if !(wanted is .Absent) && !place.is_temporary {
+        fail server_error("42P16", "ON COMMIT can only be used on temporary tables")
+    }
+    match wanted {
         .Absent => catalog.OnCommit.PreserveRows,
         .PreserveRows => catalog.OnCommit.PreserveRows,
         .DeleteRows => catalog.OnCommit.DeleteRows,
@@ -115,7 +150,78 @@ priv fn on_commit_of(wanted: parser.CreateTable) -> catalog.OnCommit {
     }
 }
 
-priv fn asks_on_commit(wanted: parser.CreateTable) -> bool { !(wanted.on_commit is .Absent) }
+priv fn make_table_as(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    wanted: parser.CreateTableAs,
+) -> str
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let tables = look_up_tables(mut lent, parser.StatementBody.CreateTableAs(wanted.clone()), around)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound = match facts.with({ known =>
+        try binder.bind(wanted.query.clone(), tables.clone(), around, known, .NotAllowed, [])
+    }) {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let plan.BoundStatement { output: made_output, .. } = move bound
+    let .Some(output) = made_output else { fail server_error("XX001", "the query has no output") }
+    let word = if wanted.is_select_into { "SELECT INTO" } else { "CREATE TABLE AS" }
+    check_writable(b.context.settings, word)?
+    let place = found_place(mut lent, wanted.name, around, b.superuser, wanted.temporary)?
+    let name = wanted.name.names[wanted.name.names.len() - 1].clone()
+    if place.is_taken {
+        if wanted.if_not_exists {
+            b.context.notices.push(already_there("42P07", "relation \"$name\""))
+            return "CREATE TABLE AS"
+        }
+        fail server_error("42P07", "relation \"$name\" already exists")
+    }
+    let on_commit = planned_on_commit(wanted.on_commit, place)?
+    let columns = binder.table_as_columns(wanted.columns.clone(), output)?
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let schema = place_schema(mut lent, oids, command, place, around)?
+    let table = catalog.NewTable {
+        schema,
+        name: name.clone(),
+        columns,
+        key: [],
+        temporary: place.is_temporary,
+        on_commit,
+    }
+    let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
+    if !wanted.with_data { return "CREATE TABLE AS" }
+    let target = created_table(mut lent, oid, schema)?
+    let insert = match facts.with({ known =>
+        try binder.bind_table_as_insert(wanted.clone(), target, tables.clone(), around, known)
+    }) {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let operator = provide { StopWhenInterrupted } {
+        planner.plan_insert(insert, plan.ValueList.new(), mut b.context)?
+    }
+    let inserted = alter_execute(mut b, mut lent, operator)?
+    "SELECT $inserted"
+}
+
+priv fn created_table(
+    mut lent: SessionTransaction,
+    oid: u32,
+    schema: u32,
+) -> binder.FoundTable needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.created_found_table(held, mut uses, oid, schema)
+    }) catch { error => fail store_report(error) }
+    let .Some(found) = looked else { fail server_error("XX001", "the created table is missing") }
+    found
+}
 
 priv fn found_place(
     mut lent: SessionTransaction,
