@@ -149,7 +149,7 @@ Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decision
 
 `tenax-testkit` evaluates every PostgreSQL regression file in two modes and reports both on the scoreboard:
 * **strict:** Byte-for-byte identical to frozen PostgreSQL expected output.
-* **order-aware:** Identical except queries lacking a top-level `ORDER BY` compare result rows as an unordered multiset.
+* **order-aware:** Identical except queries lacking a top-level `ORDER BY` compare result rows as an unordered multiset, and so do rows of `COPY table TO`.
 
 Milestone gates use **order-aware** mode; every non-order discrepancy must either be fixed or logged in the owner-approved [ledger](#the-ledger-testkitledgertoml).
 

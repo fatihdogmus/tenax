@@ -163,9 +163,9 @@ A refusal ("... is not supported yet") always counts for itself. The table of ca
 - psql runs with the flags, settings and environment of PostgreSQL's own runner, `pg_regress`.
 - A test may have several expected files, as in PostgreSQL. Any of them will do.
 - **Strict** means the output is the same byte for byte.
-- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top,
-  and only if everything else is the same. PostgreSQL's parser says which queries those are. When in
-  doubt, the comparison is strict.
+- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top
+  and in the rows of `COPY table TO`, and only if everything else is the same. PostgreSQL's parser says
+  which queries those are. When in doubt, the comparison is strict.
 - A test always fails if psql fails, is killed or takes too long, even if the output looks right.
 - The runner refuses to start if a vendored file is not as PostgreSQL released it.
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
@@ -217,9 +217,9 @@ list stays there.
 Never take a line off a list. If a change has to give a statement up, add an entry to `testkit/given_up.toml`, which only the
 project's owner approves. The line stays on its list. When the statement passes again, remove the entry.
 
-Some statements have two right answers. Rows of a table without a key come in a random order, so if several of them cause an error, the first
-one decides which error it is. The entry of such a statement names the second answer as `other_answer`. Then the statement may give PostgreSQL's
-answer or this one, and any other still fails the run.
+Some statements have several right answers. Rows of a table without a key come in a random order, so if several of them cause an error, the first
+one decides which error it is. The entry of such a statement names the others as `other_answers`. Then the statement may give PostgreSQL's
+answer or one of these, and any other still fails the run.
 
 `check-history` fails if a list has ever held a line, in any commit before the current one or in it, that it does not hold now.
 So a line that was taken off stays visible. It also fails if [counted work](#counted-work) rose without a new reason. It needs Git and the whole
@@ -1098,7 +1098,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
-  that is not fed by an ordered query. `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  that is not fed by an ordered query; rows of `COPY table TO` and `COPY (query) TO` without `ORDER BY` count too. `EXPLAIN`,
+  `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much

@@ -22,8 +22,8 @@ No other options were written down.
 We chose **to judge every test file in two modes and to report both**:
 
 * **Strict:** the output is the same byte for byte.
-* **Order-aware:** rows may also come in another order, but only for a query without `ORDER BY` at the top, and only if everything else is
-  the same.
+* **Order-aware:** rows may also come in another order, but only for a query without `ORDER BY` at the top or for the rows that
+  `COPY table TO` writes, and only if everything else is the same.
 
 Milestones are *gated* (they count as done) on the order-aware mode, because SQL gives no fixed order without `ORDER BY`. A difference that
 is not about order must be fixed or be listed as accepted ([ADR-0036](0036-three-tiers.md)). Why the strict result is reported
