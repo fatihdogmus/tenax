@@ -584,6 +584,8 @@ PostgreSQL gets the same tables, and each committed transaction runs as a whole 
 
 Each failed case prints one line: the seed and number that repeat it, all statements with their sessions, and both answers. It succeeds only if every case agrees and `tenax` ended cleanly. It creates the database `tenax_replay` and drops it at the end, and each case's own tables are dropped on both servers.
 
+`--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case.
+
 ## Timeouts
 
 `timeouts` checks `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout`.

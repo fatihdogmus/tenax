@@ -284,6 +284,102 @@ test "a chunked load of a file whose second part conflicts is not repeated" {
     }
 }
 
+test "a cancel and a shutdown between two tries end the statement, and nothing is written" {
+    let world = refusing_world(0, 4)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+            let before = user_entries(world, cache.database)
+            let simple = query_bytes("INSERT INTO k (a) VALUES (1)")
+            let extended = piped([parse_as("", "INSERT INTO k (a) VALUES (1)", []), bind_values([], [], []), execute(0), .Sync])
+            let caller = logged_in()
+            for bytes in [simple.clone(), extended] {
+                let paused = caller.say(bytes)
+                std.test.assert_msg(paused.starts_with("pause "), paused)
+                caller.connection.cancel()
+                std.test.assert_eq_str(
+                    "canceled",
+                    caller.answer(),
+                    "ERROR 57014 canceling statement due to user request | ready I",
+                )
+                std.test.assert_eq("nothing written", user_entries(world, cache.database), before)
+            }
+            std.test.assert_eq_str("the next one", caller.say(simple.clone()), "INSERT 0 1 | ready I")
+        }
+    }
+}
+
+test "statement_timeout counts all tries of a statement together" {
+    let world = refusing_world(0, 3)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+            let caller = logged_in()
+            let _ = caller.say(query_bytes("SET statement_timeout = 100"))
+            caller.connection.push(query_bytes("INSERT INTO k (a) VALUES (1)"))
+            assert caller.connection.next() is .Run(_)
+            caller.connection.tell_time(0)
+            let paused = caller.answer()
+            std.test.assert_msg(paused.starts_with("pause "), paused)
+            caller.connection.resume()
+            assert caller.connection.next() is .Run(_)
+            std.test.assert_eq("the first limit holds", caller.connection.work_deadline(), .Some(100 * MILLISECOND))
+        }
+    }
+}
+
+test "a commit with an unknown end is repeated only if it did not land, so one row is written either way" {
+    let ends: Vec<storage.SimCommitFault> = [.UnknownButDone, .UnknownAndLost, .TimedOutThenDone(20 * MILLISECOND)]
+    for how in ends {
+        let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [.FailedCommit { server: 1, commit: 0, how }] })
+        defer std.sync.Shared.release_mutex(move world)
+        provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn } {
+            let cache = opened_catalog(writing_boot())?
+            defer catalog.CatalogCache.release(move cache)
+            assert make_written_tables(cache)
+            provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+                let caller = logged_in()
+                std.test.assert_eq_str("$how", caller.say(query_bytes("INSERT INTO k (a) VALUES (5)")), "INSERT 0 1 | ready I")
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                let _ = caller.say(query_bytes("SELECT count(*) FROM k"))
+                std.test.assert_eq_str("$how", first_cell(caller.heard), "1")
+            }
+        }
+    }
+}
+
+test "the messages kept for a repeat count as memory of the session until the answer is complete" {
+    let world = refusing_world(0, 0)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), storage.SimKvStore(world, 1) } {
+            let counts: Vec<u64> = []
+            let left: Vec<u64> = []
+            for size in [100u64, 5_100] {
+                let caller = logged_in()
+                let given: Option<Vec<u8>> = .Some(Vec.filled<u8>(size, 'x'))
+                let cycle = piped([parse_as("", "SELECT length($$1::text)", []), bind_values([], [given], []), .Close { target: .Portal, name: "" }])
+                let _ = caller.say(cycle)
+                counts.push(counted_by(caller))
+                let _ = caller.say(command_bytes(.Sync))
+                left.push(counted_by(caller))
+            }
+            std.test.assert_eq("nothing of the parameter is left", left[1], left[0])
+            std.test.assert_msg(left[0] < counts[0], "the messages are forgotten")
+            std.test.assert_eq("the parameter is kept once", counts[1] - counts[0], 5_000)
+        }
+    }
+}
+
 test "now() differs after a repeat" {
     let world = refusing_world(0, 1)
     defer std.sync.Shared.release_mutex(move world)
@@ -381,6 +477,12 @@ test "the fifth failure gives one 40001 and the session works on" {
             let before = user_entries(world, cache.database)
             let caller = logged_in()
             let answer = caller.say(query_bytes("INSERT INTO k (a) VALUES (9)"))
+            for longest in [2u64, 4, 8] {
+                let pause = std.num.parse_u64(answer.strip_prefix("pause ") ?? "0") ?? 0
+                std.test.assert_msg(pause >= longest * MILLISECOND / 2 && pause < longest * MILLISECOND, answer)
+                caller.connection.resume()
+                answer = caller.answer()
+            }
             std.test.assert_eq_str(
                 "one conflict",
                 answer,
