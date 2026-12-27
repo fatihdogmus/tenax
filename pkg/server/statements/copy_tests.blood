@@ -140,12 +140,14 @@ test "COPY TO reports PostgreSQL's errors and refuses what it cannot do" {
                 ("COPY t (nope) TO STDOUT", "ERROR 42703 column \"nope\" of relation \"t\" does not exist | idle"),
                 ("COPY t (id, id) TO STDOUT", "ERROR 42701 column \"id\" specified more than once | idle"),
                 ("COPY t TO STDOUT WITH (FORMAT BINARY, HEADER true)", "ERROR 0A000 cannot specify HEADER in BINARY mode | idle"),
-                ("COPY t TO '/tmp/x'", "ERROR 0A000 COPY to a file is not supported yet at 1 | idle"),
+                ("COPY t TO 'relative.txt'", "ERROR 42602 relative path not allowed for COPY to file | idle"),
                 ("COPY t TO PROGRAM 'cat'", "ERROR 0A000 COPY to a program is not supported yet at 1 | idle"),
                 ("COPY (SELECT 1/0) TO STDOUT", "ERROR 22012 division by zero | idle"),
+                ("COPY t TO STDOUT WITH (CHUNKED true)", "ERROR 22023 COPY CHUNKED cannot be used with COPY TO | idle"),
+                ("COPY t TO STDOUT WITH (CHUNKED false)", "ERROR 22023 COPY CHUNKED cannot be used with COPY TO | idle"),
             ])
-            let chunked = client.ask("COPY t TO STDOUT WITH (CHUNKED true)")
-            std.test.assert_msg(chunked.starts_with("ERROR 42601 option \"chunked\" not recognized"), chunked)
+            let chunked = client.ask("COPY t TO STDOUT WITH (CHUNKED)")
+            std.test.assert_eq_str("chunked without a value", chunked, "ERROR 22023 COPY CHUNKED cannot be used with COPY TO | idle")
             let prepared = client.talk([parse_as("", "COPY t TO STDOUT", []), .Sync])
             std.test.assert_eq_str("prepared copy", prepared, "parsed | idle")
         }
@@ -344,7 +346,7 @@ test "COPY FROM works inside a block and with savepoints, and refuses a read-onl
     }
 }
 
-test "COPY FROM refuses files, programs, WHERE and chunked loading" {
+test "COPY FROM refuses programs and WHERE clauses" {
     let world = select_world()
     defer std.sync.Shared.release_mutex(move world)
     provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
@@ -355,19 +357,9 @@ test "COPY FROM refuses files, programs, WHERE and chunked loading" {
             let client = select_client(cache.database)?
             assert client.ask("CREATE TABLE d (a int4)") == "CREATE TABLE | idle"
             expect_talk(mut client, [
-                ("COPY d FROM '/tmp/x'", "ERROR 0A000 COPY from a file is not supported yet at 1 | idle"),
                 ("COPY d FROM PROGRAM 'cat'", "ERROR 0A000 COPY from a program is not supported yet at 1 | idle"),
                 ("COPY d FROM STDIN WHERE a > 0", "ERROR 0A000 WHERE in COPY is not supported yet at 1 | idle"),
-                ("SET tenax.copy_chunked = on", "SET | idle"),
-                ("COPY d (a) FROM STDIN", "ERROR 0A000 a chunked COPY is not supported yet | idle"),
-                ("SET tenax.copy_chunked = off", "SET | idle"),
             ])
-            let chunked = client.ask("COPY d (a) FROM STDIN WITH (CHUNKED true)")
-            std.test.assert_msg(chunked.starts_with("ERROR 0A000 a chunked COPY is not supported yet"), chunked)
-            assert client.ask("SET tenax.copy_chunked = on") == "SET | idle"
-            let winning = copy_in(mut client, "COPY d (a) FROM STDIN WITH (CHUNKED false)", [std.bytes.of_str("4\n")])
-            std.test.assert_eq_str("statement option wins", winning, "copy in 0 [0] | COPY 1 | idle")
-            assert client.ask("SET tenax.copy_chunked = off") == "SET | idle"
         }
     }
 }
@@ -622,7 +614,7 @@ test "COPY FROM refuses a load that is too large and names both opt-ins" {
             for _ in 0..40 { data.push_str(row) }
             let said = copy_in(mut client, "COPY k (b) FROM STDIN", [data])
             std.test.assert_msg(said.starts_with("copy in 0 [0] | ERROR 54000 the transaction needs"), said)
-            let hint = "hint Use SET tenax.copy_chunked = on or COPY ... WITH (CHUNKED true) to load in parts."
+            let hint = "hint Load in several transactions with SET tenax.copy_chunked = on, or for this statement with WITH (CHUNKED true)."
             std.test.assert_msg(said.contains(hint), said)
             assert client.ask("SELECT a FROM k") == "(a:23/4 with a table) | SELECT 0 | idle"
         }
@@ -955,6 +947,117 @@ test "COPY FROM reports a read error before a buffered duplicate key, and a not-
     }
 }
 
+priv fn copy_memory_read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    bytes
+}
+
+priv layer CopyFilesDenied: Databases needs { Databases } {
+    fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/secret" { fail std.sys.io(std.sys.IoKind.Denied, path) }
+        let fd = Databases.open_file(path, how)?
+        fd
+    }
+    ..
+}
+
+priv struct CopyFileCounts {
+    opened: u64 = 0
+    closed: u64 = 0
+}
+
+priv layer CopyFileCounter(counts: std.sync.Shared<std.sync.Mutex<CopyFileCounts>>): Databases needs { Databases } {
+    fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = Databases.open_file(path, how)?
+        counts.with_mutex { mut held => held.opened += 1 }
+        fd
+    }
+    fn close_file(move fd: std.os.Fd) fails { std.sys.IoError } {
+        counts.with_mutex { mut held => held.closed += 1 }
+        Databases.close_file(move fd)?
+    }
+    ..
+}
+
+priv fn copy_file_counts(counts: std.sync.Shared<std.sync.Mutex<CopyFileCounts>>) -> (u64, u64) {
+    counts.with_mutex { mut held => (held.opened, held.closed) }
+}
+
+priv struct CopyCancelState {
+    after: u64
+    reads: u64 = 0
+    is_canceled: bool = false
+}
+
+priv layer CopyFilesCancelAfter(state: std.sync.Shared<std.sync.Mutex<CopyCancelState>>): Databases needs { Databases } {
+    fn read_file_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = Databases.read_file_at(fd, at, len, mut into)?
+        state.with_mutex { mut held =>
+            held.reads += 1
+            if held.reads >= held.after { held.is_canceled = true }
+        }
+        count
+    }
+    ..
+}
+
+priv layer CopyInterruptAfter(state: std.sync.Shared<std.sync.Mutex<CopyCancelState>>): Interruption {
+    fn cause() -> Option<InterruptCause> {
+        let canceled = state.with_mutex { mut held => held.is_canceled }
+        if canceled { .Some(.Canceled) } else { .None }
+    }
+}
+
+priv struct CopyCommitState {
+    calls: u64 = 0
+    fail_at: Option<u64> = .None
+}
+
+priv layer CopyFailCommits(state: std.sync.Shared<std.sync.Mutex<CopyCommitState>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let should_fail = state.with_mutex { mut held =>
+            held.calls += 1
+            match held.fail_at {
+                .Some(at) => held.calls == at,
+                .None => false,
+            }
+        }
+        if should_fail {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError {
+                error: storage.KvError { code: storage.TOO_MANY_TRANSACTIONS },
+                conflicts: [],
+            }
+        }
+        let done = storage.KvStore.commit(move tx)?
+        done
+    }
+    ..
+}
+
+priv fn copy_commit_calls(state: std.sync.Shared<std.sync.Mutex<CopyCommitState>>) -> u64 {
+    state.with_mutex { mut held => held.calls }
+}
+
+priv fn copy_fail_commit_at(state: std.sync.Shared<std.sync.Mutex<CopyCommitState>>, at: u64) {
+    state.with_mutex { mut held => held.fail_at = .Some(at) }
+}
+
+priv fn copy_detail_rows(said: str) -> Option<u64> {
+    let parts = said.split(" detail ")
+    if parts.len() < 2 { return .None }
+    let after = parts[1]
+    let at = after.find(" rows were committed before this error.") ?? return .None
+    Option.Some(std.num.parse_u64(after[..at]) ?? return .None)
+}
+
+priv fn copy_expected_ids(count: u64) -> str {
+    if count == 0 { return "(id:23/4 with a table) | SELECT 0 | idle" }
+    let parts: Vec<str> = []
+    for id in 1..=count { parts.push("[${id}]") }
+    "(id:23/4 with a table) | ${std.text.join(parts, " | ")} | SELECT $count | idle"
+}
+
 priv struct CopyBegins {
     begins: u64 = 0
     gets: u64 = 0
@@ -1267,6 +1370,439 @@ test "a server shutdown during a COPY ends the session as an idle transaction" {
                 "nothing written",
                 watcher.say(query_bytes("SELECT a FROM d")),
                 "columns | SELECT 0 | ready I",
+            )
+        }
+    }
+}
+
+test "COPY files use the same reader and writer in simple and extended protocols" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE cf (a int4 PRIMARY KEY, b text)") == "CREATE TABLE | idle"
+            std.sys.Fs.write("/in.txt", std.bytes.of_str("1\tx\n2\t\\N\n"))?
+            expect_talk(mut client, [
+                ("COPY cf (a, b) FROM '/in.txt'", "COPY 2 | idle"),
+                (
+                    "SELECT a, b FROM cf ORDER BY a",
+                    "(a:23/4 with a table,b:25/-1 with a table) | [1,x] | [2,NULL] | SELECT 2 | idle",
+                ),
+                ("COPY cf (a, b) TO '/out.csv' WITH (FORMAT csv, HEADER true)", "COPY 2 | idle"),
+            ])
+            std.test.assert_eq_str("csv file", std.sys.Fs.read_text("/out.csv")?, "a,b\n1,x\n2,\n")
+            let stdout = copy_to_bytes(mut client, "COPY cf (a, b) TO STDOUT WITH (FORMAT csv, HEADER true)")
+            assert client.ask("COPY cf (a, b) TO '/out2.csv' WITH (FORMAT csv, HEADER true)") == "COPY 2 | idle"
+            std.test.assert_eq("same writer", copy_memory_read("/out2.csv"), stdout.0)
+            assert client.ask("DELETE FROM cf") == "DELETE 2 | idle"
+            expect_talk(mut client, [
+                ("COPY cf (a, b) FROM '/out.csv' WITH (FORMAT csv, HEADER true)", "COPY 2 | idle"),
+                (
+                    "SELECT a, b FROM cf ORDER BY a",
+                    "(a:23/4 with a table,b:25/-1 with a table) | [1,x] | [2,NULL] | SELECT 2 | idle",
+                ),
+            ])
+            let binary = copy_to_bytes(mut client, "COPY cf (a, b) TO STDOUT WITH (FORMAT binary)")
+            assert client.ask("COPY cf (a, b) TO '/out.bin' WITH (FORMAT binary)") == "COPY 2 | idle"
+            std.test.assert_eq("same binary writer", copy_memory_read("/out.bin"), binary.0)
+            assert client.ask("DELETE FROM cf") == "DELETE 2 | idle"
+            let extended_from = client.talk([
+                parse_as("", "COPY cf (a, b) FROM '/out.csv' WITH (FORMAT csv, HEADER true)", []),
+                bind_values([], [], []),
+                execute(0),
+                .Sync,
+            ])
+            std.test.assert_eq_str("extended from file", extended_from, "parsed | bound | COPY 2 | idle")
+            let extended_to = client.talk([
+                parse_as("", "COPY cf (a, b) TO '/ext.bin' WITH (FORMAT binary)", []),
+                bind_values([], [], []),
+                execute(0),
+                .Sync,
+            ])
+            std.test.assert_eq_str("extended to file", extended_to, "parsed | bound | COPY 2 | idle")
+            std.test.assert_eq("extended binary file", copy_memory_read("/ext.bin"), binary.0)
+        }
+    }
+}
+
+test "COPY file errors match PostgreSQL and only a superuser may use files" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles, CopyFilesDenied } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE cf (a int4)") == "CREATE TABLE | idle"
+            std.sys.Fs.write("/in.txt", std.bytes.of_str("1\n"))?
+            std.sys.Fs.make_dir_all("/adir")?
+            let from_hint = "hint COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy."
+            let to_hint = "hint COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."
+            expect_talk(mut client, [
+                ("COPY cf TO 'relative.txt'", "ERROR 42602 relative path not allowed for COPY to file | idle"),
+                (
+                    "COPY cf FROM '/missing'",
+                    "ERROR 58P01 could not open file \"/missing\" for reading: No such file or directory $from_hint | idle",
+                ),
+                (
+                    "COPY cf TO '/nodir/file'",
+                    "ERROR 58P01 could not open file \"/nodir/file\" for writing: No such file or directory $to_hint | idle",
+                ),
+                ("COPY cf FROM '/adir'", "ERROR 42809 \"/adir\" is a directory | idle"),
+                (
+                    "COPY cf TO '/adir'",
+                    "ERROR 42809 could not open file \"/adir\" for writing: Is a directory | idle",
+                ),
+                (
+                    "COPY cf FROM '/secret'",
+                    "ERROR 42501 could not open file \"/secret\" for reading: Permission denied $from_hint | idle",
+                ),
+                (
+                    "COPY cf TO '/secret'",
+                    "ERROR 42501 could not open file \"/secret\" for writing: Permission denied $to_hint | idle",
+                ),
+            ])
+            client.backend.superuser = false
+            let anyone = "hint Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."
+            expect_talk(mut client, [
+                (
+                    "COPY cf FROM '/in.txt'",
+                    "ERROR 42501 permission denied to COPY from a file detail Only roles with privileges of the \"pg_read_server_files\" role may COPY from a file. $anyone | idle",
+                ),
+                (
+                    "COPY cf TO '/out.txt'",
+                    "ERROR 42501 permission denied to COPY to a file detail Only roles with privileges of the \"pg_write_server_files\" role may COPY to a file. $anyone | idle",
+                ),
+            ])
+            client.backend.superuser = true
+        }
+    }
+}
+
+test "a COPY file error carries its line and closes the file" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<CopyFileCounts>(CopyFileCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles, CopyFileCounter(counts) } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE cf (a int4 PRIMARY KEY, b text)") == "CREATE TABLE | idle"
+            std.sys.Fs.write("/bad.txt", std.bytes.of_str("1\tok\nx\tbad\n"))?
+            expect_talk(mut client, [
+                (
+                    "COPY cf (a, b) FROM '/bad.txt'",
+                    "ERROR 22P02 invalid input syntax for type integer: \"x\" context COPY cf, line 2, column a: \"x\" | idle",
+                ),
+            ])
+            let after_read = copy_file_counts(counts)
+            std.test.assert_eq("closed after read error", after_read.0, after_read.1)
+            assert client.ask("INSERT INTO cf (a, b) VALUES (0, 'zero')") == "INSERT 0 1 | idle"
+            expect_talk(mut client, [
+                ("COPY (SELECT 1 / a FROM cf) TO '/out.txt'", "ERROR 22012 division by zero | idle"),
+            ])
+            let after_write = copy_file_counts(counts)
+            std.test.assert_eq("opened and closed after write error", after_write.0, after_write.1)
+            std.test.assert_eq("one more file opened", after_write.0 - after_read.0, 1)
+        }
+    }
+}
+
+test "COPY reads and writes a file whose rows cross a 64 KiB piece" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE cf (a int4 PRIMARY KEY, b text)") == "CREATE TABLE | idle"
+            let data = "1\t${std.text.repeat("z", 70_000)}\n2\t${std.text.repeat("y", 40_000)}\n3\tend\n"
+            std.sys.Fs.write("/cross.txt", std.bytes.of_str(data))?
+            expect_talk(mut client, [
+                ("COPY cf (a, b) FROM '/cross.txt'", "COPY 3 | idle"),
+                ("COPY cf (a, b) TO '/cross-out.txt'", "COPY 3 | idle"),
+            ])
+            std.test.assert_eq("text round trip across pieces", copy_memory_read("/cross-out.txt"), std.bytes.of_str(data))
+            assert client.ask("DELETE FROM cf") == "DELETE 3 | idle"
+            expect_talk(mut client, [("COPY cf (a, b) FROM '/cross-out.txt'", "COPY 3 | idle")])
+            let out = copy_to_bytes(mut client, "COPY cf (a, b) TO STDOUT")
+            std.test.assert_eq("rows reloaded across pieces", out.0, std.bytes.of_str(data))
+        }
+    }
+}
+
+test "what COPY TO writes to a file, COPY FROM reads back, over drawn tables and options" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles } {
+            let client = select_client(cache.database)?
+            verify.property(name: "copy file rows survive SQL", seed: 441, trials: 60) { mut t =>
+                let table = copy_rt_table(mut t)
+                let (given, options) = copy_rt_draw_options(mut t)
+                let made = client.ask(copy_rt_ddl(table.clone()))
+                t.show("ddl", made.clone())
+                if !made.ends_with("CREATE TABLE | idle") { return false }
+                let rows = copy_rt_rows(mut t, table, options.null.clone())
+                let write_shape_result: Result<copy.Shape, copy.Error> = try {
+                    .Ok(copy.Shape.of(table.clone(), [], options.clone(), .To)?)
+                } catch { error => .Err(error) }
+                let write_shape = match write_shape_result {
+                    .Err(_) => return false,
+                    .Ok(shape) => shape,
+                }
+                let read_shape_result: Result<copy.Shape, copy.Error> = try {
+                    .Ok(copy.Shape.of(table, [], options.clone(), .From)?)
+                } catch { error => .Err(error) }
+                let read_shape = match read_shape_result {
+                    .Err(_) => return false,
+                    .Ok(shape) => shape,
+                }
+                let writer = copy.Writer.new(write_shape)
+                let input: Vec<u8> = []
+                copy.Writer.start(writer, mut input)
+                for at in 0..rows.len() { copy.Writer.row(writer, rows[at].clone(), mut input) }
+                copy.Writer.end(writer, mut input)
+                let sql = copy_rt_options_sql(given)
+                let pieces = copy.draw_pieces(mut t, input)
+                let loaded = client.talk(copy_messages("COPY rt FROM STDIN${sql}", pieces, true))
+                t.show("loaded", loaded.clone())
+                if !loaded.ends_with(" | COPY ${rows.len()} | idle") { return false }
+                let stdout = copy_to_bytes(mut client, "COPY rt TO STDOUT${sql}")
+                if stdout.1 != "COPY ${rows.len()}" {
+                    t.show("tag", stdout.1.clone())
+                    return false
+                }
+                let wrote = client.ask("COPY rt TO '/rt.file'${sql}")
+                t.show("wrote", wrote.clone())
+                if wrote != "COPY ${rows.len()} | idle" { return false }
+                let file_bytes = copy_memory_read("/rt.file")
+                if file_bytes != stdout.0 {
+                    t.show("file", std.enc.hex_str(file_bytes))
+                    return false
+                }
+                let _ = client.ask("DELETE FROM rt")
+                let file_pieces = copy.draw_pieces(mut t, file_bytes)
+                let loaded_stdin = client.talk(copy_messages("COPY rt FROM STDIN${sql}", file_pieces, true))
+                t.show("loaded stdin", loaded_stdin.clone())
+                if !loaded_stdin.ends_with(" | COPY ${rows.len()} | idle") { return false }
+                let from_stdin = copy_to_bytes(mut client, "COPY rt TO STDOUT${sql}")
+                let _ = client.ask("DELETE FROM rt")
+                let loaded_file = client.ask("COPY rt FROM '/rt.file'${sql}")
+                t.show("loaded file", loaded_file.clone())
+                if loaded_file != "COPY ${rows.len()} | idle" { return false }
+                let from_file = copy_to_bytes(mut client, "COPY rt TO STDOUT${sql}")
+                if from_file.1 != "COPY ${rows.len()}" {
+                    t.show("file tag", from_file.1.clone())
+                    return false
+                }
+                let parsed_stdin = copy_rt_read(read_shape.clone(), from_stdin.0)
+                let parsed_file = copy_rt_read(read_shape, from_file.0)
+                let .Some(stdin_rows) = parsed_stdin else { return false }
+                let .Some(file_rows) = parsed_file else { return false }
+                copy_rt_keys(stdin_rows) == copy_rt_keys(rows) && copy_rt_keys(file_rows) == copy_rt_keys(rows)
+            }
+        }
+    }
+}
+
+test "chunked COPY is opt-in, refuses a transaction block, and takes the statement option" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE d (a int4 PRIMARY KEY)") == "CREATE TABLE | idle"
+            expect_talk(mut client, [
+                ("SET tenax.copy_chunked = on", "SET | idle"),
+            ])
+            let winning = copy_in(mut client, "COPY d (a) FROM STDIN WITH (CHUNKED false)", [std.bytes.of_str("1\n")])
+            std.test.assert_eq_str("statement option wins", winning, "copy in 0 [0] | COPY 1 | idle")
+            let from_setting = copy_in(mut client, "COPY d (a) FROM STDIN", [std.bytes.of_str("2\n")])
+            std.test.assert_eq_str("setting turns it on", from_setting, "copy in 0 [0] | COPY 1 | idle")
+            assert client.ask("SET tenax.copy_chunked = off") == "SET | idle"
+            let from_option = copy_in(mut client, "COPY d (a) FROM STDIN WITH (CHUNKED true)", [std.bytes.of_str("3\n")])
+            std.test.assert_eq_str("statement option turns it on", from_option, "copy in 0 [0] | COPY 1 | idle")
+            let bare = copy_in(mut client, "COPY d (a) FROM STDIN WITH (CHUNKED)", [std.bytes.of_str("4\n")])
+            std.test.assert_eq_str("chunked without a value", bare, "copy in 0 [0] | COPY 1 | idle")
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                (
+                    "COPY d (a) FROM STDIN WITH (CHUNKED true)",
+                    "ERROR 25001 chunked COPY cannot run inside a transaction block | failed",
+                ),
+                ("ROLLBACK", "ROLLBACK | idle"),
+                ("SET tenax.copy_chunked = on", "SET | idle"),
+                ("BEGIN", "BEGIN | open"),
+                (
+                    "COPY d (a) FROM STDIN",
+                    "ERROR 25001 chunked COPY cannot run inside a transaction block | failed",
+                ),
+                ("ROLLBACK", "ROLLBACK | idle"),
+                ("SET tenax.copy_chunked = off", "SET | idle"),
+                (
+                    "COPY d (a) FROM STDIN WITH (CHUNKED true); SELECT 1",
+                    "ERROR 25001 chunked COPY cannot run inside a transaction block | idle",
+                ),
+                ("SELECT a FROM d ORDER BY a", "(a:23/4 with a table) | [1] | [2] | [3] | [4] | SELECT 4 | idle"),
+            ])
+        }
+    }
+}
+
+test "chunked COPY committed rows are the ones its DETAIL names" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            verify.property(name: "chunked copy failure detail", seed: 918, trials: 12) { mut t =>
+                let _ = client.ask("DROP TABLE IF EXISTS chunked_d")
+                let made = client.ask("CREATE TABLE chunked_d (id int4 PRIMARY KEY, n int4, b text)")
+                if made != "CREATE TABLE | idle" { return false }
+                let fail_at = 1 + t.pick(13)
+                let data = ""
+                for id in 1..=13 {
+                    if id == fail_at {
+                        data.push("${id}\tx\tb\n")
+                    } else {
+                        data.push("${id}\t$id\t${std.text.repeat("z", 200_000)}\n")
+                    }
+                }
+                let said = copy_in(
+                    mut client,
+                    "COPY chunked_d (id, n, b) FROM STDIN WITH (CHUNKED true)",
+                    [std.bytes.of_str(data)],
+                )
+                let .Some(committed) = copy_detail_rows(said) else {
+                    t.show("said", said)
+                    return false
+                }
+                let rows = client.ask("SELECT id FROM chunked_d ORDER BY id")
+                t.show("fail_at", fail_at)
+                t.show("said", said.clone())
+                t.show("rows", rows.clone())
+                said.contains("ERROR 22P02")
+                    && said.contains("context COPY chunked_d, line ${fail_at}, column n: \"x\"")
+                    && rows == copy_expected_ids(committed)
+            }
+        }
+    }
+}
+
+test "a failed commit of a chunk counts that chunk as not committed" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let commits = std.sync.Shared.new_mutex<CopyCommitState>(CopyCommitState {})
+    defer std.sync.Shared.release_mutex(move commits)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), CopyFailCommits(commits), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE chunked_d (id int4 PRIMARY KEY, n int4, b text)") == "CREATE TABLE | idle"
+            let before = copy_commit_calls(commits)
+            copy_fail_commit_at(commits, before + 2)
+            let data = ""
+            for id in 1..=12 { data.push("${id}\t$id\t${std.text.repeat("z", 250_000)}\n") }
+            let said = copy_in(
+                mut client,
+                "COPY chunked_d (id, n, b) FROM STDIN WITH (CHUNKED true)",
+                [std.bytes.of_str(data)],
+            )
+            std.test.assert_msg(said.contains("ERROR "), said.clone())
+            std.test.assert_msg(said.contains(" detail 5 rows were committed before this error."), said)
+            std.test.assert_eq_str(
+                "failed chunk left out",
+                client.ask("SELECT id FROM chunked_d ORDER BY id"),
+                copy_expected_ids(5),
+            )
+        }
+    }
+}
+
+test "a chunked COPY ends when another session changes its table between two chunks" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let row = "\t${std.text.repeat("z", 400_000)}\n"
+            let cases: Vec<(str, str)> = [
+                ("SELECT 1", "COPY 12 | idle"),
+                (
+                    "ALTER TABLE moved ADD COLUMN c int4",
+                    "ERROR 55000 table \"moved\" was changed while COPY was loading it detail 6 rows were committed before this error. | idle",
+                ),
+            ]
+            for (change, wanted) in cases {
+                let client = select_client(cache.database)?
+                let rival = select_client(cache.database)?
+                let _ = client.ask("DROP TABLE IF EXISTS moved")
+                std.test.assert_eq_str("made", client.ask("CREATE TABLE moved (id int4 PRIMARY KEY, b text)"), "CREATE TABLE | idle")
+                let first = ""
+                for id in 1..=6 { first.push("$id$row") }
+                let second = ""
+                for id in 7..=12 { second.push("$id$row") }
+                let _ = client.talk([
+                    .Query("COPY moved (id, b) FROM STDIN WITH (CHUNKED true)"),
+                    .CopyData(std.bytes.of_str(first)),
+                ])
+                let _ = rival.ask(change)
+                let said = client.talk([.CopyData(std.bytes.of_str(second)), .CopyDone])
+                std.test.assert_eq_str(change, said, wanted)
+            }
+        }
+    }
+}
+
+test "a cancel stops a chunked file load between two chunks" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let cancels = std.sync.Shared.new_mutex<CopyCancelState>(CopyCancelState { after: 28 })
+    defer std.sync.Shared.release_mutex(move cancels)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), CopyInterruptAfter(cancels), parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles, CopyFilesCancelAfter(cancels) } {
+            let client = select_client(cache.database)?
+            assert client.ask("CREATE TABLE chunked_d (id int4 PRIMARY KEY, n int4, b text)") == "CREATE TABLE | idle"
+            let data = ""
+            for id in 1..=12 { data.push("${id}\t$id\t${std.text.repeat("z", 250_000)}\n") }
+            std.sys.Fs.write("/long.txt", std.bytes.of_str(data))?
+            let said = client.ask("COPY chunked_d (id, n, b) FROM '/long.txt' WITH (CHUNKED true)")
+            let .Some(committed) = copy_detail_rows(said) else {
+                std.test.assert_msg(false, said)
+                return
+            }
+            std.test.assert_msg(said.contains("ERROR 57014 "), said.clone())
+            std.test.assert_msg(committed > 0 && committed < 12, "committed $committed rows")
+            std.test.assert_eq_str(
+                "rows before the cancel",
+                client.ask("SELECT id FROM chunked_d ORDER BY id"),
+                copy_expected_ids(committed),
             )
         }
     }

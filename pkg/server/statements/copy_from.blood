@@ -3,6 +3,7 @@ namespace server
 priv const COPY_ROW_LIMIT: u64 = 1_000_000_000
 priv const COPY_ROWS_PER_INSERT: u64 = 1_024
 priv const COPY_BYTES_PER_INSERT: u64 = 1_048_576
+priv const COPY_CHUNK_BYTES: u64 = 1_048_576
 priv const COPY_ROW_COST: u64 = 64
 
 @derive(Eq, Show)
@@ -14,8 +15,12 @@ priv struct CopyLoadedRow {
 
 priv struct CopyInState {
     plan: plan.CopyFrom
+    body: parser.StatementBody
+    tables: binder.Tables
     reader: copy.Reader
     rows: u64 = 0
+    committed_rows: u64 = 0
+    chunked: bool = false
     is_ended: bool = false
     pending: Vec<CopyLoadedRow> = []
     pending_bytes: u64 = 0
@@ -66,7 +71,7 @@ priv fn copy_store_report(error: txn.Error) -> wire.Report needs { Interruption 
     match error {
         .TooBig(size) => {
             let message = "the transaction needs ${size.bytes} bytes, but it can have at most ${size.limit}"
-            let hint = "Use SET tenax.copy_chunked = on or COPY ... WITH (CHUNKED true) to load in parts."
+            let hint = "Load in several transactions with SET tenax.copy_chunked = on, or for this statement with WITH (CHUNKED true)."
             wire.Report { hint: .Some(hint), ..server_error("54000", message) }
         },
         _ => store_report(.Txn(error.clone())),
@@ -85,33 +90,41 @@ priv fn copy_from_at_once(mut b: Backend, copy_body: parser.Copy) -> Answer
     }
 }
 
-priv fn copy_start(mut b: Backend, copy_body: parser.Copy) -> (u8, u64)
+priv fn copy_prepare(mut b: Backend, copy_body: parser.Copy) -> CopyInState
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
     b.has_queried = true
     refresh_context(mut b.context)
+    if copy_body.place is .File(_) && !b.superuser { fail copy_file_denied(true) }
     let lent = b.borrow_transaction()?
     defer b.return_transaction(move lent)
     let around = surroundings(b)?
     let body = parser.StatementBody.Copy(copy_body.clone())
     let tables = look_up_tables(mut lent, body.clone(), around)?
-    let bound_now = bind_statement(body, tables, around, .NotAllowed)?
+    let bound_now = bind_statement(body.clone(), tables, around, .NotAllowed)?
     let .CopyFrom(copy_plan) = bound_now.body else {
         fail server_error("XX000", "the statement is not a COPY FROM")
     }
     if !b.superuser { fail only_for_superusers() }
     check_writable(b.context.settings, "COPY FROM")?
     let chunked = copy_plan.chunked ?? copy_chunked_on(b.context.settings)
-    if chunked { fail unsupported("a chunked COPY") }
+    if chunked && b.in_block { fail server_error("25001", "chunked COPY cannot run inside a transaction block") }
     let shape = copy_plan.shape.clone()
-    let format = copy_format_byte(shape)
-    let columns = shape.columns.len()
     let reader = copy.Reader.new(shape, COPY_ROW_LIMIT)
     b.memory.grow(lent.t.held_bytes())?
-    b.copy = .Some(CopyInState {
-        plan: copy_plan, reader, rows: 0, is_ended: false, pending: [], pending_bytes: 0,
-    })
+    CopyInState { plan: copy_plan, body, tables, reader, chunked }
+}
+
+priv fn copy_start(mut b: Backend, copy_body: parser.Copy) -> (u8, u64)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let state = copy_prepare(mut b, copy_body)?
+    let shape = state.plan.shape.clone()
+    let format = copy_format_byte(shape)
+    let columns = shape.columns.len()
+    b.copy = .Some(state)
     (format, columns)
 }
 
@@ -171,9 +184,82 @@ priv fn copy_failed_answer(
     move report: wire.Report,
 ) -> Answer {
     b.memory.running = 0
-    let report = if report.sqlstate == "57014" { copy_line_report(state, report) } else { report }
+    let report = copy_failure_report(state, move report)
     events.push(.Failed(report))
     Answer { events, pause: .None }
+}
+
+priv fn copy_failure_report(state: CopyInState, move report: wire.Report) -> wire.Report {
+    let report = if report.sqlstate == "57014" { copy_line_report(state, report) } else { report }
+    if !state.chunked { return report }
+    let committed = "${state.committed_rows} rows were committed before this error."
+    let detail = if report.detail is .Some(told) { "$told $committed" } else { committed }
+    wire.Report { detail: .Some(detail), ..report }
+}
+
+priv fn copy_from_file(mut b: Backend, copy_body: parser.Copy, path: str) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let events: Vec<wire.Event> = []
+    let outcome: Result<(), wire.Report> = try {
+        .Ok(copy_from_file_run(mut b, copy_body, path, mut events)?)
+    } catch { error => .Err(error) }
+    match outcome {
+        .Err(report) => {
+            events.push(.Failed(report))
+            Answer { events, pause: .None }
+        },
+        .Ok(_) => Answer { events, pause: .None },
+    }
+}
+
+priv fn copy_from_file_run(mut b: Backend, copy_body: parser.Copy, path: str, mut events: Vec<wire.Event>)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let state = copy_prepare(mut b, copy_body)?
+    let fd = copy_open_reading(path)?
+    defer copy_close_file_quiet(move fd)
+    let outcome: Result<(), wire.Report> = try {
+        .Ok(copy_from_file_data(mut b, mut state, fd, path, mut events)?)
+    } catch { error => .Err(error) }
+    match outcome {
+        .Err(report) => {
+            b.memory.running = 0
+            fail copy_failure_report(state, move report)
+        },
+        .Ok(_) => {
+            if copy.Reader.skipped_rows(state.reader) is .Some(notice) {
+                events.push(.Notice(copy_notice(notice)))
+            }
+            events.push(.Finished { tag: "COPY ${state.rows}" })
+            b.memory.running = 0
+        },
+    }
+}
+
+priv fn copy_from_file_data(
+    mut b: Backend,
+    mut state: CopyInState,
+    fd: std.os.Fd,
+    path: str,
+    mut events: Vec<wire.Event>,
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let offset: u64 = 0
+    loop {
+        if Interruption.cause() is .Some(_) { fail copy_line_report(state, cancellation_report()) }
+        let piece = std.bytes.Bytes.with_capacity(COPY_FILE_PIECE)
+        let count = Databases.read_file_at(fd, offset, COPY_FILE_PIECE, mut piece) catch {
+            error => fail copy_file_read_report(path, error),
+        }
+        if count == 0 { break }
+        offset += count
+        copy.Reader.push(mut state.reader, piece.view_of())
+        copy_step(mut b, mut state, mut events, false)?
+    }
+    copy_step(mut b, mut state, mut events, true)?
 }
 
 priv fn copy_in_failed(mut b: Backend, message: str) -> Answer {
@@ -254,7 +340,10 @@ priv fn copy_take(mut b: Backend, mut state: CopyInState, mut events: Vec<wire.E
             },
         }
     }
-    if finish || state.is_ended { copy_flush(mut b, mut state)? }
+    if finish || state.is_ended {
+        copy_flush(mut b, mut state)?
+        if state.chunked { copy_commit_chunk(mut b, mut state)? }
+    }
 }
 
 priv fn copy_flush(mut b: Backend, mut state: CopyInState)
@@ -264,7 +353,26 @@ priv fn copy_flush(mut b: Backend, mut state: CopyInState)
     if state.pending.is_empty() { return }
     let loaded = std.mem.take(mut state.pending)
     state.pending_bytes = 0
-    state.rows += copy_insert_rows(mut b, state.plan, move loaded)?
+    if state.committed_rows > 0 { copy_check_table(mut b, state)? }
+    let inserted = copy_insert_rows(mut b, state.plan, move loaded)?
+    state.rows += inserted.0
+    if state.chunked && inserted.1 >= COPY_CHUNK_BYTES { copy_commit_chunk(mut b, mut state)? }
+}
+
+priv fn copy_commit_chunk(mut b: Backend, mut state: CopyInState)
+    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if state.rows <= state.committed_rows { return }
+    if Interruption.cause() is .Some(_) { fail copy_line_report(state, cancellation_report()) }
+    let committed: Result<(), wire.Report> = try {
+        .Ok(b.commit_transaction()?)
+    } catch { report => .Err(report) }
+    match committed {
+        .Err(report) => fail report,
+        .Ok(_) => (),
+    }
+    state.committed_rows = state.rows
 }
 
 priv fn copy_row_bytes(expressions: Vec<plan.Expression>) -> u64 {
@@ -373,7 +481,19 @@ priv fn copy_row_expressions(
     Option.Some(expressions)
 }
 
-priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Vec<CopyLoadedRow>) -> u64
+priv fn copy_check_table(mut b: Backend, state: CopyInState)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let tables = look_up_same_tables(mut lent, state.tables)?
+    let bound_now = bind_statement(state.body.clone(), tables, surroundings(b)?, .NotAllowed)?
+    if bound_now.body is .CopyFrom(found) && found == state.plan { return }
+    fail server_error("55000", "table \"${state.plan.table}\" was changed while COPY was loading it")
+}
+
+priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Vec<CopyLoadedRow>) -> (u64, u64)
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
@@ -421,7 +541,7 @@ priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Ve
             fail copy_row_report(copy_plan.shape.relation, report, failed_at, contexts)
         }
     }
-    written
+    (written, lent.t.counted_bytes())
 }
 
 priv fn copy_row_report(relation: str, move report: wire.Report, at: u64, contexts: Vec<(u64, str)>) -> wire.Report {

@@ -1,9 +1,141 @@
 namespace server
 
+priv const COPY_FILE_PIECE: u64 = 65_536
+
+priv fn copy_file_denied(is_from: bool) -> wire.Report {
+    if is_from {
+        return wire.Report {
+            detail: .Some("Only roles with privileges of the \"pg_read_server_files\" role may COPY from a file."),
+            hint: .Some("Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."),
+            ..server_error("42501", "permission denied to COPY from a file")
+        }
+    }
+    wire.Report {
+        detail: .Some("Only roles with privileges of the \"pg_write_server_files\" role may COPY to a file."),
+        hint: .Some("Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."),
+        ..server_error("42501", "permission denied to COPY to a file")
+    }
+}
+
+priv fn copy_file_sqlstate(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "58P01",
+        .Denied => "42501",
+        .IsDir | .NotDir => "42809",
+        .Exists => "58P02",
+        .Other { code } => if code == std.os.ENAMETOOLONG {
+            "58P03"
+        } else if code == std.os.ENOSPC {
+            "53100"
+        } else {
+            "58030"
+        },
+        _ => "58030",
+    }
+}
+
+priv fn copy_file_hint(is_from: bool) -> str {
+    if is_from {
+        "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy."
+    } else {
+        "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."
+    }
+}
+
+priv fn copy_file_open_report(path: str, is_from: bool, error: std.sys.IoError) -> wire.Report {
+    let direction = if is_from { "reading" } else { "writing" }
+    let message = "could not open file \"$path\" for $direction: ${error.kind.message()}"
+    let hint: Option<str> = match error.kind {
+        .NotFound | .Denied => .Some(copy_file_hint(is_from)),
+        _ => .None,
+    }
+    wire.Report { hint, ..server_error(copy_file_sqlstate(error.kind), message) }
+}
+
+priv fn copy_file_read_report(path: str, error: std.sys.IoError) -> wire.Report {
+    let message = "could not read file \"$path\": ${error.kind.message()}"
+    server_error(copy_file_sqlstate(error.kind), message)
+}
+
+priv fn copy_file_write_report(path: str, error: std.sys.IoError) -> wire.Report {
+    let message = "could not write file \"$path\": ${error.kind.message()}"
+    server_error(copy_file_sqlstate(error.kind), message)
+}
+
+priv fn copy_close_file_quiet(move fd: std.os.Fd) needs { Databases } {
+    let _ = try Databases.close_file(move fd)
+}
+
+priv fn copy_open_reading(path: str) -> std.os.Fd needs { Databases } fails { wire.Report } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(Databases.open_file(path, .Read)?)
+    } catch { error => .Err(error) }
+    let fd = match opened {
+        .Err(error) => fail copy_file_open_report(path, true, error),
+        .Ok(fd) => fd,
+    }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(Databases.stat_file_fd(fd)?)
+    } catch { error => .Err(error) }
+    match found {
+        .Err(error) => {
+            copy_close_file_quiet(move fd)
+            fail copy_file_open_report(path, true, error)
+        },
+        .Ok(stat) => if stat.kind is .Dir {
+            copy_close_file_quiet(move fd)
+            fail server_error("42809", "\"$path\" is a directory")
+        },
+    }
+    fd
+}
+
+priv fn copy_open_writing(path: str) -> std.os.Fd needs { Databases } fails { wire.Report } {
+    if !path.starts_with("/") { fail server_error("42602", "relative path not allowed for COPY to file") }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(Databases.open_file(path, .Truncate)?)
+    } catch { error => .Err(error) }
+    let fd = match opened {
+        .Err(error) => fail copy_file_open_report(path, false, error),
+        .Ok(fd) => fd,
+    }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(Databases.stat_file_fd(fd)?)
+    } catch { error => .Err(error) }
+    match found {
+        .Err(error) => {
+            copy_close_file_quiet(move fd)
+            fail copy_file_open_report(path, false, error)
+        },
+        .Ok(stat) => if stat.kind is .Dir {
+            copy_close_file_quiet(move fd)
+            fail server_error("42809", "\"$path\" is a directory")
+        },
+    }
+    fd
+}
+
+priv fn copy_file_write_all(fd: std.os.Fd, path: str, mut bytes: Vec<u8>) needs { Databases } fails { wire.Report } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + COPY_FILE_PIECE, bytes.len())
+        Databases.write_file(fd, bytes[at..end]) catch {
+            error => fail copy_file_write_report(path, error),
+        }
+        at = end
+    }
+    bytes.clear()
+}
+
 priv fn run_copy(mut b: Backend, copy: parser.Copy) -> Answer
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
-    if copy.is_from { return copy_from_at_once(mut b, copy) }
+    if copy.is_from {
+        match copy.place.clone() {
+            .File(path) => return copy_from_file(mut b, copy, path),
+            _ => return copy_from_at_once(mut b, copy),
+        }
+    }
     copy_to_at_once(mut b, copy)
 }
 
@@ -32,8 +164,13 @@ priv fn advance_copy_portal(
     let rest: Vec<wire.Event> = []
     try {
         if is_from {
-            let (format, columns) = copy_start(mut b, copy)?
-            rest.push(.CopyIn { format, columns })
+            match copy.place.clone() {
+                .File(path) => copy_from_file_run(mut b, copy.clone(), path, mut rest)?,
+                _ => {
+                    let (format, columns) = copy_start(mut b, copy)?
+                    rest.push(.CopyIn { format, columns })
+                },
+            }
         } else {
             run_copy_to(mut b, copy, mut rest)?
         }
@@ -53,6 +190,12 @@ priv fn run_copy_to(mut b: Backend, wanted: parser.Copy, mut events: Vec<wire.Ev
 {
     b.has_queried = true
     refresh_context(mut b.context)
+    if wanted.place is .File(_) && !b.superuser { fail copy_file_denied(false) }
+    let is_file = wanted.place is .File(_)
+    let path = match wanted.place.clone() {
+        .File(given) => given.clone(),
+        _ => "",
+    }
     let lent = b.borrow_transaction()?
     defer b.return_transaction(move lent)
     let around = surroundings(b)?
@@ -81,52 +224,78 @@ priv fn run_copy_to(mut b: Backend, wanted: parser.Copy, mut events: Vec<wire.Ev
     }
     errdefer execution.close(mut lent.t)
     let writer = copy.Writer.new(shape)
-    let started: Vec<u8> = []
-    copy.Writer.start(writer, mut started)
-    let limit = b.context.memory_limit
-    let total: u64 = started.len()
-    if total > limit { fail answer_too_large(limit) }
-    events.push(.CopyOut { format: format_byte, columns: columns.len() })
-    let mark = events.len()
-    let headed = if shape.options.format is .Binary { std.mem.take(mut started) } else { [] }
-    if !started.is_empty() { events.push(.CopyData([started])) }
-    let rows: u64 = 0
-    loop {
-        let .Some(batch) = asked_batch(mut execution, mut lent.t, mut b.context, std.u64.MAX)? else { break }
-        tell_notices(std.mem.take(mut b.context.notices), mut events)
-        let trouble = batch.take_trouble()
-        let output = builtins.output_settings(b.context.styles, b.context.zone)
-        let chunks: Vec<Vec<u8>> = []
-        for row in 0..batch.count() {
-            let values_row = copy_row_values(columns, batch, row, output, field_format)?
-            let bytes = std.mem.take(mut headed)
-            let before = bytes.len()
-            copy.Writer.row(writer, values_row, mut bytes)
-            let added = bytes.len() - before
-            if total + added > limit {
+    if is_file {
+        let fd = copy_open_writing(path)?
+        defer copy_close_file_quiet(move fd)
+        let out: Vec<u8> = []
+        copy.Writer.start(writer, mut out)
+        if out.len() >= COPY_FILE_PIECE { copy_file_write_all(fd, path, mut out)? }
+        let rows: u64 = 0
+        loop {
+            let .Some(batch) = asked_batch(mut execution, mut lent.t, mut b.context, std.u64.MAX)? else { break }
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            let trouble = batch.take_trouble()
+            let output = builtins.output_settings(b.context.styles, b.context.zone)
+            for row in 0..batch.count() {
+                let values_row = copy_row_values(columns, batch, row, output, field_format)?
+                copy.Writer.row(writer, values_row, mut out)
+                if out.len() >= COPY_FILE_PIECE { copy_file_write_all(fd, path, mut out)? }
+            }
+            rows += batch.count()
+            b.memory.grow(execution.held_bytes() + lent.t.held_bytes())?
+            if move trouble is .Some(report) { fail report }
+        }
+        copy.Writer.end(writer, mut out)
+        if !out.is_empty() { copy_file_write_all(fd, path, mut out)? }
+        events.push(.Finished { tag: "COPY $rows" })
+    } else {
+        let started: Vec<u8> = []
+        copy.Writer.start(writer, mut started)
+        let limit = b.context.memory_limit
+        let total: u64 = started.len()
+        if total > limit { fail answer_too_large(limit) }
+        events.push(.CopyOut { format: format_byte, columns: columns.len() })
+        let mark = events.len()
+        let headed = if shape.options.format is .Binary { std.mem.take(mut started) } else { [] }
+        if !started.is_empty() { events.push(.CopyData([started])) }
+        let rows: u64 = 0
+        loop {
+            let .Some(batch) = asked_batch(mut execution, mut lent.t, mut b.context, std.u64.MAX)? else { break }
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            let trouble = batch.take_trouble()
+            let output = builtins.output_settings(b.context.styles, b.context.zone)
+            let chunks: Vec<Vec<u8>> = []
+            for row in 0..batch.count() {
+                let values_row = copy_row_values(columns, batch, row, output, field_format)?
+                let bytes = std.mem.take(mut headed)
+                let before = bytes.len()
+                copy.Writer.row(writer, values_row, mut bytes)
+                let added = bytes.len() - before
+                if total + added > limit {
+                    events.truncate(mark)
+                    fail answer_too_large(limit)
+                }
+                total += added
+                chunks.push(bytes)
+            }
+            if !chunks.is_empty() { events.push(.CopyData(chunks)) }
+            rows += batch.count()
+            b.memory.grow(total + execution.held_bytes() + lent.t.held_bytes())?
+            if move trouble is .Some(report) { fail report }
+        }
+        let ended = std.mem.take(mut headed)
+        let before_end = ended.len()
+        copy.Writer.end(writer, mut ended)
+        if !ended.is_empty() {
+            if total + ended.len() - before_end > limit {
                 events.truncate(mark)
                 fail answer_too_large(limit)
             }
-            total += added
-            chunks.push(bytes)
+            events.push(.CopyData([ended]))
         }
-        if !chunks.is_empty() { events.push(.CopyData(chunks)) }
-        rows += batch.count()
-        b.memory.grow(total + execution.held_bytes() + lent.t.held_bytes())?
-        if move trouble is .Some(report) { fail report }
+        events.push(.CopyDone)
+        events.push(.Finished { tag: "COPY $rows" })
     }
-    let ended = std.mem.take(mut headed)
-    let before_end = ended.len()
-    copy.Writer.end(writer, mut ended)
-    if !ended.is_empty() {
-        if total + ended.len() - before_end > limit {
-            events.truncate(mark)
-            fail answer_too_large(limit)
-        }
-        events.push(.CopyData([ended]))
-    }
-    events.push(.CopyDone)
-    events.push(.Finished { tag: "COPY $rows" })
 }
 
 priv fn copy_row_values(
