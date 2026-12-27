@@ -148,6 +148,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Row of a table of the cluster | `"sys"`, `"c"`, `u32` table, the key columns |
 | Server | `"sys"`, `"n"`, `u16` server |
 | Cancel mailbox | `"sys"`, `"x"`, `u16` server, and for a request the 10 bytes of the versionstamp |
+| Session key | `"sys"`, `"s"`, `u32` database, `u16` server |
 
 * A table without a primary key has one key column, the hidden row ID, written like a `uuid`. All 128 bits are random.
 * What follows the key of a row begins with a byte that says what it is. `01` is a piece number. All others are free.

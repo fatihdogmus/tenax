@@ -35,6 +35,7 @@ pub enum Step {
     Pause(u64)
     Cancel { process: i32, secret: Vec<u8> }
     FindDatabase(str)
+    EnterDatabase(str, u32, u16)
     Close
 }
 
@@ -45,9 +46,20 @@ pub struct StatementEnd {
     pub sqlstate: str
 }
 
+priv struct Opening {
+    user: str
+    database_name: str
+    database_raw: Vec<u8>
+    superuser: bool
+    known: settings.Settings
+    parameters: Vec<(str, str)>
+    database_oid: u32
+}
+
 priv enum Question {
     Account(Vec<u8>)
     Open(wire.StartupRequest)
+    Entering(Opening)
 }
 
 @derive(Copy)
@@ -87,6 +99,8 @@ pub struct Connection {
     priv cancel_request: Option<Step>
     priv served: Option<Served>
     priv ends: Vec<StatementEnd>
+    priv session: Option<(u32, u16)>
+    priv entered: Option<u32>
     priv is_lost: bool
     priv is_closed: bool
 }
@@ -107,10 +121,14 @@ pub fn Connection.new(move start: ConnectionStart) -> Connection {
         cancel_request: .None,
         served: .None,
         ends: [],
+        session: .None,
+        entered: .None,
         is_lost: false,
         is_closed: false,
     }
 }
+
+pub fn Connection.session_info(c: Connection) -> Option<(u32, u16)> { c.session }
 
 pub fn Connection.push(mut c: Connection, bytes: [u8]) {
     if !c.is_closed { c.reader.push(bytes) }
@@ -158,17 +176,28 @@ pub fn Connection.reserved(c: Connection) -> u64 {
 pub fn Connection.refuse_login(mut c: Connection, move report: wire.Report) { c.refusal = .Some(fatal(report)) }
 
 pub fn Connection.answer_database(mut c: Connection, answer: DatabaseAnswer) {
+    if c.question is .Some(.Entering(_)) && answer is .Entered { database } {
+        c.entered = .Some(database)
+        return
+    }
     let .Some(report) = database_refusal(c.question, answer) else { return }
     c.refuse_login(report)
 }
 
 priv fn database_refusal(question: Option<Question>, answer: DatabaseAnswer) -> Option<wire.Report> {
-    let .Some(.Open(request)) = question else { return .None }
+    match question {
+        .Some(.Open(request)) => answer_refusal(request.database, answer),
+        .Some(.Entering(opening)) => answer_refusal(opening.database_raw, answer),
+        _ => .None,
+    }
+}
+
+priv fn answer_refusal(database: [u8], answer: DatabaseAnswer) -> Option<wire.Report> {
     match answer {
-        .Found => .None,
-        .Missing => .Some(missing_database(request.database)),
-        .NotUsable => .Some(unusable_database(request.database)),
-        .NoAnswer => .Some(unanswered_database(request.database)),
+        .Found | .Entered { .. } => .None,
+        .Missing => .Some(missing_database(database)),
+        .NotUsable => .Some(unusable_database(database)),
+        .NoAnswer => .Some(unanswered_database(database)),
         .TooManyWaiting => .Some(too_many_clients()),
     }
 }
@@ -307,7 +336,33 @@ priv fn Connection.advance_login(mut c: Connection) -> Option<Step> needs { Data
                 c.question = .Some(.Open(request))
                 return .Some(.FindDatabase(name))
             }
-            let answer: wire.LoginEvent = try { c.open(request)? } catch { report => .Refused(fatal(report)) }
+            let opening = match (try c.prepare_open(request)) {
+                .Ok(opening) => opening,
+                .Err(report) => {
+                    c.tell_login(.Refused(fatal(report)), 0)
+                    return .None
+                },
+            }
+            let (server, _): (u16, u32) = wire.process_parts(c.process)
+            let database = opening.database_oid
+            if Databases.session_count(database, server) > 0 {
+                Databases.session_open(database, server)
+                let answer = c.finish_open(move opening, database, server)
+                c.tell_login(answer, 0)
+                return .None
+            }
+            let name = opening.database_name.clone()
+            c.question = .Some(.Entering(opening))
+            return .Some(.EnterDatabase(name, database, server))
+        },
+        .Some(.Entering(opening)) => {
+            let .Some(database) = c.entered else {
+                c.question = .Some(.Entering(opening))
+                return .None
+            }
+            c.entered = .None
+            let (server, _): (u16, u32) = wire.process_parts(c.process)
+            let answer = c.finish_open(move opening, database, server)
             c.tell_login(answer, 0)
             return .None
         },
@@ -329,23 +384,43 @@ priv fn database_to_find(request: wire.StartupRequest) -> Option<str> needs { Da
     (try std.bytes.to_str(request.database)).ok()
 }
 
-priv fn Connection.open(
+priv fn Connection.prepare_open(
     mut c: Connection,
     request: wire.StartupRequest,
-) -> wire.LoginEvent needs { Databases, Directory, types.Zones } fails { wire.Report } {
+) -> Opening needs { Databases, Directory, types.Zones } fails { wire.Report } {
     let role = Directory.role(request.user) ?? fail missing_role(request.user)
+    let database_name = std.text.from_utf8_lossy(request.database)
     let database_oid = Databases.named(request.database) ?? fail missing_database(request.database)
     let known = c.start_settings(request, role.superuser)?
     let parameters = known.report_all()
-    let identity = Identity {
+    c.secret.truncate(request.secret_length)
+    Opening {
         user: std.text.from_utf8_lossy(request.user),
-        database: std.text.from_utf8_lossy(request.database),
-        database_oid,
+        database_name,
+        database_raw: request.database.clone(),
         superuser: role.superuser,
+        known,
+        parameters,
+        database_oid,
+    }
+}
+
+priv fn Connection.finish_open(
+    mut c: Connection,
+    move opening: Opening,
+    database: u32,
+    server: u16,
+) -> wire.LoginEvent {
+    let Opening { user, database_name, superuser, known, parameters, .. } = move opening
+    c.session = .Some((database, server))
+    let identity = Identity {
+        user,
+        database: database_name,
+        database_oid: database,
+        superuser,
         process: c.process,
         server_version: c.server_version.clone(),
     }
-    c.secret.truncate(request.secret_length)
     let served = Served {
         session: wire.Session.new(),
         backend: Backend.new(identity, known, c.sizes.largest_answer),

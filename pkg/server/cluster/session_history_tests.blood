@@ -1,0 +1,792 @@
+namespace server
+
+priv const DBH_NAMES: [str; 2] = ["a", "b"]
+priv const DBH_NEVER: u64 = 18_446_744_073_709_551_615
+priv const DBH_SEED: u64 = 7_400_000
+
+priv layer DbhParser: parser_ffi.SqlParser {
+    fn tree(sql: str) -> parser_ffi.Tree fails { parser_ffi.Error } {
+        let prefix = "DROP DATABASE "
+        if !sql.starts_with(prefix) {
+            fail parser_ffi.Error { message: "syntax error", cursor: 1, sqlstate: "42601" }
+        }
+        let body = "{\"DropdbStmt\":{\"dbname\":\"${sql[prefix.len()..]}\"}}"
+        parser_ffi.Tree {
+            json: std.bytes.of_str("{\"version\":180006,\"stmts\":[{\"stmt\":${body}}]}"),
+            fingerprints: [111],
+        }
+    }
+}
+
+priv struct DbhSocket {
+    door: Door
+    key: u64
+    watch: Watch
+    is_accepted: bool
+    arrived: Vec<u8>
+    has_ended: bool
+    heard: Vec<u8>
+    is_closed: bool
+    is_room_told: bool
+}
+
+priv struct DbhWorld {
+    sockets: Vec<DbhSocket>
+    started: Vec<Job>
+    finished: Vec<Job>
+    news: Vec<ClusterNews>
+    entries: Vec<LogEntry>
+    passed_on: Vec<CancelRequest>
+    closed_doors: Vec<Door>
+}
+
+priv struct DbhClient {
+    server: u64
+    socket: i32
+    database: str
+    is_open: bool = false
+    is_closed: bool = false
+    process_server: u16 = 0
+}
+
+priv struct DbhStoreControl {
+    is_silent: bool = false
+    begins: u64 = 0
+}
+
+priv fn dbh_new_world() -> std.sync.Shared<std.sync.Mutex<DbhWorld>> {
+    std.sync.Shared.new_mutex<DbhWorld>(DbhWorld {
+        sockets: [],
+        started: [],
+        finished: [],
+        news: [],
+        entries: [],
+        passed_on: [],
+        closed_doors: [],
+    })
+}
+
+priv fn dbh_waiting_at(w: DbhWorld, door: Door) -> Option<u64> {
+    for at in 0..w.sockets.len() {
+        if w.sockets[at].door == door && !w.sockets[at].is_accepted { return .Some(at) }
+    }
+    .None
+}
+
+priv fn dbh_occur(mut w: DbhWorld, mut into: Vec<Occurrence>) {
+    for door in [Door.Clients, Door.Health] {
+        if dbh_waiting_at(w, door) is .Some(_) && !w.closed_doors.contains(door) { into.push(.Arrival(door)) }
+    }
+    for at in 0..w.sockets.len() {
+        let watch = w.sockets[at].watch
+        let can_read = watch is .Read | .ReadAndWrite && (!w.sockets[at].arrived.is_empty() || w.sockets[at].has_ended)
+        let is_news = !(watch is .WriteAndHangup) || !w.sockets[at].is_room_told
+        let can_write = watch is .Write | .ReadAndWrite | .WriteAndHangup && is_news
+        if can_write { w.sockets[at].is_room_told = true }
+        let is_gone = w.sockets[at].has_ended && !(watch is .Nothing | .Write)
+        if can_read || can_write || is_gone {
+            into.push(.Ready { key: w.sockets[at].key, can_read, can_write, is_gone })
+        }
+    }
+    if !w.finished.is_empty() { into.push(.StatementFinished) }
+    if !w.news.is_empty() { into.push(.NewsFromCluster) }
+}
+
+priv fn dbh_accept_in(mut w: DbhWorld, door: Door) -> Accepted {
+    let .Some(at) = dbh_waiting_at(w, door) else { return .Nobody }
+    w.sockets[at].is_accepted = true
+    .Socket(at.to_i32())
+}
+
+priv fn dbh_watch_in(mut w: DbhWorld, socket: i32, key: u64, watch: Watch) -> bool {
+    let at = socket.to_u64()
+    if at >= w.sockets.len() || w.sockets[at].is_closed { return false }
+    w.sockets[at].key = key
+    w.sockets[at].watch = watch
+    w.sockets[at].is_room_told = false
+    true
+}
+
+priv fn dbh_read_in(mut w: DbhWorld, socket: i32, mut into: std.bytes.Bytes, most: u64) -> Flow {
+    let at = socket.to_u64()
+    if at >= w.sockets.len() || w.sockets[at].is_closed { return .Failed }
+    let count = std.num.min(most, w.sockets[at].arrived.len())
+    if count == 0 { return if w.sockets[at].has_ended { .Ended } else { .Blocked } }
+    into.push_bytes(w.sockets[at].arrived.view_range(0, count))
+    w.sockets[at].arrived.drop_front(count)
+    .Moved(count)
+}
+
+priv fn dbh_write_in(mut w: DbhWorld, socket: i32, bytes: [u8]) -> Flow {
+    let at = socket.to_u64()
+    if at >= w.sockets.len() || w.sockets[at].is_closed { return .Ended }
+    if bytes.is_empty() { return .Blocked }
+    w.sockets[at].heard.push_bytes(bytes)
+    .Moved(bytes.len())
+}
+
+priv fn dbh_connect(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>) -> i32 {
+    stage.with_mutex { mut w =>
+        w.sockets.push(DbhSocket {
+            door: .Clients,
+            key: 0,
+            watch: .Nothing,
+            is_accepted: false,
+            arrived: [],
+            has_ended: false,
+            heard: [],
+            is_closed: false,
+            is_room_told: false,
+        })
+        (w.sockets.len() - 1).to_i32()
+    }
+}
+
+priv fn dbh_arrive(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, socket: i32, bytes: Vec<u8>) {
+    stage.with_mutex { mut w =>
+        let at = socket.to_u64()
+        if at < w.sockets.len() { w.sockets[at].arrived.push_bytes(bytes) }
+    }
+}
+
+priv fn dbh_hang_up(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, socket: i32) {
+    stage.with_mutex { mut w =>
+        let at = socket.to_u64()
+        if at < w.sockets.len() { w.sockets[at].has_ended = true }
+    }
+}
+
+priv fn dbh_take_heard(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, socket: i32) -> Vec<u8> {
+    stage.with_mutex { mut w =>
+        let at = socket.to_u64()
+        if at >= w.sockets.len() { [] } else { std.mem.take(mut w.sockets[at].heard) }
+    }
+}
+
+priv fn dbh_is_closed(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, socket: i32) -> bool {
+    stage.with_mutex { mut w =>
+        let at = socket.to_u64()
+        at < w.sockets.len() && w.sockets[at].is_closed
+    }
+}
+
+priv fn dbh_take_job(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>) -> Option<Job> {
+    stage.with_mutex { mut w => w.started.try_remove(0) }
+}
+
+priv fn dbh_finish_job(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, move job: Job) {
+    stage.with_mutex { mut w => w.finished.push(move job) }
+}
+
+priv fn dbh_tell_news(stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>, move news: ClusterNews) {
+    stage.with_mutex { mut w => w.news.push(move news) }
+}
+
+priv layer DbhStage(
+    state: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    requests: std.sync.Channel<DatabaseRequest>,
+): Sockets, StatementTasks, Cluster {
+    fn wait(_until: Option<u64>, mut into: Vec<Occurrence>) {
+        state.with_mutex { mut w => dbh_occur(mut w, mut into) }
+    }
+    fn set_door(door: Door, state_of_door: DoorState) -> bool {
+        state.with_mutex { mut w =>
+            w.closed_doors.retain({ closed => closed != door })
+            if !(state_of_door is .Open) { w.closed_doors.push(door) }
+        }
+        true
+    }
+    fn accept(door: Door) -> Accepted { state.with_mutex { mut w => dbh_accept_in(mut w, door) } }
+    fn watch(socket: i32, key: u64, watch: Watch) -> bool {
+        state.with_mutex { mut w => dbh_watch_in(mut w, socket, key, watch) }
+    }
+    fn read(socket: i32, mut into: std.bytes.Bytes, most: u64) -> Flow {
+        state.with_mutex { mut w => dbh_read_in(mut w, socket, mut into, most) }
+    }
+    fn write(socket: i32, bytes: std.bytes.Bytes, from: u64) -> Flow {
+        state.with_mutex { mut w => dbh_write_in(mut w, socket, bytes.view_range(from, bytes.len())) }
+    }
+    fn close(socket: i32) {
+        state.with_mutex { mut w =>
+            let at = socket.to_u64()
+            if at < w.sockets.len() {
+                w.sockets[at].is_closed = true
+                w.sockets[at].watch = .Nothing
+            }
+        }
+    }
+    fn start(move job: Job) { state.with_mutex { mut w => w.started.push(move job) } }
+    fn finished(mut into: Vec<Job>) {
+        state.with_mutex { mut w => into.append_move(std.mem.take(mut w.finished)) }
+    }
+    fn interrupt(_key: u64, _by: storage.InterruptedBy, _now: u64) {}
+    fn news(mut into: Vec<ClusterNews>) {
+        state.with_mutex { mut w => into.append_move(std.mem.take(mut w.news)) }
+    }
+    fn pass_on(move request: CancelRequest) -> bool {
+        state.with_mutex { mut w => w.passed_on.push(move request) }
+        true
+    }
+    fn look_up(move request: DatabaseRequest) -> bool { requests.try_send(move request).is_ok() }
+}
+
+priv layer DbhLog(state: std.sync.Shared<std.sync.Mutex<DbhWorld>>): ServerLog {
+    fn write(move entry: LogEntry) { state.with_mutex { mut w => w.entries.push(move entry) } }
+}
+
+priv layer DbhTold(state: std.sync.Shared<std.sync.Mutex<DbhWorld>>): ClusterTold {
+    fn tell(move news: ClusterNews) { state.with_mutex { mut w => w.news.push(move news) } }
+}
+
+priv layer DbhImpatient(until: u64): Interruption needs { std.sys.Clock } {
+    fn cause() -> Option<InterruptCause> { if std.sys.Clock.now() >= until { .Some(.Canceled) } else { .None } }
+}
+
+priv layer DbhGatedStore(control: std.sync.Shared<std.sync.Mutex<DbhStoreControl>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let is_silent = control.with_mutex { mut held =>
+            held.begins += 1
+            held.is_silent
+        }
+        if is_silent { fail storage.KvError { code: 1031 } }
+        storage.KvStore.begin(options)?
+    }
+    ..
+}
+
+priv fn dbh_server() -> Server {
+    Server.new(ServerStart {
+        version: "18.6",
+        settings: [("TimeZone", "Etc/UTC")],
+        salt_secret: Vec.filled(32, 7),
+        iterations: 1,
+        limits: Limits { running_statements: 2, waiting_statements: 4, leave_time: 0, ..Limits {} },
+        sizes: Sizes { commit_tasks: 1, ..Sizes {} },
+        port: 5432,
+        health_port: .None,
+    })
+}
+
+priv fn dbh_turn(
+    mut server: Server,
+    stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    requests: std.sync.Channel<DatabaseRequest>,
+    open: OpenDatabases,
+) -> Option<Ending>
+    needs { std.sys.Clock, std.sys.Random }
+{
+    provide {
+        DbhStage(stage, requests),
+        DbhLog(stage),
+        Databases.Live(open),
+        Directory.Listed,
+        types.Zones.Drawn,
+    } { server.turn() }
+}
+
+priv fn dbh_run_job(
+    move job: Job,
+    stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    actor: u64,
+    open: OpenDatabases,
+    control: std.sync.Shared<std.sync.Mutex<DbhStoreControl>>,
+)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random }
+{
+    provide {
+        storage.SimKvStore(world, actor),
+        DbhGatedStore(control),
+        Databases.Live(open),
+        Directory.Listed,
+        DbhImpatient(std.sys.Clock.now() + 300 * MILLISECOND),
+        types.Zones.Drawn,
+    } { job.run() }
+    dbh_finish_job(stage, move job)
+}
+
+priv fn dbh_catalog_task(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    actor: u64,
+    sizes: ClusterSizes,
+    stop: std.sync.WaitFlag,
+    requests: std.sync.Channel<DatabaseRequest>,
+    open: OpenDatabases,
+    stage: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    gate: FormatGate,
+    control: std.sync.Shared<std.sync.Mutex<DbhStoreControl>>,
+)
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let tables = start_boot()
+    provide {
+        storage.SimKvStore(world, actor),
+        DbhGatedStore(control),
+        DbhTold(stage),
+    } {
+        gate.take_number()
+        keep_catalog(sizes, gate, tables, [], open, requests, stop)
+    }
+}
+
+priv fn dbh_in_span(key: [u8], span: storage.Span) -> bool {
+    !(std.bytes.cmp(key, span.begin) is .Less) && std.bytes.cmp(key, span.end) is .Less
+}
+
+priv fn dbh_has_session_key(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32, server: u16) -> bool {
+    let wanted = storage.session_key(database, server)
+    let rows = world.with_mutex { mut w => w.contents() }
+    for at in 0..rows.len() {
+        if std.bytes.eq(rows.key(at), wanted) { return true }
+    }
+    false
+}
+
+priv fn dbh_has_database_session_key(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32) -> bool {
+    let rows = world.with_mutex { mut w => w.contents() }
+    let span = storage.database_sessions_span(database)
+    for at in 0..rows.len() {
+        if dbh_in_span(rows.key(at), span) { return true }
+    }
+    false
+}
+
+priv fn dbh_prefix_empty(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32) -> bool {
+    let prefix: Vec<u8> = []
+    storage.push_database(mut prefix, database)
+    let rows = world.with_mutex { mut w => w.contents() }
+    for at in 0..rows.len() {
+        if std.bytes.starts_with(rows.key(at), prefix) { return false }
+    }
+    true
+}
+
+priv fn dbh_session_key_count(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>) -> u64 {
+    let rows = world.with_mutex { mut w => w.contents() }
+    let span = storage.all_sessions_span()
+    let count: u64 = 0
+    for at in 0..rows.len() {
+        if dbh_in_span(rows.key(at), span) { count += 1 }
+    }
+    count
+}
+
+priv fn dbh_listed(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, name: str) -> bool needs { std.sys.Clock } {
+    provide { storage.SimKvStore(world, 0) } {
+        match (try catalog.find_database(name, catalog.CatalogSettings {})) {
+            .Ok(found) => found is .Some(_),
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn dbh_oid_in(known: Vec<(str, u32)>, name: str) -> Option<u32> {
+    for (other, oid) in known {
+        if other == name { return .Some(oid) }
+    }
+    .None
+}
+
+priv fn dbh_check(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    clients: Vec<DbhClient>,
+    known: Vec<(str, u32)>,
+) -> bool
+    needs { std.sys.Clock }
+{
+    for client in clients {
+        if !client.is_open { continue }
+        let .Some(oid) = dbh_oid_in(known, client.database) else { return false }
+        if !dbh_has_session_key(world, oid, client.process_server) { return false }
+        if !dbh_listed(world, client.database) { return false }
+    }
+    for (name, oid) in known {
+        if dbh_listed(world, name) { continue }
+        if !dbh_prefix_empty(world, oid) { return false }
+        if dbh_has_database_session_key(world, oid) { return false }
+    }
+    true
+}
+
+priv fn dbh_update_clients(
+    mut clients: Vec<DbhClient>,
+    stage0: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    stage1: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+) {
+    for at in 0..clients.len() {
+        if clients[at].is_closed { continue }
+        let bytes = if clients[at].server == 0 {
+            dbh_take_heard(stage0, clients[at].socket)
+        } else {
+            dbh_take_heard(stage1, clients[at].socket)
+        }
+        if !bytes.is_empty() {
+            for frame in frames_in(bytes, 0) {
+                if frame.kind == 'K' && frame.body.len() >= 4 {
+                    let process = std.bytes.load_i32_be(frame.body, 0)
+                    let (server, _): (u16, u32) = wire.process_parts(process)
+                    clients[at].process_server = server
+                }
+                if frame.kind == 'Z' { clients[at].is_open = true }
+                if frame.kind == 'E' && !clients[at].is_open { clients[at].is_closed = true }
+            }
+        }
+        let is_closed = if clients[at].server == 0 {
+            dbh_is_closed(stage0, clients[at].socket)
+        } else {
+            dbh_is_closed(stage1, clients[at].socket)
+        }
+        if is_closed && !clients[at].is_open { clients[at].is_closed = true }
+    }
+}
+
+priv fn dbh_hang_client(
+    mut clients: Vec<DbhClient>,
+    at: u64,
+    stage0: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+    stage1: std.sync.Shared<std.sync.Mutex<DbhWorld>>,
+) {
+    if clients[at].is_closed { return }
+    if clients[at].server == 0 { dbh_hang_up(stage0, clients[at].socket) } else { dbh_hang_up(stage1, clients[at].socket) }
+    clients[at].is_open = false
+    clients[at].is_closed = true
+}
+
+priv fn dbh_history(mut t: std.Tape) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, parser_ffi.SqlParser }
+    fails { catalog.Error, types.Damaged }
+{
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    let tables = start_boot()
+    let settings = catalog.CatalogSettings {}
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let (first_oid, second_oid): (u32, u32) = provide { storage.SimKvStore(world, 0) } {
+        catalog.start_cluster(tables, settings)?
+        let first = catalog.create_database("a", tables, oids, settings)?
+        let second = catalog.create_database("b", tables, oids, settings)?
+        (first, second)
+    }
+    let known: Vec<(str, u32)> = [("a", first_oid), ("b", second_oid)]
+    let open0 = OpenDatabases.new(empty_facts()?, Limits {}.statement_memory)
+    errdefer OpenDatabases.release(move open0)
+    let open1 = OpenDatabases.new(empty_facts()?, Limits {}.statement_memory)
+    let stage0 = dbh_new_world()
+    let stage1 = dbh_new_world()
+    let requests0 = std.sync.Channel.unbounded<DatabaseRequest>()
+    let requests1 = std.sync.Channel.unbounded<DatabaseRequest>()
+    let gate0 = FormatGate.new()
+    let gate1 = FormatGate.new()
+    let stop0 = std.sync.WaitFlag.new()
+    let stop1 = std.sync.WaitFlag.new()
+    let control = std.sync.Shared.new_mutex<DbhStoreControl>(DbhStoreControl {})
+    let sizes = ClusterSizes {}
+    dbh_tell_news(stage0, .Number { number: 1, until: DBH_NEVER })
+    dbh_tell_news(stage1, .Number { number: 2, until: DBH_NEVER })
+    let server0 = dbh_server()
+    let server1 = dbh_server()
+    let outcome = scope {
+        let catalog0 = fork {
+            dbh_catalog_task(world, 1, sizes, stop0, requests0, open0, stage0, gate0, control)
+        }
+        let catalog1 = fork {
+            dbh_catalog_task(world, 2, sizes, stop1, requests1, open1, stage1, gate1, control)
+        }
+        for _ in 0..30 {
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            let _ = dbh_turn(mut server1, stage1, requests1, open1)
+            std.tasks.fiber_sleep(MILLISECOND)
+        }
+        let clients: Vec<DbhClient> = []
+        let is_good = true
+        let first_socket = dbh_connect(stage0)
+        dbh_arrive(stage0, first_socket, startup_at("postgres", "a"))
+        clients.push(DbhClient { server: 0, socket: first_socket, database: "a" })
+        let first_tries: u64 = 0
+        while !clients[0].is_open && first_tries < 120 {
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            std.tasks.fiber_sleep(MILLISECOND)
+            dbh_update_clients(mut clients, stage0, stage1)
+            first_tries += 1
+        }
+        if !clients[0].is_open { is_good = false }
+        let second_socket = dbh_connect(stage0)
+        dbh_arrive(stage0, second_socket, startup_at("postgres", "b"))
+        clients.push(DbhClient { server: 0, socket: second_socket, database: "b" })
+        let second_tries: u64 = 0
+        while is_good && !clients[1].is_open && second_tries < 120 {
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            std.tasks.fiber_sleep(MILLISECOND)
+            dbh_update_clients(mut clients, stage0, stage1)
+            second_tries += 1
+        }
+        if !clients[1].is_open { is_good = false }
+        if is_good {
+            dbh_arrive(stage0, clients[1].socket, query_bytes("DROP DATABASE a"))
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            match dbh_take_job(stage0) {
+                .Some(job) => dbh_run_job(move job, stage0, world, 1, open0, control),
+                .None => (),
+            }
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            dbh_update_clients(mut clients, stage0, stage1)
+            if !dbh_listed(world, "a") || !dbh_check(world, clients, known) { is_good = false }
+        }
+        if is_good {
+            dbh_tell_news(stage0, .Number { number: 3, until: DBH_NEVER })
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            let third_socket = dbh_connect(stage0)
+            dbh_arrive(stage0, third_socket, startup_at("postgres", "a"))
+            clients.push(DbhClient { server: 0, socket: third_socket, database: "a" })
+            let third_tries: u64 = 0
+            while !clients[2].is_open && third_tries < 120 {
+                let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                std.tasks.fiber_sleep(MILLISECOND)
+                dbh_update_clients(mut clients, stage0, stage1)
+                third_tries += 1
+            }
+            if !clients[2].is_open || !dbh_check(world, clients, known) { is_good = false }
+        }
+        let steps = 1 + t.pick(5)
+        if is_good {
+            for _ in 0..steps {
+                let choice = t.pick(10)
+                if choice < 3 {
+                    let which = t.pick(2)
+                    let name = DBH_NAMES[t.pick(2)]
+                    let socket = if which == 0 { dbh_connect(stage0) } else { dbh_connect(stage1) }
+                    if which == 0 {
+                        dbh_arrive(stage0, socket, startup_at("postgres", name))
+                        let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                    } else {
+                        dbh_arrive(stage1, socket, startup_at("postgres", name))
+                        let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                    }
+                    clients.push(DbhClient { server: which, socket, database: name.clone() })
+                    if t.bool() { std.tasks.fiber_sleep(MILLISECOND) }
+                } else if choice < 6 {
+                    let live: Vec<u64> = []
+                    for at in 0..clients.len() { if !clients[at].is_closed { live.push(at) } }
+                    if !live.is_empty() {
+                        let at = live[t.pick(live.len())]
+                        let which = clients[at].server
+                        dbh_hang_client(mut clients, at, stage0, stage1)
+                        if which == 0 {
+                            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                        } else {
+                            let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                        }
+                    }
+                } else if choice < 8 {
+                    let open_ones: Vec<u64> = []
+                    for at in 0..clients.len() {
+                        if clients[at].is_open && !clients[at].is_closed { open_ones.push(at) }
+                    }
+                    if !open_ones.is_empty() {
+                        let at = open_ones[t.pick(open_ones.len())]
+                        let target = DBH_NAMES[t.pick(2)]
+                        let query = "DROP DATABASE $target"
+                        let which = clients[at].server
+                        if which == 0 {
+                            dbh_arrive(stage0, clients[at].socket, query_bytes(query))
+                            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                            match dbh_take_job(stage0) {
+                                .Some(job) => dbh_run_job(move job, stage0, world, 1, open0, control),
+                                .None => (),
+                            }
+                            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                        } else {
+                            dbh_arrive(stage1, clients[at].socket, query_bytes(query))
+                            let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                            match dbh_take_job(stage1) {
+                                .Some(job) => dbh_run_job(move job, stage1, world, 2, open1, control),
+                                .None => (),
+                            }
+                            let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                        }
+                    }
+                } else if choice < 9 {
+                    let which = t.pick(2)
+                    let number: u16 = if which == 0 { (7 + t.pick(2)).to_u16() } else { (9 + t.pick(2)).to_u16() }
+                    if which == 0 {
+                        dbh_tell_news(stage0, .Number { number, until: DBH_NEVER })
+                        let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                    } else {
+                        dbh_tell_news(stage1, .Number { number, until: DBH_NEVER })
+                        let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                    }
+                }
+                let pumps = t.pick(4)
+                for _ in 0..pumps {
+                    let _ = dbh_turn(mut server0, stage0, requests0, open0)
+                    let _ = dbh_turn(mut server1, stage1, requests1, open1)
+                    std.tasks.fiber_sleep(MILLISECOND)
+                }
+                dbh_update_clients(mut clients, stage0, stage1)
+                if !dbh_check(world, clients, known) {
+                    is_good = false
+                    break
+                }
+            }
+        }
+        for at in 0..clients.len() { dbh_hang_client(mut clients, at, stage0, stage1) }
+        for _ in 0..60 {
+            let _ = dbh_turn(mut server0, stage0, requests0, open0)
+            let _ = dbh_turn(mut server1, stage1, requests1, open1)
+            std.tasks.fiber_sleep(MILLISECOND)
+        }
+        dbh_update_clients(mut clients, stage0, stage1)
+        stop0.notify_all()
+        stop1.notify_all()
+        requests0.close()
+        requests1.close()
+        std.tasks.fiber_sleep(MILLISECOND)
+        let _ = catalog0.join_ok()
+        let _ = catalog1.join_ok()
+        is_good && dbh_session_key_count(world) == 0 && dbh_check(world, clients, known)
+    }
+    std.sync.Channel.release(move requests0)
+    std.sync.Channel.release(move requests1)
+    OpenDatabases.release(move open0)
+    OpenDatabases.release(move open1)
+    std.sync.Shared.release_mutex(move control)
+    std.sync.Shared.release_mutex(move stage0)
+    std.sync.Shared.release_mutex(move stage1)
+    outcome
+}
+
+test "drawn logins, logouts and drops on two servers keep session keys and never drop a busy database" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, ClusterRandom(DBH_SEED + seed), DbhParser } {
+        check_cluster_fibers()
+        assert dbh_history(mut t)?
+    }
+}
+
+test "a login waits behind the last logout of its database while the catalog task takes no work" {
+    let left = DatabaseRequest { client: 0, name: "", since: 0, job: .Leave { database: 5, server: 1 } }
+    let entered = DatabaseRequest { client: 77, name: "a", since: 0, job: .Enter { database: 5, server: 1 } }
+    let other = DatabaseRequest { client: 78, name: "b", since: 0 }
+    let handed: Vec<DatabaseRequest> = []
+    let facts = empty_facts()?
+    let stage = dbh_new_world()
+    let requests = std.sync.Channel.new<DatabaseRequest>(2)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, ClusterRandom(1) } {
+        let open = OpenDatabases.new(move facts, Limits {}.statement_memory)
+        let server = dbh_server()
+        for _ in 0..2 { let _ = requests.try_send(other.clone()) }
+        server.looked_for = [left.clone(), entered.clone()]
+        let _ = dbh_turn(mut server, stage, requests, open)
+        requests.drain(mut handed)
+        let _ = dbh_turn(mut server, stage, requests, open)
+        requests.drain(mut handed)
+        OpenDatabases.release(move open)
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move stage)
+    assert handed == [other.clone(), other, left, entered]
+}
+
+test "the parser of the drawn logins reads a drop as the real one does" {
+    for name in DBH_NAMES {
+        let query = "DROP DATABASE ${name}"
+        let simulated: Vec<parser.StatementBody> = provide { DbhParser } { sim_bodies(query) }
+        let real: Vec<parser.StatementBody> = provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+            sim_bodies(query)
+        }
+        std.test.assert_msg(!real.is_empty() && simulated == real, "${query} is read differently")
+    }
+}
+
+priv fn dbh_silent_case() -> bool
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { catalog.Error, types.Damaged }
+{
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    let tables = start_boot()
+    let settings = catalog.CatalogSettings {}
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let database: u32 = provide { storage.SimKvStore(world, 0) } {
+        catalog.start_cluster(tables, settings)?
+        catalog.create_database("a", tables, oids, settings)?
+    }
+    let open = OpenDatabases.new(empty_facts()?, Limits {}.statement_memory)
+    let stage = dbh_new_world()
+    let requests = std.sync.Channel.unbounded<DatabaseRequest>()
+    let gate = FormatGate.new()
+    let stop = std.sync.WaitFlag.new()
+    let control = std.sync.Shared.new_mutex<DbhStoreControl>(DbhStoreControl {})
+    let sizes = ClusterSizes {}
+    dbh_tell_news(stage, .Number { number: 1, until: DBH_NEVER })
+    let server = dbh_server()
+    let outcome = scope {
+        let catalog_task = fork {
+            dbh_catalog_task(world, 1, sizes, stop, requests, open, stage, gate, control)
+        }
+        for _ in 0..30 {
+            let _ = dbh_turn(mut server, stage, requests, open)
+            std.tasks.fiber_sleep(MILLISECOND)
+        }
+        let clients: Vec<DbhClient> = []
+        let first_socket = dbh_connect(stage)
+        dbh_arrive(stage, first_socket, startup_at("postgres", "a"))
+        clients.push(DbhClient { server: 0, socket: first_socket, database: "a" })
+        let is_first = false
+        let tries: u64 = 0
+        while !is_first && tries < 120 {
+            let _ = dbh_turn(mut server, stage, requests, open)
+            std.tasks.fiber_sleep(MILLISECOND)
+            dbh_update_clients(mut clients, stage, stage)
+            is_first = clients[0].is_open
+            tries += 1
+        }
+        let first_open = is_first
+        let has_key = dbh_has_session_key(world, database, 1)
+        control.with_mutex { mut held => held.is_silent = true }
+        let before = control.with_mutex { mut held => held.begins }
+        let second_socket = dbh_connect(stage)
+        dbh_arrive(stage, second_socket, startup_at("postgres", "a"))
+        clients.push(DbhClient { server: 0, socket: second_socket, database: "a" })
+        let is_second = false
+        let tries2: u64 = 0
+        while !is_second && tries2 < 20 {
+            let _ = dbh_turn(mut server, stage, requests, open)
+            dbh_update_clients(mut clients, stage, stage)
+            is_second = clients[1].is_open
+            tries2 += 1
+        }
+        let after = control.with_mutex { mut held => held.begins }
+        control.with_mutex { mut held => held.is_silent = false }
+        let without_storage = after == before
+        for at in 0..clients.len() { dbh_hang_client(mut clients, at, stage, stage) }
+        for _ in 0..80 {
+            let _ = dbh_turn(mut server, stage, requests, open)
+            std.tasks.fiber_sleep(MILLISECOND)
+        }
+        stop.notify_all()
+        requests.close()
+        std.tasks.fiber_sleep(MILLISECOND)
+        let _ = catalog_task.join_ok()
+        first_open && has_key && is_second && without_storage && dbh_session_key_count(world) == 0
+    }
+    std.sync.Channel.release(move requests)
+    OpenDatabases.release(move open)
+    std.sync.Shared.release_mutex(move control)
+    std.sync.Shared.release_mutex(move stage)
+    outcome
+}
+
+test "logins to a database with open sessions go on while FoundationDB does not answer" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.tasks.SimClock, ClusterRandom(1),
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        check_cluster_fibers()
+        std.test.assert_msg(dbh_silent_case() ?? false, "the second login needed FoundationDB")
+    }
+}

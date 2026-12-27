@@ -154,9 +154,9 @@ All these times follow a clock that stands still while the computer sleeps. A vi
 
 ## Databases
 
-The databases of the cluster are the rows of `pg_database`. The server keeps the open ones in memory and never reads FoundationDB to answer a login that names one of them. A client may name any usable database, also one that another server created a moment ago. If the server does not know it, the login waits while the catalog task looks it up. This happens only after the user and the password are checked, so a stranger cannot find out which databases exist.
+The databases of the cluster are the rows of `pg_database`. The server keeps the open ones in memory and chooses a login's database there. If the server does not know the name, or nobody on this server number is in that database yet, the login waits while the catalog task looks it up or writes the session key. A client may name any usable database, also one that another server created a moment ago. This happens only after the user and the password are checked, so a stranger cannot find out which databases exist.
 
-| What the look-up finds | The client gets |
+| What the look-up or enter finds | The client gets |
 |---|---|
 | A usable database | its session, and the database stays open |
 | No such database | `3D000 database "..." does not exist` |
@@ -164,7 +164,7 @@ The databases of the cluster are the rows of `pg_database`. The server keeps the
 | No answer from FoundationDB in a few seconds | `58030 could not look up database "..." in FoundationDB` |
 | 256 look-ups wait already | `53300 sorry, too many clients already` |
 
-Only what was found is remembered. A name that was missing is looked up again the next time. Each login has a look-up of its own, so a client that goes away does not disturb another one that waits for the same database.
+Only what was found is remembered. A name that was missing is looked up again the next time. Each login has a request of its own, so a client that goes away does not disturb another one that waits for the same database.
 
 ## An unknown stored format
 
