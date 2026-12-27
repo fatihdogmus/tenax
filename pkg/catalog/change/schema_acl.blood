@@ -1,0 +1,195 @@
+namespace catalog
+
+priv const SCHEMA_USAGE: u8 = 1
+priv const SCHEMA_CREATE: u8 = 2
+priv const SCHEMA_ALL: u8 = 3
+priv const ACL_PUBLIC: u32 = 0
+priv const NO_ROLE: u32 = 0xFFFFFFFF
+
+@derive(Copy, Eq, Show)
+pub enum SchemaAclOutcome {
+    Updated
+    Denied
+    NothingGranted
+    NothingRevoked
+}
+
+@derive(Copy, Eq, Show)
+priv struct AclEntry {
+    grantee: u32
+    grantor: u32
+    rights: u8
+}
+
+pub fn TxnCatalog.grant_schema_acl(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    command: u32,
+    schema: u32,
+    is_grant: bool,
+    rights: u8,
+    grantees: Vec<u32>,
+    role: Option<u32>,
+    is_superuser: bool,
+) -> SchemaAclOutcome needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let rows = txn_rows(mut t, c.database(), PG_NAMESPACE, [schema])?
+    if rows.is_empty() { fail damaged("schema $schema has no row in pg_namespace") }
+    let found = rows[0].clone()
+    let row = found.row.clone()
+    let owner = row.oid(2) catch { types.Damaged { reason } => fail damaged(reason) }
+    let roles = role_rows(mut t)?
+    let old: Vec<AclEntry> = match row.cells[3].clone() {
+        .Some(stored) => parse_acl_cell(stored, roles.clone())?,
+        .None => default_acl(owner, schema),
+    }
+    let is_owner_role = match role {
+        .Some(id) => id == owner,
+        .None => false,
+    }
+    if !is_superuser && !is_owner_role {
+        if !acl_has_any(old.clone(), role) { return .Denied }
+        if is_grant { return .NothingGranted }
+        return .NothingRevoked
+    }
+    let grantor = owner
+    let kept = old
+    for grantee in grantees {
+        kept = acl_updated(kept, grantee, grantor, rights, is_grant)
+    }
+    let text = format_acl(kept, roles)?
+    row.cells[3] = .Some(std.bytes.of_str(text))
+    let writer = writer_of(c, command)
+    put_row(mut t, writer, PG_NAMESPACE, found.pieces, row)?
+    .Updated
+}
+
+priv fn default_acl(owner: u32, schema: u32) -> Vec<AclEntry> {
+    let entries: Vec<AclEntry> = [AclEntry { grantee: owner, grantor: owner, rights: SCHEMA_ALL }]
+    if schema == PUBLIC_SCHEMA || schema == PG_CATALOG_SCHEMA {
+        entries.push(AclEntry { grantee: ACL_PUBLIC, grantor: owner, rights: SCHEMA_USAGE })
+    }
+    entries
+}
+
+priv fn acl_has_any(entries: Vec<AclEntry>, role: Option<u32>) -> bool {
+    let id: u32 = role ?? NO_ROLE
+    for entry in entries {
+        if (entry.grantee == ACL_PUBLIC || entry.grantee == id) && entry.rights != 0 { return true }
+    }
+    false
+}
+
+priv fn acl_updated(entries: Vec<AclEntry>, grantee: u32, grantor: u32, rights: u8, is_grant: bool) -> Vec<AclEntry> {
+    let out: Vec<AclEntry> = []
+    let found = false
+    for entry in entries {
+        if entry.grantee == grantee && entry.grantor == grantor {
+            found = true
+            let now: u8 = if is_grant { entry.rights | rights } else { entry.rights & (SCHEMA_ALL ^ rights) }
+
+            if now != 0 { out.push(AclEntry { rights: now, ..entry }) }
+        } else {
+            out.push(entry)
+        }
+    }
+    if !found && is_grant && rights != 0 {
+        out.push(AclEntry { grantee, grantor, rights })
+    }
+    out
+}
+
+priv fn parse_acl_cell(stored: Vec<u8>, roles: Vec<RoleName>) -> Vec<AclEntry> fails { Error } {
+    let text = std.bytes.to_str(stored) catch { std.Malformed { .. } => fail damaged("the ACL of a schema is not text") }
+    parse_acl_text(text, roles)?
+}
+
+priv fn parse_acl_text(text: str, roles: Vec<RoleName>) -> Vec<AclEntry> fails { Error } {
+    let entries: Vec<AclEntry> = []
+    if !text.starts_with("{") || !text.ends_with("}") {
+        fail damaged("the ACL of a schema has no braces")
+    }
+    let inner = text[1..text.len() - 1].clone()
+    if inner.is_empty() { return entries }
+    for part in inner.split(",") {
+        let entry = part.trim().clone()
+        let equals = entry.find("=") catch { std.NotFound { .. } => fail damaged("an ACL entry has no equals") }
+        let slash = entry.find_from("/", equals + 1) catch {
+            std.NotFound { .. } => fail damaged("an ACL entry has no slash"),
+        }
+        let grantee_name = entry[..equals].clone()
+        let rights_text = entry[equals + 1..slash].clone()
+        let grantor_name = entry[slash + 1..].clone()
+        let grantee = acl_subject_oid(roles.clone(), grantee_name)?
+        let grantor = acl_subject_oid(roles.clone(), grantor_name)?
+        entries.push(AclEntry { grantee, grantor, rights: acl_rights_of(rights_text)? })
+    }
+    entries
+}
+
+priv fn acl_subject_oid(roles: Vec<RoleName>, raw: str) -> u32 fails { Error } {
+    if raw.is_empty() { return ACL_PUBLIC }
+    let name = unquote_acl_name(raw)
+    let .Some(oid) = role_named(roles, name) else {
+        fail damaged("a schema ACL names a role that does not exist")
+    }
+    oid
+}
+
+priv fn acl_rights_of(text: str) -> u8 fails { Error } {
+    let rights: u8 = 0
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte == 'U' {
+            rights = rights | SCHEMA_USAGE
+        } else if byte == 'C' {
+            rights = rights | SCHEMA_CREATE
+        } else {
+            fail damaged("a schema ACL has an unknown right")
+        }
+    }
+    rights
+}
+
+priv fn unquote_acl_name(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        return raw[1..raw.len() - 1].clone().replace("\"\"", "\"")
+    }
+    raw.clone()
+}
+
+priv fn format_acl(entries: Vec<AclEntry>, roles: Vec<RoleName>) -> str fails { Error } {
+    let pieces: Vec<str> = []
+    for entry in entries {
+        let grantee = acl_subject_name(roles.clone(), entry.grantee)?
+        let grantor = acl_subject_name(roles.clone(), entry.grantor)?
+        pieces.push("${grantee}=${acl_rights_text(entry.rights)}/${grantor}")
+    }
+    "{${std.text.join(pieces, ",")}}"
+}
+
+priv fn acl_subject_name(roles: Vec<RoleName>, oid: u32) -> str fails { Error } {
+    if oid == ACL_PUBLIC { return "" }
+    if role_with_oid(roles, oid) is .Some(name) { return put_acl_name(name) }
+    fail damaged("a schema ACL names a role that does not exist")
+}
+
+priv fn put_acl_name(name: str) -> str {
+    let safe = true
+    for at in 0..name.len() {
+        let byte = name.byte(at)
+        let in_lower = byte >= 'a' && byte <= 'z'
+        let in_upper = byte >= 'A' && byte <= 'Z'
+        let in_digit = byte >= '0' && byte <= '9'
+        let is_safe = in_lower || in_upper || in_digit || byte == '_'
+        if !is_safe { safe = false }
+    }
+    if safe { return name.clone() }
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn acl_rights_text(rights: u8) -> str {
+    let text = ""
+    if (rights & SCHEMA_USAGE) != 0 { text.push("U") }
+    if (rights & SCHEMA_CREATE) != 0 { text.push("C") }
+    text
+}
