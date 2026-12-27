@@ -1,0 +1,128 @@
+namespace catalog
+
+priv fn temporary_keys_in(world: Shared<Mutex<storage.SimWorld>>, span: storage.Span) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = []
+    let rows = cat_contents(world)
+    for at in 0..rows.len() {
+        let key = rows.key(at)
+        if !(std.bytes.cmp(key, span.begin) is .Less) && std.bytes.cmp(key, span.end) is .Less {
+            keys.push(key.to_vec())
+        }
+    }
+    keys
+}
+
+priv fn temporary_session(
+    oids: OidSource,
+    cache: CatalogCache,
+    renewals: txn.Renewals,
+    session: u32,
+) -> (TemporaryObjects, u32) needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    errdefer t.roll_back()
+    let c = TxnCatalog.open(cache)
+    errdefer c.close()
+    c.adopt(TemporaryObjects.new(1, session))
+    let command = t.begin_command()
+    let schema = c.create_temporary_schema(oids, command, "pg_temp_$session")?
+    let table = c.create_table(mut t, oids, command, NewTable {
+        schema,
+        name: "t",
+        columns: cat_columns(),
+        key: [1],
+        temporary: true,
+        on_commit: .DeleteRows,
+    })?
+    let columns: Vec<IndexColumn> = [IndexColumn { column: 1 }]
+    let _ = c.create_index(mut t, oids, command, NewIndex { table, name: "t_pkey", columns, is_primary: true })?
+    let key = storage.temporary_owner_key(1, session)
+    let value = storage.temporary_owner_value(schema)
+    t.write(command, key, .Set(value)) catch { error => fail Error.Txn(move error) }
+    t.end_command(command)
+    let objects = c.temporary_objects()
+    c.close()
+    let _ = cat_finish(move t, .Ok(()))
+    (objects, table)
+}
+
+test "two sessions own their temporary tables and their keys, and forgetting one clears only its range" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let before = cat_contents(world)
+        let (first, first_table) = temporary_session(oids, cache, renewals, 5)?
+        let (second, second_table) = temporary_session(oids, cache, renewals, 6)?
+        assert first_table != second_table
+        assert temporary_keys_in(world, storage.temporary_all_span()).len() == 2
+        std.test.assert_eq_str("no catalog key changed", cat_footprint(before, cat_contents(world), database), "")
+        let loaded = cat_loaded(database)?
+        assert !loaded.contains("pg_temp_5") && !loaded.contains("pg_temp_6")
+        let row_key: Vec<u8> = []
+        storage.push_row_key_of(mut row_key, .Temporary { server: 1, session: 5, table: first_table }, b"\x01")
+        cat_put(row_key, b"row")?
+        let other: Vec<u8> = []
+        storage.push_row_key_of(mut other, .Temporary { server: 1, session: 6, table: second_table }, b"\x01")
+        cat_put(other, b"row")?
+        assert temporary_keys_in(world, storage.temporary_session_span(1, 5)).len() == 2
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = TxnCatalog.open(cache)
+        c.adopt(first.clone())
+        let own = try c.look_up(mut t, { held, mut uses => cat_relation_oid(held, "pg_temp_5.t", mut uses) })
+        let other_found = try c.look_up(mut t, { held, mut uses => cat_relation_oid(held, "pg_temp_6.t", mut uses) })
+        let good = try c.verify_temporary(mut t)
+        c.close()
+        t.roll_back()
+        assert settled(move good)?
+        assert settled(move own)? == .Some(first_table) && settled(move other_found)? is .None
+        assert temporary_keys_in(world, storage.temporary_session_span(1, 5)).len() == 2
+        forget_temporary(1, 5, CatalogSettings {})
+        assert temporary_keys_in(world, storage.temporary_session_span(1, 5)).is_empty()
+        assert temporary_keys_in(world, storage.temporary_session_span(1, 6)).len() == 2
+    }
+}
+
+test "a missing or changed owner key does not match the session's temporary schema" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = CatalogCache.open(database, CatalogSettings {})?
+        defer CatalogCache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let (objects, _) = temporary_session(oids, cache, renewals, 5)?
+        let key = storage.temporary_owner_key(1, 5)
+        let wrong = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let c = TxnCatalog.open(cache)
+        c.adopt(objects.clone())
+        let command = wrong.begin_command()
+        wrong.write(command, key, .Set(storage.temporary_owner_value(999))) catch { error => std.test.assert_msg(false, "$error") }
+        wrong.end_command(command)
+        c.close()
+        let _ = cat_finish(move wrong, .Ok(()))
+        let check = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let seen = TxnCatalog.open(cache)
+        seen.adopt(objects.clone())
+        let wrong_matches = try seen.verify_temporary(mut check)
+        seen.close()
+        check.roll_back()
+        assert !settled(move wrong_matches)?
+        forget_temporary(1, 5, CatalogSettings {})
+        let erased = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        let seen_after = TxnCatalog.open(cache)
+        seen_after.adopt(objects)
+        let missing_matches = try seen_after.verify_temporary(mut erased)
+        seen_after.close()
+        erased.roll_back()
+        assert !settled(move missing_matches)?
+    }
+}

@@ -31,6 +31,8 @@ name key:          (db, "v", "n", namespace_oid, kind, name)                    
 reference key:     (db, "r", table_oid, index_id, idx_cols...)                     -> never stored, only used in conflict ranges
 children key:      (db, "k", constraint_oid, referenced_cols...)                   -> never stored, only used in conflict ranges
 sequence:          (db, "s", sequence_oid)                                         -> (next_block_start, seq_epoch)
+temporary owner:   ("sys", "t", server, session)                                   -> format byte, u32 OID of the session's temporary schema
+temporary row:     ("sys", "t", server, session, table, 1, pk_cols...)             -> versioned row payload
 txn marker:        ("sys", "m", shard_byte, epoch_bucket, txn_id)                  -> 0x01 committed | 0x00 fenced (never committed)
 marker watermark:  ("sys", "m_gc_watermark")                                       -> u64 epoch_bucket
 renewal key:       ("sys", "renewal")                                              -> never stored, only used in conflict ranges
@@ -43,7 +45,7 @@ cancel mailbox:    ("sys", "x", server_no)                                      
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), and [servers and their mailboxes](foundationdb.md#cancel-requests).
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), [servers and their mailboxes](foundationdb.md#cancel-requests), and temporary tables, whose rows and owner key lie in one range per session and are cleared when the session ends or its server's record is erased.
 
 **One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
@@ -149,6 +151,8 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Server | `"sys"`, `"n"`, `u16` server |
 | Cancel mailbox | `"sys"`, `"x"`, `u16` server, and for a request the 10 bytes of the versionstamp |
 | Session key | `"sys"`, `"s"`, `u32` database, `u16` server |
+| Temporary owner | `"sys"`, `"t"`, `u16` server, `u32` session |
+| Temporary row | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` 1, the key columns |
 
 * A table without a primary key has one key column, the hidden row ID, written like a `uuid`. All 128 bits are random.
 * What follows the key of a row begins with a byte that says what it is. `01` is a piece number. All others are free.
