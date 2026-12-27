@@ -194,15 +194,18 @@ static bool find_functions_of_copies(const char *path, struct client_functions *
 	return has_all;
 }
 
-bool tenax_fdb_load(const char *path, uint32_t threads)
+bool tenax_fdb_load(const char *name, uint32_t threads)
 {
 	struct client_functions found[MOST_CLIENTS];
+	Dl_info file;
 
-	if (threads < 1 || threads > MOST_CLIENTS || !find_functions(path, &found[0]))
+	if (threads < 1 || threads > MOST_CLIENTS || !find_functions(name, &found[0]))
 		return false;
 	if (client_count > 0)
 		return true;
-	if (!find_functions_of_copies(path, &found[1], threads - 1))
+	if (dladdr((void *) found[0].setup_network, &file) == 0)
+		return false;
+	if (!find_functions_of_copies(file.dli_fname, &found[1], threads - 1))
 		return false;
 	for (uint32_t at = 0; at < threads; at++) {
 		clients[at].fdb = found[at];
