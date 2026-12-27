@@ -1,0 +1,305 @@
+namespace binder
+
+priv struct AssignedExpression {
+    value: plan.Expression
+    state: CollationState
+}
+
+priv struct AssignedList {
+    values: Vec<plan.Expression>
+    state: CollationState
+}
+
+priv fn collation_needs_pass(collation: u32) -> bool {
+    collation != 0 && collation != DEFAULT_COLLATION && collation != C_COLLATION
+}
+
+priv fn has_invalid_collation(built_ins: catalog.BuiltIns, expression: plan.Expression) -> bool {
+    let type = expression.result_type()
+    own_collation(built_ins, type.oid) != 0 && type.collation == 0
+}
+
+priv fn list_has_invalid_collation(built_ins: catalog.BuiltIns, expressions: Vec<plan.Expression>) -> bool {
+    for expression in expressions {
+        if has_invalid_collation(built_ins, expression) { return true }
+    }
+    false
+}
+
+priv fn list_needs_collation_assignment(
+    built_ins: catalog.BuiltIns,
+    expressions: Vec<plan.Expression>,
+) -> bool {
+    for expression in expressions {
+        if needs_collation_assignment(built_ins, expression) { return true }
+    }
+    false
+}
+
+priv fn needs_collation_assignment(built_ins: catalog.BuiltIns, expression: plan.Expression) -> bool {
+    let result_type = expression.result_type()
+    if collation_needs_pass(result_type.collation) { return true }
+    if result_type.collation == 0 && own_collation(built_ins, result_type.oid) != 0 { return true }
+    match expression {
+        .Collate { .. } => true,
+        .Constant { .. } | .Parameter { .. } | .Column { .. } | .CaseTest { .. } => false,
+        .Call(call) => {
+            collation_needs_pass(call.collation) || list_needs_collation_assignment(built_ins, call.arguments)
+        },
+        .IsDistinct(call) => {
+            collation_needs_pass(call.collation) || list_needs_collation_assignment(built_ins, call.arguments)
+        },
+        .InList(list) => {
+            collation_needs_pass(list.collation) || needs_collation_assignment(built_ins, list.operand)
+                || list_needs_collation_assignment(built_ins, list.items)
+        },
+        .Relabel { operand, .. } | .ViaText { operand, .. } | .Not { operand, .. } | .IsNull { operand, .. } => {
+            needs_collation_assignment(built_ins, operand)
+        },
+        .And { parts, .. } | .Or { parts, .. } => list_needs_collation_assignment(built_ins, parts),
+        .Coalesce { choices, .. } => list_needs_collation_assignment(built_ins, choices),
+        .Extreme { arguments, .. } => list_needs_collation_assignment(built_ins, arguments),
+        .Case { operand, branches, otherwise, .. } => {
+            if operand is .Some(inside) {
+                if needs_collation_assignment(built_ins, inside) { return true }
+            }
+            for branch in branches {
+                if needs_collation_assignment(built_ins, branch.condition)
+                    || needs_collation_assignment(built_ins, branch.result) {
+                    return true
+                }
+            }
+            needs_collation_assignment(built_ins, otherwise)
+        },
+    }
+}
+
+priv fn assign_expression_list(
+    built_ins: catalog.BuiltIns,
+    move expressions: Vec<plan.Expression>,
+) -> AssignedList fails { wire.Report } {
+    let values: Vec<plan.Expression> = Vec.with_capacity(expressions.len())
+    let state = empty_collation_state()
+    for expression in move expressions {
+        let assigned = assign_collations(built_ins, move expression)?
+        state = merge_collation_state(state, assigned.state, built_ins)?
+        values.push(assigned.value)
+    }
+    AssignedList { values, state }
+}
+
+@inline(never)
+priv fn assign_collations(
+    built_ins: catalog.BuiltIns,
+    move expression: plan.Expression,
+) -> AssignedExpression fails { wire.Report } {
+    if !needs_collation_assignment(built_ins, expression) {
+        let state = collation_state_from_type(expression.result_type(), expression.place())
+        return AssignedExpression { value: expression, state }
+    }
+    match move expression {
+        .Call(call) => assign_call(built_ins, move call)?,
+        .Relabel { operand, type, is_explicit, at } => {
+            let assigned = assign_collations(built_ins, move operand)?
+            let state = node_collation_state(built_ins, type.oid, assigned.state, at)
+            let rebuilt = plan.Expression.Relabel {
+                operand: assigned.value,
+                type: with_state_collation(type, state),
+                is_explicit,
+                at,
+            }
+            AssignedExpression { value: rebuilt, state }
+        },
+        .ViaText { operand, type, is_explicit, at } => {
+            let assigned = assign_collations(built_ins, move operand)?
+            let state = node_collation_state(built_ins, type.oid, assigned.state, at)
+            let rebuilt = plan.Expression.ViaText {
+                operand: assigned.value,
+                type: with_state_collation(type, state),
+                is_explicit,
+                at,
+            }
+            AssignedExpression { value: rebuilt, state }
+        },
+        .Collate { operand, type, at } => {
+            let assigned = assign_collations(built_ins, move operand)?
+            let state = CollationState {
+                collation: type.collation,
+                strength: .Explicit,
+                at: position_value(at),
+                other_collation: 0,
+                other_at: 0,
+            }
+            let rebuilt = plan.Expression.Collate { operand: assigned.value, type, at }
+            AssignedExpression { value: rebuilt, state }
+        },
+        .Not { operand, at } => {
+            let assigned = assign_collations(built_ins, move operand)?
+            let rebuilt = plan.Expression.Not { operand: assigned.value, at }
+            AssignedExpression { value: rebuilt, state: empty_collation_state() }
+        },
+        .IsNull { operand, is_negated, at } => {
+            let assigned = assign_collations(built_ins, move operand)?
+            let rebuilt = plan.Expression.IsNull { operand: assigned.value, is_negated, at }
+            AssignedExpression { value: rebuilt, state: empty_collation_state() }
+        },
+        .And { parts, at } => {
+            let merged = assign_expression_list(built_ins, move parts)?
+            let rebuilt = plan.Expression.And { parts: merged.values, at }
+            AssignedExpression { value: rebuilt, state: empty_collation_state() }
+        },
+        .Or { parts, at } => {
+            let merged = assign_expression_list(built_ins, move parts)?
+            let rebuilt = plan.Expression.Or { parts: merged.values, at }
+            AssignedExpression { value: rebuilt, state: empty_collation_state() }
+        },
+        .IsDistinct(call) => assign_distinct_call(built_ins, move call)?,
+        .InList(list) => assign_in_list(built_ins, move list)?,
+        .Coalesce { choices, type, at } => {
+            let merged = assign_expression_list(built_ins, move choices)?
+            let state = node_collation_state(built_ins, type.oid, merged.state, at)
+            let rebuilt = plan.Expression.Coalesce {
+                choices: merged.values,
+                type: with_state_collation(type, state),
+                at,
+            }
+            AssignedExpression { value: rebuilt, state }
+        },
+        .Extreme { is_greatest, arguments, function, type, at, .. } => {
+            let merged = assign_expression_list(built_ins, move arguments)?
+            let input_collation = state_collation(merged.state)
+            let invalid = input_collation == 0 && list_has_invalid_collation(built_ins, merged.values)
+            let state = node_collation_state(built_ins, type.oid, merged.state, at)
+            let rebuilt = plan.Expression.Extreme {
+                is_greatest,
+                arguments: merged.values,
+                function,
+                type: with_state_collation(type, state),
+                at,
+                collation_indeterminate: collation_is_indeterminate(merged.state) || invalid,
+            }
+            AssignedExpression { value: rebuilt, state }
+        },
+        .Case { operand, branches, otherwise, type, at } => {
+            assign_case(built_ins, move operand, move branches, move otherwise, type, at)?
+        },
+        leaf => assign_leaf(move leaf),
+    }
+}
+
+priv fn assign_leaf(move expression: plan.Expression) -> AssignedExpression {
+    let state = collation_state_from_type(expression.result_type(), expression.place())
+    AssignedExpression { value: expression, state }
+}
+
+priv fn with_state_collation(type: plan.ColumnType, state: CollationState) -> plan.ColumnType {
+    plan.ColumnType { collation: state_collation(state), ..type }
+}
+
+@inline(never)
+priv fn assign_call(built_ins: catalog.BuiltIns, move call: plan.Call) -> AssignedExpression fails { wire.Report } {
+    let plan.Call { function, arguments, type, written, at, .. } = move call
+    let merged = assign_expression_list(built_ins, move arguments)?
+    let input_collation = state_collation(merged.state)
+    let invalid = input_collation == 0 && list_has_invalid_collation(built_ins, merged.values)
+    let state = node_collation_state(built_ins, type.oid, merged.state, at)
+    let rebuilt = plan.Call {
+        function,
+        arguments: merged.values,
+        type: with_state_collation(type, state),
+        collation: input_collation,
+        collation_indeterminate: collation_is_indeterminate(merged.state) || invalid,
+        written,
+        at,
+    }
+    AssignedExpression { value: plan.Expression.Call(rebuilt), state }
+}
+
+@inline(never)
+priv fn assign_distinct_call(
+    built_ins: catalog.BuiltIns,
+    move call: plan.Call,
+) -> AssignedExpression fails { wire.Report } {
+    let plan.Call { function, arguments, type, written, at, .. } = move call
+    let merged = assign_expression_list(built_ins, move arguments)?
+    let input_collation = state_collation(merged.state)
+    let invalid = input_collation == 0 && list_has_invalid_collation(built_ins, merged.values)
+    let rebuilt = plan.Call {
+        function,
+        arguments: merged.values,
+        type,
+        collation: input_collation,
+        collation_indeterminate: collation_is_indeterminate(merged.state) || invalid,
+        written,
+        at,
+    }
+    AssignedExpression { value: plan.Expression.IsDistinct(rebuilt), state: empty_collation_state() }
+}
+
+@inline(never)
+priv fn assign_in_list(built_ins: catalog.BuiltIns, move list: plan.InList) -> AssignedExpression
+    fails { wire.Report }
+{
+    let plan.InList { function, operand, items, is_negated, at, .. } = move list
+    let assigned_operand = assign_collations(built_ins, move operand)?
+    let state = assigned_operand.state
+    let kept: Vec<plan.Expression> = Vec.with_capacity(items.len())
+    for item in move items {
+        let assigned = assign_collations(built_ins, move item)?
+        state = merge_collation_state(state, assigned.state, built_ins)?
+        kept.push(assigned.value)
+    }
+    let input_collation = state_collation(state)
+    let invalid = input_collation == 0
+        && (has_invalid_collation(built_ins, assigned_operand.value)
+            || list_has_invalid_collation(built_ins, kept))
+    let rebuilt = plan.InList {
+        function,
+        operand: assigned_operand.value,
+        items: kept,
+        is_negated,
+        collation: input_collation,
+        collation_indeterminate: collation_is_indeterminate(state) || invalid,
+        at,
+    }
+    AssignedExpression { value: plan.Expression.InList(rebuilt), state: empty_collation_state() }
+}
+
+@inline(never)
+priv fn assign_case(
+    built_ins: catalog.BuiltIns,
+    move operand: Option<plan.Expression>,
+    move branches: Vec<plan.CaseBranch>,
+    move otherwise: plan.Expression,
+    type: plan.ColumnType,
+    at: Option<u32>,
+) -> AssignedExpression fails { wire.Report } {
+    let compared: Option<plan.Expression> = match move operand {
+        .Some(written) => {
+            let assigned = assign_collations(built_ins, move written)?
+            Option.Some(assigned.value)
+        },
+        .None => .None,
+    }
+    let state = empty_collation_state()
+    let kept: Vec<plan.CaseBranch> = Vec.with_capacity(branches.len())
+    for branch in move branches {
+        let plan.CaseBranch { condition, result } = move branch
+        let assigned_condition = assign_collations(built_ins, move condition)?
+        state = merge_collation_state(state, assigned_condition.state, built_ins)?
+        let assigned_result = assign_collations(built_ins, move result)?
+        state = merge_collation_state(state, assigned_result.state, built_ins)?
+        kept.push(plan.CaseBranch { condition: assigned_condition.value, result: assigned_result.value })
+    }
+    let fallback = assign_collations(built_ins, move otherwise)?
+    state = merge_collation_state(state, fallback.state, built_ins)?
+    let result_state = node_collation_state(built_ins, type.oid, state, at)
+    let rebuilt = plan.Expression.Case {
+        operand: compared,
+        branches: kept,
+        otherwise: fallback.value,
+        type: with_state_collation(type, result_state),
+        at,
+    }
+    AssignedExpression { value: rebuilt, state: result_state }
+}
