@@ -1,3 +1,7 @@
+// Parts are ported to Blood from src/backend/parser/parse_cte.c of PostgreSQL 18.6, and modified by the Tenax authors.
+// Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+// Portions Copyright (c) 1994, Regents of the University of California
+
 namespace binder
 
 priv const MOST_WITH_EXPANSIONS: u64 = 1_000
@@ -9,12 +13,52 @@ priv struct WithEntry {
     tables: Vec<Option<FoundTable>>
     uses: u64
     is_volatile: bool
+    is_recursive: bool = false
+    at: u32 = 0
 }
 
 priv struct WithFrame {
     items: Vec<WithEntry>
     future: Vec<str>
     active: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum RecursionContext {
+    Ok
+    NonRecursiveTerm
+    SubLink
+    OuterJoin
+    Intersect
+    Except
+}
+
+priv struct RecursionCheck {
+    name: str
+    count: u64
+    context: RecursionContext
+    innerwiths: Vec<Vec<str>>
+}
+
+priv struct CteDependency {
+    item: parser.WithItem
+    id: u64
+    depends_on: Vec<u64>
+    is_self_recursive: bool
+}
+
+priv struct DependencyWalk {
+    names: Vec<str>
+    current: u64
+    innerwiths: Vec<Vec<str>>
+    depends_on: Vec<u64>
+    is_self_recursive: bool
+}
+
+priv struct BoundRecursive {
+    query: plan.Query
+    columns: Vec<plan.OutputColumn>
+    next_table: u64
 }
 
 priv fn repeated_with_name(name: str, at: u32) -> wire.Report {
@@ -37,6 +81,47 @@ priv fn future_with_relation(name: str, at: u32) -> wire.Report {
         hint: .Some(hint),
         ..binder_error("42P01", "relation \"$name\" does not exist", .Some(at))
     }
+}
+
+priv fn mutual_recursion(at: u32) -> wire.Report {
+    binder_error("0A000", "mutual recursion between WITH items is not implemented", .Some(at))
+}
+
+priv fn recursive_query_form(name: str, at: u32) -> wire.Report {
+    let message = "recursive query \"$name\" does not have the form non-recursive-term UNION [ALL] recursive-term"
+    binder_error("42P19", message, .Some(at))
+}
+
+priv fn recursive_reference_error(name: str, phrase: str, at: u32) -> wire.Report {
+    binder_error("42P19", "recursive reference to query \"$name\" $phrase", .Some(at))
+}
+
+priv fn recursive_term_aggregate(at: Option<u32>) -> wire.Report {
+    binder_error("42P19", "aggregate functions are not allowed in a recursive query's recursive term", at)
+}
+
+priv fn recursive_type_mismatch(
+    name: str,
+    column: u64,
+    first: str,
+    overall: str,
+    at: Option<u32>,
+) -> wire.Report {
+    let message = "recursive query \"$name\" column $column has type $first in non-recursive term but type $overall overall"
+    let hint = "Cast the output of the non-recursive term to the correct type."
+    wire.Report { hint: .Some(hint), ..binder_error("42804", message, at) }
+}
+
+priv fn recursive_collation_mismatch(
+    name: str,
+    column: u64,
+    first: str,
+    overall: str,
+    at: Option<u32>,
+) -> wire.Report {
+    let message = "recursive query \"$name\" column $column has collation $first in non-recursive term but collation $overall overall"
+    let hint = "Use the COLLATE clause to set the collation of the non-recursive term."
+    wire.Report { hint: .Some(hint), ..binder_error("42P21", message, at) }
 }
 
 priv fn body_with_items(body: parser.StatementBody) -> Vec<parser.WithItem> {
@@ -83,6 +168,9 @@ priv fn query_is_volatile(query: plan.Query) -> bool {
                 || part_is_volatile(call.filter)
         })
         || query.sources.any({ source => source_is_volatile(source) })
+        || query.recursive_union.any({ recursive =>
+            query_is_volatile(recursive.first) || query_is_volatile(recursive.recursive)
+        })
 }
 
 priv fn check_with_names(items: Vec<parser.WithItem>) fails { wire.Report } {
@@ -104,7 +192,10 @@ priv fn bind_with_start(
     around: Home,
 ) -> u64 needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     if items.is_empty() { return first_table }
-    check_with_names(items)?
+    check_with_names(items.clone())?
+    if items[0].recursive {
+        return bind_recursive_with_start(mut b, built_ins, items, tables, first_table, around)?
+    }
     b.withs.push(WithFrame { items: [], future: [item.name.clone() for item in items] })
     let frame = b.withs.len() - 1
     let next_table = first_table
@@ -120,7 +211,7 @@ priv fn bind_with_start(
         b.resolve_unknowns = true
         refuse_locked_subquery(item.query)?
         let BoundQueryBody { statement, next_table: after } = bind_query_body(
-            mut b, built_ins, item.query, tables, start, around
+            mut b, built_ins, item.query, tables.clone(), start, around
         )?
         let (query, output) = query_of(statement)?
         b.from = previous_from
@@ -141,11 +232,245 @@ priv fn bind_with_start(
             tables: if start < known { tables.wanted.slice(start, known) } else { [] },
             uses: 0,
             is_volatile: query_is_volatile(query),
+            is_recursive: false,
+            at: item.at,
         })
         b.withs[frame].active = at + 1
         b.withs[frame].future = [items[later].name.clone() for later in at + 1..items.len()]
     }
     next_table
+}
+
+priv fn bind_recursive_with_start(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.WithItem>,
+    tables: Tables,
+    first_table: u64,
+    around: Home,
+) -> u64 needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let nodes = make_dependency_nodes(items)
+    let cycle_at = sort_dependency_nodes(mut nodes)
+    if cycle_at is .Some(at) { fail mutual_recursion(at) }
+    check_well_formed_recursive(nodes.clone())?
+    b.withs.push(WithFrame { items: [], future: [], active: 0 })
+    let frame = b.withs.len() - 1
+    let next_table = first_table
+    for at in 0..nodes.len() {
+        let node = nodes[at].clone()
+        let item = node.item.clone()
+        let start = next_table
+        let previous_from = std.mem.replace(mut b.from, [])
+        let previous_columns = std.mem.replace(mut b.columns, [])
+        let previous_aggregates = std.mem.replace(mut b.aggregates, [])
+        let previous_tree = std.mem.replace(mut b.from_tree, .None)
+        let previous_behind = b.behind.clone()
+        let previous_resolve = b.resolve_unknowns
+        b.resolve_unknowns = true
+        if node.is_self_recursive {
+            b.withs[frame].items.push(WithEntry {
+                name: item.name.clone(),
+                columns: item.columns.clone(),
+                body: item.query.clone(),
+                tables: [],
+                uses: 0,
+                is_volatile: false,
+                is_recursive: true,
+                at: item.at,
+            })
+            b.withs[frame].active = at
+            let bound = bind_recursive_cte_body(
+                mut b, built_ins, item.clone(), tables.clone(), start, around, frame, at
+            )?
+            b.from = previous_from
+            b.columns = previous_columns
+            b.aggregates = previous_aggregates
+            b.from_tree = previous_tree
+            b.behind = previous_behind
+            b.resolve_unknowns = previous_resolve
+            next_table = bound.next_table
+            let known = std.num.min(next_table, tables.wanted.len())
+            b.withs[frame].items[at] = WithEntry {
+                name: item.name.clone(),
+                columns: item.columns.clone(),
+                body: item.query.clone(),
+                tables: if start < known { tables.wanted.slice(start, known) } else { [] },
+                uses: 0,
+                is_volatile: query_is_volatile(bound.query),
+                is_recursive: true,
+                at: item.at,
+            }
+            b.withs[frame].active = at + 1
+        } else {
+            refuse_locked_subquery(item.query)?
+            let BoundQueryBody { statement, next_table: after } = bind_query_body(
+                mut b, built_ins, item.query.clone(), tables.clone(), start, around
+            )?
+            let (query, output) = query_of(statement)?
+            b.from = previous_from
+            b.columns = previous_columns
+            b.aggregates = previous_aggregates
+            b.from_tree = previous_tree
+            b.behind = previous_behind
+            b.resolve_unknowns = previous_resolve
+            next_table = after
+            if item.columns.len() > output.len() {
+                fail with_query_column_count(item.name.clone(), output.len(), item.columns.len(), item.at)
+            }
+            let known = std.num.min(next_table, tables.wanted.len())
+            b.withs[frame].items.push(WithEntry {
+                name: item.name.clone(),
+                columns: item.columns.clone(),
+                body: item.query.clone(),
+                tables: if start < known { tables.wanted.slice(start, known) } else { [] },
+                uses: 0,
+                is_volatile: query_is_volatile(query),
+                is_recursive: false,
+                at: item.at,
+            })
+            b.withs[frame].active = at + 1
+        }
+    }
+    next_table
+}
+
+priv fn recursive_left_type(type: plan.ColumnType) -> plan.ColumnType {
+    if type.oid != UNKNOWN_TYPE { return type }
+    let collation = if type.collation == 0 { DEFAULT_COLLATION } else { type.collation }
+    plan.ColumnType { oid: TEXT_TYPE, modifier: -1, collation }
+}
+
+priv fn bind_recursive_cte_body(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    item: parser.WithItem,
+    tables: Tables,
+    first_table: u64,
+    around: Home,
+    frame: u64,
+    item_at: u64,
+) -> BoundRecursive needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .SetOperation(operation) = item.query.clone() else { fail unknown_statement() }
+    let outer_before = b.outer_used.len()
+    let previous_active = b.withs[frame].active
+    b.withs[frame].active = item_at
+    let after_with = bind_with_start(mut b, built_ins, operation.with.clone(), tables.clone(), first_table, around)?
+    b.next_table = after_with
+    let left = bind_set_side(mut b, built_ins, operation.left.clone(), tables.clone(), around, after_with)?
+    b.next_table = left.next_table
+    if item.columns.len() > left.columns.len() {
+        fail with_query_column_count(item.name.clone(), left.columns.len(), item.columns.len(), item.at)
+    }
+    let columns: Vec<plan.OutputColumn> = []
+    for at in 0..left.columns.len() {
+        let name = if at < item.columns.len() { item.columns[at].clone() } else { left.columns[at].name.clone() }
+        let type = recursive_left_type(left.columns[at].type)
+        columns.push(plan.OutputColumn { name, type, origin: .None })
+    }
+    let work_number = next_number(mut b)
+    b.recursive_selfs.push(RecursiveWork {
+        name: item.name.clone(),
+        number: work_number,
+        columns: columns.clone(),
+        frame,
+        item: item_at,
+    })
+    b.withs[frame].active = item_at + 1
+    let right = bind_set_side(
+        mut b, built_ins, operation.right.clone(), tables.clone(), around, left.next_table
+    )?
+    b.withs[frame].active = previous_active
+    let _ = b.recursive_selfs.pop() catch { NotFound => fail unknown_statement() }
+    b.next_table = right.next_table
+    if b.outer_used.len() > outer_before {
+        fail unsupported("an outer column in a recursive query", .None)
+    }
+    if left.columns.len() != right.columns.len() {
+        let at: Option<u32> = if right.columns.is_empty() { .None } else { right.columns[0].at }
+        fail column_count_mismatch("UNION", at)
+    }
+    let context = "UNION"
+    let deduplicates = !operation.keeps_duplicates
+    let overall: Vec<plan.ColumnType> = []
+    for at in 0..left.columns.len() {
+        let lcol = left.columns[at].clone()
+        let rcol = right.columns[at].clone()
+        let given: Vec<u32> = [lcol.type.oid, rcol.type.oid]
+        let common = common_type(built_ins, given) catch {
+            Mismatch { common: first, next, at: which } => fail unmatched_types(
+                context,
+                type_label(built_ins, first),
+                type_label(built_ins, next),
+                if which == 1 { rcol.at } else { lcol.at },
+            ),
+        }
+        let best_at = set_best_at(built_ins, lcol.clone(), rcol.clone())
+        let modifier = set_common_modifier(common, lcol.type, rcol.type)
+        let left_value = std.mem.replace(mut left.query.targets[at].value, undecided_literal(.None, .None))
+        let converted_left = convert_set_column(
+            mut b, built_ins, left_value, lcol.type, common, context, lcol.at
+        )?
+        let left_assigned = assign_collations(built_ins, move converted_left)?
+        let right_value = std.mem.replace(mut right.query.targets[at].value, undecided_literal(.None, .None))
+        let converted_right = convert_set_column(
+            mut b, built_ins, right_value, rcol.type, common, context, rcol.at
+        )?
+        let right_assigned = assign_collations(built_ins, move converted_right)?
+        let merged_state = merge_collation_state(left_assigned.state, right_assigned.state, built_ins)?
+        if deduplicates { require_determined_collation(built_ins, merged_state)? }
+        let result_state = node_collation_state(built_ins, common, merged_state, .None)
+        let collation = state_collation(result_state)
+        left.query.targets[at].value = left_assigned.value
+        right.query.targets[at].value = right_assigned.value
+        if deduplicates {
+            let .Some(value_kind) = types.kind_of(common, -1) else {
+                fail unsupported("the type ${type_label(built_ins, common)}", best_at)
+            }
+            if !types.has_order(value_kind) {
+                fail missing_equality(type_label(built_ins, common), best_at)
+            }
+        }
+        overall.push(plan.ColumnType { oid: common, modifier, collation })
+    }
+    for at in 0..columns.len() {
+        let cte = columns[at].clone()
+        let shared = overall[at].clone()
+        let at_pos = left.columns[at].at
+        if shared.oid != cte.type.oid || shared.modifier != cte.type.modifier {
+            let first = type_label_with_modifier(built_ins, cte.type.oid, cte.type.modifier)
+            let made = type_label_with_modifier(built_ins, shared.oid, shared.modifier)
+            fail recursive_type_mismatch(item.name.clone(), at + 1, first, made, at_pos)
+        }
+        if shared.collation != cte.type.collation {
+            let first = quoted_collation_name(built_ins, cte.type.collation)
+            let made = quoted_collation_name(built_ins, shared.collation)
+            fail recursive_collation_mismatch(item.name.clone(), at + 1, first, made, at_pos)
+        }
+    }
+    bind_with_finish(mut b, operation.with)
+    let numbers: Vec<u32> = []
+    let targets: Vec<plan.Target> = []
+    for at in 0..columns.len() {
+        let number = left.query.targets[at].number
+        numbers.push(number)
+        targets.push(plan.Target {
+            number,
+            value: plan.Expression.Column { number, type: columns[at].type, at: .None },
+        })
+    }
+    let subqueries = take_subqueries(mut b)
+    let last_table = right.next_table
+    let query = plan.Query {
+        targets,
+        subqueries,
+        recursive_union: [plan.RecursiveSource {
+            first: left.query,
+            recursive: right.query,
+            work_table: work_number,
+            keeps_duplicates: operation.keeps_duplicates,
+        }],
+    }
+    BoundRecursive { query, columns, next_table: last_table }
 }
 
 priv fn bind_with_finish(mut b: Binding, items: Vec<parser.WithItem>) {
@@ -173,6 +498,167 @@ priv fn with_is_future(b: Binding, name: str) -> bool {
     b.withs.any({ frame => frame.future.any({ known => known == name }) })
 }
 
+priv fn recursive_work_at(works: Vec<RecursiveWork>, frame: u64, item: u64) -> Option<RecursiveWork> {
+    for work in works {
+        if work.frame == frame && work.item == item { return .Some(work.clone()) }
+    }
+    Option.None
+}
+
+priv fn bind_from_work_table(
+    mut b: Binding,
+    table: parser.TableName,
+    work: RecursiveWork,
+    source: u32,
+) -> FromTable needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let is_aliased = table.alias is .Some(_)
+    let reference = match table.alias.clone() {
+        .Some(given) => given.clone(),
+        .None => work.name.clone(),
+    }
+    let columns: Vec<catalog.Column> = []
+    for at in 0..work.columns.len() {
+        let type = work.columns[at].type
+        columns.push(catalog.Column {
+            number: (at + 1).to_u16(),
+            name: work.columns[at].name.clone(),
+            type_oid: type.oid,
+            modifier: type.modifier,
+            collation: type.collation,
+            is_not_null: false,
+        })
+    }
+    let relation = source_relation(reference.clone(), columns)
+    let relation = relation_with_aliases(relation, reference.clone(), table.columns.clone())?
+    let numbers: Vec<u32> = []
+    for at in 0..work.columns.len() {
+        let number = next_number(mut b)
+        numbers.push(number)
+        b.columns.push(plan.TableColumn {
+            number,
+            column: (at + 1).to_u16(),
+            type: work.columns[at].type,
+            source,
+        })
+    }
+    let targets: Vec<plan.Target> = []
+    for at in 0..numbers.len() {
+        targets.push(plan.Target {
+            number: numbers[at],
+            value: .Column { number: numbers[at], type: work.columns[at].type, at: .None },
+        })
+    }
+    let work_query = plan.Query {
+        targets,
+        work_table: .Some(plan.WorkTableSource { number: work.number, columns: numbers.clone() }),
+    }
+    let found = FoundTable { oid: 0, schema: "", relation, version: [] }
+    let plan_source = plan.Source.Query(plan.QuerySource { numbers: numbers.clone(), query: work_query })
+    b.self_ref_in_from = true
+    FromTable {
+        reference,
+        is_aliased,
+        found,
+        source,
+        source_plan: .Some(plan_source),
+        is_cte: true,
+        column_origins: work.columns.map({ column => column.origin }),
+    }
+}
+
+priv fn bind_from_recursive_item(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    entry: WithEntry,
+    table: parser.TableName,
+    frame: u64,
+    item_at: u64,
+    source: u32,
+    around: Home,
+    neighbours: Vec<FromTable>,
+) -> FromTable needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let previous_from: Vec<FromTable> = std.mem.replace(mut b.from, [])
+    let hidden = hidden_neighbours(b.behind.clone(), neighbours)
+    let previous_behind: Vec<FromTable> = std.mem.replace(mut b.behind, hidden)
+    let previous_columns: Vec<plan.TableColumn> = std.mem.replace(mut b.columns, [])
+    let previous_aggregates: Vec<plan.AggregateCall> = std.mem.replace(mut b.aggregates, [])
+    let previous_srf_positions: Vec<u32> = std.mem.replace(mut b.set_returning_positions, [])
+    let previous_tree = std.mem.replace(mut b.from_tree, .None)
+    let previous_subqueries: Vec<plan.Subquery> = std.mem.replace(mut b.subqueries, [])
+    let previous_outer: Vec<plan.OuterColumn> = std.mem.replace(mut b.outer_used, [])
+    let previous_parents: Vec<ParentScope> = std.mem.replace(mut b.parents, [])
+    let tables = Tables { wanted: entry.tables.clone() }
+    let previous_tables = std.mem.replace(mut b.tables, tables.clone())
+    let previous_resolve = b.resolve_unknowns
+    b.resolve_unknowns = true
+    b.next_table = 0
+    let item = parser.WithItem {
+        name: entry.name.clone(),
+        columns: entry.columns.clone(),
+        materialized: .None,
+        query: entry.body.clone(),
+        at: entry.at,
+        recursive: true,
+    }
+    let bound = bind_recursive_cte_body(
+        mut b, built_ins, item, tables, 0, around, frame, item_at
+    )?
+    b.next_table = bound.next_table
+    b.from = previous_from
+    b.behind = previous_behind
+    b.columns = previous_columns
+    b.aggregates = previous_aggregates
+    b.set_returning_positions = previous_srf_positions
+    b.from_tree = previous_tree
+    b.resolve_unknowns = previous_resolve
+    b.subqueries = previous_subqueries
+    b.outer_used = previous_outer
+    b.parents = previous_parents
+    b.tables = previous_tables
+    let is_aliased = table.alias is .Some(_)
+    let reference = match table.alias.clone() {
+        .Some(given) => given.clone(),
+        .None => entry.name.clone(),
+    }
+    let columns: Vec<catalog.Column> = []
+    for at in 0..bound.columns.len() {
+        let type = bound.columns[at].type
+        columns.push(catalog.Column {
+            number: (at + 1).to_u16(),
+            name: bound.columns[at].name.clone(),
+            type_oid: type.oid,
+            modifier: type.modifier,
+            collation: type.collation,
+            is_not_null: false,
+        })
+    }
+    let relation = source_relation(reference.clone(), columns)
+    let relation = relation_with_aliases(relation, reference.clone(), table.columns.clone())?
+    let numbers: Vec<u32> = []
+    for at in 0..bound.columns.len() {
+        let number = bound.query.targets[at].number
+        numbers.push(number)
+        b.columns.push(plan.TableColumn {
+            number,
+            column: (at + 1).to_u16(),
+            type: bound.columns[at].type,
+            source,
+        })
+    }
+    let found = FoundTable { oid: 0, schema: "", relation, version: [] }
+    let origins = bound.columns.map({ column => column.origin })
+    let plan_source = plan.Source.Query(plan.QuerySource { numbers: numbers.clone(), query: bound.query })
+    FromTable {
+        reference,
+        is_aliased,
+        found,
+        source,
+        source_plan: .Some(plan_source),
+        is_cte: true,
+        column_origins: origins,
+    }
+}
+
 priv fn bind_from_with_item(
     mut b: Binding,
     built_ins: catalog.BuiltIns,
@@ -183,6 +669,12 @@ priv fn bind_from_with_item(
     around: Home,
     neighbours: Vec<FromTable>,
 ) -> FromTable needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if b.recursive_selfs.any({ work => work.frame == frame && work.item == item_at }) {
+        let .Some(work) = recursive_work_at(b.recursive_selfs.clone(), frame, item_at) else {
+            fail unknown_statement()
+        }
+        return bind_from_work_table(mut b, table, work, source)?
+    }
     let entry = b.withs[frame].items[item_at].clone()
     b.with_expansions += 1
     if b.with_expansions > MOST_WITH_EXPANSIONS {
@@ -204,12 +696,18 @@ priv fn bind_from_with_item(
     let previous_next = b.next_table
     b.count_with_uses = false
     b.withs[frame].active = item_at
-    let next_table: u64 = 0
-    let found = bind_from_subquery(
-        mut b, built_ins, entry.body, table.alias.clone(), entry.name.clone(),
-        entry.columns.clone(), table.columns.clone(), source, Tables { wanted: entry.tables.clone() }, around,
-        mut next_table, neighbours, true,
-    )?
+    let found = if entry.is_recursive {
+        bind_from_recursive_item(
+            mut b, built_ins, entry.clone(), table.clone(), frame, item_at, source, around, neighbours.clone()
+        )?
+    } else {
+        let next_table: u64 = 0
+        bind_from_subquery(
+            mut b, built_ins, entry.body, table.alias.clone(), entry.name.clone(),
+            entry.columns.clone(), table.columns.clone(), source, Tables { wanted: entry.tables.clone() }, around,
+            mut next_table, neighbours, true,
+        )?
+    }
     b.next_table = previous_next
     b.count_with_uses = previous_counting
     b.withs[frame].active = previous_active
@@ -220,5 +718,508 @@ priv fn bind_from_with_item(
 priv fn refuse_locked_subquery(body: parser.StatementBody) fails { wire.Report } {
     if body is .SelectFrom { ending, .. } && !ending.locking.is_empty() {
         fail unsupported("a locking clause in a subquery", ending.locking[0].at)
+    }
+}
+
+priv fn innerwith_shadows(innerwiths: Vec<Vec<str>>, name: str) -> bool {
+    for scope in innerwiths {
+        for known in scope {
+            if known == name { return true }
+        }
+    }
+    false
+}
+
+priv fn dependency_note(mut state: DependencyWalk, names: Vec<str>) {
+    if names.len() != 1 { return }
+    let name = names[0].clone()
+    if innerwith_shadows(state.innerwiths.clone(), name.clone()) { return }
+    for at in 0..state.names.len() {
+        if state.names[at] == name {
+            let id = at
+            if id == state.current {
+                state.is_self_recursive = true
+            } else if !state.depends_on.contains(id) {
+                state.depends_on.push(id)
+            }
+            return
+        }
+    }
+}
+
+priv fn make_dependency_nodes(items: Vec<parser.WithItem>) -> Vec<CteDependency> {
+    let names: Vec<str> = []
+    for item in items.clone() { names.push(item.name.clone()) }
+    let nodes: Vec<CteDependency> = []
+    for at in 0..items.len() {
+        let state = DependencyWalk {
+            names: names.clone(),
+            current: at,
+            innerwiths: [],
+            depends_on: [],
+            is_self_recursive: false,
+        }
+        walk_dependency_body(mut state, items[at].query.clone())
+        nodes.push(CteDependency {
+            item: items[at].clone(),
+            id: at,
+            depends_on: state.depends_on.clone(),
+            is_self_recursive: state.is_self_recursive,
+        })
+    }
+    nodes
+}
+
+priv fn sort_dependency_nodes(mut nodes: Vec<CteDependency>) -> Option<u32> {
+    let count = nodes.len()
+    for i in 0..count {
+        let found = count
+        for j in i..count {
+            if nodes[j].depends_on.is_empty() {
+                found = j
+                break
+            }
+        }
+        if found == count { return .Some(nodes[i].item.at) }
+        if i != found {
+            let saved = nodes[i].clone()
+            nodes[i] = nodes[found].clone()
+            nodes[found] = saved
+        }
+        let id = nodes[i].id
+        for j in i + 1..count {
+            let kept: Vec<u64> = []
+            for dep in nodes[j].depends_on.clone() {
+                if dep != id { kept.push(dep) }
+            }
+            nodes[j].depends_on = kept
+        }
+    }
+    Option.None
+}
+
+priv fn ordered_recursive_items(items: Vec<parser.WithItem>) -> Vec<parser.WithItem> {
+    let nodes = make_dependency_nodes(items)
+    let _ = sort_dependency_nodes(mut nodes)
+    nodes.map({ node => node.item.clone() })
+}
+
+priv fn walk_dependency_body(mut state: DependencyWalk, body: parser.StatementBody) {
+    let withs = body_with_items(body.clone())
+    if withs.is_empty() {
+        walk_dependency_content(mut state, body)
+        return
+    }
+    if withs[0].recursive {
+        let visible: Vec<str> = []
+        for item in withs.clone() { visible.push(item.name.clone()) }
+        state.innerwiths.push(visible)
+        for item in withs { walk_dependency_body(mut state, item.query) }
+        walk_dependency_content(mut state, body)
+        state.innerwiths.truncate(state.innerwiths.len() - 1)
+        return
+    }
+    let empty: Vec<str> = []
+    state.innerwiths.push(empty)
+    for item in withs {
+        walk_dependency_body(mut state, item.query)
+        let top = state.innerwiths.len() - 1
+        state.innerwiths[top].push(item.name.clone())
+    }
+    walk_dependency_content(mut state, body)
+    state.innerwiths.truncate(state.innerwiths.len() - 1)
+}
+
+priv fn walk_dependency_content(mut state: DependencyWalk, body: parser.StatementBody) {
+    match body {
+        .Select { targets, filter, groups, having, distinct_on, ending, .. } => {
+            walk_dependency_targets(mut state, targets)
+            walk_dependency_optional(mut state, filter)
+            walk_dependency_expressions(mut state, groups)
+            walk_dependency_optional(mut state, having)
+            walk_dependency_expressions(mut state, distinct_on)
+            walk_dependency_ending(mut state, ending)
+        },
+        .SelectFrom { targets, from, filter, groups, having, distinct_on, ending, .. } => {
+            walk_dependency_targets(mut state, targets)
+            walk_dependency_from(mut state, from)
+            walk_dependency_optional(mut state, filter)
+            walk_dependency_expressions(mut state, groups)
+            walk_dependency_optional(mut state, having)
+            walk_dependency_expressions(mut state, distinct_on)
+            walk_dependency_ending(mut state, ending)
+        },
+        .Values { rows, ending, .. } => {
+            for row in rows { walk_dependency_expressions(mut state, row) }
+            walk_dependency_ending(mut state, ending)
+        },
+        .SetOperation(operation) => {
+            walk_dependency_side(mut state, operation.left)
+            walk_dependency_side(mut state, operation.right)
+            walk_dependency_ending(mut state, operation.ending)
+        },
+        _ => (),
+    }
+}
+
+priv fn walk_dependency_side(mut state: DependencyWalk, side: parser.SetQuery) {
+    match side {
+        .Select(body) => walk_dependency_body(mut state, body),
+        .Operation(operation) => walk_dependency_body(mut state, .SetOperation(operation.clone())),
+    }
+}
+
+priv fn walk_dependency_targets(mut state: DependencyWalk, targets: Vec<parser.Target>) {
+    for target in targets { walk_dependency_expression(mut state, target.value) }
+}
+
+priv fn walk_dependency_expressions(mut state: DependencyWalk, expressions: Vec<parser.Expression>) {
+    for expression in expressions { walk_dependency_expression(mut state, expression) }
+}
+
+priv fn walk_dependency_optional(mut state: DependencyWalk, value: Option<parser.Expression>) {
+    if value is .Some(written) { walk_dependency_expression(mut state, written) }
+}
+
+priv fn walk_dependency_ending(mut state: DependencyWalk, ending: parser.Ending) {
+    for item in ending.order { walk_dependency_expression(mut state, item.value) }
+    if ending.offset is .Some(written) { walk_dependency_expression(mut state, written) }
+    if ending.limit is .Some(written) { walk_dependency_expression(mut state, written) }
+    for clause in ending.locking {
+        for table in clause.tables { dependency_note(mut state, table.names) }
+    }
+}
+
+priv fn walk_dependency_from(mut state: DependencyWalk, items: Vec<parser.FromItem>) {
+    for item in items { walk_dependency_from_item(mut state, item) }
+}
+
+priv fn walk_dependency_from_item(mut state: DependencyWalk, item: parser.FromItem) {
+    match item {
+        .Table(table) => dependency_note(mut state, table.names),
+        .Values { rows, .. } => for row in rows { walk_dependency_expressions(mut state, row) },
+        .Function { call, .. } => walk_dependency_expression(mut state, call),
+        .Subquery { statement, .. } => walk_dependency_body(mut state, statement),
+        .Join { left, right, condition, .. } => {
+            walk_dependency_from_item(mut state, left)
+            walk_dependency_from_item(mut state, right)
+            walk_dependency_optional(mut state, condition)
+        },
+    }
+}
+
+priv fn walk_dependency_expression(mut state: DependencyWalk, expression: parser.Expression) {
+    match expression {
+        .Null { .. } | .Boolean { .. } | .Integer { .. } | .Decimal { .. } | .Text { .. } | .Parameter { .. }
+        | .Column { .. } | .Star { .. } | .Keyword { .. } => (),
+        .Cast { value, .. } | .Collate { value, .. } => walk_dependency_expression(mut state, value),
+        .Call { arguments, order, filter, .. } => {
+            walk_dependency_expressions(mut state, arguments)
+            for item in order { walk_dependency_expression(mut state, item.value) }
+            walk_dependency_optional(mut state, filter)
+        },
+        .Operator { left, right, .. } | .NullIf { left, right, .. } | .Distinct { left, right, .. } => {
+            walk_dependency_expression(mut state, left)
+            walk_dependency_expression(mut state, right)
+        },
+        .Prefix { operand, .. } | .Not { operand, .. } | .IsNull { operand, .. } | .TruthTest { operand, .. } => {
+            walk_dependency_expression(mut state, operand)
+        },
+        .Junction { parts, .. } | .Coalesce { arguments: parts, .. } | .Extreme { arguments: parts, .. } => {
+            walk_dependency_expressions(mut state, parts)
+        },
+        .InList { operand, items, .. } => {
+            walk_dependency_expression(mut state, operand)
+            walk_dependency_expressions(mut state, items)
+        },
+        .Between { operand, low, high, .. } => {
+            walk_dependency_expression(mut state, operand)
+            walk_dependency_expression(mut state, low)
+            walk_dependency_expression(mut state, high)
+        },
+        .Case { operand, branches, otherwise, .. } => {
+            walk_dependency_optional(mut state, operand)
+            for branch in branches {
+                walk_dependency_expression(mut state, branch.condition)
+                walk_dependency_expression(mut state, branch.result)
+            }
+            walk_dependency_optional(mut state, otherwise)
+        },
+        .SubLink { tested, query, .. } => {
+            walk_dependency_optional(mut state, tested)
+            walk_dependency_body(mut state, query)
+        },
+    }
+}
+
+priv fn check_note_names(mut c: RecursionCheck, names: Vec<str>, at: u32) fails { wire.Report } {
+    if names.len() != 1 { return }
+    let name = names[0].clone()
+    if innerwith_shadows(c.innerwiths.clone(), name.clone()) { return }
+    if name != c.name { return }
+    if c.context is .Ok {
+        c.count += 1
+        if c.count > 1 {
+            fail recursive_reference_error(c.name.clone(), "must not appear more than once", at)
+        }
+        return
+    }
+    let phrase = match c.context {
+        .Ok => "",
+        .NonRecursiveTerm => "must not appear within its non-recursive term",
+        .SubLink => "must not appear within a subquery",
+        .OuterJoin => "must not appear within an outer join",
+        .Intersect => "must not appear within INTERSECT",
+        .Except => "must not appear within EXCEPT",
+    }
+    fail recursive_reference_error(c.name.clone(), phrase, at)
+}
+
+priv fn check_well_formed_recursive(nodes: Vec<CteDependency>) fails { wire.Report } {
+    for node in nodes {
+        if !node.is_self_recursive { continue }
+        let item = node.item.clone()
+        let .SetOperation(operation) = item.query.clone() else {
+            fail recursive_query_form(item.name.clone(), item.at)
+        }
+        if !(operation.kind is .Union) {
+            fail recursive_query_form(item.name.clone(), item.at)
+        }
+        if !operation.with.is_empty() {
+            let top = RecursionCheck { name: item.name.clone(), count: 0, context: .SubLink, innerwiths: [] }
+            for inner in operation.with.clone() { check_walk_body(mut top, inner.query)? }
+        }
+        if !operation.ending.order.is_empty() {
+            fail binder_error(
+                "0A000",
+                "ORDER BY in a recursive query is not implemented",
+                set_expression_start(operation.ending.order[0].value),
+            )
+        }
+        if operation.ending.offset is .Some(written) {
+            fail binder_error(
+                "0A000", "OFFSET in a recursive query is not implemented", set_expression_start(written)
+            )
+        }
+        if operation.ending.limit is .Some(written) {
+            fail binder_error(
+                "0A000", "LIMIT in a recursive query is not implemented", set_expression_start(written)
+            )
+        }
+        if !operation.ending.locking.is_empty() {
+            fail binder_error("0A000", "FOR UPDATE/SHARE in a recursive query is not implemented", .None)
+        }
+        let left = RecursionCheck {
+            name: item.name.clone(),
+            count: 0,
+            context: .NonRecursiveTerm,
+            innerwiths: [],
+        }
+        check_walk_side(mut left, operation.left.clone())?
+        let right = RecursionCheck { name: item.name.clone(), count: 0, context: .Ok, innerwiths: [] }
+        check_walk_side(mut right, operation.right.clone())?
+    }
+}
+
+priv fn check_walk_body(mut c: RecursionCheck, body: parser.StatementBody) fails { wire.Report } {
+    let withs = body_with_items(body.clone())
+    if withs.is_empty() {
+        check_walk_content(mut c, body)?
+        return
+    }
+    if withs[0].recursive {
+        let visible: Vec<str> = []
+        for item in withs.clone() { visible.push(item.name.clone()) }
+        c.innerwiths.push(visible)
+        for item in withs { check_walk_body(mut c, item.query)? }
+        check_walk_content(mut c, body)?
+        c.innerwiths.truncate(c.innerwiths.len() - 1)
+        return
+    }
+    let empty: Vec<str> = []
+    c.innerwiths.push(empty)
+    for item in withs {
+        check_walk_body(mut c, item.query)?
+        let top = c.innerwiths.len() - 1
+        c.innerwiths[top].push(item.name.clone())
+    }
+    check_walk_content(mut c, body)?
+    c.innerwiths.truncate(c.innerwiths.len() - 1)
+}
+
+priv fn check_walk_content(mut c: RecursionCheck, body: parser.StatementBody) fails { wire.Report } {
+    match body {
+        .Select { targets, filter, groups, having, distinct_on, ending, .. } => {
+            check_walk_expressions(mut c, distinct_on)?
+            check_walk_targets(mut c, targets)?
+            check_walk_optional(mut c, filter)?
+            check_walk_expressions(mut c, groups)?
+            check_walk_optional(mut c, having)?
+            check_walk_ending(mut c, ending)?
+        },
+        .SelectFrom { targets, from, filter, groups, having, distinct_on, ending, .. } => {
+            check_walk_expressions(mut c, distinct_on)?
+            check_walk_targets(mut c, targets)?
+            check_walk_from(mut c, from)?
+            check_walk_optional(mut c, filter)?
+            check_walk_expressions(mut c, groups)?
+            check_walk_optional(mut c, having)?
+            check_walk_ending(mut c, ending)?
+        },
+        .Values { rows, ending, .. } => {
+            for row in rows { check_walk_expressions(mut c, row)? }
+            check_walk_ending(mut c, ending)?
+        },
+        .SetOperation(operation) => {
+            if c.context is .Ok {
+                let save = c.context
+                match operation.kind {
+                    .Union => {
+                        check_walk_ending(mut c, operation.ending.clone())?
+                        check_walk_side(mut c, operation.left.clone())?
+                        check_walk_side(mut c, operation.right.clone())?
+                    },
+                    .Intersect => {
+                        if operation.keeps_duplicates { c.context = .Intersect }
+                        check_walk_side(mut c, operation.left.clone())?
+                        check_walk_side(mut c, operation.right.clone())?
+                        c.context = save
+                        check_walk_ending(mut c, operation.ending.clone())?
+                    },
+                    .Except => {
+                        if operation.keeps_duplicates { c.context = .Except }
+                        check_walk_side(mut c, operation.left.clone())?
+                        c.context = .Except
+                        check_walk_side(mut c, operation.right.clone())?
+                        c.context = save
+                        check_walk_ending(mut c, operation.ending.clone())?
+                    },
+                }
+            } else {
+                check_walk_ending(mut c, operation.ending.clone())?
+                check_walk_side(mut c, operation.left.clone())?
+                check_walk_side(mut c, operation.right.clone())?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_walk_side(mut c: RecursionCheck, side: parser.SetQuery) fails { wire.Report } {
+    match side {
+        .Select(body) => check_walk_body(mut c, body)?,
+        .Operation(operation) => check_walk_body(mut c, .SetOperation(operation.clone()))?,
+    }
+}
+
+priv fn check_walk_targets(mut c: RecursionCheck, targets: Vec<parser.Target>) fails { wire.Report } {
+    for target in targets { check_walk_expression(mut c, target.value)? }
+}
+
+priv fn check_walk_expressions(mut c: RecursionCheck, expressions: Vec<parser.Expression>) fails { wire.Report } {
+    for expression in expressions { check_walk_expression(mut c, expression)? }
+}
+
+priv fn check_walk_optional(mut c: RecursionCheck, value: Option<parser.Expression>) fails { wire.Report } {
+    if value is .Some(written) { check_walk_expression(mut c, written)? }
+}
+
+priv fn check_walk_ending(mut c: RecursionCheck, ending: parser.Ending) fails { wire.Report } {
+    for item in ending.order { check_walk_expression(mut c, item.value)? }
+    if ending.offset is .Some(written) { check_walk_expression(mut c, written)? }
+    if ending.limit is .Some(written) { check_walk_expression(mut c, written)? }
+    for clause in ending.locking {
+        for table in clause.tables { check_note_names(mut c, table.names, table.at)? }
+    }
+}
+
+priv fn check_walk_from(mut c: RecursionCheck, items: Vec<parser.FromItem>) fails { wire.Report } {
+    for item in items { check_walk_from_item(mut c, item)? }
+}
+
+priv fn check_walk_from_item(mut c: RecursionCheck, item: parser.FromItem) fails { wire.Report } {
+    match item {
+        .Table(table) => check_note_names(mut c, table.names, table.at)?,
+        .Values { rows, .. } => for row in rows { check_walk_expressions(mut c, row)? },
+        .Function { call, .. } => check_walk_expression(mut c, call)?,
+        .Subquery { statement, .. } => check_walk_body(mut c, statement)?,
+        .Join { left, right, condition, kind, .. } => match kind {
+            .Inner => {
+                check_walk_from_item(mut c, left)?
+                check_walk_from_item(mut c, right)?
+                check_walk_optional(mut c, condition)?
+            },
+            .Left => {
+                let save = c.context
+                check_walk_from_item(mut c, left)?
+                if save is .Ok { c.context = .OuterJoin }
+                check_walk_from_item(mut c, right)?
+                c.context = save
+                check_walk_optional(mut c, condition)?
+            },
+            .Full => {
+                let save = c.context
+                if save is .Ok { c.context = .OuterJoin }
+                check_walk_from_item(mut c, left)?
+                check_walk_from_item(mut c, right)?
+                c.context = save
+                check_walk_optional(mut c, condition)?
+            },
+            .Right => {
+                let save = c.context
+                if save is .Ok { c.context = .OuterJoin }
+                check_walk_from_item(mut c, left)?
+                c.context = save
+                check_walk_from_item(mut c, right)?
+                check_walk_optional(mut c, condition)?
+            },
+        },
+    }
+}
+
+priv fn check_walk_expression(mut c: RecursionCheck, expression: parser.Expression) fails { wire.Report } {
+    match expression {
+        .Null { .. } | .Boolean { .. } | .Integer { .. } | .Decimal { .. } | .Text { .. } | .Parameter { .. }
+        | .Column { .. } | .Star { .. } | .Keyword { .. } => (),
+        .Cast { value, .. } | .Collate { value, .. } => check_walk_expression(mut c, value)?,
+        .Call { arguments, order, filter, .. } => {
+            check_walk_expressions(mut c, arguments)?
+            for item in order { check_walk_expression(mut c, item.value)? }
+            check_walk_optional(mut c, filter)?
+        },
+        .Operator { left, right, .. } | .NullIf { left, right, .. } | .Distinct { left, right, .. } => {
+            check_walk_expression(mut c, left)?
+            check_walk_expression(mut c, right)?
+        },
+        .Prefix { operand, .. } | .Not { operand, .. } | .IsNull { operand, .. } | .TruthTest { operand, .. } => {
+            check_walk_expression(mut c, operand)?
+        },
+        .Junction { parts, .. } | .Coalesce { arguments: parts, .. } | .Extreme { arguments: parts, .. } => {
+            check_walk_expressions(mut c, parts)?
+        },
+        .InList { operand, items, .. } => {
+            check_walk_expression(mut c, operand)?
+            check_walk_expressions(mut c, items)?
+        },
+        .Between { operand, low, high, .. } => {
+            check_walk_expression(mut c, operand)?
+            check_walk_expression(mut c, low)?
+            check_walk_expression(mut c, high)?
+        },
+        .Case { operand, branches, otherwise, .. } => {
+            check_walk_optional(mut c, operand)?
+            for branch in branches {
+                check_walk_expression(mut c, branch.condition)?
+                check_walk_expression(mut c, branch.result)?
+            }
+            check_walk_optional(mut c, otherwise)?
+        },
+        .SubLink { tested, query, .. } => {
+            let save = c.context
+            c.context = .SubLink
+            check_walk_body(mut c, query)?
+            c.context = save
+            check_walk_optional(mut c, tested)?
+        },
     }
 }
