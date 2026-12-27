@@ -1,0 +1,121 @@
+namespace server
+
+priv fn idxe_finish(move t: txn.ActiveTxn) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    match move t.commit() {
+        .Committed(_) => "committed",
+        .Refused(error) => error.sqlstate(),
+        .Unknown(token) => {
+            let _ = try token.resolve(txn.TxnSettings {}, std.sys.Clock.now() + 1_000_000_000)
+            "unknown"
+        },
+    }
+}
+
+priv fn idxe_count_index(database: u32, table: u32, index: u32, renewals: txn.Renewals) -> u64
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let prefix: Vec<u8> = []
+    storage.push_index_prefix(mut prefix, storage.IndexPlace { database, table, index })
+    let span = storage.prefix_span(prefix)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let read = t.start_scan(span, false, .Latest)?
+    let count: u64 = 0
+    loop {
+        let portion = t.next_rows(read, 1_000)?
+        let txn.Portion { rows, is_over } = move portion
+        count += rows.len()
+        if is_over { break }
+    }
+    t.stop_read(read)
+    count
+}
+
+test "an index made by the catalog is kept by SQL writes, refused, cleared by truncate and drop, and kept by the binder for ALTER" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            std.test.assert_eq_str("table", client.ask("CREATE TABLE t (a int4 PRIMARY KEY, b int4, c int4)"), "CREATE TABLE | idle")
+            let oids = Databases.oids()
+            defer catalog.OidSource.release(move oids)
+            let tx = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+            let c = catalog.TxnCatalog.open(cache)
+            let found = try c.look_up(mut tx, { held, mut uses => oid_of_table(held, mut uses, "t") })
+            let table: u32 = if found is .Ok(oid) { oid } else { 0 }
+            assert table > catalog.FIRST_USER_OID
+            let command = tx.begin_command()
+            let made: Result<(u32, u32), catalog.Error> = try {
+                let unique = c.create_index(mut tx, oids, command, catalog.NewIndex {
+                    table,
+                    name: "t_b_key",
+                    columns: [catalog.IndexColumn { column: 2 }],
+                    is_unique: true,
+                })?
+                let ordinary = c.create_index(mut tx, oids, command, catalog.NewIndex {
+                    table,
+                    name: "t_c_idx",
+                    columns: [catalog.IndexColumn { column: 3 }],
+                })?
+                .Ok((unique, ordinary))
+            } catch { error => .Err(error) }
+            tx.end_command(command)
+            c.close()
+            std.test.assert_eq_str("commit", idxe_finish(move tx), "committed")
+            assert made is .Ok(_)
+            let oids_made: (u32, u32) = match made {
+                .Ok(pair) => pair.clone(),
+                .Err(_) => (0, 0),
+            }
+            let unique_index = oids_made.0
+            let ordinary_index = oids_made.1
+            let database = cache.database
+            std.test.assert_eq_str("insert one", client.ask("INSERT INTO t VALUES (1, 10, 100)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str("insert two", client.ask("INSERT INTO t VALUES (2, 20, 200)"), "INSERT 0 1 | idle")
+            std.test.assert_eq("unique entries", idxe_count_index(database, table, unique_index, renewals)?, 2)
+            std.test.assert_eq("ordinary entries", idxe_count_index(database, table, ordinary_index, renewals)?, 2)
+            let duplicate = client.ask("INSERT INTO t VALUES (3, 10, 300)")
+            assert duplicate.starts_with("ERROR 23505 duplicate key value violates unique constraint \"t_b_key\"")
+            std.test.assert_eq("unique after refused insert", idxe_count_index(database, table, unique_index, renewals)?, 2)
+            let updated = client.ask("UPDATE t SET b = 20 WHERE a = 1")
+            assert updated.starts_with("ERROR 23505 duplicate key value violates unique constraint \"t_b_key\"")
+            std.test.assert_eq("unique after refused update", idxe_count_index(database, table, unique_index, renewals)?, 2)
+            std.test.assert_eq_str("update", client.ask("UPDATE t SET c = 101 WHERE a = 1"), "UPDATE 1 | idle")
+            std.test.assert_eq("unique after update", idxe_count_index(database, table, unique_index, renewals)?, 2)
+            std.test.assert_eq("ordinary after update", idxe_count_index(database, table, ordinary_index, renewals)?, 2)
+            std.test.assert_eq_str("delete", client.ask("DELETE FROM t WHERE a = 2"), "DELETE 1 | idle")
+            std.test.assert_eq("unique after delete", idxe_count_index(database, table, unique_index, renewals)?, 1)
+            std.test.assert_eq("ordinary after delete", idxe_count_index(database, table, ordinary_index, renewals)?, 1)
+            std.test.assert_eq_str(
+                "alter type",
+                client.ask("ALTER TABLE t ALTER COLUMN b TYPE int8"),
+                "ERROR 0A000 changing the type of an indexed column is not supported yet at 1 | idle",
+            )
+            std.test.assert_eq_str(
+                "drop column",
+                client.ask("ALTER TABLE t DROP COLUMN c"),
+                "ERROR 0A000 dropping a column with dependent objects is not supported yet | idle",
+            )
+            std.test.assert_eq("unique after alter", idxe_count_index(database, table, unique_index, renewals)?, 1)
+            std.test.assert_eq_str("truncate", client.ask("TRUNCATE t"), "TRUNCATE TABLE | idle")
+            std.test.assert_eq("unique after truncate", idxe_count_index(database, table, unique_index, renewals)?, 0)
+            std.test.assert_eq("ordinary after truncate", idxe_count_index(database, table, ordinary_index, renewals)?, 0)
+            std.test.assert_eq_str("insert again", client.ask("INSERT INTO t VALUES (1, 10, 100)"), "INSERT 0 1 | idle")
+            std.test.assert_eq("unique again", idxe_count_index(database, table, unique_index, renewals)?, 1)
+            std.test.assert_eq_str("drop", client.ask("DROP TABLE t"), "DROP TABLE | idle")
+            std.test.assert_eq("unique after drop", idxe_count_index(database, table, unique_index, renewals)?, 0)
+            std.test.assert_eq("ordinary after drop", idxe_count_index(database, table, ordinary_index, renewals)?, 0)
+        }
+    }
+}
