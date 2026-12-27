@@ -27,6 +27,9 @@ priv struct PendingChildEntry {
 priv struct PendingChildGroup {
     schema: str
     table: str
+    child_place: storage.RowPlace
+    child_layout: storage.RowLayout
+    child_columns: Vec<plan.TableColumn>
     fk: plan.ForeignKeyCheck
     entries: Vec<PendingChildEntry> = []
     seen: Map<Vec<u8>, u64> = Map.new()
@@ -36,12 +39,14 @@ priv struct PendingParentEntry {
     row_seq: u64
     encoded: Vec<u8>
     raw_values: Vec<Vec<u8>>
+    new_raw_values: Vec<Vec<u8>> = []
 }
 
 priv struct PendingParentGroup {
     parent_table: str
     is_delete: bool
     reference: plan.ReferencingKey
+    forced_no_action: bool = false
     entries: Vec<PendingParentEntry> = []
     seen: Map<Vec<u8>, u64> = Map.new()
 }
@@ -60,6 +65,22 @@ pub struct PendingForeignKeys {
     priv moved_children: Vec<Vec<u8>> = []
     priv moved_seen: Set<Vec<u8>> = Set.new()
     priv parent_groups: Vec<PendingParentGroup> = []
+    priv action_has_run: bool = false
+}
+
+pub struct ForeignKeyLostKey {
+    pub encoded: Vec<u8>
+    pub raw_values: Vec<Vec<u8>>
+}
+
+pub struct ForeignKeyAction {
+    pub reference: plan.ReferencingKey
+    pub parent_table: str
+    pub is_delete: bool
+    pub action: plan.ForeignKeyAction
+    pub new_values: plan.ValueList
+    pub ranges: Vec<storage.Span>
+    pub lost_keys: Vec<ForeignKeyLostKey>
 }
 
 priv struct FkViolation {
@@ -67,6 +88,32 @@ priv struct FkViolation {
     is_child: bool
     oid: u32
     report: wire.Report
+}
+
+priv struct FoundChild {
+    lost: u64
+    row_key: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum FkEventKind {
+    MatchFull
+    Child { group: u64, entry: u64 }
+    Parent { group: u64, entry: u64 }
+}
+
+priv struct FkEvent {
+    row_seq: u64
+    is_child: bool
+    oid: u32
+    kind: FkEventKind
+}
+
+@derive(Copy, Eq)
+priv enum FkRunKind {
+    Plain
+    DeleteCascade
+    SameConstraint { oid: u32, is_delete: bool }
 }
 
 pub fn PendingForeignKeys.new() -> PendingForeignKeys { PendingForeignKeys {} }
@@ -78,6 +125,14 @@ pub fn PendingForeignKeys.is_empty(pending: PendingForeignKeys) -> bool {
         && pending.parent_groups.is_empty()
 }
 
+pub fn PendingForeignKeys.has_action(pending: PendingForeignKeys) -> bool {
+    for group in pending.parent_groups.clone() {
+        let action = fk_parent_action(group)
+        if (action is .Cascade) || (action is .SetNull) || (action is .SetDefault) { return true }
+    }
+    false
+}
+
 pub fn PendingForeignKeys.held_bytes(pending: PendingForeignKeys) -> u64 { pending.bytes }
 
 pub fn PendingForeignKeys.merge(
@@ -86,6 +141,7 @@ pub fn PendingForeignKeys.merge(
     mut context: builtins.Context,
 ) fails { wire.Report } {
     if src.is_empty() { return }
+    if src.action_has_run { dst.action_has_run = true }
     let offset = dst.next_row_seq
     dst.next_row_seq += src.next_row_seq
     if src.earliest_match_full is .Some(mf) {
@@ -99,7 +155,10 @@ pub fn PendingForeignKeys.merge(
         }
     }
     for group in src.child_groups {
-        let idx = fk_find_or_add_child_group(mut dst, group.schema.clone(), group.table.clone(), group.fk.clone())
+        let idx = fk_find_or_add_child_group(
+            mut dst, group.schema.clone(), group.table.clone(), group.child_place.clone(),
+            group.child_layout.clone(), group.child_columns.clone(), group.fk.clone(),
+        )
         for entry in group.entries {
             let shifted_seq = entry.row_seq + offset
             match entry.encoded.clone() {
@@ -128,17 +187,20 @@ pub fn PendingForeignKeys.merge(
     }
     for group in src.parent_groups {
         let idx = fk_find_or_add_parent_group(
-            mut dst, group.parent_table.clone(), group.is_delete, group.reference.clone(),
+            mut dst, group.parent_table.clone(), group.is_delete, group.forced_no_action,
+            group.reference.clone(),
         )
         for entry in group.entries {
             if !dst.parent_groups[idx].seen.contains(entry.encoded.clone()) {
                 let place = dst.parent_groups[idx].entries.len()
                 dst.parent_groups[idx].seen.insert(entry.encoded.clone(), place)
-                dst.bytes += entry.encoded.len() + fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
+                dst.bytes += entry.encoded.len() + fk_raw_bytes(entry.raw_values)
+                    + fk_raw_bytes(entry.new_raw_values) + FK_ENTRY_OVERHEAD
                 dst.parent_groups[idx].entries.push(PendingParentEntry {
                     row_seq: entry.row_seq + offset,
                     encoded: entry.encoded.clone(),
                     raw_values: entry.raw_values.clone(),
+                    new_raw_values: entry.new_raw_values.clone(),
                 })
             }
         }
@@ -187,6 +249,9 @@ priv fn fk_find_or_add_child_group(
     mut pending: PendingForeignKeys,
     schema: str,
     table: str,
+    child_place: storage.RowPlace,
+    child_layout: storage.RowLayout,
+    child_columns: Vec<plan.TableColumn>,
     fk: plan.ForeignKeyCheck,
 ) -> u64 {
     for at in 0..pending.child_groups.len() {
@@ -195,6 +260,9 @@ priv fn fk_find_or_add_child_group(
     pending.child_groups.push(PendingChildGroup {
         schema: schema.clone(),
         table: table.clone(),
+        child_place,
+        child_layout: child_layout.clone(),
+        child_columns: child_columns.clone(),
         fk: fk.clone(),
     })
     pending.child_groups.len() - 1
@@ -204,11 +272,13 @@ priv fn fk_find_or_add_parent_group(
     mut pending: PendingForeignKeys,
     parent_table: str,
     is_delete: bool,
+    forced_no_action: bool,
     reference: plan.ReferencingKey,
 ) -> u64 {
     for at in 0..pending.parent_groups.len() {
         if pending.parent_groups[at].reference.oid == reference.oid
             && pending.parent_groups[at].is_delete == is_delete
+            && pending.parent_groups[at].forced_no_action == forced_no_action
         {
             return at
         }
@@ -217,8 +287,14 @@ priv fn fk_find_or_add_parent_group(
         parent_table: parent_table.clone(),
         is_delete,
         reference: reference.clone(),
+        forced_no_action,
     })
     pending.parent_groups.len() - 1
+}
+
+priv fn fk_parent_action(group: PendingParentGroup) -> plan.ForeignKeyAction {
+    if group.forced_no_action { return .NoAction }
+    if group.is_delete { group.reference.on_delete } else { group.reference.on_update }
 }
 
 priv fn fk_same_kind(from_type: plan.ColumnType, to_type: plan.ColumnType) -> bool {
@@ -532,6 +608,30 @@ priv fn fk_null_counts(values: [types.Value]) -> (u64, u64) {
     (nulls, values.len())
 }
 
+priv fn fk_child_table_columns(into: WrittenTable, fk: plan.ForeignKeyCheck) -> Vec<plan.TableColumn> {
+    let columns: Vec<plan.TableColumn> = []
+    for at in 0..fk.columns.len() {
+        let number = fk.columns[at]
+        let found: Option<plan.TableColumn> = .None
+        for written in into.columns {
+            if written.column.column == number {
+                found = .Some(written.column.clone())
+                break
+            }
+        }
+        match found {
+            .Some(column) => columns.push(column),
+            .None => columns.push(plan.TableColumn {
+                number: 0,
+                column: number,
+                type: fk.column_types[at],
+                missing: .None,
+            }),
+        }
+    }
+    columns
+}
+
 priv fn fk_record_child_row(
     mut pending: PendingForeignKeys,
     row_seq: u64,
@@ -570,7 +670,11 @@ priv fn fk_record_child_row(
                 if parent_key.len() > limits.key_bytes { .None } else { .Some(bytes) }
             },
         }
-        fk_push_child_entry(mut pending, row_seq, into.schema.clone(), into.table.clone(), fk.clone(), encoded_opt, values)?
+        let child_columns = fk_child_table_columns(into, fk)
+        fk_push_child_entry(
+            mut pending, row_seq, into.schema.clone(), into.table.clone(), into.place,
+            into.layout.clone(), child_columns, fk.clone(), encoded_opt, values,
+        )?
     }
     context.expect_room(pending.bytes)?
 }
@@ -580,11 +684,16 @@ priv fn fk_push_child_entry(
     row_seq: u64,
     schema: str,
     table: str,
+    child_place: storage.RowPlace,
+    child_layout: storage.RowLayout,
+    child_columns: Vec<plan.TableColumn>,
     fk: plan.ForeignKeyCheck,
     encoded_opt: Option<Vec<u8>>,
     values: [types.Value],
 ) fails { wire.Report } {
-    let idx = fk_find_or_add_child_group(mut pending, schema, table, fk)
+    let idx = fk_find_or_add_child_group(
+        mut pending, schema, table, child_place, child_layout, child_columns, fk,
+    )
     match encoded_opt {
         .Some(encoded) => {
             if pending.child_groups[idx].seen.contains(encoded.clone()) { return }
@@ -624,20 +733,22 @@ priv fn fk_record_parent_lost(
     is_delete: bool,
     reference: plan.ReferencingKey,
     old_values: [types.Value],
+    new_raw_values: Vec<Vec<u8>>,
 ) fails { wire.Report } {
     let encoded = fk_encode_parent_values(
         old_values, reference.parent_columns, reference.parent_index_layout,
     )?
-    let idx = fk_find_or_add_parent_group(mut pending, parent_table, is_delete, reference)
+    let idx = fk_find_or_add_parent_group(mut pending, parent_table, is_delete, false, reference)
     if pending.parent_groups[idx].seen.contains(encoded.clone()) { return }
     let raw = fk_raw_values_of(old_values)
     let place = pending.parent_groups[idx].entries.len()
     pending.parent_groups[idx].seen.insert(encoded.clone(), place)
-    pending.bytes += encoded.len() + fk_raw_bytes(raw) + FK_ENTRY_OVERHEAD
+    pending.bytes += encoded.len() + fk_raw_bytes(raw) + fk_raw_bytes(new_raw_values) + FK_ENTRY_OVERHEAD
     pending.parent_groups[idx].entries.push(PendingParentEntry {
         row_seq,
         encoded,
         raw_values: raw,
+        new_raw_values: new_raw_values.clone(),
     })
 }
 
@@ -680,7 +791,10 @@ priv fn record_updated_foreign_keys(
         if old_nulls > 0 { continue }
         let new_values = fk_column_values(new_into, reference.parent_columns, new_batch, new_row)
         if fk_stored_bytes_equal(old_values, new_values) { continue }
-        fk_record_parent_lost(mut pending, row_seq, new_into.table.clone(), false, reference.clone(), old_values)?
+        let new_raw = fk_raw_values_of(new_values)
+        fk_record_parent_lost(
+            mut pending, row_seq, new_into.table.clone(), false, reference.clone(), old_values, new_raw,
+        )?
     }
     for fk in foreign_keys {
         let new_values = fk_column_values(new_into, fk.columns, new_batch, new_row)
@@ -728,8 +842,10 @@ priv fn record_updated_foreign_keys(
                 continue
             }
         }
+        let child_columns = fk_child_table_columns(new_into, fk)
         fk_push_child_entry(
-            mut pending, row_seq, new_into.schema.clone(), new_into.table.clone(), fk.clone(), new_encoded, new_values,
+            mut pending, row_seq, new_into.schema.clone(), new_into.table.clone(), new_into.place,
+            new_into.layout.clone(), child_columns, fk.clone(), new_encoded, new_values,
         )?
     }
     context.expect_room(pending.bytes)?
@@ -750,7 +866,9 @@ priv fn record_deleted_foreign_keys(
         let old_values = fk_column_values(into, reference.parent_columns, batch, row)
         let (old_nulls, _) = fk_null_counts(old_values)
         if old_nulls > 0 { continue }
-        fk_record_parent_lost(mut pending, row_seq, into.table.clone(), true, reference.clone(), old_values)?
+        fk_record_parent_lost(
+            mut pending, row_seq, into.table.clone(), true, reference.clone(), old_values, [],
+        )?
     }
     context.expect_room(pending.bytes)?
 }
@@ -839,7 +957,10 @@ priv fn fk_check_child_group(
     group: PendingChildGroup,
     mut best: Option<FkViolation>,
     mut t: txn.ActiveTxn,
+    sizes: Sizes,
+    input: types.InputSettings,
     output: types.OutputSettings,
+    must_still_hold: bool,
 ) needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
     let fk = group.fk
     let lookup_indices: Vec<u64> = []
@@ -850,6 +971,8 @@ priv fn fk_check_child_group(
             lookup_indices.push(at)
         }
     }
+    let still_missing: Vec<PendingChildEntry> = []
+    let still_missing_map: Map<Vec<u8>, u64> = Map.new()
     let pos: u64 = 0
     while pos < lookup_indices.len() {
         let end = std.num.min(pos + FK_LOOKUP_BATCH, lookup_indices.len())
@@ -877,10 +1000,47 @@ priv fn fk_check_child_group(
                 t.declare_foreign_key(.ChildGetsParent, keys_list[j].clone())?
             } else {
                 let entry = group.entries[lookup_indices[pos + j]].clone()
-                fk_keep_earlier(mut best, fk_child_violation_of(group, entry, output))
+                if must_still_hold {
+                    let .Some(encoded) = entry.encoded.clone() else { continue }
+                    let idx = still_missing.len()
+                    still_missing_map.insert(encoded.clone(), idx)
+                    still_missing.push(entry.clone())
+                } else {
+                    fk_keep_earlier(mut best, fk_child_violation_of(group, entry, output))
+                }
             }
         }
         pos = end
+    }
+    if !must_still_hold || still_missing.is_empty() { return }
+    let match_info = fk_child_match_of_group(group)
+    let child_prefix: Vec<u8> = []
+    storage.push_row_prefix(mut child_prefix, match_info.child_place)
+    let child_span = storage.prefix_span(child_prefix.clone())
+    let scan = t.start_foreign_key_children(child_span)?
+    errdefer t.stop_read(scan)
+    let found = fk_collect_lost_children(
+        scan, child_prefix, match_info, still_missing_map, sizes, input, mut t,
+    )?
+    t.stop_read(scan)
+    match move found {
+        .Err(report) => {
+            fk_keep_earlier(mut best, FkViolation {
+                row_seq: still_missing[0].row_seq,
+                is_child: true,
+                oid: fk.oid,
+                report: report.clone(),
+            })
+        },
+        .Ok(matches) => {
+            let present: Set<u64> = Set.new()
+            for one in matches { let _ = present.insert(one.lost) }
+            for at in 0..still_missing.len() {
+                if present.contains(at) {
+                    fk_keep_earlier(mut best, fk_child_violation_of(group, still_missing[at].clone(), output))
+                }
+            }
+        },
     }
 }
 
@@ -919,6 +1079,15 @@ priv fn fk_filter_still_present_parents(
     active
 }
 
+priv struct ChildMatch {
+    child_place: storage.RowPlace
+    child_layout: storage.RowLayout
+    child_columns: Vec<plan.TableColumn>
+    parent_columns: Vec<u16>
+    parent_column_types: Vec<plan.ColumnType>
+    parent_index_layout: storage.IndexLayout
+}
+
 priv struct ChildScanCols {
     columns: Vec<plan.TableColumn>
     kinds: Vec<types.Kind>
@@ -926,16 +1095,38 @@ priv struct ChildScanCols {
     from_types: Vec<plan.ColumnType>
 }
 
-priv fn fk_child_scan_cols(reference: plan.ReferencingKey) -> ChildScanCols {
+priv fn fk_child_match_of(reference: plan.ReferencingKey) -> ChildMatch {
+    ChildMatch {
+        child_place: reference.child_place,
+        child_layout: reference.child_layout.clone(),
+        child_columns: reference.child_columns.clone(),
+        parent_columns: reference.parent_columns.clone(),
+        parent_column_types: reference.parent_column_types.clone(),
+        parent_index_layout: reference.parent_index_layout.clone(),
+    }
+}
+
+priv fn fk_child_match_of_group(group: PendingChildGroup) -> ChildMatch {
+    ChildMatch {
+        child_place: group.child_place,
+        child_layout: group.child_layout.clone(),
+        child_columns: group.child_columns.clone(),
+        parent_columns: group.fk.parent_columns.clone(),
+        parent_column_types: group.fk.parent_column_types.clone(),
+        parent_index_layout: group.fk.parent_index_layout.clone(),
+    }
+}
+
+priv fn fk_scan_cols_of(child_columns: Vec<plan.TableColumn>) -> ChildScanCols {
     let columns: Vec<plan.TableColumn> = []
-    for col in reference.child_columns.clone() {
+    for col in child_columns.clone() {
         if !columns.any({ known => known.column == col.column }) { columns.push(col.clone()) }
     }
     columns.sort_by({ a, b => a.column.cmp(b.column) })
     let kinds: Vec<types.Kind> = [plan.stored_kind(col.type) for col in columns]
     let slots: Vec<u64> = []
     let from_types: Vec<plan.ColumnType> = []
-    for col in reference.child_columns.clone() {
+    for col in child_columns.clone() {
         let place = columns.find_index({ known => known.column == col.column }) ?? 0
         slots.push(place)
         from_types.push(col.type)
@@ -943,10 +1134,14 @@ priv fn fk_child_scan_cols(reference: plan.ReferencingKey) -> ChildScanCols {
     ChildScanCols { columns, kinds, slots, from_types }
 }
 
+priv fn fk_child_scan_cols(match_info: ChildMatch) -> ChildScanCols {
+    fk_scan_cols_of(match_info.child_columns.clone())
+}
+
 priv fn fk_encode_child_row_bytes(
     row_bytes: [u8],
     scan_cols: ChildScanCols,
-    reference: plan.ReferencingKey,
+    match_info: ChildMatch,
     input: types.InputSettings,
 ) -> Option<Vec<u8>> fails { wire.Report } {
     let batch = plan.Batch.new(scan_cols.columns.len())
@@ -962,8 +1157,8 @@ priv fn fk_encode_child_row_bytes(
         values.push(value)
     }
     match fk_encode_in_index_order(
-        values, scan_cols.from_types, reference.parent_column_types,
-        reference.parent_columns, reference.parent_index_layout, input,
+        values, scan_cols.from_types, match_info.parent_column_types,
+        match_info.parent_columns, match_info.parent_index_layout, input,
     )? {
         .Encoded(bytes) => .Some(bytes),
         .OutOfRange => .None,
@@ -975,16 +1170,16 @@ priv fn fk_child_row_matches_in_closure(
     value: [u8],
     prefix: [u8],
     scan_cols: ChildScanCols,
-    reference: plan.ReferencingKey,
+    match_info: ChildMatch,
     lost_map: Map<Vec<u8>, u64>,
     input: types.InputSettings,
 ) -> bool {
-    let parsed = try storage.read_row_key(key, prefix, reference.child_layout)
+    let parsed = try storage.read_row_key(key, prefix, match_info.child_layout)
     let .Ok(row_key) = parsed else { return true }
     if row_key.piece != 0 { return false }
     let count = storage.count_pieces(value) catch { _ => return true }
     if count > 1 { return true }
-    let encoded = try fk_encode_child_row_bytes(value, scan_cols, reference, input)
+    let encoded = try fk_encode_child_row_bytes(value, scan_cols, match_info, input)
     match encoded {
         .Ok(.Some(bytes)) => lost_map.contains(bytes),
         .Ok(.None) => false,
@@ -992,24 +1187,89 @@ priv fn fk_child_row_matches_in_closure(
     }
 }
 
+priv fn fk_base_row_key(
+    key: [u8],
+    prefix: [u8],
+    layout: storage.RowLayout,
+) -> Vec<u8> fails { wire.Report } {
+    let parsed = storage.read_row_key(key, prefix, layout) catch {
+        types.Damaged { reason } => fail damaged_data(reason),
+    }
+    let base: Vec<u8> = prefix.to_vec()
+    base.push_bytes(parsed.columns)
+    base
+}
+
+priv fn fk_collect_lost_children(
+    scan: u64,
+    child_prefix: Vec<u8>,
+    match_info: ChildMatch,
+    lost_map: Map<Vec<u8>, u64>,
+    sizes: Sizes,
+    input: types.InputSettings,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let scan_cols = fk_child_scan_cols(match_info.clone())
+    let split = SplitRow {}
+    let found: Vec<FoundChild> = []
+    let is_over = false
+    while !is_over {
+        let portion = t.next_foreign_key_children(scan, sizes.batch_rows, { rows =>
+            let matched: Vec<Vec<u8>> = []
+            for at in 0..rows.len() {
+                if fk_child_row_matches_in_closure(
+                    rows.key(at), rows.value(at), child_prefix, scan_cols, match_info.clone(), lost_map, input,
+                ) {
+                    matched.push(rows.key(at).to_vec())
+                }
+            }
+            matched
+        })?
+        is_over = portion.is_over
+        for at in 0..portion.rows.len() {
+            let key = portion.rows.key(at)
+            let value = portion.rows.value(at)
+            let whole: Result<Option<Vec<u8>>, wire.Report> = try fk_whole_row(
+                mut split, key, value, child_prefix, match_info.child_layout,
+            )
+            match move whole {
+                .Ok(.Some(row_bytes)) => {
+                    let encoded = fk_encode_child_row_bytes(
+                        row_bytes, scan_cols, match_info.clone(), input,
+                    ) catch { report => return .Err(report) }
+                    if encoded is .Some(child_bytes) {
+                        if lost_map.get_cloned(child_bytes) is .Some(lost_at) {
+                            let base = fk_base_row_key(key, child_prefix, match_info.child_layout) catch {
+                                report => return .Err(report),
+                            }
+                            found.push(FoundChild { lost: lost_at, row_key: base })
+                        }
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(report) => return .Err(report.clone()),
+            }
+        }
+    }
+    .Ok(found)
+}
+
 priv fn fk_report_parent_match(
     group: PendingParentGroup,
     entry: PendingParentEntry,
-    action: plan.ForeignKeyAction,
+    is_restrict: bool,
     output: types.OutputSettings,
 ) -> FkViolation {
     let rf = group.reference
     let report: wire.Report = try {
-        match action {
-            .NoAction | .Restrict => {
-                let shown = fk_format_raw_values(rf.parent_column_types, entry.raw_values, output)?
-                foreign_key_parent_violation(
-                    rf.child_schema, rf.child_table, group.parent_table, rf.name,
-                    std.text.join(rf.parent_column_names, ", "), shown, action is .Restrict,
-                )
-            },
-            .Cascade | .SetNull | .SetDefault => foreign_key_unsupported_action(group.is_delete, action),
-        }
+        let shown = fk_format_raw_values(rf.parent_column_types, entry.raw_values, output)?
+        foreign_key_parent_violation(
+            rf.child_schema, rf.child_table, group.parent_table, rf.name,
+            std.text.join(rf.parent_column_names, ", "), shown, is_restrict,
+        )
     } catch { report => report }
     FkViolation {
         row_seq: entry.row_seq,
@@ -1023,7 +1283,7 @@ priv fn fk_first_lost_parent(
     scan: u64,
     child_prefix: [u8],
     scan_cols: ChildScanCols,
-    reference: plan.ReferencingKey,
+    match_info: ChildMatch,
     lost_map: Map<Vec<u8>, u64>,
     sizes: Sizes,
     input: types.InputSettings,
@@ -1040,7 +1300,7 @@ priv fn fk_first_lost_parent(
             let matched: Vec<Vec<u8>> = []
             for at in 0..rows.len() {
                 if fk_child_row_matches_in_closure(
-                    rows.key(at), rows.value(at), child_prefix, scan_cols, reference, lost_map, input,
+                    rows.key(at), rows.value(at), child_prefix, scan_cols, match_info.clone(), lost_map, input,
                 ) {
                     matched.push(rows.key(at).to_vec())
                 }
@@ -1052,11 +1312,11 @@ priv fn fk_first_lost_parent(
             let key = portion.rows.key(at)
             let value = portion.rows.value(at)
             let whole: Result<Option<Vec<u8>>, wire.Report> = try fk_whole_row(
-                mut split, key, value, child_prefix, reference.child_layout,
+                mut split, key, value, child_prefix, match_info.child_layout,
             )
             let encoded_child: Option<Vec<u8>> = match move whole {
                 .Ok(.Some(row_bytes)) => fk_encode_child_row_bytes(
-                    row_bytes, scan_cols, reference, input,
+                    row_bytes, scan_cols, match_info.clone(), input,
                 ) catch { report => return .Err(report) },
                 .Ok(.None) => .None,
                 .Err(report) => return .Err(report.clone()),
@@ -1088,7 +1348,7 @@ priv fn fk_check_parent_group(
     output: types.OutputSettings,
 ) needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
     let rf = group.reference
-    let action = if group.is_delete { rf.on_delete } else { rf.on_update }
+    let action = fk_parent_action(group)
     let active: Vec<PendingParentEntry> = if !group.is_delete && (action is .NoAction) {
         fk_filter_still_present_parents(rf.clone(), group.entries.clone(), mut t)?
     } else {
@@ -1106,11 +1366,12 @@ priv fn fk_check_parent_group(
     let child_prefix: Vec<u8> = []
     storage.push_row_prefix(mut child_prefix, rf.child_place)
     let child_span = storage.prefix_span(child_prefix.clone())
-    let scan_cols = fk_child_scan_cols(rf.clone())
+    let match_info = fk_child_match_of(rf.clone())
+    let scan_cols = fk_child_scan_cols(match_info.clone())
     let scan = t.start_foreign_key_children(child_span)?
     errdefer t.stop_read(scan)
     let found = fk_first_lost_parent(
-        scan, child_prefix, scan_cols, rf.clone(), lost_map, sizes, input, mut t,
+        scan, child_prefix, scan_cols, match_info, lost_map, sizes, input, mut t,
     )?
     t.stop_read(scan)
     match move found {
@@ -1123,10 +1384,505 @@ priv fn fk_check_parent_group(
             })
         },
         .Ok(.Some(matched_idx)) => {
-            let violation = fk_report_parent_match(group, active[matched_idx].clone(), action, output)
+            let violation = fk_report_parent_match(
+                group, active[matched_idx].clone(), action is .Restrict, output,
+            )
             fk_keep_earlier(mut best, violation)
         },
         .Ok(.None) => (),
+    }
+}
+
+priv fn fk_child_entry_bytes(entry: PendingChildEntry) -> u64 {
+    let encoded_bytes = match entry.encoded.clone() {
+        .Some(encoded) => encoded.len(),
+        .None => 0,
+    }
+    encoded_bytes + fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
+}
+
+priv fn fk_parent_entry_bytes(entry: PendingParentEntry) -> u64 {
+    entry.encoded.len() + fk_raw_bytes(entry.raw_values) + fk_raw_bytes(entry.new_raw_values) + FK_ENTRY_OVERHEAD
+}
+
+priv fn fk_bytes_minus(total: u64, freed: u64) -> u64 {
+    if total > freed { total - freed } else { 0 }
+}
+
+priv fn fk_dropped_set(drops: Vec<(u64, u64)>) -> Set<(u64, u64)> {
+    let dropped: Set<(u64, u64)> = Set.new()
+    for pair in drops { dropped.insert(pair) }
+    dropped
+}
+
+priv fn fk_remove_child_entries(mut pending: PendingForeignKeys, drops: Vec<(u64, u64)>) {
+    if drops.is_empty() { return }
+    let dropped = fk_dropped_set(drops)
+    let groups: Vec<PendingChildGroup> = []
+    let freed: u64 = 0
+    for gi in 0..pending.child_groups.len() {
+        let group = pending.child_groups[gi].clone()
+        let entries: Vec<PendingChildEntry> = []
+        let seen: Map<Vec<u8>, u64> = Map.new()
+        for ei in 0..group.entries.len() {
+            if dropped.contains((gi, ei)) {
+                freed += fk_child_entry_bytes(group.entries[ei].clone())
+                continue
+            }
+            let entry = group.entries[ei].clone()
+            if entry.encoded is .Some(encoded) {
+                let place = entries.len()
+                seen.insert(encoded.clone(), place)
+            }
+            entries.push(entry)
+        }
+        if !entries.is_empty() {
+            groups.push(PendingChildGroup {
+                schema: group.schema.clone(),
+                table: group.table.clone(),
+                child_place: group.child_place,
+                child_layout: group.child_layout.clone(),
+                child_columns: group.child_columns.clone(),
+                fk: group.fk.clone(),
+                entries,
+                seen,
+            })
+        }
+    }
+    pending.child_groups = groups
+    pending.bytes = fk_bytes_minus(pending.bytes, freed)
+}
+
+priv fn fk_remove_parent_entries(mut pending: PendingForeignKeys, drops: Vec<(u64, u64)>) {
+    if drops.is_empty() { return }
+    let dropped = fk_dropped_set(drops)
+    let groups: Vec<PendingParentGroup> = []
+    let freed: u64 = 0
+    for gi in 0..pending.parent_groups.len() {
+        let group = pending.parent_groups[gi].clone()
+        let entries: Vec<PendingParentEntry> = []
+        let seen: Map<Vec<u8>, u64> = Map.new()
+        for ei in 0..group.entries.len() {
+            if dropped.contains((gi, ei)) {
+                freed += fk_parent_entry_bytes(group.entries[ei].clone())
+                continue
+            }
+            let entry = group.entries[ei].clone()
+            let place = entries.len()
+            seen.insert(entry.encoded.clone(), place)
+            entries.push(entry)
+        }
+        if !entries.is_empty() {
+            groups.push(PendingParentGroup {
+                parent_table: group.parent_table.clone(),
+                is_delete: group.is_delete,
+                reference: group.reference.clone(),
+                forced_no_action: group.forced_no_action,
+                entries,
+                seen,
+            })
+        }
+    }
+    pending.parent_groups = groups
+    pending.bytes = fk_bytes_minus(pending.bytes, freed)
+}
+
+priv fn fk_declare_moved(mut pending: PendingForeignKeys, mut t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if pending.moved_children.is_empty() { return }
+    let moved = std.mem.replace(mut pending.moved_children, [])
+    let freed: u64 = 0
+    for ch_key in moved {
+        freed += ch_key.len() + FK_ENTRY_OVERHEAD
+        t.declare_foreign_key(.ChildGetsParent, txn.ForeignKeyKeys { children_key: ch_key.clone() })?
+    }
+    pending.bytes = fk_bytes_minus(pending.bytes, freed)
+}
+
+priv fn fk_event_list(pending: PendingForeignKeys) -> Vec<FkEvent> {
+    let events: Vec<FkEvent> = []
+    if pending.earliest_match_full is .Some(mf) {
+        events.push(FkEvent { row_seq: mf.row_seq, is_child: true, oid: mf.oid, kind: .MatchFull })
+    }
+    for gi in 0..pending.child_groups.len() {
+        let group = pending.child_groups[gi].clone()
+        for ei in 0..group.entries.len() {
+            events.push(FkEvent {
+                row_seq: group.entries[ei].row_seq,
+                is_child: true,
+                oid: group.fk.oid,
+                kind: .Child { group: gi, entry: ei },
+            })
+        }
+    }
+    for gi in 0..pending.parent_groups.len() {
+        let group = pending.parent_groups[gi].clone()
+        for ei in 0..group.entries.len() {
+            events.push(FkEvent {
+                row_seq: group.entries[ei].row_seq,
+                is_child: false,
+                oid: group.reference.oid,
+                kind: .Parent { group: gi, entry: ei },
+            })
+        }
+    }
+    events.sort_by({ a, b =>
+        if a.row_seq != b.row_seq {
+            a.row_seq.cmp(b.row_seq)
+        } else if a.is_child != b.is_child {
+            if a.is_child { Ordering.Greater } else { Ordering.Less }
+        } else {
+            a.oid.cmp(b.oid)
+        }
+    })
+    events
+}
+
+priv fn fk_event_run_kind(event: FkEvent, pending: PendingForeignKeys) -> FkRunKind {
+    match event.kind {
+        .MatchFull => .Plain,
+        .Child { .. } => .Plain,
+        .Parent { group, .. } => {
+            let one = pending.parent_groups[group].clone()
+            let action = fk_parent_action(one)
+            if (action is .NoAction) || (action is .Restrict) {
+                .Plain
+            } else if (action is .Cascade) && one.is_delete {
+                .DeleteCascade
+            } else {
+                .SameConstraint { oid: one.reference.oid, is_delete: one.is_delete }
+            }
+        },
+    }
+}
+
+priv fn fk_subset_child_group(group: PendingChildGroup, entry_indices: [u64]) -> PendingChildGroup {
+    let entries: Vec<PendingChildEntry> = []
+    for idx in entry_indices { entries.push(group.entries[idx].clone()) }
+    PendingChildGroup {
+        schema: group.schema.clone(),
+        table: group.table.clone(),
+        child_place: group.child_place,
+        child_layout: group.child_layout.clone(),
+        child_columns: group.child_columns.clone(),
+        fk: group.fk.clone(),
+        entries,
+    }
+}
+
+priv fn fk_subset_parent_group(group: PendingParentGroup, entry_indices: [u64]) -> PendingParentGroup {
+    let entries: Vec<PendingParentEntry> = []
+    for idx in entry_indices { entries.push(group.entries[idx].clone()) }
+    PendingParentGroup {
+        parent_table: group.parent_table.clone(),
+        is_delete: group.is_delete,
+        reference: group.reference.clone(),
+        forced_no_action: group.forced_no_action,
+        entries,
+    }
+}
+
+priv fn fk_new_values_list(
+    reference: plan.ReferencingKey,
+    raw_values: Vec<Vec<u8>>,
+) -> Result<plan.ValueList, wire.Report> {
+    let list = plan.ValueList.new()
+    for at in 0..raw_values.len() {
+        let kind = plan.stored_kind(reference.parent_column_types[at])
+        let value = types.Value.read(kind, raw_values[at]) catch {
+            types.Damaged { reason } => return .Err(damaged_data(reason)),
+        }
+        list.push(value)
+    }
+    .Ok(list)
+}
+
+priv fn fk_scan_action_children(
+    reference: plan.ReferencingKey,
+    entries: Vec<PendingParentEntry>,
+    sizes: Sizes,
+    input: types.InputSettings,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let lost_map: Map<Vec<u8>, u64> = Map.new()
+    for at in 0..entries.len() {
+        let encoded = entries[at].encoded.clone()
+        let reference_key = fk_reference_key(reference.parent_index_place, encoded.clone())
+        let children_key = fk_children_key(reference.parent_index_place.database, reference.oid, encoded.clone())
+        t.declare_foreign_key(.ParentKeyRemoval, txn.ForeignKeyKeys { reference_key, children_key })?
+        lost_map.insert(encoded, at)
+    }
+    let match_info = fk_child_match_of(reference.clone())
+    let child_prefix: Vec<u8> = []
+    storage.push_row_prefix(mut child_prefix, reference.child_place)
+    let child_span = storage.prefix_span(child_prefix.clone())
+    let scan = t.start_foreign_key_children(child_span)?
+    errdefer t.stop_read(scan)
+    let attempted = try fk_collect_lost_children(
+        scan, child_prefix, match_info, lost_map, sizes, input, mut t,
+    )
+    let outcome = match attempted {
+        .Err(error) => fail error,
+        .Ok(outcome) => outcome,
+    }
+    t.stop_read(scan)
+    match outcome {
+        .Ok(found) => .Ok(found),
+        .Err(report) => .Err(report),
+    }
+}
+
+priv fn fk_action_ranges(found: Vec<FoundChild>) -> Vec<storage.Span> {
+    let ranges: Vec<storage.Span> = []
+    for one in found { ranges.push(storage.whole_row_span(one.row_key)) }
+    ranges
+}
+
+pub fn add_set_default_recheck(
+    mut pending: PendingForeignKeys,
+    reference: plan.ReferencingKey,
+    parent_table: str,
+    is_delete: bool,
+    lost_keys: Vec<ForeignKeyLostKey>,
+    mut context: builtins.Context,
+) fails { wire.Report } {
+    if lost_keys.is_empty() { return }
+    let idx = fk_find_or_add_parent_group(mut pending, parent_table, is_delete, true, reference.clone())
+    for lost in lost_keys {
+        if pending.parent_groups[idx].seen.contains(lost.encoded.clone()) { continue }
+        let row_seq = pending.next_row_seq
+        pending.next_row_seq += 1
+        let place = pending.parent_groups[idx].entries.len()
+        pending.parent_groups[idx].seen.insert(lost.encoded.clone(), place)
+        pending.bytes += lost.encoded.len() + fk_raw_bytes(lost.raw_values) + FK_ENTRY_OVERHEAD
+        pending.parent_groups[idx].entries.push(PendingParentEntry {
+            row_seq,
+            encoded: lost.encoded,
+            raw_values: lost.raw_values,
+        })
+    }
+    context.expect_room(pending.bytes)?
+}
+
+pub fn next_foreign_key_action(
+    mut pending: PendingForeignKeys,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    sizes: Sizes,
+) -> Result<Option<ForeignKeyAction>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    fk_declare_moved(mut pending, mut t)?
+    let output = builtins.output_settings(context.styles, context.zone)
+    let input = context.input_settings()
+    loop {
+        let events = fk_event_list(pending)
+        if events.is_empty() { return .Ok(.None) }
+        let first = events[0].clone()
+        let run_kind = fk_event_run_kind(first, pending)
+        let run_end: u64 = 1
+        while run_end < events.len() && fk_event_run_kind(events[run_end].clone(), pending) == run_kind {
+            run_end += 1
+        }
+        if run_kind is .Plain {
+            let best: Option<FkViolation> = .None
+            let child_parts: Vec<Vec<u64>> = []
+            for _ in 0..pending.child_groups.len() { child_parts.push([]) }
+            let parent_parts: Vec<Vec<u64>> = []
+            for _ in 0..pending.parent_groups.len() { parent_parts.push([]) }
+            let drop_child: Vec<(u64, u64)> = []
+            let drop_parent: Vec<(u64, u64)> = []
+            let dropped_match_full = false
+            for at in 0..run_end {
+                let event = events[at].clone()
+                match event.kind {
+                    .MatchFull => {
+                        dropped_match_full = true
+                        if pending.earliest_match_full is .Some(mf) {
+                            let report = foreign_key_match_full_violation(
+                                mf.schema.clone(), mf.table.clone(), mf.name.clone(),
+                            )
+                            fk_keep_earlier(mut best, FkViolation {
+                                row_seq: mf.row_seq,
+                                is_child: true,
+                                oid: mf.oid,
+                                report,
+                            })
+                        }
+                    },
+                    .Child { group, entry } => {
+                        child_parts[group].push(entry)
+                        drop_child.push((group, entry))
+                    },
+                    .Parent { group, entry } => {
+                        parent_parts[group].push(entry)
+                        drop_parent.push((group, entry))
+                    },
+                }
+            }
+            for gi in 0..child_parts.len() {
+                if child_parts[gi].is_empty() { continue }
+                let group = pending.child_groups[gi].clone()
+                let subset = fk_subset_child_group(group, child_parts[gi].clone())
+                let still = pending.action_has_run
+                fk_check_child_group(
+                    subset, mut best, mut t, sizes, input, output, still,
+                )?
+            }
+            for gi in 0..parent_parts.len() {
+                if parent_parts[gi].is_empty() { continue }
+                let group = pending.parent_groups[gi].clone()
+                let subset = fk_subset_parent_group(group, parent_parts[gi].clone())
+                fk_check_parent_group(subset, mut best, mut t, sizes, input, output)?
+            }
+            if move best is .Some(violation) { return .Err(violation.report) }
+            fk_remove_child_entries(mut pending, drop_child)
+            fk_remove_parent_entries(mut pending, drop_parent)
+            if dropped_match_full { pending.earliest_match_full = .None }
+            continue
+        }
+        if run_kind is .DeleteCascade {
+            let drops: Vec<(u64, u64)> = []
+            let seen_groups: Set<u64> = Set.new()
+            for at in 0..run_end {
+                let event = events[at].clone()
+                let group = match event.kind {
+                    .Parent { group, .. } => group,
+                    _ => continue,
+                }
+                if !seen_groups.insert(group.clone()) { continue }
+                let indices: Vec<u64> = []
+                for other in at..run_end {
+                    let later = events[other].clone()
+                    match later.kind {
+                        .Parent { group: g, entry: e } => if g == group { indices.push(e) },
+                        _ => (),
+                    }
+                }
+                let one_group = pending.parent_groups[group].clone()
+                let entries: Vec<PendingParentEntry> = []
+                for idx in indices.clone() { entries.push(one_group.entries[idx].clone()) }
+                let attempted = try fk_scan_action_children(
+                    one_group.reference.clone(), entries.clone(), sizes, input, mut t,
+                )
+                let outcome = match attempted {
+                    .Err(error) => fail error,
+                    .Ok(outcome) => outcome,
+                }
+                let found = match outcome {
+                    .Ok(found) => found,
+                    .Err(report) => return .Err(report),
+                }
+                if !found.is_empty() {
+                    for idx in indices { drops.push((group.clone(), idx)) }
+                    fk_remove_parent_entries(mut pending, drops)
+                    pending.action_has_run = true
+                    let action = ForeignKeyAction {
+                        reference: one_group.reference.clone(),
+                        parent_table: one_group.parent_table.clone(),
+                        is_delete: true,
+                        action: .Cascade,
+                        new_values: plan.ValueList.new(),
+                        ranges: fk_action_ranges(found),
+                        lost_keys: [],
+                    }
+                    return .Ok(.Some(action))
+                }
+                for idx in indices { drops.push((group.clone(), idx)) }
+            }
+            fk_remove_parent_entries(mut pending, drops)
+            continue
+        }
+        let group = match first.kind {
+            .Parent { group, .. } => group,
+            _ => return .Ok(.None),
+        }
+        let one_group = pending.parent_groups[group].clone()
+        let action_kind = fk_parent_action(one_group)
+        let indices: Vec<u64> = []
+        for at in 0..run_end {
+            let event = events[at].clone()
+            match event.kind {
+                .Parent { group: g, entry: e } => if g == group { indices.push(e) },
+                _ => (),
+            }
+        }
+        let entries: Vec<PendingParentEntry> = []
+        for idx in indices.clone() { entries.push(one_group.entries[idx].clone()) }
+        let attempted = try fk_scan_action_children(
+            one_group.reference.clone(), entries.clone(), sizes, input, mut t,
+        )
+        let outcome = match attempted {
+            .Err(error) => fail error,
+            .Ok(outcome) => outcome,
+        }
+        let found = match outcome {
+            .Ok(found) => found,
+            .Err(report) => return .Err(report),
+        }
+        if (action_kind is .Cascade) && !one_group.is_delete {
+            let drops: Vec<(u64, u64)> = []
+            let ranges_by_pos: Vec<Vec<storage.Span>> = []
+            for _ in 0..indices.len() { ranges_by_pos.push([]) }
+            for one in found.clone() {
+                ranges_by_pos[one.lost].push(storage.whole_row_span(one.row_key))
+            }
+            for pos in 0..indices.len() {
+                if ranges_by_pos[pos].is_empty() {
+                    drops.push((group.clone(), indices[pos]))
+                    continue
+                }
+                drops.push((group.clone(), indices[pos]))
+                let values = fk_new_values_list(one_group.reference.clone(), entries[pos].new_raw_values.clone())?
+                fk_remove_parent_entries(mut pending, drops)
+                pending.action_has_run = true
+                let action = ForeignKeyAction {
+                    reference: one_group.reference.clone(),
+                    parent_table: one_group.parent_table.clone(),
+                    is_delete: false,
+                    action: .Cascade,
+                    new_values: values,
+                    ranges: ranges_by_pos[pos].clone(),
+                    lost_keys: [],
+                }
+                return .Ok(.Some(action))
+            }
+            fk_remove_parent_entries(mut pending, drops)
+            continue
+        }
+        let drops: Vec<(u64, u64)> = []
+        for idx in indices.clone() { drops.push((group.clone(), idx)) }
+        if found.is_empty() {
+            fk_remove_parent_entries(mut pending, drops)
+            continue
+        }
+        let lost_keys: Vec<ForeignKeyLostKey> = []
+        if action_kind is .SetDefault {
+            for one in entries.clone() {
+                lost_keys.push(ForeignKeyLostKey {
+                    encoded: one.encoded.clone(),
+                    raw_values: one.raw_values.clone(),
+                })
+            }
+        }
+        fk_remove_parent_entries(mut pending, drops)
+        pending.action_has_run = true
+        let action = ForeignKeyAction {
+            reference: one_group.reference.clone(),
+            parent_table: one_group.parent_table.clone(),
+            is_delete: one_group.is_delete,
+            action: action_kind,
+            new_values: plan.ValueList.new(),
+            ranges: fk_action_ranges(found),
+            lost_keys,
+        }
+        return .Ok(.Some(action))
     }
 }
 
@@ -1157,7 +1913,7 @@ pub fn check_pending_foreign_keys(
         t.declare_foreign_key(.ChildGetsParent, txn.ForeignKeyKeys { children_key: ch_key.clone() })?
     }
     for group in taken.child_groups {
-        fk_check_child_group(group, mut best, mut t, output)?
+        fk_check_child_group(group, mut best, mut t, sizes, input, output, false)?
     }
     for group in taken.parent_groups {
         fk_check_parent_group(group, mut best, mut t, sizes, input, output)?

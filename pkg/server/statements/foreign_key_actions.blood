@@ -1,0 +1,306 @@
+namespace server
+
+priv struct ForeignKeyStatement {
+    oid: u32
+    is_delete: bool
+    action: plan.ForeignKeyAction
+    context_text: str
+    body: plan.StatementBody
+    operator: Option<plan.Operator>
+    child_place: storage.RowPlace
+}
+
+priv fn fk_quote_name(name: str) -> str {
+    let out = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+priv fn fk_qualified_name(schema: str, table: str) -> str {
+    "${fk_quote_name(schema)}.${fk_quote_name(table)}"
+}
+
+priv fn fk_column_name(relation: catalog.Relation, number: u16) -> str {
+    for column in relation.columns.clone() {
+        if column.number == number { return column.name.clone() }
+    }
+    ""
+}
+
+priv fn fk_with_ranges(
+    operator: plan.Operator,
+    place: storage.RowPlace,
+    ranges: Vec<storage.Span>,
+) -> plan.Operator {
+    match operator {
+        .DeleteRows(delete) => .DeleteRows(plan.DeleteRows {
+            below: fk_below_with_ranges(delete.below.clone(), place, ranges),
+            ..delete.clone()
+        }),
+        .UpdateRows(update) => .UpdateRows(plan.UpdateRows {
+            below: fk_below_with_ranges(update.below.clone(), place, ranges),
+            ..update.clone()
+        }),
+        other => other.clone(),
+    }
+}
+
+priv fn fk_below_with_ranges(
+    operator: plan.Operator,
+    place: storage.RowPlace,
+    ranges: Vec<storage.Span>,
+) -> plan.Operator {
+    match operator {
+        .Scan(scan) => {
+            if scan.place == place {
+                .Scan(plan.Scan { ranges: ranges.clone(), ..scan.clone() })
+            } else {
+                .Scan(scan.clone())
+            }
+        },
+        .Project(project) => .Project(plan.Project {
+            below: fk_below_with_ranges(project.below.clone(), place, ranges),
+            ..project.clone()
+        }),
+        .Filter(filter) => .Filter(plan.Filter {
+            below: fk_below_with_ranges(filter.below.clone(), place, ranges),
+            ..filter.clone()
+        }),
+        .Limit(limit) => .Limit(plan.Limit {
+            below: fk_below_with_ranges(limit.below.clone(), place, ranges),
+            ..limit.clone()
+        }),
+        .Sort(sort) => .Sort(plan.Sort {
+            below: fk_below_with_ranges(sort.below.clone(), place, ranges),
+            ..sort.clone()
+        }),
+        .LockRows(lock) => .LockRows(plan.LockRows {
+            below: fk_below_with_ranges(lock.below.clone(), place, ranges),
+            ..lock.clone()
+        }),
+        .KeptRows(rows) => .KeptRows(plan.KeptRows {
+            below: fk_below_with_ranges(rows.below.clone(), place, ranges),
+            ..rows.clone()
+        }),
+        other => other.clone(),
+    }
+}
+
+priv fn fk_statement_sqls(
+    reference: plan.ReferencingKey,
+    relation: catalog.Relation,
+    action: plan.ForeignKeyAction,
+    is_delete: bool,
+) -> (str, str) {
+    let relation_name = fk_qualified_name(reference.child_schema.clone(), reference.child_table.clone())
+    let key_names: Vec<str> = []
+    for col in reference.child_columns.clone() {
+        key_names.push(fk_column_name(relation.clone(), col.column))
+    }
+    let set_numbers: Vec<u16> = []
+    if ((action is .SetNull) || (action is .SetDefault)) && is_delete && !reference.set_columns.is_empty() {
+        set_numbers = reference.set_columns.clone()
+    } else {
+        for col in reference.child_columns.clone() { set_numbers.push(col.column) }
+    }
+    let set_names: Vec<str> = []
+    for number in set_numbers {
+        set_names.push(fk_column_name(relation.clone(), number))
+    }
+    let is_update = (action is .SetNull) || (action is .SetDefault) || ((action is .Cascade) && !is_delete)
+    let where_start: u64 = if (action is .Cascade) && !is_delete { key_names.len() } else { 0 }
+    let where_text = ""
+    for i in 0..key_names.len() {
+        if i > 0 { where_text.push(" AND ") }
+        where_text.push("$$")
+        std.text.push_u64(mut where_text, where_start + i + 1)
+        where_text.push(" OPERATOR(pg_catalog.=) ")
+        where_text.push(fk_quote_name(key_names[i].clone()))
+    }
+    if !is_update {
+        let context_text = "SQL statement \"DELETE FROM ONLY ${relation_name} WHERE ${where_text}\""
+        let sql = "DELETE FROM ONLY ${relation_name}"
+        return (sql, context_text)
+    }
+    let context_set = ""
+    let sql_set = ""
+    for i in 0..set_names.len() {
+        if i > 0 {
+            context_set.push(", ")
+            sql_set.push(", ")
+        }
+        let quoted = fk_quote_name(set_names[i].clone())
+        if action is .Cascade {
+            context_set.push("${quoted} = $$")
+            std.text.push_u64(mut context_set, i + 1)
+            sql_set.push("${quoted} = $$")
+            std.text.push_u64(mut sql_set, i + 1)
+        } else if action is .SetNull {
+            context_set.push("${quoted} = NULL")
+            sql_set.push("${quoted} = NULL")
+        } else {
+            context_set.push("${quoted} = DEFAULT")
+            sql_set.push("${quoted} = DEFAULT")
+        }
+    }
+    let context_text = "SQL statement \"UPDATE ONLY ${relation_name} SET ${context_set} WHERE ${where_text}\""
+    let sql = "UPDATE ONLY ${relation_name} SET ${sql_set}"
+    (sql, context_text)
+}
+
+priv fn fk_build_statement(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    reference: plan.ReferencingKey,
+    action: plan.ForeignKeyAction,
+    is_delete: bool,
+) -> ForeignKeyStatement
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let probe_sql = "SELECT 1 FROM ONLY ${fk_qualified_name(reference.child_schema.clone(), reference.child_table.clone())}"
+    let probe = parser.statements(probe_sql)?
+    let probe_body = probe[0].body.clone()
+    let probe_tables = look_up_tables(mut lent, probe_body, around.clone())?
+    let .Some(child) = probe_tables.wanted[0].clone() else {
+        fail server_error("42P01", "relation \"${reference.child_table}\" does not exist")
+    }
+    let (sql, context_text) = fk_statement_sqls(reference.clone(), child.relation.clone(), action, is_delete)
+    let parsed = parser.statements(sql.clone()) catch {
+        report => fail in_context(report.clone(), context_text.clone()),
+    }
+    let body = parsed[0].body.clone()
+    let tables = look_up_tables(mut lent, body.clone(), around.clone()) catch {
+        report => fail in_context(report.clone(), context_text.clone()),
+    }
+    let parameter_types = if (action is .Cascade) && !is_delete {
+        let oids: Vec<u32> = [col.oid for col in reference.parent_column_types.clone()]
+        binder.ParameterTypes.Given(oids)
+    } else {
+        binder.ParameterTypes.NotAllowed
+    }
+    let bound = bind_statement_in(mut lent, body, tables, around, parameter_types) catch {
+        report => fail in_context(report.clone(), context_text.clone()),
+    }
+    let has_parameters = (action is .Cascade) && !is_delete
+    let operator: Option<plan.Operator> = if has_parameters {
+        .None
+    } else {
+        let planned = plan_statement(mut b, bound.body.clone(), plan.ValueList.new()) catch {
+            report => fail in_context(report.clone(), context_text.clone()),
+        }
+        .Some(planned)
+    }
+    ForeignKeyStatement {
+        oid: reference.oid,
+        is_delete,
+        action,
+        context_text,
+        body: bound.body,
+        operator,
+        child_place: reference.child_place,
+    }
+}
+
+priv fn fk_find_statement(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    mut cache: Vec<ForeignKeyStatement>,
+    reference: plan.ReferencingKey,
+    action: plan.ForeignKeyAction,
+    is_delete: bool,
+) -> u64
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    for at in 0..cache.len() {
+        if cache[at].oid == reference.oid && cache[at].is_delete == is_delete && cache[at].action == action {
+            return at
+        }
+    }
+    let made = fk_build_statement(mut b, mut lent, reference, action, is_delete)?
+    cache.push(made)
+    cache.len() - 1
+}
+
+priv fn fk_run_nested(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    operator: plan.Operator,
+    values: plan.ValueList,
+    context_text: str,
+) -> executor.PendingForeignKeys
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let execution = provide { StopWhenInterrupted } {
+        executor.Execution.open_deferring_foreign_keys(
+            operator.clone(), values, executor.Sizes {}, mut lent.t, mut b.context,
+        ) catch {
+            report => fail in_context(report.clone(), context_text.clone()),
+        }
+    }
+    errdefer execution.close(mut lent.t)
+    let most: u64 = if has_volatile_part(operator) { 1 } else { std.u64.MAX }
+    loop {
+        let asked = asked_batch(mut execution, mut lent.t, mut b.context, most) catch {
+            report => fail in_context(report.clone(), context_text.clone()),
+        }
+        let .Some(batch) = asked else { break }
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) {
+            fail in_context(report.clone(), context_text.clone())
+        }
+        b.memory.grow(execution.held_bytes() + lent.t.held_bytes())?
+    }
+    let pending = execution.take_pending_foreign_keys()
+    execution.close(mut lent.t)
+    pending
+}
+
+priv fn run_foreign_key_actions(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    mut pending: executor.PendingForeignKeys,
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let cache: Vec<ForeignKeyStatement> = []
+    loop {
+        let asked = provide { StopWhenInterrupted } {
+            executor.next_foreign_key_action(
+                mut pending, mut lent.t, mut b.context, executor.Sizes {},
+            ) catch {
+                error => fail store_report(.Txn(error)),
+            }
+        }
+        let next = match asked {
+            .Ok(found) => found,
+            .Err(report) => fail report,
+        }
+        let .Some(action) = next else { return }
+        let at = fk_find_statement(
+            mut b, mut lent, mut cache, action.reference.clone(), action.action, action.is_delete,
+        )?
+        let cached = cache[at].clone()
+        let base = match cached.operator.clone() {
+            .Some(planned) => planned,
+            .None => plan_statement(mut b, cached.body.clone(), action.new_values.clone()) catch {
+                report => fail in_context(report.clone(), cached.context_text.clone()),
+            },
+        }
+        let operator = fk_with_ranges(base, cached.child_place, action.ranges.clone())
+        let nested = fk_run_nested(
+            mut b, mut lent, operator, action.new_values.clone(), cached.context_text.clone(),
+        )?
+        pending.merge(move nested, mut b.context)?
+        if action.action is .SetDefault {
+            executor.add_set_default_recheck(
+                mut pending, action.reference.clone(), action.parent_table.clone(), action.is_delete,
+                action.lost_keys.clone(), mut b.context,
+            )?
+        }
+    }
+}
