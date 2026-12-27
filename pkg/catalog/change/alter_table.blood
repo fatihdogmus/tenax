@@ -73,6 +73,23 @@ priv fn check_altered_relation(c: TxnCatalog, oid: u32, number: u16, mut uses: U
     relation
 }
 
+priv fn put_default_sequences(mut t: txn.ActiveTxn, writer: RowWriter, default_oid: u32, sequences: Vec<u32>)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    for sequence in sequences {
+        put_depend(mut t, writer, DependRow {
+            class: PG_ATTRDEF,
+            object: default_oid,
+            part: 0,
+            on_class: PG_CLASS,
+            on_object: sequence,
+            on_part: 0,
+            kind: NORMAL_DEPENDENCY,
+        })?
+    }
+}
+
 pub fn TxnCatalog.set_column_default(
     mut c: TxnCatalog,
     mut t: txn.ActiveTxn,
@@ -81,6 +98,7 @@ pub fn TxnCatalog.set_column_default(
     oid: u32,
     number: u16,
     definition: Option<str>,
+    sequences: Vec<u32>,
 )
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
@@ -103,17 +121,30 @@ pub fn TxnCatalog.set_column_default(
     let existing = default_row_by_number(mut t, writer.database, oid, number)?
     match definition.clone() {
         .Some(text) => {
-            let old_pieces: u16 = match existing {
-                .Some(entry) => entry.pieces,
+            let old_pieces: u16 = match existing.clone() {
+                .Some(entry) => {
+                    let old = read_default(entry.row.clone()) catch {
+                        types.Damaged { reason } => fail damaged(reason),
+                    }
+                    remove_dependencies(mut t, writer, PG_ATTRDEF, old.oid)?
+                    entry.pieces
+                },
                 .None => 0,
             }
             let default_oid = oids.take(settings_of(c))?
             let row = DefaultRow { oid: default_oid, relation: oid, number, definition: text }
             put_row(mut t, writer, PG_ATTRDEF, old_pieces, default_row(row))?
+            put_default_sequences(mut t, writer, default_oid, sequences)?
         },
         .None => {
             match existing {
-                .Some(entry) => remove_row(mut t, writer, entry)?,
+                .Some(entry) => {
+                    let old = read_default(entry.row.clone()) catch {
+                        types.Damaged { reason } => fail damaged(reason),
+                    }
+                    remove_dependencies(mut t, writer, PG_ATTRDEF, old.oid)?
+                    remove_row(mut t, writer, entry)?
+                },
                 .None => (),
             }
         },
@@ -246,6 +277,7 @@ pub fn TxnCatalog.add_column(
             let default_oid = oids.take(settings_of(c))?
             let row = DefaultRow { oid: default_oid, relation: oid, number, definition: definition.clone() }
             put_row(mut t, writer, PG_ATTRDEF, 0, default_row(row))?
+            put_default_sequences(mut t, writer, default_oid, column.default_sequences.clone())?
         }
     }
     relation.columns.push(added)
@@ -455,7 +487,13 @@ pub fn TxnCatalog.drop_column(
         })?
         let existing = default_row_by_number(mut t, writer.database, oid, number)?
         match existing {
-            .Some(entry) => remove_row(mut t, writer, entry)?,
+            .Some(entry) => {
+                let old = read_default(entry.row.clone()) catch {
+                    types.Damaged { reason } => fail damaged(reason),
+                }
+                remove_dependencies(mut t, writer, PG_ATTRDEF, old.oid)?
+                remove_row(mut t, writer, entry)?
+            },
             .None => (),
         }
     }
@@ -634,7 +672,13 @@ pub fn TxnCatalog.change_column_type(
                 put_row(mut t, writer, PG_ATTRDEF, found.pieces, default_row(DefaultRow { definition: text, ..previous }))?
             },
             (.Some(_), .None) => fail damaged("a column default has no row in pg_attrdef"),
-            (.None, .Some(found)) => remove_row(mut t, writer, found)?,
+            (.None, .Some(found)) => {
+                let old = read_default(found.row.clone()) catch {
+                    types.Damaged { reason } => fail damaged(reason),
+                }
+                remove_dependencies(mut t, writer, PG_ATTRDEF, old.oid)?
+                remove_row(mut t, writer, found)?
+            },
             (.None, .None) => (),
         }
     }
@@ -662,10 +706,11 @@ pub fn TxnCatalog.move_relation(
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
+    let owned = owned_sequence_oids(mut t, c.database(), oid)?
     let plan = settled(c.look_up(mut t, { found, mut uses =>
-        try check_relation_move(found, oid, schema, schema_name, mut uses)
+        try check_relation_move(found, oid, schema, schema_name, owned.clone(), mut uses)
     })?)?
-    let MovePlan { oid: moved, table, indexes } = move plan
+    let MovePlan { oid: moved, table, indexes, sequences } = move plan
     if moved == 0 { return }
     let writer = writer_of(c, command)
     let old_schema = table.schema
@@ -680,6 +725,28 @@ pub fn TxnCatalog.move_relation(
         stamp_name(mut t, writer, relation_name(old_schema, index.name.clone()))?
         bind_object(mut c, mut t, writer, index_oid, .Relation(Relation { schema, ..index }))?
     }
+    for entry in move sequences {
+        let MovedIndex { oid: sequence_oid, relation: sequence } = move entry
+        move_class(sequence_oid, writer, mut t, schema)?
+        move_schema_dependency(mut t, writer, sequence_oid, old_schema, schema)?
+        stamp_name(mut t, writer, relation_name(old_schema, sequence.name.clone()))?
+        bind_object(mut c, mut t, writer, sequence_oid, .Relation(Relation { schema, ..sequence }))?
+    }
+}
+
+priv fn owned_sequence_oids(mut t: txn.ActiveTxn, database: u32, table: u32) -> Vec<u32>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let owned: Vec<u32> = []
+    for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [PG_CLASS, table])? {
+        let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if entry.class == PG_CLASS && entry.on_class == PG_CLASS && entry.on_object == table
+            && entry.on_part > 0 && entry.kind == AUTOMATIC_DEPENDENCY {
+            if !owned.contains(entry.object) { owned.push(entry.object) }
+        }
+    }
+    owned
 }
 
 priv struct MovedIndex {
@@ -691,6 +758,7 @@ priv struct MovePlan {
     oid: u32
     table: Relation
     indexes: Vec<MovedIndex> = []
+    sequences: Vec<MovedIndex> = []
 }
 
 priv fn check_relation_move(
@@ -698,6 +766,7 @@ priv fn check_relation_move(
     oid: u32,
     schema: u32,
     schema_name: str,
+    owned: Vec<u32>,
     mut uses: Uses,
 ) -> MovePlan fails { Error } {
     let table = held_relation(c, oid, mut uses)?
@@ -706,7 +775,7 @@ priv fn check_relation_move(
         fail Error.WrongKind(relation_ref(c, table, mut uses)?)
     }
     let _ = held_schema(c, schema, mut uses)?
-    if table.schema == schema { return MovePlan { oid: 0, table, indexes: [] } }
+    if table.schema == schema { return MovePlan { oid: 0, table, indexes: [], sequences: [] } }
     check_free_relation_in(c, schema, schema_name, table.name.clone(), mut uses)?
     let indexes: Vec<MovedIndex> = []
     for index_oid in c.indexes_of(oid, mut uses) {
@@ -714,7 +783,15 @@ priv fn check_relation_move(
         check_free_relation_in(c, schema, schema_name, index.name.clone(), mut uses)?
         indexes.push(MovedIndex { oid: index_oid, relation: index })
     }
-    MovePlan { oid, table, indexes }
+    let sequences: Vec<MovedIndex> = []
+    for sequence_oid in owned {
+        let sequence = held_relation(c, sequence_oid, mut uses)?
+        if !(sequence.body is .Sequence(_)) { continue }
+        if sequence.schema == schema { continue }
+        check_free_relation_in(c, schema, schema_name, sequence.name.clone(), mut uses)?
+        sequences.push(MovedIndex { oid: sequence_oid, relation: sequence })
+    }
+    MovePlan { oid, table, indexes, sequences }
 }
 
 priv fn check_free_relation_in(c: TxnCatalog, schema: u32, schema_name: str, name: str, mut uses: Uses) fails { Error } {

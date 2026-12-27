@@ -1,0 +1,352 @@
+namespace txn
+
+priv const SEQUENCE_TRIES: u64 = 100
+priv const SEQUENCE_MINIMUM_BLOCK: u64 = 32
+priv const SEQUENCE_STORE_PAUSE_MS: i64 = 10
+priv const SEQUENCE_CONFLICT: i32 = 1020
+priv const SEQUENCE_TIMED_OUT: i32 = 1031
+
+pub struct SequenceMemory {
+    priv known: std.sync.Shared<std.sync.Mutex<Map<u64, KnownSequence>>>
+}
+
+pub fn SequenceMemory.new() -> SequenceMemory {
+    SequenceMemory { known: std.sync.Shared.new_mutex<Map<u64, KnownSequence>>(Map.new()) }
+}
+
+pub fn SequenceMemory.share(memory: SequenceMemory) -> SequenceMemory {
+    SequenceMemory { known: memory.known.share() }
+}
+
+pub fn SequenceMemory.release(move memory: SequenceMemory) {
+    let SequenceMemory { known } = move memory
+    std.sync.Shared.release_mutex<Map<u64, KnownSequence>>(move known)
+}
+
+priv fn known_key(database: u32, sequence: u32) -> u64 {
+    (database.to_u64() << 32) | sequence.to_u64()
+}
+
+priv fn empty_known() -> KnownSequence { KnownSequence { epoch: 0, blocks: [] } }
+
+pub fn SequenceMemory.note_epoch(memory: SequenceMemory, database: u32, sequence: u32, seen: u64) {
+    memory.known.with_mutex { mut map =>
+        let key = known_key(database, sequence)
+        let before = map.get_cloned(key) ?? empty_known()
+        map.insert(key, note_epoch(before, seen))
+    }
+}
+
+pub fn SequenceMemory.install(memory: SequenceMemory, database: u32, sequence: u32, block: SequenceBlock) -> KnownSequence {
+    memory.known.with_mutex { mut map =>
+        let key = known_key(database, sequence)
+        let before = map.get_cloned(key) ?? empty_known()
+        let after = install(before, block)
+        map.insert(key, after.clone())
+        after
+    }
+}
+
+pub fn SequenceMemory.take(memory: SequenceMemory, database: u32, sequence: u32, count: u64) -> Vec<i64> {
+    memory.known.with_mutex { mut map =>
+        let key = known_key(database, sequence)
+        let before = map.get_cloned(key) ?? empty_known()
+        let (after, numbers) = take(before, count)
+        map.insert(key, after)
+        numbers
+    }
+}
+
+pub fn SequenceMemory.has_block(memory: SequenceMemory, database: u32, sequence: u32) -> bool {
+    memory.known.with_mutex { mut map =>
+        let key = known_key(database, sequence)
+        let known = map.get_cloned(key) ?? empty_known()
+        known.blocks.any({ block => block.left > 0 })
+    }
+}
+
+pub fn SequenceMemory.handed_out(memory: SequenceMemory, database: u32, sequence: u32, epoch: u64) -> Option<i64> {
+    memory.known.with_mutex { mut map =>
+        let key = known_key(database, sequence)
+        let known = map.get_cloned(key) ?? empty_known()
+        let found: Option<i64> = .None
+        if known.epoch == epoch {
+            for block in known.blocks {
+                if block.left > 0 { found = .Some(block.next - block.increment) }
+            }
+        }
+        found
+    }
+}
+
+pub fn sequence_state_of_bytes(bytes: [u8]) -> SequenceState fails { Error } {
+    let stored = storage.sequence_state_of(bytes) catch {
+        types.Damaged { reason } => fail Error.Damaged(types.Damaged { reason }),
+        storage.UnknownFormat { place, version } => fail Error.UnknownFormat(storage.UnknownFormat { place, version }),
+    }
+    SequenceState { last_value: stored.last_value, is_called: stored.is_called, epoch: stored.epoch }
+}
+
+pub fn sequence_state_at(stored: Option<Vec<u8>>, sequence: u32) -> SequenceState fails { Error } {
+    let .Some(bytes) = stored else {
+        fail Error.Damaged(types.Damaged { reason: "the state of sequence $sequence is missing" })
+    }
+    sequence_state_of_bytes(bytes)?
+}
+
+pub fn latest_sequence_state(database: u32, sequence: u32, settings: TxnSettings) -> Option<SequenceState>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let begun = try storage.KvStore.begin(storage.Begin { timeout_ms: settings.store_timeout_ms })
+    match move begun {
+        .Ok(tx) => {
+            storage.KvStore.start_read(tx, 0, .Get { key: storage.sequence_key(database, sequence), is_snapshot: true })
+            let answer = storage.KvStore.wait_answer(tx)
+            storage.KvStore.cancel(move tx)
+            let .Some(found) = answer else { fail Error.Store(storage.KvError { code: SEQUENCE_TIMED_OUT }) }
+            match found.found {
+                .Value(.Some(bytes)) => .Some(sequence_state_of_bytes(bytes)?),
+                .Failed(failed) => fail Error.Store(failed),
+                _ => .None,
+            }
+        },
+        .Err(failed) => fail Error.Store(failed),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SequenceReserve {
+    Acquired
+    AtLimit(SequenceLimit)
+}
+
+priv enum ReserveTry {
+    Resolved(SequenceReserve)
+    Conflict
+    Unknown
+    Failed(Error)
+}
+
+pub fn reserve_sequence(
+    memory: SequenceMemory,
+    database: u32,
+    sequence: u32,
+    rule: SequenceRule,
+    cache: i64,
+    wanted: u64,
+    settings: TxnSettings,
+) -> SequenceReserve needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let tries: u64 = 0
+    let last_error: Option<Error> = .None
+    while tries < SEQUENCE_TRIES {
+        tries += 1
+        let outcome = reserve_once(memory, database, sequence, rule, cache, wanted, settings)
+        match move outcome {
+            .Resolved(found) => return found,
+            .Conflict => {
+                if memory.has_block(database, sequence) { return SequenceReserve.Acquired }
+            },
+            .Unknown => (),
+            .Failed(error) => {
+                last_error = .Some(error.clone())
+                if tries < SEQUENCE_TRIES { std.sys.Clock.sleep(std.time.millis(SEQUENCE_STORE_PAUSE_MS)) }
+            },
+        }
+    }
+    match last_error {
+        .Some(error) => fail error,
+        .None => fail Error.Damaged(types.Damaged { reason: "the sequence could not be reserved" }),
+    }
+}
+
+priv fn reserve_once(
+    memory: SequenceMemory,
+    database: u32,
+    sequence: u32,
+    rule: SequenceRule,
+    cache: i64,
+    wanted: u64,
+    settings: TxnSettings,
+) -> ReserveTry needs { storage.KvStore, std.sys.Clock } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: settings.store_timeout_ms })) {
+        .Ok(tx) => reserve_in(move tx, memory, database, sequence, rule, cache, wanted),
+        .Err(failed) => .Failed(Error.Store(failed)),
+    }
+}
+
+priv fn reserve_in(
+    move tx: storage.Transaction,
+    memory: SequenceMemory,
+    database: u32,
+    sequence: u32,
+    rule: SequenceRule,
+    cache: i64,
+    wanted: u64,
+) -> ReserveTry needs { storage.KvStore } {
+    let key = storage.sequence_key(database, sequence)
+    let format_key = storage.format_version_key()
+    storage.KvStore.start_read(tx, 0, .Get { key: format_key, is_snapshot: false })
+    storage.KvStore.start_read(tx, 1, .Get { key: key.clone(), is_snapshot: false })
+    let format_bytes: Option<Vec<u8>> = .None
+    let state_bytes: Option<Vec<u8>> = .None
+    let received: u64 = 0
+    while received < 2 {
+        let .Some(answer) = storage.KvStore.wait_answer(tx) else {
+            storage.KvStore.cancel(move tx)
+            return .Failed(Error.Store(storage.KvError { code: SEQUENCE_TIMED_OUT }))
+        }
+        match answer.found {
+            .Value(value) => {
+                if answer.tag == 0 { format_bytes = value } else { state_bytes = value }
+            },
+            .Failed(failed) => {
+                storage.KvStore.cancel(move tx)
+                return .Failed(Error.Store(failed))
+            },
+            _ => (),
+        }
+        received += 1
+    }
+    check_started_format(format_bytes) catch {
+        storage.UnknownFormat { place, version } => {
+            storage.KvStore.cancel(move tx)
+            return .Failed(Error.UnknownFormat(storage.UnknownFormat { place, version }))
+        },
+    }
+    let state = match (try sequence_state_at(state_bytes, sequence)) {
+        .Ok(found) => found,
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            return .Failed(error)
+        },
+    }
+    let block_size = std.num.max(std.num.max(cache.to_u64(), wanted), SEQUENCE_MINIMUM_BLOCK)
+    let answer = match reserved(state, rule, block_size) {
+        .Reserved(found) => found,
+        .AtLimit(limit) => {
+            storage.KvStore.cancel(move tx)
+            return .Resolved(.AtLimit(limit))
+        },
+    }
+    let value = storage.sequence_state_value(answer.state.last_value, answer.state.is_called, answer.state.epoch)
+    storage.KvStore.set(tx, key, value)
+    match (try storage.KvStore.commit(move tx)) {
+        .Ok(_) => {
+            let _ = memory.install(database, sequence, answer.block)
+            .Resolved(.Acquired)
+        },
+        .Err(failed) => {
+            let error = failed.error
+            if error.commit_outcome() is .Unknown { return .Unknown }
+            if error.code == SEQUENCE_CONFLICT || error.code == SNAPSHOT_TOO_OLD { return .Conflict }
+            .Failed(Error.Store(error))
+        },
+    }
+}
+
+priv enum SetTry {
+    Done
+    Retry
+    Failed(Error)
+}
+
+pub fn set_sequence_value(
+    memory: SequenceMemory,
+    database: u32,
+    sequence: u32,
+    rule: SequenceRule,
+    value: i64,
+    is_called: bool,
+    settings: TxnSettings,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let tries: u64 = 0
+    let last_error: Option<Error> = .None
+    while tries < SEQUENCE_TRIES {
+        tries += 1
+        let outcome = set_sequence_once(renewals, memory, database, sequence, rule, value, is_called, settings)
+        match move outcome {
+            .Done => return,
+            .Retry => (),
+            .Failed(error) => {
+                last_error = .Some(error.clone())
+                if tries < SEQUENCE_TRIES { std.sys.Clock.sleep(std.time.millis(SEQUENCE_STORE_PAUSE_MS)) }
+            },
+        }
+    }
+    match last_error {
+        .Some(error) => fail error,
+        .None => fail Error.Damaged(types.Damaged { reason: "the sequence could not be set" }),
+    }
+}
+
+priv fn set_sequence_once(
+    renewals: Renewals,
+    memory: SequenceMemory,
+    database: u32,
+    sequence: u32,
+    rule: SequenceRule,
+    value: i64,
+    is_called: bool,
+    settings: TxnSettings,
+) -> SetTry needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let t = ActiveTxn.begin(renewals, settings)
+    let command = t.begin_command()
+    let format_read = t.start_get(storage.format_version_key(), .Latest) catch { error => {
+        t.roll_back()
+        return .Failed(error)
+    } }
+    let format_bytes = t.take_value(format_read) catch { error => {
+        t.roll_back()
+        return .Failed(error)
+    } }
+    check_started_format(format_bytes) catch {
+        storage.UnknownFormat { place, version } => {
+            t.roll_back()
+            return .Failed(Error.UnknownFormat(storage.UnknownFormat { place, version }))
+        },
+    }
+    let key = storage.sequence_key(database, sequence)
+    let state_read = t.start_get(key, .Latest) catch { error => {
+        t.roll_back()
+        return .Failed(error)
+    } }
+    let state_bytes = t.take_value(state_read) catch { error => {
+        t.roll_back()
+        return .Failed(error)
+    } }
+    let state = match (try sequence_state_at(state_bytes, sequence)) {
+        .Ok(found) => found,
+        .Err(error) => {
+            t.roll_back()
+            return .Failed(error)
+        },
+    }
+    let next = set_state(state, value, is_called)
+    let encoded = storage.sequence_state_value(next.last_value, next.is_called, next.epoch)
+    t.write(command, key, .Set(encoded)) catch { error => {
+        t.roll_back()
+        return .Failed(error)
+    } }
+    t.end_command(command)
+    match t.commit() {
+        .Committed(_) => {
+            memory.note_epoch(database, sequence, next.epoch)
+            .Done
+        },
+        .Refused(error) => if error is .Serialization { .Retry } else { .Failed(error) },
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + settings.patience_ms * TXN_MILLISECOND
+            match (try token.resolve(settings, until)) {
+                .Ok(.Committed) => {
+                    memory.note_epoch(database, sequence, next.epoch)
+                    .Done
+                },
+                .Ok(.NotCommitted) => .Retry,
+                .Err(error) => .Failed(error.clone()),
+            }
+        },
+    }
+}

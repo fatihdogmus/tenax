@@ -1,0 +1,166 @@
+namespace executor
+
+priv fn seqrun_sequence(oid: u32, max: i64) -> plan.Sequence {
+    plan.Sequence {
+        database: 1,
+        oid,
+        name: "s",
+        increment: 1,
+        min: 1,
+        max,
+        cycle: false,
+        cache: 1,
+    }
+}
+
+priv fn seqrun_seed(database: u32, sequence: u32, last_value: i64, is_called: bool, epoch: u64)
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 1_000 })?
+    storage.KvStore.set(tx, storage.format_version_key(), storage.format_version_value())
+    storage.KvStore.set(tx, storage.sequence_key(database, sequence), storage.sequence_state_value(last_value, is_called, epoch))
+    match (try storage.KvStore.commit(move tx)) {
+        .Ok(_) => (),
+        .Err(failed) => fail failed.error,
+    }
+}
+
+priv fn seqrun_shown(value: types.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Int8(number) => "$number",
+        .Int4(number) => "$number",
+        _ => "?",
+    }
+}
+
+priv fn seqrun_run(operator: plan.Operator, renewals: txn.Renewals) -> Vec<str>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let context = fresh_context_with(1_048_576)?
+    let execution = provide { types.NeverStopped } {
+        Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context)?
+    }
+    let shown: Vec<str> = []
+    loop {
+        let next = execution.next(mut t, mut context, std.u64.MAX)?
+        let .Some(batch) = next else { break }
+        for row in 0..batch.count() {
+            let cells: Vec<str> = []
+            for column in 0..batch.width() { cells.push(seqrun_shown(batch.value(row, column))) }
+            shown.push(std.text.join(cells, ","))
+        }
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) {
+            let text = "(${report.sqlstate} ${std.text.from_utf8_lossy(report.message)})"
+            shown.push(text)
+            break
+        }
+    }
+    execution.close(mut t)
+    shown
+}
+
+test "nextval and currval run per row and remember the last handed out number" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        seqrun_seed(1, 42, 1, false, 1)?
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        let sequence = seqrun_sequence(42, 1_000)
+        let operator = plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: rows_of([10, 20, 30]),
+            calls: [
+                plan.SequenceCall.Next { number: 2, sequence: sequence.clone() },
+                plan.SequenceCall.Current { number: 3, sequence: sequence.clone() },
+                plan.SequenceCall.Next { number: 4, sequence: sequence.clone() },
+            ],
+        })
+        std.test.assert_eq("rows", seqrun_run(operator, memory)?, ["10,1,1,2", "20,3,3,4", "30,5,5,6"])
+        let state = plan.Operator.SequenceState(plan.SequenceState {
+            sequence: sequence.clone(),
+            columns: [
+                plan.SequenceOutputColumn { number: 1, kind: .LastValue },
+                plan.SequenceOutputColumn { number: 2, kind: .LogCnt },
+                plan.SequenceOutputColumn { number: 3, kind: .IsCalled },
+            ],
+        })
+        std.test.assert_eq("stored view", seqrun_run(state, memory)?, ["6,0,true"])
+    }
+}
+
+test "a sequence at its limit stops with 2200H, and an undefined currval stops with 55000" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        seqrun_seed(1, 43, 1, false, 1)?
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        let short = seqrun_sequence(43, 2)
+        let limited = plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: rows_of([0, 0, 0]),
+            calls: [plan.SequenceCall.Next { number: 2, sequence: short.clone() }],
+        })
+        std.test.assert_eq(
+            "limit",
+            seqrun_run(limited, memory)?,
+            ["0,1", "0,2", "(2200H nextval: reached maximum value of sequence \"s\" (2))"],
+        )
+        seqrun_seed(1, 44, 1, false, 1)?
+        let unset = seqrun_sequence(44, 10)
+        let current = plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: rows_of([0]),
+            calls: [plan.SequenceCall.Current { number: 2, sequence: unset.clone() }],
+        })
+        std.test.assert_eq(
+            "currval",
+            seqrun_run(current, memory)?,
+            ["(55000 currval of sequence \"s\" is not yet defined in this session)"],
+        )
+    }
+}
+
+test "setval writes the state and sets currval only when is_called is true" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        seqrun_seed(1, 45, 1, false, 1)?
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        let sequence = seqrun_sequence(45, 100)
+        let operator = plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: rows_of([0]),
+            calls: [
+                plan.SequenceCall.Set {
+                    number: 2,
+                    sequence: sequence.clone(),
+                    value: bound_of(5),
+                    is_called: truth_of(true),
+                },
+                plan.SequenceCall.Current { number: 3, sequence: sequence.clone() },
+                plan.SequenceCall.Next { number: 4, sequence: sequence.clone() },
+            ],
+        })
+        std.test.assert_eq("setval", seqrun_run(operator, memory)?, ["0,5,5,6"])
+        let refused = plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: rows_of([0]),
+            calls: [plan.SequenceCall.Set {
+                number: 2,
+                sequence: sequence.clone(),
+                value: bound_of(101),
+                is_called: truth_of(true),
+            }],
+        })
+        std.test.assert_eq(
+            "bounds",
+            seqrun_run(refused, memory)?,
+            ["(22003 setval: value 101 is out of bounds for sequence \"s\" (1..100))"],
+        )
+    }
+}
