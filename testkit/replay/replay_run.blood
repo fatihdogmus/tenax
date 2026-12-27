@@ -1,0 +1,186 @@
+namespace testkit
+
+const REPLAY_DATABASE: str = "tenax_replay"
+const REPLAY_OPEN_TRANSACTIONS: u64 = 8
+
+priv fn replay_tenax_spec(options: ReplayOptions, cluster: str) -> TenaxSpec {
+    TenaxSpec {
+        program: options.tenax.clone(),
+        cluster: cluster.clone(),
+        users: superuser_line(options.user),
+        options: [
+            "--login", "trust", "--database", REPLAY_DATABASE.clone(),
+            "-c", "server_version=$TENAX_SERVER_VERSION", "-c", "TimeZone=Etc/UTC",
+        ],
+    }
+}
+
+priv fn replay_must(mut client: ReplayClient, sql: str) -> () needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    let answer = replay_query(mut client, sql)?
+    if !answer.code.is_empty() { fail BadSuite { reason: "$sql: ${answer.code} ${answer.message}" } }
+}
+
+priv fn replay_setup_case(mut client: ReplayClient, tables: Vec<ReplayTable>) needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    for table in tables {
+        replay_must(mut client, "DROP TABLE IF EXISTS ${table.name}")?
+    }
+    for table in tables {
+        replay_must(mut client, table.create_sql)?
+        if !table.rows_sql.is_empty() { replay_must(mut client, table.rows_sql)? }
+    }
+}
+
+priv fn replay_drop_tables(mut client: ReplayClient, tables: Vec<ReplayTable>) needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    for table in tables {
+        replay_must(mut client, "DROP TABLE IF EXISTS ${table.name}")?
+    }
+}
+
+priv fn replay_read_tables(mut client: ReplayClient, tables: Vec<ReplayTable>) -> Vec<Vec<Vec<Option<str>>>>
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let out: Vec<Vec<Vec<Option<str>>>> = []
+    for table in tables {
+        let answer = replay_query(mut client, "SELECT * FROM ${table.name} ORDER BY id")?
+        if !answer.code.is_empty() { fail BadSuite { reason: "reading ${table.name}: ${answer.code} ${answer.message}" } }
+        out.push(answer.rows.clone())
+    }
+    out
+}
+
+priv fn replay_close_all(clients: Vec<ReplayClient>) needs { WireNet } {
+    for client in clients { replay_close(client) }
+}
+
+priv fn replay_tenax_all(options: ReplayOptions) -> Vec<ReplayHistory>
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let clients: Vec<ReplayClient> = []
+    for _ in 0..REPLAY_MAX_SESSIONS {
+        clients.push(replay_connect(options.user.clone(), REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?)
+    }
+    defer replay_close_all(clients)
+    let histories: Vec<ReplayHistory> = []
+    for number in 0..options.cases {
+        let t = std.tape.fresh(order_seed(options.seed, number))
+        let drawn = replay_draw_with_prefix(mut t, "c${number}_")
+        replay_setup_case(mut clients[0], drawn.tables)?
+        let answers: Vec<ReplayAnswer> = []
+        for step in drawn.steps.clone() {
+            let answer = replay_query(mut clients[step.session], step.statement.sql.clone())?
+            answers.push(answer)
+        }
+        let tables = replay_read_tables(mut clients[0], drawn.tables)?
+        replay_drop_tables(mut clients[0], drawn.tables)?
+        histories.push(ReplayHistory { case: drawn, tenax_answers: answers, tenax_tables: tables })
+    }
+    histories
+}
+
+priv fn replay_tenax_result(options: ReplayOptions, port: u64) -> Result<Vec<ReplayHistory>, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let target = WireTarget { port, timeout: REPLAY_ANSWER_SECONDS }
+    provide { WireNet.Tcp(move target) } {
+        try { .Ok(replay_tenax_all(options)?) } catch {
+            BadSuite { reason } => .Err(reason),
+        }
+    }
+}
+
+priv fn replay_postgres_all(options: ReplayOptions, mut histories: Vec<ReplayHistory>)
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    let client = replay_connect(options.user.clone(), REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?
+    defer replay_close(client)
+    for history in mut histories {
+        replay_setup_case(mut client, history.case.tables)?
+        let plan = replay_plan(history.case, history.tenax_answers)
+        let answers = replay_default_answers(history.case.steps.len())
+        for action in plan.actions {
+            for step in action.send_steps {
+                let answer = replay_query(mut client, history.case.steps[step].statement.sql.clone())?
+                answers[step] = answer
+            }
+            if action.rollback_after { replay_must(mut client, "ROLLBACK")? }
+        }
+        let tables = replay_read_tables(mut client, history.case.tables)?
+        replay_drop_tables(mut client, history.case.tables)?
+        history.postgres_answers = answers
+        history.postgres_tables = tables
+    }
+}
+
+priv fn replay_postgres_result(options: ReplayOptions, mut histories: Vec<ReplayHistory>) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let target = WireTarget { host: options.host.clone(), port: options.port, timeout: REPLAY_ANSWER_SECONDS }
+    provide { WireNet.Tcp(move target) } {
+        try {
+            .Ok(replay_postgres_all(options, mut histories)?)
+        } catch {
+            BadSuite { reason } => .Err(reason),
+        }
+    }
+}
+
+priv fn replay_all(options: ReplayOptions, cluster: str) -> u8
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+        std.sys.Process, std.sys.Fs, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, BadSuite, NotReady }
+{
+    let spec = replay_tenax_spec(options, cluster)
+    let (taken, end): (Result<Vec<ReplayHistory>, str>, TenaxEnd) = with_tenax<Result<Vec<ReplayHistory>, str>>(spec, { server =>
+        replay_tenax_result(options, server.port)
+    })?
+    let histories = match move taken {
+        .Ok(value) => value,
+        .Err(reason) => fail BadSuite { reason: reason.clone() },
+    }
+    let outcome: Result<(), str> = replay_postgres_result(options, mut histories)
+    match outcome {
+        .Ok(_) => (),
+        .Err(reason) => fail BadSuite { reason: reason.clone() },
+    }
+    let failures: u64 = 0
+    for at in 0..histories.len() {
+        let findings = replay_judge(histories[at])
+        if !findings.is_empty() {
+            failures += 1
+            say(replay_failure_line(at, options.seed, findings, histories[at]))?
+        }
+    }
+    say("replay: ${histories.len()} cases, $failures failed")?
+    let ended = "tenax ended: ${end.how}, after ${end.log.lines} log lines"
+    say(ended)?
+    if failures == 0 && end.is_clean { 0 } else { 1 }
+}
+
+pub fn run_replay(options: ReplayOptions, cluster: str) -> u8
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+        std.sys.Process, std.sys.Fs, std.tasks.Tasks,
+    }
+    fails { BadSuite }
+{
+    let (create_database, drop_database) = order_database_statements(REPLAY_DATABASE)?
+    let admin = order_connect(options.host, options.port, options.user, "postgres")?
+    defer admin.close()
+    order_check_version(admin)?
+    order_execute(mut admin, create_database)?
+    let outcome: Result<u8, str> = try { .Ok(replay_all(options, cluster)?) } catch {
+        BadSuite { reason } => .Err(reason),
+        NotReady { reason } => .Err("the server is not ready: $reason"),
+        std.sys.IoError { path, kind } => .Err("$path: $kind"),
+    }
+    order_execute(mut admin, drop_database)?
+    match move outcome {
+        .Ok(status) => status,
+        .Err(reason) => fail BadSuite { reason: reason.clone() },
+    }
+}
