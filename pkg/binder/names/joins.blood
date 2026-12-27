@@ -1,0 +1,685 @@
+namespace binder
+
+priv enum FromTree {
+    Leaf(u32)
+    Join {
+        kind: plan.JoinKind
+        left: FromTree
+        right: FromTree
+        condition: Option<plan.Expression> = .None
+    }
+}
+
+priv enum JoinValue {
+    Leaf { source: u32, table: u32, column: catalog.Column }
+    Cast { value: JoinValue, type: plan.ColumnType }
+    Merge { left: JoinValue, right: JoinValue, type: plan.ColumnType }
+}
+
+priv struct JoinColumn {
+    column: catalog.Column
+    type: plan.ColumnType
+    value: JoinValue
+}
+
+priv struct ResultColumn {
+    column: catalog.Column
+    type: plan.ColumnType
+    value: JoinValue
+}
+
+priv struct BoundOuterItem {
+    tree: FromTree
+    top: u32
+    members: Vec<u32>
+}
+
+priv struct UsingMatch {
+    name: str
+    left_index: u64
+    right_index: u64
+}
+
+priv fn items_need_join_binding(items: Vec<parser.FromItem>) -> bool {
+    for item in items {
+        if item_needs_join_binding(item) { return true }
+    }
+    false
+}
+
+priv fn item_needs_join_binding(item: parser.FromItem) -> bool {
+    match item {
+        .Join { kind, natural, using_columns, using_alias, alias, columns, left, right, .. } => {
+            let is_special = match kind {
+                .Inner => false,
+                .Left | .Right | .Full => true,
+            }
+            is_special || natural || !using_columns.is_empty() || using_alias is .Some(_)
+                || alias is .Some(_) || !columns.is_empty()
+                || item_needs_join_binding(left) || item_needs_join_binding(right)
+        },
+        _ => false,
+    }
+}
+
+priv fn items_have_outer(items: Vec<parser.FromItem>) -> bool {
+    for item in items {
+        if item_has_outer(item) { return true }
+    }
+    false
+}
+
+priv fn item_has_outer(item: parser.FromItem) -> bool {
+    match item {
+        .Join { kind, left, right, .. } => {
+            let is_outer = match kind {
+                .Inner => false,
+                .Left | .Right | .Full => true,
+            }
+            is_outer || item_has_outer(left) || item_has_outer(right)
+        },
+        _ => false,
+    }
+}
+
+priv fn bind_from_with_outer(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.FromItem>,
+    tables: Tables,
+    first_table: u64,
+    around: Surroundings,
+) -> BoundFrom needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let has_outer = items_have_outer(items.clone())
+    let entries: Vec<FromTable> = []
+    let next_table = first_table
+    let tree: Option<FromTree> = .None
+    let members: Vec<u32> = []
+    for item in items {
+        let bound = bind_outer_item(mut b, built_ins, item, tables, around, mut entries, mut next_table)?
+        let BoundOuterItem { tree: item_tree, top: _, members: item_members } = bound
+        check_members_conflicts(entries.clone(), members.clone(), item_members.clone())?
+        members.append_move(item_members)
+        let previous = std.mem.replace(mut tree, .None)
+        match previous {
+            .Some(existing) => {
+                tree = .Some(FromTree.Join {
+                    kind: plan.JoinKind.Inner,
+                    left: existing,
+                    right: item_tree,
+                    condition: .None,
+                })
+            },
+            .None => tree = .Some(item_tree),
+        }
+    }
+    if has_outer {
+        return BoundFrom { entries, conditions: [], next_table, tree }
+    }
+    let conditions: Vec<plan.Expression> = []
+    match tree {
+        .Some(root) => collect_tree_conditions(root, mut conditions),
+        .None => (),
+    }
+    BoundFrom { entries, conditions, next_table, tree: .None }
+}
+
+priv fn collect_tree_conditions(tree: FromTree, mut conditions: Vec<plan.Expression>) {
+    match tree {
+        .Leaf(_) => (),
+        .Join { left, right, condition, .. } => {
+            collect_tree_conditions(left, mut conditions)
+            collect_tree_conditions(right, mut conditions)
+            if condition is .Some(kept) { conditions.push(kept.clone()) }
+        },
+    }
+}
+
+priv fn bind_outer_item(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    item: parser.FromItem,
+    tables: Tables,
+    around: Surroundings,
+    mut entries: Vec<FromTable>,
+    mut next_table: u64,
+) -> BoundOuterItem needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match item {
+        .Table(table) => {
+            let wanted: Option<FoundTable> = if next_table < tables.wanted.len() {
+                tables.wanted[next_table].clone()
+            } else {
+                .None
+            }
+            next_table += 1
+            let entry = table_entry(table.clone(), wanted, around)?
+            refuse_children_without_only(table, entry.found.clone())?
+            let source = entries.len().to_u32()
+            let entry = FromTable { source, ..entry }
+            entries.push(entry)
+            BoundOuterItem { tree: FromTree.Leaf(source), top: source, members: [source] }
+        },
+        .Values { rows, alias, columns, at } => {
+            let source = entries.len().to_u32()
+            let entry = bind_from_values(
+                mut b, built_ins, rows, alias, columns, at, source, entries.clone(),
+            )?
+            entries.push(entry)
+            BoundOuterItem { tree: FromTree.Leaf(source), top: source, members: [source] }
+        },
+        .Function { call, alias, columns, is_with_ordinality, at } => {
+            let source = entries.len().to_u32()
+            let entry = bind_from_function(
+                mut b, built_ins, call, alias, columns, is_with_ordinality, at, source, entries.clone(),
+            )?
+            entries.push(entry)
+            BoundOuterItem { tree: FromTree.Leaf(source), top: source, members: [source] }
+        },
+        .Subquery { statement, alias, columns, at } => {
+            let source = entries.len().to_u32()
+            let entry = bind_from_subquery(
+                mut b, built_ins, statement, alias, columns, at, source, tables, around,
+                mut next_table, entries.clone(),
+            )?
+            entries.push(entry)
+            BoundOuterItem { tree: FromTree.Leaf(source), top: source, members: [source] }
+        },
+        .Join { kind, natural, using_columns, using_alias, condition, alias, columns, left, right, at } => {
+            let left_bound = bind_outer_item(
+                mut b, built_ins, left, tables, around, mut entries, mut next_table
+            )?
+            let right_bound = bind_outer_item(
+                mut b, built_ins, right, tables, around, mut entries, mut next_table
+            )?
+            check_members_conflicts(
+                entries.clone(), left_bound.members.clone(), right_bound.members.clone()
+            )?
+            let left_entry = required_entry(entries.clone(), left_bound.top)?
+            let right_entry = required_entry(entries.clone(), right_bound.top)?
+            let left_results = result_columns_of(b, built_ins, left_entry)
+            let right_results = result_columns_of(b, built_ins, right_entry)
+            let using = if natural {
+                natural_columns(left_results.clone(), right_results.clone())
+            } else {
+                using_columns.clone()
+            }
+            let matches = using_matches(left_results.clone(), right_results.clone(), using.clone())?
+            let join_condition: Option<plan.Expression> = .None
+            if !matches.is_empty() {
+                let parts: Vec<plan.Expression> = []
+                for one in matches.clone() {
+                    let left_value = left_results[one.left_index].value.clone()
+                    let right_value = right_results[one.right_index].value.clone()
+                    parts.push(using_equality(mut b, built_ins, left_value, right_value, at)?)
+                }
+                join_condition = .Some(if parts.len() == 1 {
+                    parts[0].clone()
+                } else {
+                    plan.Expression.And { parts, at: .None }
+                })
+            } else if condition is .Some(written) {
+                let bound = bind_outer_condition(
+                    mut b, built_ins, written,
+                    left_bound.members.clone(), right_bound.members.clone(), entries.clone()
+                )?
+                join_condition = .Some(bound)
+            }
+            if using_alias.clone() is .Some(u_name) {
+                check_using_alias_conflict(
+                    entries.clone(), left_bound.members.clone(), right_bound.members.clone(),
+                    u_name.clone()
+                )?
+            }
+            let join_alias_present = alias is .Some(_)
+            if join_alias_present {
+                hide_entries(mut entries, left_bound.members.clone(), true)
+                hide_entries(mut entries, right_bound.members.clone(), true)
+            } else {
+                hide_entries(mut entries, left_bound.members.clone(), false)
+                hide_entries(mut entries, right_bound.members.clone(), false)
+            }
+            let merge_columns: Vec<JoinColumn> = []
+            let used_left: Vec<u64> = []
+            let used_right: Vec<u64> = []
+            for one in matches.clone() {
+                used_left.push(one.left_index)
+                used_right.push(one.right_index)
+                let left_rc = left_results[one.left_index].clone()
+                let right_rc = right_results[one.right_index].clone()
+                let common = using_common_type(built_ins, left_rc.type, right_rc.type)?
+                let value = match kind {
+                    .Full => JoinValue.Merge {
+                        left: left_rc.value.clone(),
+                        right: right_rc.value.clone(),
+                        type: common,
+                    },
+                    .Right => JoinValue.Cast { value: right_rc.value.clone(), type: common },
+                    .Inner | .Left => JoinValue.Cast { value: left_rc.value.clone(), type: common },
+                }
+                let column = catalog.Column {
+                    number: (merge_columns.len() + 1).to_u16(),
+                    name: one.name.clone(),
+                    type_oid: common.oid,
+                    modifier: common.modifier,
+                    is_not_null: false,
+                }
+                merge_columns.push(JoinColumn { column, type: common, value })
+            }
+            let merge_columns_raw = merge_columns.clone()
+            let join_columns = merge_columns.clone()
+            for index in 0..left_results.len() {
+                if used_left.contains(index) { continue }
+                let rc = left_results[index].clone()
+                let column = catalog.Column {
+                    number: (join_columns.len() + 1).to_u16(),
+                    name: rc.column.name.clone(),
+                    type_oid: rc.type.oid,
+                    modifier: rc.type.modifier,
+                    is_not_null: false,
+                    missing: rc.column.missing.clone(),
+                }
+                join_columns.push(JoinColumn { column, type: rc.type, value: rc.value })
+            }
+            for index in 0..right_results.len() {
+                if used_right.contains(index) { continue }
+                let rc = right_results[index].clone()
+                let column = catalog.Column {
+                    number: (join_columns.len() + 1).to_u16(),
+                    name: rc.column.name.clone(),
+                    type_oid: rc.type.oid,
+                    modifier: rc.type.modifier,
+                    is_not_null: false,
+                    missing: rc.column.missing.clone(),
+                }
+                join_columns.push(JoinColumn { column, type: rc.type, value: rc.value })
+            }
+            let reference = match alias.clone() {
+                .Some(name) => name.clone(),
+                .None => "",
+            }
+            if alias is .Some(name) {
+                if columns.len() > join_columns.len() {
+                    fail join_expression_columns(name, join_columns.len(), columns.len())
+                }
+                for index in 0..columns.len() {
+                    join_columns[index].column.name = columns[index].clone()
+                }
+            }
+            let relation_columns: Vec<catalog.Column> = []
+            for join_column in join_columns.clone() {
+                relation_columns.push(join_column.column.clone())
+            }
+            let relation = source_relation(reference.clone(), relation_columns)
+            let found = FoundTable { oid: 0, schema: "", relation, version: [] }
+            let using_alias_source: Option<u32> = .None
+            if using_alias is .Some(u_name) {
+                let alias_columns: Vec<catalog.Column> = []
+                for merge_column in merge_columns_raw.clone() {
+                    alias_columns.push(merge_column.column.clone())
+                }
+                let alias_relation = source_relation(u_name.clone(), alias_columns)
+                let alias_found = FoundTable { oid: 0, schema: "", relation: alias_relation, version: [] }
+                let source = entries.len().to_u32()
+                entries.push(FromTable {
+                    reference: u_name.clone(),
+                    is_aliased: true,
+                    found: alias_found,
+                    source,
+                    is_join: true,
+                    rel_visible: !join_alias_present,
+                    cols_visible: false,
+                    join_columns: merge_columns_raw,
+                })
+                if !join_alias_present { using_alias_source = .Some(source) }
+            }
+            let join_source = entries.len().to_u32()
+            entries.push(FromTable {
+                reference: reference.clone(),
+                is_aliased: join_alias_present,
+                found,
+                source: join_source,
+                is_join: true,
+                rel_visible: join_alias_present,
+                cols_visible: true,
+                join_columns,
+            })
+            let members: Vec<u32> = []
+            if join_alias_present {
+                members.push(join_source)
+            } else {
+                members.append_move(left_bound.members.clone())
+                members.append_move(right_bound.members.clone())
+                if using_alias_source is .Some(source) { members.push(source) }
+                members.push(join_source)
+            }
+            let (plan_left, plan_right) = match kind {
+                .Right => (right_bound.tree.clone(), left_bound.tree.clone()),
+                _ => (left_bound.tree.clone(), right_bound.tree.clone()),
+            }
+            let plan_kind: plan.JoinKind = match kind {
+                .Inner => .Inner,
+                .Left | .Right => .Left,
+                .Full => .Full,
+            }
+            BoundOuterItem {
+                tree: FromTree.Join {
+                    kind: plan_kind,
+                    left: plan_left,
+                    right: plan_right,
+                    condition: join_condition,
+                },
+                top: join_source,
+                members,
+            }
+        },
+    }
+}
+
+priv fn required_entry(entries: Vec<FromTable>, source: u32) -> FromTable fails { wire.Report } {
+    for entry in entries {
+        if entry.source == source { return entry.clone() }
+    }
+    fail unknown_statement()
+}
+
+priv fn members_reference(entries: Vec<FromTable>, source: u32) -> Option<str> {
+    for entry in entries {
+        if entry.source == source {
+            if entry.rel_visible && !entry.reference.is_empty() {
+                return .Some(entry.reference.clone())
+            }
+            return .None
+        }
+    }
+    Option.None
+}
+
+priv fn check_members_conflicts(
+    entries: Vec<FromTable>,
+    first: Vec<u32>,
+    second: Vec<u32>,
+) fails { wire.Report } {
+    for left_source in first {
+        if members_reference(entries.clone(), left_source) is .Some(left_name) {
+            for right_source in second {
+                if members_reference(entries.clone(), right_source) is .Some(right_name) {
+                    if left_name == right_name { fail repeated_table_name(left_name.clone()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_using_alias_conflict(
+    entries: Vec<FromTable>,
+    first: Vec<u32>,
+    second: Vec<u32>,
+    name: str,
+) fails { wire.Report } {
+    for source in first.clone() {
+        if members_reference(entries.clone(), source) is .Some(other) && other == name {
+            fail repeated_table_name(name.clone())
+        }
+    }
+    for source in second {
+        if members_reference(entries.clone(), source) is .Some(other) && other == name {
+            fail repeated_table_name(name.clone())
+        }
+    }
+}
+
+priv fn hide_entries(mut entries: Vec<FromTable>, sources: Vec<u32>, hide_relations: bool) {
+    for source in sources {
+        for at in 0..entries.len() {
+            if entries[at].source == source {
+                if hide_relations { entries[at].rel_visible = false }
+                entries[at].cols_visible = false
+            }
+        }
+    }
+}
+
+priv fn result_columns_of(
+    b: Binding,
+    built_ins: catalog.BuiltIns,
+    entry: FromTable,
+) -> Vec<ResultColumn> {
+    let columns: Vec<ResultColumn> = []
+    if entry.is_join {
+        for join_column in entry.join_columns.clone() {
+            columns.push(ResultColumn {
+                column: join_column.column.clone(),
+                type: join_column.type,
+                value: join_column.value,
+            })
+        }
+        return columns
+    }
+    let source = entry.source
+    let table = entry.found.oid
+    for column in live_columns(entry.found.relation) {
+        let type = used_column_type(b, built_ins, source, table, column.clone())
+        let value = JoinValue.Leaf {
+            source,
+            table,
+            column: column.clone(),
+        }
+        columns.push(ResultColumn { column: column.clone(), type, value })
+    }
+    columns
+}
+
+priv fn used_column_type(
+    b: Binding,
+    built_ins: catalog.BuiltIns,
+    source: u32,
+    table: u32,
+    column: catalog.Column,
+) -> plan.ColumnType {
+    for used in b.columns {
+        if used.source == source && used.column == column.number { return used.type }
+    }
+    stored_type(built_ins, table, column)
+}
+
+priv fn natural_columns(left: Vec<ResultColumn>, right: Vec<ResultColumn>) -> Vec<str> {
+    let names: Vec<str> = []
+    for left_column in left {
+        if left_column.column.is_dropped || left_column.column.name.is_empty() { continue }
+        let is_common = false
+        for right_column in right.clone() {
+            if !right_column.column.is_dropped && right_column.column.name == left_column.column.name {
+                is_common = true
+            }
+        }
+        if is_common { names.push(left_column.column.name.clone()) }
+    }
+    names
+}
+
+priv fn using_matches(
+    left: Vec<ResultColumn>,
+    right: Vec<ResultColumn>,
+    names: Vec<str>,
+) -> Vec<UsingMatch> fails { wire.Report } {
+    let matches: Vec<UsingMatch> = []
+    for name in names {
+        for earlier in matches.clone() {
+            if earlier.name == name { fail join_using_duplicate(name.clone()) }
+        }
+        let left_index = find_result_index(left.clone(), name.clone(), true)?
+        let right_index = find_result_index(right.clone(), name.clone(), false)?
+        matches.push(UsingMatch { name: name.clone(), left_index, right_index })
+    }
+    matches
+}
+
+priv fn find_result_index(columns: Vec<ResultColumn>, name: str, is_left: bool) -> u64 fails { wire.Report } {
+    let found: Option<u64> = .None
+    for index in 0..columns.len() {
+        if columns[index].column.name != name { continue }
+        if found is .Some(_) { fail join_using_ambiguous(name, is_left) }
+        found = .Some(index)
+    }
+    let .Some(index) = found else { fail join_using_missing(name, is_left) }
+    index
+}
+
+priv fn bind_outer_condition(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    written: parser.Expression,
+    left_members: Vec<u32>,
+    right_members: Vec<u32>,
+    move entries: Vec<FromTable>,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let visible = left_members.clone()
+    visible.append_move(right_members.clone())
+    let shown: Vec<FromTable> = []
+    let hidden: Vec<FromTable> = b.behind.clone()
+    for entry in entries {
+        if visible.contains(entry.source) {
+            shown.push(entry.clone())
+        } else {
+            hidden.push(entry.clone())
+        }
+    }
+    let previous_from = std.mem.replace(mut b.from, shown)
+    let previous_behind = std.mem.replace(mut b.behind, hidden)
+    let previous_aggregates = forbid_aggregates(mut b, "JOIN conditions")
+    let bound = bind_expression(mut b, built_ins, written)?
+    restore_aggregates(mut b, previous_aggregates)
+    let condition = fitting_argument(mut b, built_ins, bound, BOOL.oid, "JOIN/ON")?
+    b.from = previous_from
+    b.behind = previous_behind
+    condition
+}
+
+priv fn resolve_join_value(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    value: JoinValue,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match value {
+        .Leaf { source, table, column } => {
+            column_expression(mut b, built_ins, NamedColumn { column: column.clone(), source, table }, at)?
+        },
+        .Cast { value, type } => {
+            let inner = resolve_join_value(mut b, built_ins, value, at)?
+            coerced(mut b, built_ins, inner, type, Coercion {})?
+        },
+        .Merge { left, right, type } => {
+            let first = resolve_join_value(mut b, built_ins, left, at)?
+            let second = resolve_join_value(mut b, built_ins, right, at)?
+            let first = coerced(mut b, built_ins, first, type, Coercion {})?
+            let second = coerced(mut b, built_ins, second, type, Coercion {})?
+            plan.Expression.Coalesce { choices: [first, second], type, at: .None }
+        },
+    }
+}
+
+priv fn using_common_type(
+    built_ins: catalog.BuiltIns,
+    left: plan.ColumnType,
+    right: plan.ColumnType,
+) -> plan.ColumnType fails { wire.Report } {
+    let common = common_type(built_ins, [left.oid, right.oid]) catch {
+        Mismatch { common: first, next, at: _ } => fail binder_error(
+            "42804",
+            "JOIN/USING types ${type_label(built_ins, first)} and ${type_label(built_ins, next)} cannot be matched",
+            .None,
+        ),
+    }
+    let modifier = if left.modifier == right.modifier { left.modifier } else { -1 }
+    let collation = stronger_collation(left.collation, right.collation)
+    plan.ColumnType { oid: common, modifier, collation }
+}
+
+priv fn using_equality(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    left: JoinValue,
+    right: JoinValue,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let left_expr = resolve_join_value(mut b, built_ins, left, at)?
+    let right_expr = resolve_join_value(mut b, built_ins, right, at)?
+    let left_type = left_expr.result_type().oid
+    let right_type = right_expr.result_type().oid
+    let chosen = match choose_operator(built_ins, "=", left_type, right_type) {
+        .One(oid) => oid,
+        .Several => fail join_ambiguous_operator(built_ins, left_type, right_type),
+        .Nothing => fail join_missing_operator(built_ins, left_type, right_type),
+    }
+    let .Some(operator) = built_ins.operator(chosen) else { fail join_missing_operator(built_ins, left_type, right_type) }
+    let .Some(facts) = built_ins.function(operator.function) else {
+        fail join_missing_operator(built_ins, left_type, right_type)
+    }
+    if builtins.body_of(facts.oid) is .None {
+        fail binder_error("0A000", "the operator = is not supported yet", .None)
+    }
+    let converted: Vec<plan.Expression> = []
+    converted.push(with_type(mut b, built_ins, left_expr, operator.left, Coercion {})?)
+    converted.push(with_type(mut b, built_ins, right_expr, operator.right, Coercion {})?)
+    let call = call_of(facts, converted, own_type(built_ins, facts.result), .Operator(chosen), .None)
+    plan.Expression.Call(call)
+}
+
+priv fn join_missing_operator(built_ins: catalog.BuiltIns, left: u32, right: u32) -> wire.Report {
+    let message = "operator does not exist: ${type_label(built_ins, left)} = ${type_label(built_ins, right)}"
+    wire.Report { hint: .Some(OPERATOR_HINT.clone()), ..binder_error("42883", message, .None) }
+}
+
+priv fn join_ambiguous_operator(built_ins: catalog.BuiltIns, left: u32, right: u32) -> wire.Report {
+    let message = "operator is not unique: ${type_label(built_ins, left)} = ${type_label(built_ins, right)}"
+    wire.Report { hint: .Some(BEST_OPERATOR_HINT.clone()), ..binder_error("42725", message, .None) }
+}
+
+priv fn join_using_duplicate(name: str) -> wire.Report {
+    binder_error("42701", "column name \"$name\" appears more than once in USING clause", .None)
+}
+
+priv fn join_using_ambiguous(name: str, is_left: bool) -> wire.Report {
+    let side = if is_left { "left" } else { "right" }
+    binder_error("42702", "common column name \"$name\" appears more than once in $side table", .None)
+}
+
+priv fn join_using_missing(name: str, is_left: bool) -> wire.Report {
+    let side = if is_left { "left" } else { "right" }
+    binder_error("42703", "column \"$name\" specified in USING clause does not exist in $side table", .None)
+}
+
+priv fn join_expression_columns(name: str, available: u64, specified: u64) -> wire.Report {
+    let message = "join expression \"$name\" has $available columns available but $specified columns specified"
+    binder_error("42P10", message, .None)
+}
+
+priv fn materialize_from_tree(b: Binding, tree: FromTree, database: u32) -> Option<plan.Source> {
+    match tree {
+        .Leaf(source) => {
+            for entry in b.from {
+                if entry.source == source {
+                    if entry.source_plan is .Some(plan_source) {
+                        return .Some(plan_source.clone())
+                    }
+                    if table_source(entry, b.columns, database, b.server, b.session) is .Some(table) {
+                        return .Some(plan.Source.Table(table))
+                    }
+                    return .None
+                }
+            }
+            Option.None
+        },
+        .Join { kind, left, right, condition } => {
+            let .Some(materialized_left) = materialize_from_tree(b, left, database) else { return .None }
+            let .Some(materialized_right) = materialize_from_tree(b, right, database) else { return .None }
+            Option.Some(plan.Source.Join(plan.JoinSource {
+                kind,
+                left: materialized_left.clone(),
+                right: materialized_right.clone(),
+                condition: condition.clone(),
+            }))
+        },
+    }
+}
