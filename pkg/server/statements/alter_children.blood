@@ -1,3 +1,7 @@
+// Parts are ported to Blood from src/backend/commands/tablecmds.c of PostgreSQL 18.6, and modified by the Tenax authors.
+// Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+// Portions Copyright (c) 1994, Regents of the University of California
+
 namespace server
 
 priv fn table_is_in_inheritance(found: binder.FoundTable, edges: Vec<catalog.InheritEdge>) -> bool {
@@ -186,5 +190,296 @@ priv fn rename_column_tree(
     }
     lent.held.rename_column(mut lent.t, command, oid, number, wanted.to) catch {
         error => fail change_report(error),
+    }
+}
+
+priv struct PendingCheckScan {
+    table: binder.FoundTable
+    relation: catalog.Relation
+    check: binder.BoundCheck
+}
+
+priv fn find_check(relation: catalog.Relation, name: str) -> Option<catalog.CheckConstraint> {
+    for one in relation.checks.clone() {
+        if one.name == name { return .Some(one.clone()) }
+    }
+    Option.None
+}
+
+priv fn taken_constraint_names(table: binder.FoundTable) -> Vec<str> {
+    let names: Vec<str> = []
+    for one in table.relation.checks.clone() { names.push(one.name.clone()) }
+    for one in table.relation.foreign_keys.clone() { names.push(one.name.clone()) }
+    for one in table.indexes.clone() {
+        if one.is_constraint || one.is_primary { names.push(one.name.clone()) }
+    }
+    names
+}
+
+priv fn add_check_tree(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oids: catalog.OidSource,
+    root: binder.FoundTable,
+    target_oid: u32,
+    given_name: Option<str>,
+    value: parser.Expression,
+    no_inherit: bool,
+    recurse: bool,
+    is_local: bool,
+    edges: Vec<catalog.InheritEdge>,
+    schemas: Vec<plan.BoundName>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut scans: Vec<PendingCheckScan>,
+)
+    needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let table = fresh_found(mut lent, root.clone(), target_oid)?
+    let relation = table.relation.clone()
+    let taken = taken_constraint_names(table.clone())
+    let bound_result = {
+        let around = surroundings(b)?
+        around.schemas = schemas.clone()
+        facts.with({ known =>
+            try binder.bind_check_for_alter(
+                relation.clone(), taken.clone(), given_name.clone(), value.clone(), around, known,
+            )
+        })
+    }
+    let bound = match move bound_result {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let chosen_name = bound.name.clone()
+    if find_check(relation.clone(), chosen_name.clone()) is .Some(existing) {
+        let same_result = {
+            let around = surroundings(b)?
+            around.schemas = schemas.clone()
+            facts.with({ known =>
+                try binder.checks_are_equivalent(
+                    relation.clone(), existing.text.clone(), bound.text.clone(), around, known,
+                )
+            })
+        }
+        let same = match move same_result {
+            .Ok(equal) => equal,
+            .Err(report) => fail report,
+        }
+        if !same {
+            fail server_error("42710", "constraint \"$chosen_name\" for relation \"${relation.name}\" already exists")
+        }
+        if is_local {
+            if existing.is_local {
+                fail server_error("42710", "constraint \"$chosen_name\" for relation \"${relation.name}\" already exists")
+            }
+            if no_inherit {
+                fail server_error(
+                    "42P17",
+                    "constraint \"$chosen_name\" conflicts with inherited constraint on relation \"${relation.name}\"",
+                )
+            }
+            lent.held.set_check_inheritance(
+                mut lent.t, command, target_oid, chosen_name.clone(), true, existing.inh_count,
+            ) catch { error => fail change_report(error) }
+            b.context.notices.push(notice("merging constraint \"$chosen_name\" with inherited definition"))
+            return
+        }
+        if existing.no_inherit {
+            fail server_error(
+                "42P17",
+                "constraint \"$chosen_name\" conflicts with non-inherited constraint on relation \"${relation.name}\"",
+            )
+        }
+        if existing.inh_count >= 32_767 {
+            fail server_error("54000", "too many inheritance parents")
+        }
+        lent.held.set_check_inheritance(
+            mut lent.t, command, target_oid, chosen_name.clone(), existing.is_local, existing.inh_count + 1,
+        ) catch { error => fail change_report(error) }
+        b.context.notices.push(notice("merging constraint \"$chosen_name\" with inherited definition"))
+        return
+    }
+    if taken.contains(chosen_name.clone()) {
+        fail server_error("42710", "constraint \"$chosen_name\" for relation \"${relation.name}\" already exists")
+    }
+    let check = catalog.CheckConstraint {
+        name: chosen_name.clone(),
+        text: bound.text.clone(),
+        is_local,
+        inh_count: if is_local { 0 } else { 1 },
+        no_inherit,
+    }
+    lent.held.add_check(mut lent.t, oids, command, target_oid, check) catch {
+        error => fail change_report(error),
+    }
+    scans.push(PendingCheckScan { table, relation, check: bound })
+    if no_inherit { return }
+    let children = direct_children(target_oid, edges.clone())
+    if !recurse && !children.is_empty() {
+        fail server_error("42P16", "constraint must be added to child tables too")
+    }
+    for child in children {
+        add_check_tree(
+            mut b, mut lent, command, oids, root.clone(), child, .Some(chosen_name.clone()),
+            value.clone(), false, recurse, false, edges.clone(), schemas.clone(), facts, mut scans,
+        )?
+    }
+}
+
+priv fn drop_check_tree(
+    mut lent: SessionTransaction,
+    command: u32,
+    target_oid: u32,
+    name: str,
+    recurse: bool,
+    recursing: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, target_oid)?
+    let .Some(check) = find_check(relation.clone(), name.clone()) else {
+        fail server_error("42704", "constraint \"$name\" of relation \"${relation.name}\" does not exist")
+    }
+    if !recursing && check.inh_count > 0 {
+        fail server_error("42P16", "cannot drop inherited constraint \"$name\" of relation \"${relation.name}\"")
+    }
+    let _ = lent.held.drop_check(mut lent.t, command, target_oid, name.clone()) catch {
+        error => fail change_report(error),
+    }
+    if check.no_inherit { return }
+    for child in direct_children(target_oid, edges.clone()) {
+        let child_relation = current_relation(mut lent, child)?
+        let .Some(child_check) = find_check(child_relation.clone(), name.clone()) else {
+            fail server_error("42704", "constraint \"$name\" of relation \"${child_relation.name}\" does not exist")
+        }
+        if recurse {
+            if child_check.inh_count == 1 && !child_check.is_local {
+                drop_check_tree(mut lent, command, child, name.clone(), true, true, edges.clone())?
+            } else {
+                lent.held.set_check_inheritance(
+                    mut lent.t, command, child, name.clone(), child_check.is_local, child_check.inh_count - 1,
+                ) catch { error => fail change_report(error) }
+            }
+        } else {
+            let next_count = child_check.inh_count - 1
+            let next_local = if next_count == 0 { true } else { child_check.is_local }
+            lent.held.set_check_inheritance(
+                mut lent.t, command, child, name.clone(), next_local, next_count,
+            ) catch { error => fail change_report(error) }
+        }
+    }
+}
+
+priv fn all_descendants(root: u32, edges: Vec<catalog.InheritEdge>) -> Vec<u32> {
+    let seen: Vec<u32> = [root]
+    let at: u64 = 0
+    while at < seen.len() {
+        let current = seen[at]
+        at += 1
+        for edge in edges.clone() {
+            if edge.parent == current && !seen.contains(edge.child) { seen.push(edge.child) }
+        }
+    }
+    seen
+}
+
+priv fn add_inherit(
+    b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    wanted_parent: parser.TableName,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let is_owner = b.superuser
+    let child_temporary = found.is_temporary
+    let parent_result = {
+        let around = surroundings(b)?
+        lent.held.look_up(mut lent.t, { held, mut uses =>
+            try binder.find_inherit_parent(
+                held, mut uses, wanted_parent.clone(), around, is_owner, true, child_temporary,
+            )
+        }) catch { error => fail store_report(error) }
+    }
+    let parent = match move parent_result {
+        .Ok(table) => table,
+        .Err(report) => fail report,
+    }
+    for table in tables_being_read(b) {
+        if table.oid == parent.oid { fail binder.table_in_use("ALTER TABLE", parent.relation.name) }
+    }
+    let child_relation = current_relation(mut lent, oid)?
+    let parent_relation = current_relation(mut lent, parent.oid)?
+    let edges = inherit_edges(mut lent)?
+    if all_descendants(oid, edges.clone()).contains(parent.oid) {
+        let detail = "\"${parent_relation.name}\" is already a child of \"${child_relation.name}\"."
+        fail wire.Report {
+            detail: .Some(detail),
+            ..server_error("42P07", "circular inheritance not allowed")
+        }
+    }
+    if edges.any({ edge => edge.child == oid && edge.parent == parent.oid }) {
+        fail server_error("42P07", "relation \"${parent_relation.name}\" would be inherited from more than once")
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let checked = {
+        let around = surroundings(b)?
+        facts.with({ known =>
+            try binder.check_add_inherit(child_relation.clone(), parent_relation.clone(), around, known)
+        })
+    }
+    let matched = match move checked {
+        .Ok(result) => result,
+        .Err(report) => fail report,
+    }
+    lent.held.add_inherit(mut lent.t, command, oid, parent.oid, matched.columns, matched.checks) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn drop_inherit(
+    b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    wanted_parent: parser.TableName,
+)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let parent_result = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.find_inherit_parent(
+            held, mut uses, wanted_parent.clone(), around, b.superuser, false, false,
+        )
+    }) catch { error => fail store_report(error) }
+    let parent = match move parent_result {
+        .Ok(table) => table,
+        .Err(report) => fail report,
+    }
+    let child_relation = current_relation(mut lent, oid)?
+    let edges = inherit_edges(mut lent)?
+    if !edges.any({ edge => edge.child == oid && edge.parent == parent.oid }) {
+        fail server_error(
+            "42P01",
+            "relation \"${parent.relation.name}\" is not a parent of relation \"${child_relation.name}\"",
+        )
+    }
+    let dropped = lent.held.drop_inherit(mut lent.t, command, oid, parent.oid) catch {
+        error => fail change_report(error),
+    }
+    if !dropped {
+        fail server_error(
+            "42P01",
+            "relation \"${parent.relation.name}\" is not a parent of relation \"${child_relation.name}\"",
+        )
     }
 }

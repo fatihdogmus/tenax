@@ -18,3 +18,210 @@ pub fn read_inherit_edges(mut t: txn.ActiveTxn, database: u32) -> Vec<InheritEdg
     }
     edges
 }
+
+priv struct InheritPair {
+    child: Relation
+    parent: Relation
+}
+
+priv fn inherit_pair(c: TxnCatalog, child: u32, parent: u32, mut uses: Uses) -> InheritPair fails { Error } {
+    let child_relation = check_table_of(c, child, mut uses)?
+    let parent_relation = held_relation(c, parent, mut uses)?
+    if !(parent_relation.body is .Table { .. }) {
+        fail Error.WrongKind(relation_ref(c, parent_relation, mut uses)?)
+    }
+    InheritPair { child: child_relation, parent: parent_relation }
+}
+
+pub fn TxnCatalog.add_inherit(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    command: u32,
+    child: u32,
+    parent: u32,
+    columns: Vec<u16>,
+    checks: Vec<str>,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let pair = settled(c.look_up(mut t, { found, mut uses =>
+        try inherit_pair(found, child, parent, mut uses)
+    })?)?
+    let child_temporary = is_temporary_relation(c, pair.child.clone())
+    let child_writer = writer_of_temp(c, command, child_temporary)
+    let updated = pair.child.clone()
+    for number in columns.clone() {
+        let column = column_at(updated.clone(), number)?
+        let next_count = column.inh_count + 1
+        updated.columns[number.to_u64() - 1] = Column { inh_count: next_count, ..column.clone() }
+        if !child_temporary {
+            let attribute = attribute_of_column(mut t, child_writer.database, child, column)?
+            put_attribute(mut t, child_writer, child, number, AttributeRow { inh_count: next_count, ..attribute })?
+        }
+    }
+    if !checks.is_empty() {
+        let next_checks: Vec<CheckConstraint> = []
+        for one in updated.checks.clone() {
+            if checks.contains(one.name.clone()) {
+                next_checks.push(CheckConstraint { inh_count: one.inh_count + 1, ..one.clone() })
+            } else {
+                next_checks.push(one.clone())
+            }
+        }
+        updated.checks = next_checks
+        if !child_temporary {
+            for found in txn_rows(mut t, child_writer.database, PG_CONSTRAINT, [child])? {
+                let stored = read_constraint(found.row.clone()) catch {
+                    types.Damaged { reason } => fail damaged(reason),
+                }
+                if stored.kind == 'c' && checks.contains(stored.name.clone()) {
+                    let next = ConstraintRow { inh_count: stored.inh_count + 1, ..stored.clone() }
+                    replace_constraint(mut t, child_writer, pair.child.clone(), found, next)?
+                }
+            }
+        }
+    }
+    if !child_temporary {
+        let max_seqno: i16 = 0
+        for found in txn_rows(mut t, child_writer.database, PG_INHERITS, [child])? {
+            let row = read_inherit(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+            if row.seqno > max_seqno { max_seqno = row.seqno }
+        }
+        put_row(mut t, child_writer, PG_INHERITS, 0, inherit_row(InheritRow {
+            child,
+            parent,
+            seqno: max_seqno + 1,
+        }))?
+        put_depend(mut t, child_writer, DependRow {
+            class: PG_CLASS,
+            object: child,
+            part: 0,
+            on_class: PG_CLASS,
+            on_object: parent,
+            on_part: 0,
+            kind: NORMAL_DEPENDENCY,
+        })?
+    }
+    change_object(mut c, mut t, child_writer, child, .Relation(updated))?
+    let parent_writer = writer_of_temp(c, command, is_temporary_relation(c, pair.parent.clone()))
+    if !pair.parent.has_children {
+        if !parent_writer.is_temporary { set_class_has_subclass(mut t, parent_writer, parent, true)? }
+        change_object(
+            mut c, mut t, parent_writer, parent, .Relation(Relation { has_children: true, ..pair.parent.clone() }),
+        )?
+    } else if !parent_writer.is_temporary {
+        stamp_object(mut t, parent_writer, parent, .Relation)?
+        stamp_metadata(mut t, parent_writer)?
+    }
+}
+
+pub fn TxnCatalog.drop_inherit(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    command: u32,
+    child: u32,
+    parent: u32,
+) -> bool needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let pair = settled(c.look_up(mut t, { found, mut uses =>
+        try inherit_pair(found, child, parent, mut uses)
+    })?)?
+    let child_temporary = is_temporary_relation(c, pair.child.clone())
+    let child_writer = writer_of_temp(c, command, child_temporary)
+    if child_temporary { return false }
+    let removed = false
+    for found in txn_rows(mut t, child_writer.database, PG_INHERITS, [child])? {
+        let row = read_inherit(found.row.clone()) catch { types.Damaged { reason } => fail damaged(reason) }
+        if row.parent == parent {
+            remove_row(mut t, child_writer, found)?
+            removed = true
+            break
+        }
+    }
+    if !removed { return false }
+    remove_inherit_dependency(mut t, child_writer, child, parent)?
+    let updated = pair.child.clone()
+    for at in 0..updated.columns.len() {
+        let column = updated.columns[at].clone()
+        if column.is_dropped || column.inh_count <= 0 { continue }
+        let in_parent = pair.parent.columns.any({ other => !other.is_dropped && other.name == column.name })
+        if !in_parent { continue }
+        let next_count = column.inh_count - 1
+        let next_local = if next_count == 0 { true } else { column.is_local }
+        updated.columns[at] = Column { is_local: next_local, inh_count: next_count, ..column.clone() }
+        let attribute = attribute_of_column(mut t, child_writer.database, child, column.clone())?
+        put_attribute(mut t, child_writer, child, column.number, AttributeRow {
+            is_local: next_local,
+            inh_count: next_count,
+            ..attribute
+        })?
+    }
+    let parent_check_names: Vec<str> = []
+    for one in pair.parent.checks.clone() {
+        if !one.no_inherit { parent_check_names.push(one.name.clone()) }
+    }
+    if !parent_check_names.is_empty() {
+        let next_checks: Vec<CheckConstraint> = []
+        let changed_names: Vec<str> = []
+        for one in updated.checks.clone() {
+            if parent_check_names.contains(one.name.clone()) && one.inh_count > 0 {
+                let next_count = one.inh_count - 1
+                let next_local = if next_count == 0 { true } else { one.is_local }
+                next_checks.push(CheckConstraint { is_local: next_local, inh_count: next_count, ..one.clone() })
+                changed_names.push(one.name.clone())
+            } else {
+                next_checks.push(one.clone())
+            }
+        }
+        updated.checks = next_checks
+        if !changed_names.is_empty() {
+            for found in txn_rows(mut t, child_writer.database, PG_CONSTRAINT, [child])? {
+                let stored = read_constraint(found.row.clone()) catch {
+                    types.Damaged { reason } => fail damaged(reason),
+                }
+                if stored.kind == 'c' && changed_names.contains(stored.name.clone()) && stored.inh_count > 0 {
+                    let next_count = stored.inh_count - 1
+                    let next_local = if next_count == 0 { true } else { stored.is_local }
+                    let next = ConstraintRow {
+                        is_local: next_local,
+                        inh_count: next_count,
+                        ..stored.clone()
+                    }
+                    replace_constraint(mut t, child_writer, pair.child.clone(), found, next)?
+                }
+            }
+        }
+    }
+    change_object(mut c, mut t, child_writer, child, .Relation(updated))?
+    let has_other_children = false
+    for found in txn_rows(mut t, child_writer.database, PG_INHERITS, [])? {
+        let row = read_inherit(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if row.parent == parent {
+            has_other_children = true
+            break
+        }
+    }
+    let parent_writer = writer_of_temp(c, command, is_temporary_relation(c, pair.parent.clone()))
+    if !has_other_children && pair.parent.has_children {
+        if !parent_writer.is_temporary { set_class_has_subclass(mut t, parent_writer, parent, false)? }
+        change_object(
+            mut c, mut t, parent_writer, parent, .Relation(Relation { has_children: false, ..pair.parent.clone() }),
+        )?
+    } else if !parent_writer.is_temporary {
+        stamp_object(mut t, parent_writer, parent, .Relation)?
+        stamp_metadata(mut t, parent_writer)?
+    }
+    true
+}
+
+priv fn remove_inherit_dependency(mut t: txn.ActiveTxn, writer: RowWriter, child: u32, parent: u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    for found in txn_rows(mut t, writer.database, PG_DEPEND, [PG_CLASS, child])? {
+        let entry = read_depend(found.row.clone()) catch { types.Damaged { reason } => fail damaged(reason) }
+        if entry.class != PG_CLASS || entry.object != child || entry.part != 0 { continue }
+        if entry.on_class != PG_CLASS || entry.on_object != parent || entry.on_part != 0 { continue }
+        if entry.kind != NORMAL_DEPENDENCY { continue }
+        remove_row(mut t, writer, found)?
+        let reference = encoded_row(writer.database, PG_DEPEND_REFERENCE, reference_row(entry), writer.limits)?
+        remove_row(mut t, writer, FoundRow { key: reference.key, pieces: 1, row: CatalogRow {} })?
+    }
+}

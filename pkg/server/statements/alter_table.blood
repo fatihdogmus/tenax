@@ -1,7 +1,7 @@
 namespace server
 
 @derive(Copy, Eq)
-priv enum AlterPass { Drop, Type, Add, Attributes }
+priv enum AlterPass { Drop, Type, Add, Attributes, Misc }
 
 priv fn pass_of(change: parser.TableChange) -> AlterPass {
     match change {
@@ -11,6 +11,7 @@ priv fn pass_of(change: parser.TableChange) -> AlterPass {
         .AddColumn { .. } => .Add,
         .SetNotNull { .. } | .AddCheck { .. } | .AddUnique { .. } | .AddForeignKey { .. } => .Attributes,
         .SetDefault { value: .Some(_), .. } => .Attributes,
+        .AddInherit { .. } | .DropInherit { .. } => .Misc,
     }
 }
 
@@ -57,7 +58,7 @@ priv fn alter_table_passes(
     let typed: Set<str> = Set.new()
     let oid = found.oid
     let is_only = wanted.is_only
-    for pass in [AlterPass.Drop, AlterPass.Type, AlterPass.Add, AlterPass.Attributes] {
+    for pass in [AlterPass.Drop, AlterPass.Type, AlterPass.Add, AlterPass.Attributes, AlterPass.Misc] {
         for change in wanted.changes.clone() {
             if pass_of(change.clone()) != pass { continue }
             if pass is .Type {
@@ -128,8 +129,10 @@ priv fn run_change(
                 mut b, mut lent, command, found, oid, table, at, name, type, using, collation, is_only, edges
             )?
         },
-        .AddCheck { name, value, at: check_at } => {
-            add_check_constraint(mut b, mut lent, command, found, oid, name, value, check_at, is_only, edges)?
+        .AddCheck { name, value, at: check_at, no_inherit } => {
+            add_check_constraint(
+                mut b, mut lent, command, found, oid, name, value, check_at, no_inherit, is_only, edges,
+            )?
         },
         .AddUnique { name, columns, included, at } => {
             add_unique_constraint(mut b, mut lent, command, found, oid, name, columns, included, at)?
@@ -138,11 +141,13 @@ priv fn run_change(
             add_foreign_key_constraint(mut b, mut lent, command, found, foreign_key)?
         },
         .DropConstraint { name, is_missing_ok, cascades } => {
-            if table_is_in_inheritance(found, edges) {
-                refuse_inherited_alter(mut lent, found)?
-            } else {
-                drop_constraint(mut b, mut lent, command, oid, name, is_missing_ok, cascades)?
-            }
+            drop_constraint(mut b, mut lent, command, oid, name, is_missing_ok, cascades, is_only, edges)?
+        },
+        .AddInherit { parent } => {
+            add_inherit(b, mut lent, command, found, oid, parent)?
+        },
+        .DropInherit { parent } => {
+            drop_inherit(b, mut lent, command, oid, parent)?
         },
     }
 }
@@ -360,6 +365,13 @@ priv fn add_column(
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
     add_here(mut b, mut lent, command, oids, found, found, relation, oid, definition, true, is_only, edges)?
+    for constraint in definition.constraints.clone() {
+        if constraint is .Check { name, value, at, no_inherit } {
+            add_check_constraint(
+                mut b, mut lent, command, found, oid, name, value, at, no_inherit, is_only, edges,
+            )?
+        }
+    }
     add_column_uniques(mut b, mut lent, command, found, oid, definition)?
     if !foreign_keys.is_empty() {
         let fk_around = surroundings(b)?
@@ -464,7 +476,7 @@ priv fn add_here(
             fail answer
         },
     }
-    let binder.AddedColumn { column, value, is_volatile, checks } = move added
+    let binder.AddedColumn { column, value, is_volatile } = move added
     let stored_column = catalog.NewColumn {
         is_local: is_target,
         inh_count: if is_target { 0 } else { 1 },
@@ -534,27 +546,6 @@ priv fn add_here(
                 }
             }
         },
-    }
-    if !checks.is_empty() {
-        let updated = current_relation(mut lent, oid)?
-        for check in checks.clone() {
-            let still_around = surroundings(b)?
-            let outcome = facts.with({ known =>
-                try binder.stored_check_rows_query(table.clone(), updated.clone(), still_around, check.clone(), known)
-            })
-            let query = match move outcome {
-                .Ok(found_query) => found_query,
-                .Err(report) => fail report,
-            }
-            if finds_a_row(mut b, mut lent, query)? {
-                fail violated_check_row(table.clone(), check.name.clone())
-            }
-        }
-        for check in checks.clone() {
-            lent.held.add_check(mut lent.t, oids, command, oid, check.clone()) catch {
-                error => fail change_report(error),
-            }
-        }
     }
     if is_only { return }
     for child in direct_children(oid, edges) {
@@ -754,6 +745,7 @@ priv fn add_check_constraint(
     name: Option<str>,
     value: parser.Expression,
     at: u32,
+    no_inherit: bool,
     is_only: bool,
     edges: Vec<catalog.InheritEdge>,
 )
@@ -761,55 +753,27 @@ priv fn add_check_constraint(
     fails { wire.Report }
 {
     let _ = at
-    if is_only && !direct_children(oid, edges).is_empty() {
-        fail server_error("42P16", "constraint must be added to child tables too")
+    let schemas = {
+        let around = surroundings(b)?
+        look_up_schemas(mut lent, expression_body(value.clone()), around)?
     }
-    let relation = current_relation(mut lent, oid)?
-    let around = surroundings(b)?
-    let schemas = look_up_schemas(mut lent, expression_body(value.clone()), around)?
-    around.schemas = schemas
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let taken = relation.checks.map({ one => one.name.clone() })
-    let bound_result = facts.with({ known =>
-        try binder.bind_relation_check(relation.clone(), taken, name, value, around, known, false)
-    })
-    let bound = match move bound_result {
-        .Ok(found) => found,
-        .Err(report) => fail report,
-    }
-    let check = catalog.CheckConstraint { name: bound.name.clone(), text: bound.text.clone() }
-    let query = binder.check_rows_query(found.clone(), relation.clone(), around, bound)
-    if finds_a_row(mut b, mut lent, query)? {
-        fail violated_check_row(found.clone(), check.name.clone())
-    }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    lent.held.add_check(mut lent.t, oids, command, oid, check.clone()) catch {
-        error => fail change_report(error),
-    }
-    if is_only { return }
-    for descendant in found.descendants.clone() {
-        let around = surroundings(b)?
-        let child_found = fresh_found(mut lent, found.clone(), descendant.oid)?
-        let child_relation = child_found.relation.clone()
-        let child_taken = child_relation.checks.map({ one => one.name.clone() })
-        let child_result = facts.with({ known =>
-            try binder.bind_relation_check(
-                child_relation.clone(), child_taken, .Some(check.name.clone()), value.clone(),
-                around.clone(), known, false,
-            )
-        })
-        let child_bound = match move child_result {
-            .Ok(child_check) => child_check,
-            .Err(report) => fail report,
+    let scans: Vec<PendingCheckScan> = []
+    add_check_tree(
+        mut b, mut lent, command, oids, found, oid, name, value, no_inherit, !is_only, true,
+        edges, schemas.clone(), facts, mut scans,
+    )?
+    for scan in scans {
+        let query = {
+            let scan_around = surroundings(b)?
+            scan_around.schemas = schemas.clone()
+            binder.check_rows_query(scan.table.clone(), scan.relation.clone(), scan_around, scan.check.clone())
         }
-        let child_query = binder.check_rows_query(child_found.clone(), child_relation.clone(), around.clone(), child_bound)
-        if finds_a_row(mut b, mut lent, child_query)? {
-            fail violated_check_row(child_found, check.name.clone())
-        }
-        lent.held.add_check(mut lent.t, oids, command, descendant.oid, check.clone()) catch {
-            error => fail change_report(error),
+        if finds_a_row(mut b, mut lent, query)? {
+            fail violated_check_row(scan.table, scan.check.name)
         }
     }
 }
@@ -842,15 +806,17 @@ priv fn drop_constraint(
     name: str,
     is_missing_ok: bool,
     cascades: bool,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
 )
     needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let relation = current_relation(mut lent, oid)?
-    let dropped = lent.held.drop_check(mut lent.t, command, oid, name.clone()) catch {
-        error => fail change_report(error),
+    if relation.checks.any({ one => one.name == name }) {
+        drop_check_tree(mut lent, command, oid, name, !is_only, false, edges)?
+        return
     }
-    if dropped { return }
     let dropped_key = lent.held.drop_foreign_key(mut lent.t, command, oid, name.clone()) catch {
         error => fail change_report(error),
     }
