@@ -1,6 +1,7 @@
 namespace binder
 
 priv const TRANSACTION_START: u32 = 1299
+priv const INPUT_IS_VALID: u32 = 6210
 
 @inline(never)
 priv fn bind_call(
@@ -8,14 +9,75 @@ priv fn bind_call(
     built_ins: catalog.BuiltIns,
     name: Vec<str>,
     arguments: Vec<parser.Expression>,
+    argument_names: Vec<Option<parser.ArgumentName>>,
     is_star: bool,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     if is_star { return star_call(mut b, built_ins, name, at)? }
     let aggregates_before = b.aggregates.len()
     let bound: Vec<plan.Expression> = []
     for argument in arguments { bound.push(bind_expression(mut b, built_ins, argument)?) }
-    named_call(mut b, built_ins, name, bound, aggregates_before, at)?
+    let names: Vec<Option<parser.ArgumentName>> = if argument_names.len() == bound.len() {
+        argument_names
+    } else {
+        []
+    }
+    check_argument_names(names, bound, at)?
+    named_call(mut b, built_ins, name, bound, names, aggregates_before, at)?
+}
+
+priv fn check_argument_names(
+    names: Vec<Option<parser.ArgumentName>>,
+    bound: Vec<plan.Expression>,
+    at: u32,
+) fails { wire.Report } {
+    let seen: Vec<str> = []
+    let has_named = false
+    for index in 0..names.len() {
+        match names[index].clone() {
+            .Some(named) => {
+                for earlier_at in 0..seen.len() {
+                    if seen[earlier_at] == named.name {
+                        fail repeated_argument_name(named.name.clone(), named.at)
+                    }
+                }
+                seen.push(named.name.clone())
+                has_named = true
+            },
+            .None => {
+                if has_named {
+                    let place = place_or_start(.None, bound[index]) ?? at
+                    fail positional_after_named(place)
+                }
+            },
+        }
+    }
+}
+
+priv fn call_labels(
+    built_ins: catalog.BuiltIns,
+    given: Vec<u32>,
+    names: Vec<Option<parser.ArgumentName>>,
+) -> Vec<str> {
+    let labels: Vec<str> = []
+    for at in 0..given.len() {
+        let label = type_label(built_ins, given[at])
+        if at < names.len() {
+            if names[at] is .Some(named) {
+                labels.push("${named.name} => $label")
+                continue
+            }
+        }
+        labels.push(label)
+    }
+    labels
+}
+
+priv fn any_named(names: Vec<Option<parser.ArgumentName>>) -> bool {
+    for entry in names {
+        if entry is .Some(_) { return true }
+    }
+    false
 }
 
 @inline(never)
@@ -24,15 +86,16 @@ priv fn named_call(
     built_ins: catalog.BuiltIns,
     name: Vec<str>,
     move bound: Vec<plan.Expression>,
+    names: Vec<Option<parser.ArgumentName>>,
     aggregates_before: u64,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let written = std.text.join(name, ".")
     let refused = "the function $written"
     if !is_built_in_name(name) { fail unsupported(refused, .Some(at)) }
     let given: Vec<u32> = bound.map({ argument => argument.result_type().oid })
     let is_literal = given.len() == 1 && given[0] == UNKNOWN_TYPE && bound[0] is .Constant { .. }
-    match choose_function(built_ins, name[name.len() - 1], given, is_literal) {
+    match choose_call(built_ins, name[name.len() - 1], given, names, is_literal) {
         .Cast(target) => {
             if types.SqlType.of(target) is .None {
                 fail unsupported("the type ${type_name(built_ins, target)}", .Some(at))
@@ -40,11 +103,11 @@ priv fn named_call(
             let .Some(operand) = (try bound.pop()).ok() else { fail unsupported(refused, .Some(at)) }
             with_type(mut b, built_ins, operand, target, Coercion { is_explicit: true, at: .Some(at) })?
         },
-        .Function(.One(oid)) => {
-            let .Some(facts) = built_ins.function(oid) else { fail unsupported(refused, .Some(at)) }
+        .Function(.One(chosen)) => {
+            let .Some(facts) = built_ins.function(chosen.oid) else { fail unsupported(refused, .Some(at)) }
             if facts.kind is .Aggregate {
                 if facts.argument_types.is_empty() { fail star_required(written, at) }
-                if facts.variadic != 0 || facts.argument_types.len() != given.len() {
+                if facts.variadic != 0 || facts.argument_types.len() != given.len() || any_named(names) {
                     fail unsupported(refused, .Some(at))
                 }
                 return bind_aggregate_call(
@@ -52,15 +115,59 @@ priv fn named_call(
                 )?
             }
             if facts.variadic == ANY_TYPE { return call_of_anything(mut b, built_ins, facts, bound, refused, at)? }
-            if facts.variadic != 0 || facts.argument_types.len() != given.len() {
-                fail unsupported(refused, .Some(at))
-            }
-            let call = bound_call(mut b, built_ins, facts, facts.argument_types, bound, .Function, refused, at)?
+            if facts.variadic != 0 { fail unsupported(refused, .Some(at)) }
+            if !has_call_body(built_ins, facts.oid) { fail unsupported(refused, .Some(at)) }
+            let ordered = full_arguments(mut b, built_ins, facts, chosen, move bound, refused, at)?
+            let call = bound_call(mut b, built_ins, facts, facts.argument_types, ordered, .Function, refused, at)?
             plan.Expression.Call(call)
         },
-        .Function(.Several) => fail ambiguous_function(written, type_labels(built_ins, given), at),
-        .Function(.Nothing) => fail missing_function(written, type_labels(built_ins, given), at),
+        .Function(.Several) => fail ambiguous_function(written, call_labels(built_ins, given, names), at),
+        .Function(.Nothing) => fail missing_function(written, call_labels(built_ins, given, names), at),
     }
+}
+
+priv fn has_call_body(built_ins: catalog.BuiltIns, oid: u32) -> bool {
+    if builtins.body_of(oid) is .Some(_) { return true }
+    if text_function_behind(oid) is .Some(behind) { return builtins.body_of(behind) is .Some(_) }
+    false
+}
+
+priv fn full_arguments(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    facts: catalog.FunctionFacts,
+    chosen: ChosenCall,
+    move bound: Vec<plan.Expression>,
+    refused: str,
+    at: u32,
+) -> Vec<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let count = facts.argument_types.len()
+    let slots: Vec<Option<plan.Expression>> = Vec.filled(count, .None)
+    let options: Vec<Option<plan.Expression>> = []
+    for argument in move bound { options.push(.Some(argument)) }
+    for place in 0..options.len() {
+        let param = chosen.to_param[place].to_u64()
+        let moved: Option<plan.Expression> = std.mem.replace(mut options[place], .None)
+        slots[param] = moved
+    }
+    let defaults: Vec<str> = if count > options.len() { catalog.function_defaults(facts.oid) } else { [] }
+    let first_default = count - facts.arguments_with_defaults.to_u64()
+    let ordered: Vec<plan.Expression> = []
+    for param in 0..count {
+        let slot: Option<plan.Expression> = std.mem.replace(mut slots[param], .None)
+        if move slot is .Some(argument) {
+            ordered.push(argument)
+            continue
+        }
+        if param < first_default { fail unsupported(refused, .Some(at)) }
+        let default_at = param - first_default
+        let .Some(text) = defaults.get_cloned(default_at) else {
+            fail unsupported(refused, .Some(at))
+        }
+        let default = parser.expression(text)?
+        ordered.push(bind_expression(mut b, built_ins, default)?)
+    }
+    ordered
 }
 
 priv fn bind_operator(
@@ -70,7 +177,7 @@ priv fn bind_operator(
     left: parser.Expression,
     right: parser.Expression,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let first = bind_expression(mut b, built_ins, left)?
     let second = bind_expression(mut b, built_ins, right)?
     plan.Expression.Call(operator_call(mut b, built_ins, name, first, second, at)?)
@@ -83,7 +190,7 @@ priv fn operator_call(
     move first: plan.Expression,
     move second: plan.Expression,
     at: u32,
-) -> plan.Call needs { types.Zones } fails { wire.Report } {
+) -> plan.Call needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let chosen = chosen_operator(built_ins, name, first.result_type().oid, second.result_type().oid, at)?
     let takes: Vec<u32> = [chosen.left, chosen.right]
     let written: plan.Written = .Operator(chosen.oid)
@@ -123,7 +230,7 @@ priv fn bind_prefix_operator(
     name: str,
     operand: parser.Expression,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let bound = bind_expression(mut b, built_ins, operand)?
     prefix_operator_call(mut b, built_ins, name, bound, at)?
 }
@@ -135,7 +242,7 @@ priv fn prefix_operator_call(
     name: str,
     move bound: plan.Expression,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let given = bound.result_type().oid
     match choose_prefix_operator(built_ins, name, given) {
         .One(oid) => {
@@ -157,7 +264,7 @@ priv fn call_of_anything(
     move arguments: Vec<plan.Expression>,
     refused: str,
     at: u32,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     require_body(facts, refused, at)?
     let named = facts.argument_types.len() - 1
     let given: Vec<plan.Expression> = []
@@ -176,7 +283,7 @@ priv fn shown_as_text(
     mut b: Binding,
     built_ins: catalog.BuiltIns,
     move value: plan.Expression,
-) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let given = value.result_type().oid
     if given == TEXT_TYPE { return value }
     if given == UNKNOWN_TYPE {
@@ -235,7 +342,7 @@ priv fn bound_call(
     written: plan.Written,
     refused: str,
     at: u32,
-) -> plan.Call needs { types.Zones } fails { wire.Report } {
+) -> plan.Call needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     if text_function_behind(facts.oid) is .Some(oid) && built_ins.function(oid) is .Some(behind) {
         let as_text: Vec<plan.Expression> = []
         for argument in move arguments {
@@ -249,7 +356,62 @@ priv fn bound_call(
         let wanted = takes[converted.len()]
         converted.push(with_type(mut b, built_ins, argument, wanted, Coercion {})?)
     }
+    if facts.oid == INPUT_IS_VALID {
+        return input_validity_call(built_ins, facts, converted, at)?
+    }
     call_of(facts, converted, own_type(built_ins, facts.result), written, .Some(at))
+}
+
+priv fn input_validity_call(
+    built_ins: catalog.BuiltIns,
+    facts: catalog.FunctionFacts,
+    move arguments: Vec<plan.Expression>,
+    at: u32,
+) -> plan.Call needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let (type_oid, modifier) = resolved_input_type(built_ins, arguments[1].clone(), at)?
+    let all: Vec<plan.Expression> = []
+    for argument in move arguments { all.push(argument) }
+    all.push(constant(INT4, .Int4(type_oid.to_i32()), .None))
+    all.push(constant(INT4, .Int4(modifier), .None))
+    call_of(facts, all, own_type(built_ins, facts.result), .Function, .Some(at))
+}
+
+priv fn resolved_input_type(
+    built_ins: catalog.BuiltIns,
+    argument: plan.Expression,
+    at: u32,
+) -> (u32, i32) needs { parser_ffi.SqlParser } fails { wire.Report } {
+    match argument {
+        .Constant { stored: .None, .. } => (23, -1),
+        .Constant { stored: .Some(bytes), .. } => {
+            let text = std.text.from_utf8_lossy(bytes)
+            resolve_type_name(built_ins, text)?
+        },
+        _ => fail unsupported("a type name that is not a constant", .Some(at)),
+    }
+}
+
+priv fn resolve_type_name(built_ins: catalog.BuiltIns, text: str) -> (u32, i32) needs { parser_ffi.SqlParser } fails { wire.Report } {
+    let written = parser.type_name(text)?
+    let shown = std.text.join(written.names, ".")
+    let name = written.names[written.names.len() - 1].clone()
+    if !is_built_in_name(written.names) {
+        fail binder_error("42704", "type \"$shown\" does not exist", .None)
+    }
+    let .Some(facts) = built_ins.type_named(catalog.PG_CATALOG_SCHEMA, name) else {
+        fail binder_error("42704", "type \"$shown\" does not exist", .None)
+    }
+    if types.SqlType.of(facts.oid) is .None {
+        if facts.kind is .Pseudo {
+            fail binder_error("0A000", "cannot accept a value of type ${facts.name}", .None)
+        }
+        fail unsupported("the type ${facts.name}", .None)
+    }
+    let modifier = match (try type_modifier(facts.oid, written)) {
+        .Ok(value) => value,
+        .Err(report) => fail wire.Report { position: .None, context: .None, ..report },
+    }
+    (facts.oid, modifier)
 }
 
 priv fn require_body(facts: catalog.FunctionFacts, refused: str, at: u32) fails { wire.Report } {
