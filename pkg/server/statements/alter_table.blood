@@ -9,7 +9,7 @@ priv fn pass_of(change: parser.TableChange) -> AlterPass {
         .SetDefault { value: .None, .. } => .Drop,
         .SetType { .. } => .Type,
         .AddColumn { .. } => .Add,
-        .SetNotNull { .. } | .AddCheck { .. } | .AddUnique { .. } => .Attributes,
+        .SetNotNull { .. } | .AddCheck { .. } | .AddUnique { .. } | .AddForeignKey { .. } => .Attributes,
         .SetDefault { value: .Some(_), .. } => .Attributes,
     }
 }
@@ -120,8 +120,8 @@ priv fn run_change(
         .AddColumn { column, is_existing_ok } => {
             add_column(mut b, mut lent, command, found, oid, column, is_existing_ok, is_only, edges)?
         },
-        .DropColumn { name, is_missing_ok, .. } => {
-            drop_column(mut b, mut lent, command, oid, at, name, is_missing_ok, is_only, edges)?
+        .DropColumn { name, is_missing_ok, cascades } => {
+            drop_column(mut b, mut lent, command, oid, at, name, is_missing_ok, cascades, is_only, edges)?
         },
         .SetType { name, type, using, collation } => {
             set_column_type(
@@ -134,11 +134,14 @@ priv fn run_change(
         .AddUnique { name, columns, included, at } => {
             add_unique_constraint(mut b, mut lent, command, found, oid, name, columns, included, at)?
         },
-        .DropConstraint { name, is_missing_ok } => {
+        .AddForeignKey { foreign_key } => {
+            add_foreign_key_constraint(mut b, mut lent, command, found, foreign_key)?
+        },
+        .DropConstraint { name, is_missing_ok, cascades } => {
             if table_is_in_inheritance(found, edges) {
                 refuse_inherited_alter(mut lent, found)?
             } else {
-                drop_constraint(mut b, mut lent, command, oid, name, is_missing_ok)?
+                drop_constraint(mut b, mut lent, command, oid, name, is_missing_ok, cascades)?
             }
         },
     }
@@ -349,6 +352,8 @@ priv fn add_column(
         }
         fail server_error("42701", "$described already exists")
     }
+    let foreign_keys = binder.column_foreign_keys(definition.clone())
+    if !foreign_keys.is_empty() { refuse_foreign_keys()? }
     if is_only && !direct_children(oid, edges).is_empty() {
         fail server_error("42P16", "column must be added to child tables too")
     }
@@ -356,6 +361,12 @@ priv fn add_column(
     defer catalog.OidSource.release(move oids)
     add_here(mut b, mut lent, command, oids, found, found, relation, oid, definition, true, is_only, edges)?
     add_column_uniques(mut b, mut lent, command, found, oid, definition)?
+    if !foreign_keys.is_empty() {
+        let fk_around = surroundings(b)?
+        let facts = Databases.built_ins()
+        defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+        add_foreign_keys(mut lent, oids, command, found.clone(), foreign_keys, fk_around, facts)?
+    }
 }
 
 priv fn add_column_to_one(
@@ -561,6 +572,7 @@ priv fn drop_column(
     at: u32,
     name: str,
     is_missing_ok: bool,
+    cascades: bool,
     is_only: bool,
     edges: Vec<catalog.InheritEdge>,
 )
@@ -583,8 +595,21 @@ priv fn drop_column(
     if relation.columns[number.to_u64() - 1].inh_count > 0 {
         fail server_error("42P16", "cannot drop inherited column \"$name\"")
     }
-    drop_column_children(mut lent, command, oid, at, name, !is_only, edges)?
-    drop_one_column(mut lent, command, oid, relation, name, number, at)?
+    let around = surroundings(b)?
+    let path = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.schemas_on_path(held, mut uses, around)
+    }) catch { error => fail store_report(error) }
+    let behavior: catalog.DropBehavior = if cascades { .Cascade } else { .Restrict }
+    let dropped: Vec<catalog.Dependent> = []
+    let children_dropped = drop_column_children(
+        mut lent, command, oid, at, name.clone(), !is_only, edges, behavior, path.clone()
+    )?
+    dropped.append_move(children_dropped)
+    let own_dropped = drop_one_column(
+        mut lent, command, oid, relation, name, number, at, behavior, path
+    )?
+    dropped.append_move(own_dropped)
+    if !dropped.is_empty() { b.context.notices.push(cascade_notice(dropped)) }
 }
 
 priv fn set_column_type(
@@ -789,6 +814,26 @@ priv fn add_check_constraint(
     }
 }
 
+priv fn add_foreign_key_constraint(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    foreign_key: parser.ForeignKeyDefinition,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    refuse_foreign_keys()?
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let definitions: Vec<parser.ForeignKeyDefinition> = [foreign_key.clone()]
+    add_foreign_keys(mut lent, oids, command, found.clone(), definitions, around, facts)?
+}
+
 priv fn drop_constraint(
     mut b: Backend,
     mut lent: SessionTransaction,
@@ -796,8 +841,9 @@ priv fn drop_constraint(
     oid: u32,
     name: str,
     is_missing_ok: bool,
+    cascades: bool,
 )
-    needs { storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let relation = current_relation(mut lent, oid)?
@@ -805,15 +851,31 @@ priv fn drop_constraint(
         error => fail change_report(error),
     }
     if dropped { return }
+    let dropped_key = lent.held.drop_foreign_key(mut lent.t, command, oid, name.clone()) catch {
+        error => fail change_report(error),
+    }
+    if dropped_key { return }
     let found_index = lent.held.look_up(mut lent.t, { held, mut uses =>
         binder.find_constraint_index(held, mut uses, oid, name.clone())
     }) catch { error => fail store_report(error) }
     if found_index is .Some(index) {
         if index.is_primary { fail unsupported("dropping a primary key") }
         if index.is_constraint {
-            let _ = lent.held.drop_relation(mut lent.t, command, index.oid, .Restrict) catch {
+            let around = surroundings(b)?
+            let path = lent.held.look_up(mut lent.t, { held, mut uses =>
+                binder.schemas_on_path(held, mut uses, around)
+            }) catch { error => fail store_report(error) }
+            let drop = catalog.Drop {
+                class: .Relation,
+                oids: [index.oid],
+                behavior: if cascades { .Cascade } else { .Restrict },
+                path,
+                is_constraint: true,
+            }
+            let dropped = lent.held.drop(mut lent.t, command, drop) catch {
                 error => fail change_report(error),
             }
+            if !dropped.is_empty() { b.context.notices.push(cascade_notice(dropped)) }
             return
         }
     }

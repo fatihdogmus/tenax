@@ -9,20 +9,33 @@ pub struct Drop {
     pub oids: Vec<u32>
     pub behavior: DropBehavior
     pub path: Vec<u32> = []
+    pub is_constraint: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 priv struct Fallen {
     class: FallenClass
     oid: u32
     on: u32
     is_silent: bool
+    is_constraint: bool = false
+    target_is_constraint: bool = false
+    child: u32 = 0
+    parent: u32 = 0
+    name: str = ""
 }
 
 priv struct FallenObject {
     fallen: Fallen
     shown: ObjectRef
+    target_shown: Option<ObjectRef> = .None
     content: DropContent
+}
+
+priv struct DroppedConstraint {
+    fallen: Fallen
+    shown: ObjectRef
+    child_is_temporary: bool
 }
 
 priv struct DropWalk {
@@ -33,6 +46,7 @@ priv struct DropWalk {
 
 priv struct DropPlan {
     objects: Vec<FallenObject> = []
+    constraints: Vec<DroppedConstraint> = []
     tables: Map<u32, Relation>
     cleared: Map<u32, Relation>
 }
@@ -63,7 +77,13 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
     }
     let roots: Vec<Fallen> = []
     for oid in wanted.oids {
-        roots.push(Fallen { class: root_class, oid, on: oid, is_silent: false })
+        roots.push(Fallen {
+            class: root_class,
+            oid,
+            on: oid,
+            is_silent: false,
+            target_is_constraint: wanted.is_constraint,
+        })
     }
     run_drop(mut c, mut t, command, roots, wanted.behavior, wanted.path)?
 }
@@ -93,7 +113,7 @@ priv fn run_drop(
         inherits.push(row)
     }
     let fallen: Set<u32> = Set.new()
-    for one in walk.fallen {
+    for one in walk.fallen.clone() {
         if one.class is .Relation { let _ = fallen.insert(one.oid) }
     }
     let cleared_tables: Vec<u32> = []
@@ -111,7 +131,11 @@ priv fn run_drop(
     let dependents = reported_dependents(plan, walk.silent, targets)
     if behavior is .Restrict && !dependents.is_empty() {
         let object: Option<ObjectRef> = if roots.len() == 1 {
-            .Some(plan.objects[plan.objects.len() - 1].shown.clone())
+            let last = plan.objects[plan.objects.len() - 1].clone()
+            match last.target_shown {
+                .Some(shown) => .Some(shown),
+                .None => .Some(last.shown),
+            }
         } else {
             .None
         }
@@ -142,6 +166,10 @@ priv fn run_drop(
         let writer = writer_of_temp(c, command, is_temporary_content(c, object.content.clone()))
         clear_rows(mut t, writer, object, plan.tables)?
         remove_object(mut c, mut t, writer, object)?
+    }
+    for constraint in plan.constraints {
+        let writer = writer_of_temp(c, command, constraint.child_is_temporary)
+        remove_foreign_key_rows(mut t, writer, constraint.fallen.child, constraint.fallen.oid)?
     }
     for table in plan.tables.keys_view() {
         let .Some(relation) = plan.tables.get_cloned(table) else { continue }
@@ -189,8 +217,12 @@ priv fn collect_fallen(mut t: txn.ActiveTxn, database: u32, at: Fallen, mut walk
 {
     if at.is_silent { let _ = walk.silent.insert(at.oid) }
     if !walk.seen.insert(at.oid) { return }
-    for dependent in dependents_of(mut t, database, at)? { collect_fallen(mut t, database, dependent, mut walk)? }
-    walk.fallen.push(at)
+    if !at.is_constraint {
+        for dependent in dependents_of(mut t, database, at.clone())? {
+            collect_fallen(mut t, database, dependent.clone(), mut walk)?
+        }
+    }
+    walk.fallen.push(at.clone())
 }
 
 priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fallen>
@@ -207,6 +239,23 @@ priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fa
     entries.sort_by({ a, b => b.object.cmp(a.object) })
     let dependents: Vec<Fallen> = []
     for entry in entries {
+        if entry.class == PG_CONSTRAINT {
+            let child = constraint_owner(mut t, database, entry.object)?
+            let row = constraint_row_in(mut t, database, child, entry.object)?
+            if row.kind == 'f' {
+                dependents.push(Fallen {
+                    class: .Relation,
+                    oid: entry.object,
+                    on: at.oid,
+                    is_silent: entry.kind != NORMAL_DEPENDENCY,
+                    is_constraint: true,
+                    child,
+                    parent: row.parent,
+                    name: row.name.clone(),
+                })
+                continue
+            }
+        }
         let (class, oid) = dependent_object(mut t, database, entry)?
         dependents.push(Fallen { class, oid, on: at.oid, is_silent: entry.kind != NORMAL_DEPENDENCY })
     }
@@ -224,6 +273,30 @@ priv fn dependent_object(mut t: txn.ActiveTxn, database: u32, entry: DependRow) 
     if entry.class == PG_OPCLASS { return (.OpClass, entry.object) }
     if entry.class == PG_OPFAMILY { return (.OpFamily, entry.object) }
     fail damaged("a dependency of the unknown class ${entry.class}")
+}
+
+priv fn constraint_owner(mut t: txn.ActiveTxn, database: u32, oid: u32) -> u32
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    for found in txn_rows(mut t, database, PG_DEPEND, [PG_CONSTRAINT, oid])? {
+        let entry = read_depend(found.row.clone()) catch { types.Damaged { reason } => fail damaged(reason) }
+        let is_owner = entry.class == PG_CONSTRAINT && entry.object == oid && entry.kind == AUTOMATIC_DEPENDENCY
+            && entry.on_class == PG_CLASS && entry.on_part > 0
+        if is_owner { return entry.on_object }
+    }
+    fail damaged("constraint $oid has no owning relation")
+}
+
+priv fn constraint_row_in(mut t: txn.ActiveTxn, database: u32, child: u32, oid: u32) -> ConstraintRow
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    for found in txn_rows(mut t, database, PG_CONSTRAINT, [child])? {
+        let row = read_constraint(found.row.clone()) catch { types.Damaged { reason } => fail damaged(reason) }
+        if row.oid == oid { return row }
+    }
+    fail damaged("constraint $oid has no row")
 }
 
 priv fn dependent_relation(mut t: txn.ActiveTxn, database: u32, entry: DependRow) -> u32
@@ -260,8 +333,37 @@ priv fn plan_drop(
     mut uses: Uses,
 ) -> DropPlan fails { Error } {
     let plan = DropPlan { tables: Map.new(), cleared: Map.new() }
+    let fallen_relations: Set<u32> = Set.new()
+    for one in fallen.clone() {
+        if !one.is_constraint && one.class is .Relation { let _ = fallen_relations.insert(one.oid) }
+    }
+    let child_drops: Map<u32, Vec<u32>> = Map.new()
+    let parent_drops: Map<u32, Vec<u32>> = Map.new()
     for one in fallen {
-        let content = fallen_content(c, one, stored, mut uses)?
+        if one.is_constraint {
+            let child_relation = held_relation(c, one.child, mut uses)?
+            let child_ref = fallen_ref(c, .Relation(child_relation.clone()), path.clone(), mut uses)?
+            let shown = ObjectRef {
+                kind: .Constraint,
+                schema: child_ref.schema.clone(),
+                name: one.name.clone(),
+                table: child_ref.name.clone(),
+            }
+            let child_is_temporary = is_temporary_relation(c, child_relation)
+            if !fallen_relations.contains(one.child) {
+                let known = child_drops.get_cloned(one.child) ?? []
+                known.push(one.oid)
+                child_drops.insert(one.child, known)
+            }
+            if one.parent != 0 && !fallen_relations.contains(one.parent) {
+                let known = parent_drops.get_cloned(one.parent) ?? []
+                known.push(one.oid)
+                parent_drops.insert(one.parent, known)
+            }
+            plan.constraints.push(DroppedConstraint { fallen: one.clone(), shown, child_is_temporary })
+            continue
+        }
+        let content = fallen_content(c, one.clone(), stored, mut uses)?
         let shown = fallen_ref(c, content.clone(), path.clone(), mut uses)?
         match content.clone() {
             .Schema(name) => use_name(mut uses, ObjectName { schema: 0, kind: SCHEMA_NAME_KIND, name: name.clone() }),
@@ -272,17 +374,67 @@ priv fn plan_drop(
             }),
             _ => (),
         }
+        let target_shown: Option<ObjectRef> = .None
+        if one.target_is_constraint {
+            match content.clone() {
+                .Relation(relation) => {
+                    let index_name = relation.name.clone()
+                    match relation.body {
+                        .Index { table, is_constraint, .. } => {
+                            if is_constraint {
+                                let owner = held_relation(c, table, mut uses)?
+                                let owner_shown = if is_visible(c, owner.clone(), path.clone(), mut uses) {
+                                    ObjectRef { kind: .Table, schema: "", name: owner.name.clone(), detail: "", table: "" }
+                                } else {
+                                    relation_ref(c, owner, mut uses)?
+                                }
+                                target_shown = .Some(ObjectRef {
+                                    kind: .Constraint,
+                                    schema: owner_shown.schema.clone(),
+                                    name: index_name,
+                                    detail: "",
+                                    table: owner_shown.name.clone(),
+                                })
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                _ => (),
+            }
+        }
         if content is .Relation(relation) && relation.body is .Index { table, .. } {
-            let falls_too = fallen.any({ other => other.oid == table })
+            let falls_too = fallen_relations.contains(table)
             if !falls_too { plan.tables.insert(table, held_relation(c, table, mut uses)?) }
         }
-        plan.objects.push(FallenObject { fallen: one, shown, content })
+        plan.objects.push(FallenObject { fallen: one.clone(), shown, target_shown, content })
+    }
+    for child in child_drops.keys_view() {
+        let relation = held_relation(c, child, mut uses)?
+        let dropped = child_drops.get_cloned(child) ?? []
+        let kept = relation.foreign_keys.clone().filter({ key => !dropped.contains(key.oid) })
+        plan.tables.insert(child, Relation {
+            foreign_keys: sorted_foreign_keys(kept),
+            ..relation.clone()
+        })
+    }
+    for parent in parent_drops.keys_view() {
+        let base = match plan.tables.get_cloned(parent) {
+            .Some(found) => found,
+            .None => held_relation(c, parent, mut uses)?,
+        }
+        let dropped = parent_drops.get_cloned(parent) ?? []
+        let kept = base.referencing.clone().filter({ reference => !dropped.contains(reference.oid) })
+        plan.tables.insert(parent, Relation {
+            referencing: sorted_references(kept),
+            ..base.clone()
+        })
     }
     for parent in clear_parents {
         match (try held_relation(c, parent, mut uses)) {
             .Ok(relation) => {
                 if relation.has_children {
-                    plan.cleared.insert(parent, Relation { has_children: false, ..relation })
+                    plan.cleared.insert(parent, Relation { has_children: false, ..relation.clone() })
                 }
             },
             .Err(_) => (),
@@ -385,11 +537,22 @@ priv fn reported_dependents(plan: DropPlan, silent: Set<u32>, targets: Vec<u32>)
     let at = plan.objects.len()
     while at > 0 {
         at -= 1
-        let fallen = plan.objects[at].fallen
+        let fallen = plan.objects[at].fallen.clone()
         if targets.contains(fallen.oid) || silent.contains(fallen.oid) { continue }
-        for other in plan.objects {
+        for other in plan.objects.clone() {
             if other.fallen.oid == fallen.on {
                 dependents.push(Dependent { object: plan.objects[at].shown.clone(), on: other.shown.clone() })
+            }
+        }
+    }
+    let at = plan.constraints.len()
+    while at > 0 {
+        at -= 1
+        let one = plan.constraints[at].clone()
+        if targets.contains(one.fallen.oid) || silent.contains(one.fallen.oid) { continue }
+        for other in plan.objects.clone() {
+            if other.fallen.oid == one.fallen.on {
+                dependents.push(Dependent { object: one.shown.clone(), on: other.shown.clone() })
             }
         }
     }

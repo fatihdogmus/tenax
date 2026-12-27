@@ -315,6 +315,20 @@ priv fn column_drop_plan(c: TxnCatalog, oid: u32, number: u16, mut uses: Uses) -
     ColumnDropPlan { relation, indexes }
 }
 
+@derive(Eq, Show)
+priv struct ColumnFkDrop {
+    key: ForeignKey
+    child: u32
+    parent: u32
+    is_auto: bool
+    is_parent: bool
+}
+
+priv struct ColumnDropObjects {
+    column: ObjectRef
+    dependents: Vec<Dependent> = []
+}
+
 pub fn TxnCatalog.drop_column(
     mut c: TxnCatalog,
     mut t: txn.ActiveTxn,
@@ -322,26 +336,99 @@ pub fn TxnCatalog.drop_column(
     oid: u32,
     number: u16,
     dropped_checks: Vec<str>,
-) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    behavior: DropBehavior,
+    path: Vec<u32>,
+) -> Vec<Dependent> needs { storage.KvStore, std.sys.Clock } fails { Error } {
     let plan = settled(c.look_up(mut t, { found, mut uses =>
         try column_drop_plan(found, oid, number, mut uses)
     })?)?
-    let ColumnDropPlan { relation, indexes } = plan
-    let temporary = is_temporary_relation(c, relation)
+    let ColumnDropPlan { relation: before, indexes } = plan
+    let temporary = is_temporary_relation(c, before)
     if !temporary {
         if column_has_other_dependents(mut t, c.database(), oid, number)? {
             fail Error.Unsupported("dropping a column with dependent objects")
         }
     }
+    let column = column_at(before.clone(), number)?
+    let items: Vec<ColumnFkDrop> = []
+    if !temporary {
+        let entries: Vec<DependRow> = []
+        for found in txn_rows(mut t, c.database(), PG_DEPEND_REFERENCE, [PG_CLASS, oid])? {
+            let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+            if entry.on_class != PG_CLASS || entry.on_object != oid || entry.on_part != number.to_i32() { continue }
+            let known = entries.any({ other =>
+                other.class == entry.class && other.object == entry.object && other.kind == entry.kind
+            })
+            if !known { entries.push(entry) }
+        }
+        for entry in entries {
+            if entry.class != PG_CONSTRAINT { continue }
+            let child = constraint_owner(mut t, c.database(), entry.object)?
+            let row = constraint_row_in(mut t, c.database(), child, entry.object)?
+            if row.kind != 'f' { continue }
+            let key = foreign_key_of_constraint(row.clone())
+            let is_auto = entry.kind != NORMAL_DEPENDENCY
+            let is_parent = entry.kind == NORMAL_DEPENDENCY && row.parent == oid
+                && row.parent_columns.contains(number)
+            let place = items.find_index({ one => one.key.oid == key.oid })
+            match place {
+                .Some(at) => {
+                    items[at].is_auto = items[at].is_auto || is_auto
+                    items[at].is_parent = items[at].is_parent || is_parent
+                },
+                .None => items.push(ColumnFkDrop { key, child, parent: row.parent, is_auto, is_parent }),
+            }
+        }
+    }
+    let auto_fks: Vec<ColumnFkDrop> = []
+    let parent_fks: Vec<ColumnFkDrop> = []
+    for one in items.clone() {
+        if one.is_auto {
+            auto_fks.push(one.clone())
+        } else if one.is_parent {
+            parent_fks.push(one.clone())
+        }
+    }
+    let dropped_fks: Vec<ColumnFkDrop> = []
+    for one in auto_fks.clone() { dropped_fks.push(one.clone()) }
+    for one in parent_fks.clone() { dropped_fks.push(one.clone()) }
+    let shown_objects: Option<ColumnDropObjects> = .None
+    if !parent_fks.is_empty() {
+        let objects = settled(c.look_up(mut t, { found, mut uses =>
+            try column_drop_objects(found, oid, column.name.clone(), parent_fks.clone(), path.clone(), mut uses)
+        })?)?
+        if behavior is .Restrict {
+            fail Error.HasDependents { object: .Some(objects.column.clone()), dependents: objects.dependents.clone() }
+        }
+        shown_objects = .Some(objects)
+    }
+    let dropped_children: Map<u32, Vec<u32>> = Map.new()
+    let dropped_parents: Map<u32, Vec<u32>> = Map.new()
+    for one in dropped_fks.clone() {
+        add_dropped_constraint(mut dropped_children, one.child, one.key.oid)
+        add_dropped_constraint(mut dropped_parents, one.parent, one.key.oid)
+    }
+    if !temporary {
+        let writer = writer_of(c, command)
+        for one in dropped_fks.clone() {
+            remove_foreign_key_rows(mut t, writer, one.child, one.key.oid)?
+        }
+    }
     if !indexes.is_empty() {
         let _ = c.drop(mut t, command, Drop { class: .Relation, oids: indexes, behavior: .Cascade })?
     }
+    let ids: Vec<u32> = []
+    add_unique_id(mut ids, oid)
+    for key in dropped_children.keys_view() { add_unique_id(mut ids, key) }
+    for key in dropped_parents.keys_view() { add_unique_id(mut ids, key) }
+    let loaded = settled(c.look_up(mut t, { found, mut uses =>
+        try load_column_relations(found, ids.clone(), mut uses)
+    })?)?
     let writer = writer_of_temp(c, command, temporary)
     let dropped_name = dropped_column_name(number)
-    let updated = relation.clone()
-    let column = column_at(updated, number)?
+    let relation = loaded.get_cloned(oid) ?? before.clone()
     let kept_checks: Vec<CheckConstraint> = []
-    for check in updated.checks.clone() {
+    for check in relation.checks.clone() {
         if !dropped_checks.contains(check.name.clone()) { kept_checks.push(check.clone()) }
     }
     if !temporary && !dropped_checks.is_empty() {
@@ -372,6 +459,16 @@ pub fn TxnCatalog.drop_column(
             .None => (),
         }
     }
+    let child_dropped = dropped_children.get_cloned(oid) ?? []
+    let parent_dropped = dropped_parents.get_cloned(oid) ?? []
+    let kept_keys = relation.foreign_keys.clone().filter({ key => !child_dropped.contains(key.oid) })
+    let kept_refs = relation.referencing.clone().filter({ reference => !parent_dropped.contains(reference.oid) })
+    let updated = Relation {
+        checks: kept_checks.clone(),
+        foreign_keys: sorted_foreign_keys(kept_keys),
+        referencing: sorted_references(kept_refs),
+        ..relation.clone()
+    }
     updated.columns[number.to_u64() - 1] = Column {
         name: dropped_name,
         type_oid: 0,
@@ -380,10 +477,85 @@ pub fn TxnCatalog.drop_column(
         is_dropped: true,
         has_missing: false,
         missing: .None,
-        ..column
+        ..column.clone()
     }
-    updated.checks = kept_checks
     change_object(mut c, mut t, writer, oid, .Relation(updated))?
+    for id in ids {
+        if id == oid { continue }
+        let .Some(other) = loaded.get_cloned(id) else { continue }
+        let child_gone = dropped_children.get_cloned(id) ?? []
+        let parent_gone = dropped_parents.get_cloned(id) ?? []
+        let keys = other.foreign_keys.clone().filter({ key => !child_gone.contains(key.oid) })
+        let refs = other.referencing.clone().filter({ reference => !parent_gone.contains(reference.oid) })
+        let unchanged = keys.len() == other.foreign_keys.len() && refs.len() == other.referencing.len()
+        if unchanged { continue }
+        let updated_other = Relation {
+            foreign_keys: sorted_foreign_keys(keys),
+            referencing: sorted_references(refs),
+            ..other.clone()
+        }
+        let other_writer = writer_of_temp(c, command, is_temporary_relation(c, other.clone()))
+        change_object(mut c, mut t, other_writer, id, .Relation(updated_other))?
+    }
+    match shown_objects {
+        .Some(objects) => objects.dependents,
+        .None => [],
+    }
+}
+
+priv fn add_dropped_constraint(mut map: Map<u32, Vec<u32>>, relation: u32, oid: u32) {
+    let known = map.get_cloned(relation) ?? []
+    if !known.contains(oid) { known.push(oid) }
+    map.insert(relation, known)
+}
+
+priv fn add_unique_id(mut ids: Vec<u32>, oid: u32) {
+    if !ids.contains(oid) { ids.push(oid) }
+}
+
+priv fn load_column_relations(c: TxnCatalog, ids: Vec<u32>, mut uses: Uses) -> Map<u32, Relation> fails { Error } {
+    let loaded: Map<u32, Relation> = Map.new()
+    for id in ids.clone() { loaded.insert(id, held_relation(c, id, mut uses)?) }
+    loaded
+}
+
+priv fn shown_relation(c: TxnCatalog, relation: Relation, path: Vec<u32>, mut uses: Uses) -> ObjectRef fails { Error } {
+    if is_visible(c, relation.clone(), path.clone(), mut uses) {
+        ObjectRef { kind: relation.kind(), schema: "", name: relation.name.clone() }
+    } else {
+        relation_ref(c, relation, mut uses)?
+    }
+}
+
+priv fn column_drop_objects(
+    c: TxnCatalog,
+    oid: u32,
+    column_name: str,
+    fks: Vec<ColumnFkDrop>,
+    path: Vec<u32>,
+    mut uses: Uses,
+) -> ColumnDropObjects fails { Error } {
+    let relation = held_relation(c, oid, mut uses)?
+    let shown = shown_relation(c, relation, path.clone(), mut uses)?
+    let column = ObjectRef {
+        kind: .Column,
+        schema: shown.schema.clone(),
+        name: column_name.clone(),
+        table: shown.name.clone(),
+    }
+    let dependents: Vec<Dependent> = []
+    for one in fks.clone() {
+        let child = held_relation(c, one.child, mut uses)?
+        let child_shown = shown_relation(c, child, path.clone(), mut uses)?
+        let constraint = ObjectRef {
+            kind: .Constraint,
+            schema: child_shown.schema.clone(),
+            name: one.key.name.clone(),
+            table: child_shown.name.clone(),
+        }
+        dependents.push(Dependent { object: constraint, on: column.clone() })
+    }
+    ColumnDropObjects { column, dependents }
 }
 
 priv fn column_has_other_dependents(mut t: txn.ActiveTxn, database: u32, oid: u32, number: u16) -> bool
