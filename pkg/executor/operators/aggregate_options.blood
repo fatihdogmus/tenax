@@ -1,0 +1,139 @@
+namespace executor
+
+priv const AGGREGATE_ROW_BYTES: u64 = 16
+priv const AGGREGATE_MAP_ENTRY_BYTES: u64 = 32
+
+@derive(Copy)
+priv struct AggregateSortKey {
+    place: u64
+    is_descending: bool = false
+    puts_nulls_first: bool = false
+}
+
+priv struct AggregateCallRun {
+    state: builtins.AggregateState
+    distinct: Option<std.SecureMap<Vec<u8>, ()>> = .None
+    pending: Vec<plan.ValueList> = []
+    kept_bytes: u64 = 0
+}
+
+priv fn empty_call_run(kind: builtins.Aggregate) -> AggregateCallRun {
+    AggregateCallRun { state: builtins.Aggregate.start(kind) }
+}
+
+priv fn call_run_held(run: AggregateCallRun) -> u64 { run.state.held_bytes() + run.kept_bytes }
+
+priv fn aggregate_sort_of(call: plan.AggregateCall, kind: builtins.Aggregate) -> Vec<AggregateSortKey> {
+    let sort: Vec<AggregateSortKey> = []
+    let arguments = call.arguments.len()
+    for at in 0..call.order.len() {
+        let key = call.order[at]
+        let argument = call.arguments.find_index({ value => value.is_same_value(key.value) })
+        let place = if call.is_distinct { argument ?? 0 } else { arguments + at }
+        sort.push(AggregateSortKey {
+            place, is_descending: key.is_descending, puts_nulls_first: key.puts_nulls_first,
+        })
+    }
+    if !call.is_distinct || kind is .CountAny { return sort }
+    for place in 0..arguments {
+        if !sort.any({ key => key.place == place }) { sort.push(AggregateSortKey { place }) }
+    }
+    sort
+}
+
+priv fn evaluate_for_call(
+    expressions: Vec<builtins.Ready>,
+    input: plan.Batch,
+    row: u64,
+    parameters: plan.ValueList,
+    mut given: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
+    for expression in expressions {
+        let held = context.hold_waiting(given)?
+        defer context.let_go(held)
+        if expression.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+        expression.evaluate(parameters, input, row, mut given, mut context)?
+    }
+}
+
+priv fn add_call_row(
+    call: OpenedAggregateCall,
+    mut run: AggregateCallRun,
+    input: plan.Batch,
+    row: u64,
+    parameters: plan.ValueList,
+    mut given: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign, std.sys.Clock, std.sys.Random } fails { wire.Report } {
+    if call.filter is .Some(condition) {
+        if condition.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+        if !condition.is_true(parameters, input, row, mut context)? { return }
+    }
+    given.clear()
+    evaluate_for_call(call.arguments, input, row, parameters, mut given, mut context)?
+    if call.is_distinct && !is_first_of_its_kind(mut run, given)? { return }
+    if call.sort.is_empty() {
+        run.state.add(given, mut context)?
+        return
+    }
+    evaluate_for_call(call.order, input, row, parameters, mut given, mut context)?
+    let saved = plan.ValueList.new()
+    for at in 0..given.len() { saved.push_from(given, at) }
+    run.kept_bytes += saved.held_bytes() + AGGREGATE_ROW_BYTES
+    run.pending.push(saved)
+}
+
+priv fn is_first_of_its_kind(mut run: AggregateCallRun, given: plan.ValueList) -> bool
+    needs { std.sys.Random }
+    fails { wire.Report }
+{
+    let key: Vec<u8> = []
+    for at in 0..given.len() { append_value_key(mut key, given.at(at)) }
+    let kept = std.mem.replace(mut run.distinct, .None)
+    let seen: std.SecureMap<Vec<u8>, ()> = match move kept {
+        .Some(map) => map,
+        .None => {
+            let .Some(map_key) = random_map_key() else {
+                fail executor_error("XX000", "could not draw a random key")
+            }
+            std.SecureMap.with_key(map_key)
+        },
+    }
+    let is_first = seen.index_of_slice_opt(key.view_of()) is .None
+    if is_first {
+        run.kept_bytes += key.len() + AGGREGATE_MAP_ENTRY_BYTES
+        seen.insert(move key, ())
+    }
+    run.distinct = .Some(seen)
+    is_first
+}
+
+priv fn pending_row_order(sort: Vec<AggregateSortKey>, left: plan.ValueList, right: plan.ValueList) -> Ordering {
+    for key in sort {
+        let one = left.at(key.place)
+        let other = right.at(key.place)
+        if one is .Null || other is .Null {
+            if one is .Null && other is .Null { continue }
+            let comes_first = (one is .Null) == key.puts_nulls_first
+            return if comes_first { .Less } else { .Greater }
+        }
+        let order = types.Value.compare(one, other)
+        if !(order is .Equal) { return if key.is_descending { order.reverse() } else { order } }
+    }
+    .Equal
+}
+
+priv fn finish_call_run(call: OpenedAggregateCall, mut run: AggregateCallRun, mut context: builtins.Context)
+    needs { types.Zones, types.StopSign }
+    fails { wire.Report }
+{
+    if run.pending.is_empty() { return }
+    let pending = std.mem.replace(mut run.pending, [])
+    let order: Vec<u64> = [at for at in 0..pending.len()]
+    order.sort_by({ one, other =>
+        let compared = pending_row_order(call.sort, pending[one], pending[other])
+        if compared is .Equal { Ord.cmp(one, other) } else { compared }
+    })
+    for place in order { run.state.add(pending[place], mut context)? }
+}
