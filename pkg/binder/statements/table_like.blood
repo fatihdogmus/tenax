@@ -1,0 +1,258 @@
+namespace binder
+
+@derive(Eq)
+pub struct LikeSourceIndex {
+    pub layout: storage.IndexLayout
+    pub is_primary: bool
+    pub column_names: Vec<str>
+}
+
+@derive(Eq)
+pub struct LikeSource {
+    pub oid: u32
+    pub relation: catalog.Relation
+    pub indexes: Vec<LikeSourceIndex>
+    pub clause: parser.TableLikeClause
+}
+
+@derive(Eq)
+pub struct LikeColumn {
+    pub at: u32
+    pub column: catalog.NewColumn
+}
+
+@derive(Eq)
+pub struct LikeNewIndex {
+    pub columns: Vec<catalog.IndexColumn>
+    pub included: Vec<u16>
+    pub is_unique: bool
+    pub column_names: Vec<str>
+}
+
+priv struct OpenedLike {
+    oid: u32
+    relation: catalog.Relation
+    indexes: Vec<LikeSourceIndex>
+}
+
+pub fn find_like_sources(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    likes: Vec<parser.TableLikeClause>,
+    around: Surroundings,
+) -> Vec<LikeSource> fails { wire.Report } {
+    let sources: Vec<LikeSource> = []
+    for clause in likes { sources.push(find_like_source(held, mut uses, clause, around)?) }
+    sources
+}
+
+priv fn find_like_source(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    clause: parser.TableLikeClause,
+    around: Surroundings,
+) -> LikeSource fails { wire.Report } {
+    let table = clause.relation.clone()
+    let count = table.names.len()
+    if count > 3 { fail overlong_name(std.text.join(table.names, ".")) }
+    if names_other_database(table.clone(), around.database) {
+        let whole = std.text.join(table.names, ".")
+        fail binder_error("0A000", "cross-database references are not implemented: \"$whole\"", .Some(table.at))
+    }
+    let name = table.names[count - 1].clone()
+    let looked: Option<OpenedLike> = .None
+    let schema_missing: Option<str> = .None
+    for schema in schemas_to_search(table.clone(), around) {
+        let .Some(schema_oid) = oid_named(held, mut uses, catalog.schema_name(schema.clone())) else {
+            if count > 1 { schema_missing = .Some(schema.clone()) }
+            continue
+        }
+        let .Some(version) = held.named(catalog.relation_name(schema_oid, name.clone()), mut uses) else { continue }
+        looked = opened_like(held, mut uses, move version)
+        if looked is .Some(_) { break }
+    }
+    let .Some(found) = looked else {
+        if schema_missing is .Some(missing) {
+            fail missing_schema(missing.clone(), .Some(table.at))
+        }
+        fail binder_error("42P01", "relation \"${written_name(table.clone())}\" does not exist", .Some(table.at))
+    }
+    match found.relation.body.clone() {
+        .Index { .. } => fail invalid_like_relation(found.relation.name.clone(), table.at),
+        .Table { .. } => {
+            if clause.indexes && found.oid < catalog.FIRST_USER_OID {
+                fail unsupported("LIKE from a system catalog table with INCLUDING INDEXES", .Some(table.at))
+            }
+        },
+        .View { .. } => (),
+    }
+    LikeSource {
+        oid: found.oid,
+        relation: found.relation.clone(),
+        indexes: found.indexes.clone(),
+        clause: clause.clone(),
+    }
+}
+
+priv fn opened_like(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    move version: std.sync.Shared<catalog.ObjectVersion>,
+) -> Option<OpenedLike> {
+    let oid = version.with({ object => object.oid })
+    let relation: Option<catalog.Relation> = version.with({ object =>
+        match object.content.clone() {
+            .Relation(relation) => .Some(relation.clone()),
+            .Schema(_) => .None,
+        }
+    })
+    std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    let .Some(relation) = relation else { return .None }
+    let indexes: Vec<LikeSourceIndex> = []
+    for index_oid in held.indexes_of(oid, mut uses) {
+        let .Some(version) = held.object(index_oid, mut uses) else { continue }
+        let built: Option<LikeSourceIndex> = version.with({ object =>
+            match object.content.clone() {
+                .Relation(index) => match index.body.clone() {
+                    .Index { layout, is_primary, .. } => {
+                        let column_names: Vec<str> = []
+                        for column in index.columns { column_names.push(column.name.clone()) }
+                        .Some(LikeSourceIndex { layout, is_primary, column_names })
+                    },
+                    _ => .None,
+                },
+                .Schema(_) => .None,
+            }
+        })
+        std.sync.Shared.release<catalog.ObjectVersion>(move version)
+        match built {
+            .Some(index) => indexes.push(index.clone()),
+            .None => (),
+        }
+    }
+    .Some(OpenedLike { oid, relation, indexes })
+}
+
+priv fn invalid_like_relation(name: str, at: u32) -> wire.Report {
+    let detail = "This operation is not supported for indexes."
+    wire.Report {
+        detail: .Some(detail),
+        ..binder_error("42809", "relation \"$name\" is invalid in LIKE clause", .Some(at))
+    }
+}
+
+pub fn like_columns(sources: Vec<LikeSource>) -> Vec<LikeColumn> {
+    let columns: Vec<LikeColumn> = []
+    for source in sources {
+        for column in source.relation.columns {
+            if column.is_dropped { continue }
+            columns.push(LikeColumn {
+                at: source.clause.relation.at,
+                column: catalog.NewColumn {
+                    name: column.name.clone(),
+                    type_oid: column.type_oid,
+                    modifier: column.modifier,
+                    is_not_null: column.is_not_null,
+                    default: if source.clause.defaults { column.default.clone() } else { .None },
+                },
+            })
+        }
+    }
+    columns
+}
+
+pub fn choose_like_key(
+    table_name: str,
+    sources: Vec<LikeSource>,
+    columns: Vec<catalog.NewColumn>,
+    own_key: Option<NewKey>,
+) -> Option<NewKey> fails { wire.Report } {
+    let key = own_key.clone()
+    for source in sources {
+        if !source.clause.indexes { continue }
+        for index in source.indexes {
+            if !index.is_primary { continue }
+            if key is .Some(_) {
+                fail binder_error("42P16", "multiple primary keys for table \"$table_name\" are not allowed", .None)
+            }
+            let numbers: Vec<u16> = []
+            for part in copied_index_columns(source.relation, index, columns)? { numbers.push(part.column) }
+            key = .Some(NewKey { name: .None, columns: numbers })
+        }
+    }
+    key
+}
+
+pub fn like_secondary_indexes(
+    sources: Vec<LikeSource>,
+    columns: Vec<catalog.NewColumn>,
+) -> Vec<LikeNewIndex> fails { wire.Report } {
+    let wanted: Vec<LikeNewIndex> = []
+    for source in sources {
+        if !source.clause.indexes { continue }
+        for index in source.indexes {
+            if index.is_primary { continue }
+            let included: Vec<u16> = []
+            for one in index.layout.included {
+                included.push(copied_column(source.relation, one.column, columns)?)
+            }
+            wanted.push(LikeNewIndex {
+                columns: copied_index_columns(source.relation, index, columns)?,
+                included,
+                is_unique: index.layout.is_unique,
+                column_names: index.column_names.clone(),
+            })
+        }
+    }
+    wanted
+}
+
+priv fn copied_index_columns(
+    source: catalog.Relation,
+    index: LikeSourceIndex,
+    columns: Vec<catalog.NewColumn>,
+) -> Vec<catalog.IndexColumn> fails { wire.Report } {
+    let copied: Vec<catalog.IndexColumn> = []
+    for part in index.layout.parts {
+        let number: u16 = match part.source {
+            .Column(number) => number,
+            _ => fail unsupported("copying an expression index", .None),
+        }
+        copied.push(catalog.IndexColumn { column: copied_column(source, number, columns)?, order: part.order })
+    }
+    copied
+}
+
+priv fn copied_column(source: catalog.Relation, number: u16, columns: Vec<catalog.NewColumn>) -> u16 fails { wire.Report } {
+    let .Some(from) = source.columns.find_index({ column => column.number == number }) else {
+        fail unsupported("copying an index with an unknown column", .None)
+    }
+    let .Some(at) = columns.find_index({ column => column.name == source.columns[from].name }) else {
+        fail unsupported("copying an index on a missing column", .None)
+    }
+    at.to_u16() + 1
+}
+
+pub fn like_checks(
+    table_name: str,
+    columns: Vec<catalog.NewColumn>,
+    own: Vec<catalog.CheckConstraint>,
+    sources: Vec<LikeSource>,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> Vec<catalog.CheckConstraint> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let checks = own.clone()
+    let taken: Vec<str> = own.map({ one => one.name.clone() })
+    let relation = relation_of_new_columns(table_name, columns)
+    for source in sources {
+        if !source.clause.constraints { continue }
+        for check in source.relation.checks {
+            let value = parser.expression(check.text.clone())?
+            let name: Option<str> = .Some(check.name.clone())
+            let bound = bind_relation_check(relation, taken.clone(), name, value, around, built_ins, false)?
+            taken.push(bound.name.clone())
+            checks.push(check.clone())
+        }
+    }
+    catalog.sorted_checks(checks)
+}
