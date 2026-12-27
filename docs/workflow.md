@@ -45,7 +45,7 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 
 ### Checking a change
 
-**Normal tests run on the development machine, heavy ones in CI.** `blood check`, `blood lint` and `blood test` with the seeds in the test files run locally before a push. Suites that need containers, and long runs with random input, such as many seeds or everything the nightly run does, run only in CI.
+**Normal tests run on the development machine, heavy ones in CI.** `blood check`, `blood lint` and `blood test --skip-tag simulation` with the seeds in the test files run locally before a push; when a change touches what the simulations cover (transactions, the catalog's cache, the server cluster), run that package's simulations with `blood test --tag simulation pkg/NAME`. CI runs everything, simulations included, on every push. Suites that need containers, and long runs with random input, such as many seeds or everything the nightly run does, run only in CI.
 
 **Nobody waits for CI.** The main session pushes a verified change straight to `main` and goes on with the next one. If the change touches the store, transactions or a comparison with a real server, it also starts the large sizes: `gh workflow run nightly.yaml --ref main`. When a run fails, the repair comes before other work. A part counts as done, and is shown to the owner, only when both runs pass on its last commit.
 
