@@ -1,6 +1,14 @@
 namespace executor
 
 priv const ROW_WORK: u64 = 1_024
+priv const KEY_MAP_ENTRY_BYTES: u64 = 32
+priv const KEY_ROW_BYTES: u64 = 8
+
+@derive(Copy)
+priv struct JoinPlace {
+    outer: u64
+    inner: u64
+}
 
 priv struct OpenedNestedLoop {
     outer: Opened
@@ -9,6 +17,7 @@ priv struct OpenedNestedLoop {
     inner_width: u64
     width: u64
     state: u64
+    keys: Vec<JoinPlace>
 }
 
 priv struct NestedLoopRun {
@@ -19,6 +28,16 @@ priv struct NestedLoopRun {
     is_loaded: bool = false
     is_done: bool = false
     effort: types.Effort
+    key_map: std.SecureMap<Vec<u8>, Vec<u64>>
+    key_map_bytes: u64 = 0
+    keys_are_salted: bool = false
+    match_entry: Option<u64> = .None
+    match_count: u64 = 0
+}
+
+priv fn empty_key_map() -> std.SecureMap<Vec<u8>, Vec<u64>> {
+    let map: std.SecureMap<Vec<u8>, Vec<u64>> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    map
 }
 
 priv fn open_nested_loop(
@@ -28,9 +47,21 @@ priv fn open_nested_loop(
 ) -> OpenedNestedLoop needs { types.StopSign } fails { wire.Report } {
     let outer = open_operator(nested.outer, .None, mut run, mut context)?
     let inner = open_operator(nested.inner, .None, mut run, mut context)?
-    let outer_width = nested.outer.output().len()
-    let inner_width = nested.inner.output().len()
-    run.nested_loops.push(NestedLoopRun { kept: plan.Batch.new(inner_width), effort: types.Effort.new() })
+    let outer_numbers = nested.outer.output()
+    let inner_numbers = nested.inner.output()
+    let outer_width = outer_numbers.len()
+    let inner_width = inner_numbers.len()
+    let keys: Vec<JoinPlace> = []
+    for key in nested.keys {
+        let .Some(outer_place) = outer_numbers.find_index({ number => number == key.outer }) else { continue }
+        let .Some(inner_place) = inner_numbers.find_index({ number => number == key.inner }) else { continue }
+        keys.push(JoinPlace { outer: outer_place, inner: inner_place })
+    }
+    run.nested_loops.push(NestedLoopRun {
+        kept: plan.Batch.new(inner_width),
+        effort: types.Effort.new(),
+        key_map: empty_key_map(),
+    })
     OpenedNestedLoop {
         outer,
         inner,
@@ -38,6 +69,7 @@ priv fn open_nested_loop(
         inner_width,
         width: outer_width + inner_width,
         state: run.nested_loops.len() - 1,
+        keys,
     }
 }
 
@@ -69,6 +101,8 @@ priv fn step_nested_loop(
                 run.nested_loops[opened.state].outer_batch = .Some(input)
                 run.nested_loops[opened.state].outer_row = 0
                 run.nested_loops[opened.state].inner_row = 0
+                run.nested_loops[opened.state].match_entry = .None
+                run.nested_loops[opened.state].match_count = 0
             },
         }
     }
@@ -88,12 +122,18 @@ priv fn step_nested_loop(
             },
         }
     }
-    let batch = fill_pairs(opened, mut run.nested_loops[opened.state], most, sizes)
+    let batch = if opened.keys.is_empty() {
+        fill_pairs(opened, mut run.nested_loops[opened.state], most, sizes)
+    } else {
+        fill_pairs_with_keys(opened, mut run.nested_loops[opened.state], most, sizes)
+    }
     if batch.has_trouble() { return .Some(batch) }
     if run.nested_loops[opened.state].outer_row >= outer_rows(run.nested_loops[opened.state]) {
         run.nested_loops[opened.state].outer_batch = .None
         run.nested_loops[opened.state].outer_row = 0
         run.nested_loops[opened.state].inner_row = 0
+        run.nested_loops[opened.state].match_entry = .None
+        run.nested_loops[opened.state].match_count = 0
     }
     .Some(batch)
 }
@@ -107,13 +147,34 @@ priv fn accept_inner_batch(
     mut state: NestedLoopRun,
     mut input: plan.Batch,
     mut context: builtins.Context,
-) -> plan.Batch needs { types.StopSign } {
+) -> plan.Batch needs { types.StopSign, std.sys.Random } {
     let trouble = input.take_trouble()
     if move trouble is .Some(report) { return refuse_nested_loop(opened, mut state, move report) }
+    if !opened.keys.is_empty() && !state.keys_are_salted {
+        let chosen: Option<std.crypto.SipKey> = try {
+            Option.Some(std.crypto.SipKey.random()?)
+        } catch {
+            std.os.Errno { .. } => Option.None,
+        }
+        let .Some(sip_key) = chosen else {
+            return refuse_nested_loop(opened, mut state, executor_error("XX000", "could not draw a random key"))
+        }
+        state.key_map = std.SecureMap.with_key(sip_key)
+        state.keys_are_salted = true
+    }
     for row in 0..input.count() {
         let stopped = look_for_stop(mut state, ROW_WORK)
         if move stopped is .Some(report) { return refuse_nested_loop(opened, mut state, move report) }
+        let kept_row = state.kept.count()
+        let key: Option<Vec<u8>> = if opened.keys.is_empty() {
+            Option.None
+        } else {
+            keys_of(opened.keys, input, row, true)
+        }
         append_row(mut state.kept, input, row)
+        if move key is .Some(found) {
+            state.key_map_bytes += remember_inner_key(mut state.key_map, move found, kept_row)
+        }
     }
     context.expect_room(kept_by_nested_loop(state)) catch {
         report => return refuse_nested_loop(opened, mut state, move report),
@@ -157,6 +218,148 @@ priv fn fill_pairs(
     batch
 }
 
+priv fn fill_pairs_with_keys(
+    opened: OpenedNestedLoop,
+    mut state: NestedLoopRun,
+    most: u64,
+    sizes: Sizes,
+) -> plan.Batch needs { types.StopSign } {
+    let batch = plan.Batch.new(opened.width)
+    let outer_count = outer_rows(state)
+    while state.outer_row < outer_count && takes_more(batch, most, sizes) {
+        if state.inner_row == 0 {
+            load_matches(opened, mut state)
+            if state.match_count == 0 {
+                state.outer_row += 1
+                let stopped = look_for_stop(mut state, ROW_WORK)
+                if move stopped is .Some(report) {
+                    drop_nested_loop(opened, mut state)
+                    batch.stop(report)
+                    return batch
+                }
+                continue
+            }
+        }
+        if state.inner_row == state.match_count {
+            state.outer_row += 1
+            state.inner_row = 0
+            continue
+        }
+        let inner_row = matched_inner_row(state)
+        if state.outer_batch is .Some(outer) {
+            append_pair(
+                mut batch,
+                outer,
+                state.outer_row,
+                state.kept,
+                inner_row,
+                opened.outer_width,
+                opened.inner_width
+            )
+        }
+        state.inner_row += 1
+        let stopped = look_for_stop(mut state, ROW_WORK)
+        if move stopped is .Some(report) {
+            drop_nested_loop(opened, mut state)
+            batch.stop(report)
+            return batch
+        }
+    }
+    batch
+}
+
+priv fn load_matches(opened: OpenedNestedLoop, mut state: NestedLoopRun) {
+    state.match_entry = .None
+    state.match_count = 0
+    if state.outer_batch is .Some(outer) {
+        if keys_of(opened.keys, outer, state.outer_row, false) is .Some(key) {
+            if state.key_map.index_of_slice_opt(key.view_of()) is .Some(entry) {
+                let lists = state.key_map.values_view()
+                let count = lists[entry].len()
+                state.match_entry = .Some(entry)
+                state.match_count = count
+            }
+        }
+    }
+}
+
+priv fn matched_inner_row(state: NestedLoopRun) -> u64 {
+    if state.match_entry is .Some(entry) {
+        let lists = state.key_map.values_view()
+        let rows = lists[entry]
+        return rows[state.inner_row]
+    }
+    0
+}
+
+priv fn keys_of(keys: Vec<JoinPlace>, batch: plan.Batch, row: u64, is_inner: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for key in keys {
+        let place = if is_inner { key.inner } else { key.outer }
+        if !append_key_part(mut out, batch.value(row, place)) { return .None }
+    }
+    Option.Some(out)
+}
+
+priv fn append_key_part(mut out: Vec<u8>, value: types.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool(is_true) => {
+            out.push_u64_be(1)
+            out.push(if is_true { 1 } else { 0 })
+            true
+        },
+        .Int2(number) => append_int_key(mut out, number.to_i64()),
+        .Int4(number) => append_int_key(mut out, number.to_i64()),
+        .Int8(number) => append_int_key(mut out, number),
+        .Oid(number) => {
+            out.push_u64_be(4)
+            out.push_u32_be(number)
+            true
+        },
+        .Text(bytes) => append_bytes_key(mut out, bytes),
+        .Date(day) => {
+            out.push_u64_be(4)
+            out.push_u32_be(day.to_u32())
+            true
+        },
+        .Timestamp(stamp) => {
+            out.push_u64_be(8)
+            out.push_u64_be(stamp.to_u64())
+            true
+        },
+        .Uuid(bytes) => append_bytes_key(mut out, bytes),
+        _ => false,
+    }
+}
+
+priv fn append_int_key(mut out: Vec<u8>, number: i64) -> bool {
+    out.push_u64_be(8)
+    out.push_u64_be(number.to_u64())
+    true
+}
+
+priv fn append_bytes_key(mut out: Vec<u8>, bytes: [u8]) -> bool {
+    out.push_u64_be(bytes.len())
+    out.push_bytes(bytes)
+    true
+}
+
+priv fn remember_inner_key(
+    mut map: std.SecureMap<Vec<u8>, Vec<u64>>,
+    move key: Vec<u8>,
+    kept_row: u64,
+) -> u64 {
+    let key_bytes = key.len()
+    if map.index_of_slice_opt(key.view_of()) is .Some(found) {
+        map.push_at(found, kept_row)
+        KEY_ROW_BYTES
+    } else {
+        map.insert(move key, [kept_row])
+        key_bytes + KEY_MAP_ENTRY_BYTES + KEY_ROW_BYTES
+    }
+}
+
 priv fn append_pair(
     mut out: plan.Batch,
     outer: plan.Batch,
@@ -197,10 +400,15 @@ priv fn drop_nested_loop(opened: OpenedNestedLoop, mut state: NestedLoopRun) {
     state.inner_row = 0
     state.is_loaded = false
     state.is_done = true
+    state.key_map = empty_key_map()
+    state.key_map_bytes = 0
+    state.keys_are_salted = false
+    state.match_entry = .None
+    state.match_count = 0
 }
 
 priv fn kept_by_nested_loop(state: NestedLoopRun) -> u64 {
-    let held = state.kept.held_bytes()
+    let held = state.kept.held_bytes() + state.key_map_bytes
     if state.outer_batch is .Some(outer) { held += outer.held_bytes() }
     held
 }

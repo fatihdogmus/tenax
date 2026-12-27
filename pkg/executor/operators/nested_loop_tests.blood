@@ -196,9 +196,89 @@ test "a nested loop looks at the stop sign often and ends when it says stop" {
     }
 }
 
+priv const JOIN_INT2_TYPE: plan.ColumnType = plan.ColumnType { oid: 21 }
+priv const KEY_JOIN_SEED: u64 = 9_102
+priv const KEY_JOIN_TRIALS: u64 = 200
+
 priv struct StopRun {
     rows: u64
     ending: str
+}
+
+priv struct PacedRun {
+    rows: u64
+    ending: str
+    looks: u64
+}
+
+priv fn nested_with_keys(move outer: plan.Operator, move inner: plan.Operator, move keys: Vec<plan.JoinKey>) -> plan.Operator {
+    plan.Operator.NestedLoop(plan.NestedLoop { outer, inner, keys })
+}
+
+priv fn join_key_cell(mut t: std.Tape, width: u64) -> plan.Expression {
+    if t.pick(5) == 0 { return null_of(JOIN_INT2_TYPE) }
+    let value = t.int_span(-1, 1)
+    match width {
+        0 => constant_of(.Int2(value.to_i16()), JOIN_INT2_TYPE),
+        1 => number_of(value.to_i32()),
+        _ => constant_of(.Int8(value), INT8_TYPE),
+    }
+}
+
+priv fn join_key_rows(mut t: std.Tape, move numbers: Vec<u32>, widths: Vec<u64>) -> plan.Operator {
+    let count: u64 = match t.pick(6) {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 4 => 1 + t.pick(3),
+        _ => 4 + t.pick(9),
+    }
+    let rows: Vec<Vec<plan.Expression>> = []
+    for _ in 0..count {
+        let row: Vec<plan.Expression> = []
+        for at in 0..numbers.len() { row.push(join_key_cell(mut t, widths[at])) }
+        rows.push(row)
+    }
+    plan.Operator.Rows(plan.Rows { numbers, rows })
+}
+
+priv fn key_join_condition() -> plan.Expression {
+    let first = call_of(65, [column_of(1), column_of(10)], BOOL_TYPE)
+    let second = call_of(65, [column_of(2), column_of(11)], BOOL_TYPE)
+    plan.Expression.And { parts: [first, second], at: .None }
+}
+
+priv fn paced_join_body(move operator: plan.Operator, batch_rows: u64) -> StopRun
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let context = fresh_context_with(1_048_576)?
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let execution = Execution.open(operator, plan.ValueList.new(), Sizes { batch_rows }, mut t, mut context)?
+    let rows: u64 = 0
+    loop {
+        let given = execution.next(mut t, mut context, 1_000)?
+        let .Some(batch) = given else { return StopRun { rows, ending: "finished" } }
+        rows += batch.count()
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) {
+            let ending = if report.sqlstate == "57014" { STOPPED.clone() } else { "failed ${report.sqlstate}" }
+            return StopRun { rows, ending }
+        }
+    }
+}
+
+priv fn counted_join_run(move operator: plan.Operator, allowed: u64, batch_rows: u64) -> PacedRun
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let looks = std.sync.Shared.new_mutex<JoinLooksSeen>(JoinLooksSeen { allowed })
+    defer std.sync.Shared.release_mutex<JoinLooksSeen>(move looks)
+    let run = provide { JoinLooks(looks) } { paced_join_body(move operator, batch_rows)? }
+    let times = looks.with_mutex { mut known => known.times }
+    PacedRun { rows: run.rows, ending: run.ending, looks: times }
 }
 
 priv fn many_rows(count: u64, number: u32) -> plan.Operator {
@@ -228,5 +308,123 @@ priv fn join_stop_run() -> StopRun
             let ending = if report.sqlstate == "57014" { STOPPED.clone() } else { "failed ${report.sqlstate}" }
             return StopRun { rows, ending }
         }
+    }
+}
+
+test "a join with equality keys gives the same rows in the same order as a join without keys" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let empty_outer: u64 = 0
+        let empty_inner: u64 = 0
+        verify.property(name: "join key reference", seed: KEY_JOIN_SEED, trials: KEY_JOIN_TRIALS) { mut t =>
+            let outer = join_key_rows(mut t, [1, 2], [1, 0])
+            let inner = join_key_rows(mut t, [10, 11], [2, 1])
+            let outer_rows: u64 = if outer is .Rows(given) { given.rows.len() } else { 0 }
+            let inner_rows: u64 = if inner is .Rows(given) { given.rows.len() } else { 0 }
+            if outer_rows == 0 { empty_outer += 1 }
+            if inner_rows == 0 { empty_inner += 1 }
+            let keys: Vec<plan.JoinKey> = [
+                plan.JoinKey { outer: 1, inner: 10 },
+                plan.JoinKey { outer: 2, inner: 11 },
+            ]
+            let condition = key_join_condition()
+            let with_keys = filtered(
+                nested_with_keys(outer.clone(), inner.clone(), keys),
+                condition.clone(),
+            )
+            let without_keys = filtered(nested(outer.clone(), inner.clone()), condition)
+            let batch_rows: u64 = match t.pick(4) {
+                0 => 1,
+                1 => 2,
+                2 => 1 + t.pick(5),
+                _ => 1_000,
+            }
+            let splits: Vec<u64> = []
+            splits.push(1 + t.pick(4))
+            if t.pick(3) == 0 { splits.push(1_000) }
+            let keyed = travel(DrawnCase {
+                operator: with_keys,
+                sizes: Sizes { batch_rows },
+                splits: splits.clone(),
+            }, .Whole)
+            let plain = travel(DrawnCase {
+                operator: without_keys,
+                sizes: Sizes { batch_rows },
+                splits,
+            }, .Whole)
+            t.show("keyed rows", shown_end(keyed))
+            t.show("plain rows", shown_end(plain))
+            keyed.complaints.is_empty() && plain.complaints.is_empty() && keyed.end == plain.end
+        }
+        assert empty_outer > 0
+        assert empty_inner > 0
+    }
+}
+
+test "a join with keys of 300 rows by 300 rows costs far fewer steps than every pair" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, storage.SimKvStore(world, 0) } {
+        let keys: Vec<plan.JoinKey> = [plan.JoinKey { outer: 1, inner: 2 }]
+        let operator = nested_with_keys(many_rows(300, 1), many_rows(300, 2), keys)
+        let paced = counted_join_run(operator, 4_000, 256)?
+        std.test.assert_eq_str("finishes", paced.ending, "finished")
+        std.test.assert_eq("matching pairs", paced.rows, 300)
+        std.test.assert_msg(paced.looks < 4_000, "looks ${paced.looks} times")
+    }
+}
+
+test "a key of every type that the planner chooses finds the row with the same value" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, storage.SimKvStore(world, 0) } {
+        let values: Vec<(plan.Expression, plan.Expression)> = [
+            (constant_of(.Bool(false), BOOL_TYPE), constant_of(.Bool(true), BOOL_TYPE)),
+            (constant_of(.Text("a"), plan.ColumnType { oid: 18 }), constant_of(.Text("b"), plan.ColumnType { oid: 18 })),
+            (constant_of(.Text(""), plan.ColumnType { oid: 19 }), constant_of(.Text("b"), plan.ColumnType { oid: 19 })),
+            (constant_of(.Text("a"), plan.ColumnType { oid: 25 }), constant_of(.Text("a "), plan.ColumnType { oid: 25 })),
+            (constant_of(.Text("a"), plan.ColumnType { oid: 1043 }), constant_of(.Text("a "), plan.ColumnType { oid: 1043 })),
+            (constant_of(.Oid(4_294_967_295), plan.ColumnType { oid: 26 }), constant_of(.Oid(1), plan.ColumnType { oid: 26 })),
+            (constant_of(.Date(-5), plan.ColumnType { oid: 1082 }), constant_of(.Date(5), plan.ColumnType { oid: 1082 })),
+            (constant_of(.Timestamp(-7), plan.ColumnType { oid: 1114 }), constant_of(.Timestamp(7), plan.ColumnType { oid: 1114 })),
+            (constant_of(.Timestamp(-7), plan.ColumnType { oid: 1184 }), constant_of(.Timestamp(7), plan.ColumnType { oid: 1184 })),
+            (
+                constant_of(.Uuid("0123456789abcdef"), plan.ColumnType { oid: 2950 }),
+                constant_of(.Uuid("0123456789abcdeg"), plan.ColumnType { oid: 2950 }),
+            ),
+        ]
+        for (value, other) in values {
+            let outer = plan.Operator.Rows(plan.Rows { numbers: [1], rows: [[value.clone()]] })
+            let inner = plan.Operator.Rows(plan.Rows { numbers: [2], rows: [[other.clone()], [value.clone()]] })
+            let operator = nested_with_keys(outer, inner, [plan.JoinKey { outer: 1, inner: 2 }])
+            let run = counted_join_run(operator, 1_000, 256)?
+            std.test.assert_eq(value.describe(), run.rows, 1)
+        }
+    }
+}
+
+test "a nested loop with keys counts its key map as held memory and frees it on close" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let outer = plan.Operator.Rows(plan.Rows { numbers: [1], rows: [[number_of(0)]] })
+        let inner_rows: Vec<Vec<plan.Expression>> = []
+        for at in 0i32..9 { inner_rows.push([number_of(at)]) }
+        let inner = plan.Operator.Rows(plan.Rows { numbers: [2], rows: inner_rows })
+        let operator = nested_with_keys(outer, inner, [plan.JoinKey { outer: 1, inner: 2 }])
+        let context = fresh_context()?
+        let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+        defer txn.ActiveTxn.roll_back(move t)
+        let execution = Execution.open(operator, plan.ValueList.new(), Sizes { batch_rows: 3 }, mut t, mut context)?
+        let first = execution.next(mut t, mut context, 100)?
+        assert first.is_some()
+        let held = execution.held_bytes()
+        let least_keys = 3 * (16 + KEY_MAP_ENTRY_BYTES + KEY_ROW_BYTES)
+        std.test.assert_eq("at least three inner rows and their keys", held >= 3 * 32 + least_keys, true)
+        execution.close(mut t)
+        std.test.assert_eq("held after close", execution.held_bytes(), 0)
     }
 }
