@@ -24,9 +24,12 @@ priv struct CopyInState {
     is_ended: bool = false
     pending: Vec<CopyLoadedRow> = []
     pending_bytes: u64 = 0
+    pending_foreign_keys: executor.PendingForeignKeys = executor.PendingForeignKeys.new()
 }
 
-priv fn CopyInState.held(state: CopyInState) -> u64 { state.reader.held() + state.pending_bytes }
+priv fn CopyInState.held(state: CopyInState) -> u64 {
+    state.reader.held() + state.pending_bytes + state.pending_foreign_keys.held_bytes()
+}
 
 priv fn copy_report(error: copy.Error) -> wire.Report {
     wire.Report {
@@ -342,7 +345,11 @@ priv fn copy_take(mut b: Backend, mut state: CopyInState, mut events: Vec<wire.E
     }
     if finish || state.is_ended {
         copy_flush(mut b, mut state)?
-        if state.chunked { copy_commit_chunk(mut b, mut state)? }
+        if state.chunked {
+            copy_commit_chunk(mut b, mut state)?
+        } else {
+            copy_check_foreign_keys(mut b, mut state)?
+        }
     }
 }
 
@@ -356,7 +363,26 @@ priv fn copy_flush(mut b: Backend, mut state: CopyInState)
     if state.committed_rows > 0 { copy_check_table(mut b, state)? }
     let inserted = copy_insert_rows(mut b, state.plan, move loaded)?
     state.rows += inserted.0
+    if !inserted.2.is_empty() {
+        state.pending_foreign_keys.merge(move inserted.2, mut b.context)?
+        b.memory.grow(state.held())?
+    }
     if state.chunked && inserted.1 >= COPY_CHUNK_BYTES { copy_commit_chunk(mut b, mut state)? }
+}
+
+priv fn copy_check_foreign_keys(mut b: Backend, mut state: CopyInState)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if state.pending_foreign_keys.is_empty() { return }
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let refused = provide { StopWhenInterrupted } {
+        executor.check_pending_foreign_keys(
+            mut state.pending_foreign_keys, mut lent.t, mut b.context, executor.Sizes {},
+        ) catch { error => fail copy_store_report(error) }
+    }
+    if move refused is .Some(report) { fail report }
 }
 
 priv fn copy_commit_chunk(mut b: Backend, mut state: CopyInState)
@@ -365,6 +391,7 @@ priv fn copy_commit_chunk(mut b: Backend, mut state: CopyInState)
 {
     if state.rows <= state.committed_rows { return }
     if Interruption.cause() is .Some(_) { fail copy_line_report(state, cancellation_report()) }
+    copy_check_foreign_keys(mut b, mut state)?
     let committed: Result<(), wire.Report> = try {
         .Ok(b.commit_transaction()?)
     } catch { report => .Err(report) }
@@ -494,7 +521,11 @@ priv fn copy_check_table(mut b: Backend, state: CopyInState)
     fail server_error("55000", "table \"${state.plan.table}\" was changed while COPY was loading it")
 }
 
-priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Vec<CopyLoadedRow>) -> (u64, u64)
+priv fn copy_insert_rows(
+    mut b: Backend,
+    copy_plan: plan.CopyFrom,
+    move rows: Vec<CopyLoadedRow>,
+) -> (u64, u64, executor.PendingForeignKeys)
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
@@ -521,10 +552,19 @@ priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Ve
         width: copy_plan.width,
         indexes: copy_plan.indexes.clone(),
         checks,
+        foreign_keys: copy_plan.foreign_keys.clone(),
+        references: copy_plan.references.clone(),
     })
     let values = plan.ValueList.new()
+    let defers = !copy_plan.foreign_keys.is_empty()
     let execution = provide { StopWhenInterrupted } {
-        executor.Execution.open(operator, values, executor.Sizes {}, mut lent.t, mut b.context)?
+        if defers {
+            executor.Execution.open_deferring_foreign_keys(
+                operator, values, executor.Sizes {}, mut lent.t, mut b.context,
+            )?
+        } else {
+            executor.Execution.open(operator, values, executor.Sizes {}, mut lent.t, mut b.context)?
+        }
     }
     errdefer execution.close(mut lent.t)
     let written: u64 = 0
@@ -547,7 +587,9 @@ priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Ve
             fail copy_row_report(copy_plan.shape.relation, report, failed_at, contexts)
         }
     }
-    (written, lent.t.counted_bytes())
+    let pending = if defers { execution.take_pending_foreign_keys() } else { executor.PendingForeignKeys.new() }
+    if defers { execution.close(mut lent.t) }
+    (written, lent.t.counted_bytes(), move pending)
 }
 
 priv fn copy_row_report(relation: str, move report: wire.Report, at: u64, contexts: Vec<(u64, str)>) -> wire.Report {
