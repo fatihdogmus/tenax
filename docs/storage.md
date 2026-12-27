@@ -23,7 +23,7 @@ Canonical keyspace layout (every tuple component goes through the [key codec](#k
 row:               (db, "t", table_oid, 1, pk_cols... [, chunk_no])                -> versioned row payload
 secondary index:   (db, "t", table_oid, index_id, idx_cols..., pk_cols...)         -> empty, or format byte and INCLUDE cols
 unique index:      (db, "t", table_oid, index_id, idx_cols...)                     -> format byte, pk_cols [, INCLUDE cols]
-                   (if any indexed column is NULL, append pk_cols so NULLs never collide)
+                   (if any indexed column is NULL and NULLs are distinct, append pk_cols so NULLs never collide)
 gin index (Ph. 3): (db, "t", table_oid, index_id, column_no, category [, extracted_key], pk_cols...) -> empty / posting metadata
 catalog:           (db, "c", catalog_table_oid, key_cols...)                       -> versioned row payload
 schema key:        (db, "v", "o", object_oid)                                      -> versionstamp of the last DDL on the object, and its class
@@ -45,7 +45,7 @@ cancel mailbox:    ("sys", "x", server_no)                                      
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), [servers and their mailboxes](foundationdb.md#cancel-requests), and temporary tables, whose rows and owner key lie in one range per session and are cleared when the session ends or its server's record is erased.
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), [servers and their mailboxes](foundationdb.md#cancel-requests), and temporary tables, whose rows, index entries and owner key lie in one range per session and are cleared when the session ends or its server's record is erased.
 
 **One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
@@ -135,7 +135,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Row | database, `"t"`, `u32` table, `u32` 1, the key columns |
 | Later piece of a row | The key of the row, `01`, `u16` number of the piece. The first piece has the key of the row alone, the second has the number 1 |
 | Entry of an ordinary index | database, `"t"`, `u32` table, `u32` index, the index columns, the key columns of the row |
-| Entry of a unique index | database, `"t"`, `u32` table, `u32` index, the index columns, and the key columns of the row if one of the index columns is `NULL` |
+| Entry of a unique index | database, `"t"`, `u32` table, `u32` index, the index columns, and the key columns of the row if one of the index columns is `NULL` and NULLs are distinct |
 | Row of a catalog table | database, `"c"`, `u32` table, the key columns |
 | Entry of the reference index of `pg_depend` | database, `"c"`, `u32` 2674, `refclassid`, `refobjid`, `refobjsubid`, `classid`, `objid`, `objsubid`, `deptype` |
 | Schema key | database, `"v"`, `"o"`, `u32` object |
@@ -153,6 +153,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Session key | `"sys"`, `"s"`, `u32` database, `u16` server |
 | Temporary owner | `"sys"`, `"t"`, `u16` server, `u32` session |
 | Temporary row | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` 1, the key columns |
+| Entry of an index of a temporary table | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` index, the index columns, and the key columns of the row under the unique rule |
 
 * A table without a primary key has one key column, the hidden row ID, written like a `uuid`. All 128 bits are random.
 * What follows the key of a row begins with a byte that says what it is. `01` is a piece number. All others are free.
@@ -188,9 +189,10 @@ The catalog stores one for each table and each index.
 ```
 table:  01 | 01 | varint number of parts | the parts
 index:  01 | 02 | varint number of parts | the parts | u8 unique | varint number of INCLUDE columns | the INCLUDE columns
+index with NULLS NOT DISTINCT: 01 | 03 | varint number of parts | the parts | u8 unique | varint number of INCLUDE columns | the INCLUDE columns
 ```
 
-The first byte is the format, and the second the kind of layout. *Unique* is `01` for a unique index and `00` for any other. There is at least one part. The key of an index entry also holds the key columns of its table, but they stand only in the layout of the table. A layout of these kinds means that keys are built and columns encoded as described above, so another way to do either needs a new number here.
+The first byte is the format, and the second the kind of layout: `01` a table, `02` an index, `03` an index with `NULLS NOT DISTINCT`. *Unique* is `01` for a unique index and `00` for any other. There is at least one part. The key of an index entry also holds the key columns of its table, but they stand only in the layout of the table. A layout of these kinds means that keys are built and columns encoded as described above, so another way to do either needs a new number here.
 
 * **A part:** a source, a kind, and one byte of flags: 1 for `DESC`, plus 2 for `NULLS FIRST`.
 * **An `INCLUDE` column:** `u16` `attnum`, and a kind.
