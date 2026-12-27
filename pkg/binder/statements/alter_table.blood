@@ -1,0 +1,540 @@
+namespace binder
+
+pub fn live_columns(relation: catalog.Relation) -> Vec<catalog.Column> {
+    relation.columns.filter({ column => !column.is_dropped })
+}
+
+pub fn column_by_number(relation: catalog.Relation, number: u16) -> catalog.Column {
+    relation.columns[number.to_u64() - 1].clone()
+}
+
+pub struct Altered {
+    pub found: Option<FoundTable> = .None
+    pub notice: Option<wire.Report> = .None
+}
+
+pub fn find_altered(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    table: parser.TableName,
+    around: Surroundings,
+    is_owner: bool,
+    if_exists: bool,
+) -> Altered fails { wire.Report } {
+    let count = table.names.len()
+    let name = table.names[count - 1].clone()
+    if count > 3 { fail overlong_name(std.text.join(table.names, ".")) }
+    if names_other_database(table, around.database) {
+        fail binder_error("0A000", "cross-database references are not implemented: \"${std.text.join(table.names, ".")}\"", .None)
+    }
+    let found: Option<FoundTable> = .None
+    let schema_missing: Option<str> = .None
+    let searched = schemas_to_search(table, around)
+    for schema in searched {
+        let .Some(schema_oid) = oid_named(held, mut uses, catalog.schema_name(schema)) else {
+            if count > 1 { schema_missing = .Some(schema.clone()) }
+            continue
+        }
+        let .Some(version) = held.named(catalog.relation_name(schema_oid, name), mut uses) else { continue }
+        found = opened_table(held, mut uses, move version, schema.clone())
+        if found is .Some(_) { break }
+    }
+    let .Some(known) = found else {
+        if if_exists {
+            return Altered { notice: .Some(skipping("00000", "relation \"$name\" does not exist")) }
+        }
+        if schema_missing is .Some(missing) { fail missing_schema(missing.clone(), .None) }
+        fail unfound_relation(written_name(table))
+    }
+    if !is_owner { fail not_the_owner("table $name") }
+    if known.oid < catalog.FIRST_USER_OID { fail system_catalog(name) }
+    if known.relation.body is .Index { .. } { fail unsupported("ALTER TABLE on an index", .None) }
+    if known.relation.body is .View { .. } { fail unsupported("ALTER TABLE on a view", .None) }
+    Altered { found: .Some(known) }
+}
+
+pub fn find_schema(held: catalog.TxnCatalog, mut uses: catalog.Uses, name: str) -> u32 fails { wire.Report } {
+    let .Some(oid) = oid_named(held, mut uses, catalog.schema_name(name)) else {
+        fail missing_schema(name, .None)
+    }
+    oid
+}
+
+pub fn find_renamed_column(relation: catalog.Relation, name: str) -> u16 fails { wire.Report } {
+    for column in relation.columns {
+        if !column.is_dropped && column.name == name { return column.number }
+    }
+    fail binder_error("42703", "column \"$name\" does not exist", .None)
+}
+
+pub fn find_alter_column(relation: catalog.Relation, name: str) -> u16 fails { wire.Report } {
+    for column in relation.columns {
+        if !column.is_dropped && column.name == name { return column.number }
+    }
+    fail binder_error("42703", "column \"$name\" of relation \"${relation.name}\" does not exist", .None)
+}
+
+pub fn altered_relation(held: catalog.TxnCatalog, mut uses: catalog.Uses, oid: u32) -> Option<catalog.Relation> {
+    let .Some(version) = held.object(oid, mut uses) else { return .None }
+    let found = version.with({ object =>
+        match object.content {
+            .Relation(relation) => .Some(relation.clone()),
+            .Schema(_) => .None,
+        }
+    })
+    std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    found
+}
+
+pub fn bind_column_default(
+    value: parser.Expression,
+    column: catalog.Column,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> Option<str> needs { types.Zones } fails { wire.Report } {
+    let wanted = catalog.NewColumn {
+        name: column.name.clone(),
+        type_oid: column.type_oid,
+        modifier: column.modifier,
+        is_not_null: column.is_not_null,
+        default: .None,
+    }
+    match (try kept_default(value, wanted, around, built_ins)) {
+        .Ok(definition) => definition,
+        .Err(report) => fail wire.Report { position: .None, ..report },
+    }
+}
+
+priv struct BoundDefault {
+    definition: Option<str>
+    value: Option<plan.Expression>
+    is_volatile: bool
+}
+
+priv fn bind_new_default(
+    value: parser.Expression,
+    column: catalog.NewColumn,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> BoundDefault needs { types.Zones } fails { wire.Report } {
+    if first_column(value) is .Some(at) { fail column_in_default(at) }
+    let b = new_binding(around, .NotAllowed)?
+    let _ = forbid_aggregates(mut b, "DEFAULT expressions")
+    let bound = bind_expression(mut b, built_ins, value)?
+    let given = bound.result_type().oid
+    if given != UNKNOWN_TYPE && cast_pathway(built_ins, given, column.type_oid, .Assignment) is .None {
+        fail unfit_default(column.name, type_label(built_ins, column.type_oid), type_label(built_ins, given))
+    }
+    let without_length = own_type(built_ins, column.type_oid)
+    let converted = coerced(mut b, built_ins, bound, without_length, Coercion { is_explicit: true })?
+    let is_bare_null = column.modifier == -1 && converted is .Constant { stored: .None, .. }
+    if is_bare_null { return BoundDefault { definition: .None, value: .None, is_volatile: false } }
+    let with_length = plan.ColumnType { modifier: column.modifier, ..without_length }
+    let for_value = coerced(mut b, built_ins, converted, with_length, Coercion { is_assignment: true })?
+    let is_volatile = for_value.is_volatile()
+    BoundDefault { definition: .Some(parser.expression_text(value)), value: .Some(for_value), is_volatile }
+}
+
+pub struct AddedColumn {
+    pub column: catalog.NewColumn
+    pub value: Option<plan.Expression> = .None
+    pub is_volatile: bool = false
+}
+
+pub fn bind_added_column(
+    table_name: str,
+    definition: parser.ColumnDefinition,
+    existing_count: u64,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> AddedColumn needs { types.Zones } fails { wire.Report } {
+    if existing_count >= MOST_COLUMNS { fail too_many_columns() }
+    for constraint in definition.constraints {
+        if constraint is .Key { at, .. } {
+            fail unsupported("a primary key on a column added by ALTER TABLE", .Some(at))
+        }
+    }
+    let made = new_column(definition.clone(), table_name, built_ins)?
+    let default_expression: Option<parser.Expression> = .None
+    for constraint in definition.constraints {
+        if constraint is .Default { value, .. } { default_expression = .Some(value.clone()) }
+    }
+    let .Some(expression) = default_expression else {
+        return AddedColumn { column: made }
+    }
+    let bound = match (try bind_new_default(expression, made.clone(), around, built_ins)) {
+        .Ok(value) => value,
+        .Err(report) => fail wire.Report { position: .None, ..report },
+    }
+    let BoundDefault { definition, value, is_volatile } = move bound
+    let column = catalog.NewColumn { default: definition, ..made }
+    AddedColumn { column, value, is_volatile }
+}
+
+pub struct BoundType {
+    pub update: plan.Update
+    pub type_oid: u32
+    pub modifier: i32
+}
+
+pub fn bind_column_type(
+    table: parser.TableName,
+    found: FoundTable,
+    relation: catalog.Relation,
+    number: u16,
+    wanted: parser.TypeName,
+    using: Option<parser.Expression>,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> BoundType needs { types.Zones } fails { wire.Report } {
+    let old_column = column_by_number(relation, number)
+    let type_oid = cast_target(built_ins, wanted)?
+    let modifier = type_modifier(type_oid, wanted)?
+    let target = plan.ColumnType { oid: type_oid, modifier, collation: own_collation(built_ins, type_oid) }
+    let new_label = type_label(built_ins, type_oid)
+    let hint_label = type_label_with_modifier(built_ins, type_oid, modifier)
+    match using {
+        .Some(expression) => {
+            let b = new_binding(around, .NotAllowed)?
+            let current = FoundTable { relation: relation.clone(), ..found.clone() }
+            let entry = table_entry(table, .Some(current), around)?
+            b.from = [entry]
+            let _ = forbid_aggregates(mut b, "USING")
+            let bound = bind_expression(mut b, built_ins, expression)?
+            let given = bound.result_type().oid
+            if given != UNKNOWN_TYPE && cast_pathway(built_ins, given, type_oid, .Assignment) is .None {
+                fail using_cannot_cast(old_column.name, new_label)
+            }
+            let inputs = b.columns.clone()
+            let converted = coerced(mut b, built_ins, bound, target, Coercion { is_assignment: true })?
+            let update = rewrite_update(
+                found, relation, around.database_oid, built_ins,
+                inputs, .Some(number), converted, target, old_column.name.clone(),
+            )
+            BoundType { update, type_oid, modifier }
+        },
+        .None => {
+            if cast_pathway(built_ins, old_column.type_oid, type_oid, .Assignment) is .None {
+                fail alter_cannot_cast(old_column.name, new_label, hint_label)
+            }
+            let old_type = stored_type(built_ins, found.oid, old_column)
+            let input = plan.TableColumn {
+                number: 1,
+                column: old_column.number,
+                type: old_type,
+                missing: old_column.missing.clone(),
+            }
+            let expression = plan.Expression.Column { number: 1, type: old_type, at: .None }
+            let b = new_binding(around, .NotAllowed)?
+            let converted = coerced(mut b, built_ins, expression, target, Coercion { is_assignment: true })?
+            let update = rewrite_update(
+                found, relation, around.database_oid, built_ins,
+                [input], .Some(number), converted, target, old_column.name.clone(),
+            )
+            BoundType { update, type_oid, modifier }
+        },
+    }
+}
+
+pub fn rewrite_added_column(
+    found: FoundTable,
+    relation: catalog.Relation,
+    database: u32,
+    column: catalog.NewColumn,
+    value: plan.Expression,
+    built_ins: catalog.BuiltIns,
+) -> plan.Update {
+    let target_type = plan.ColumnType { modifier: column.modifier, ..own_type(built_ins, column.type_oid) }
+    rewrite_update(
+        found, relation, database, built_ins, [], .None, value, target_type, column.name.clone(),
+    )
+}
+
+pub fn null_check_operator(
+    found: FoundTable,
+    relation: catalog.Relation,
+    database: u32,
+    number: u16,
+    built_ins: catalog.BuiltIns,
+) -> plan.Operator {
+    let column = column_by_number(relation, number)
+    let type = stored_type(built_ins, found.oid, column)
+    let table_column = plan.TableColumn { number: 1, column: number, type, missing: column.missing.clone() }
+    let place = row_place(found, relation, database)
+    let scan = plan.Scan {
+        place,
+        layout: table_layout(relation),
+        ranges: [whole_row_range(place)],
+        columns: [table_column],
+    }
+    let condition = plan.Expression.IsNull {
+        operand: plan.Expression.Column { number: 1, type, at: .None },
+        is_negated: false,
+        at: .None,
+    }
+    plan.Operator.Limit(plan.Limit {
+        below: .Filter(plan.Filter { below: .Scan(scan), condition }),
+        count: .Some(int8_one()),
+        offset: .None,
+    })
+}
+
+pub fn has_rows_operator(found: FoundTable, relation: catalog.Relation, database: u32) -> plan.Operator {
+    let place = row_place(found, relation, database)
+    let scan = plan.Scan {
+        place,
+        layout: table_layout(relation),
+        ranges: [whole_row_range(place)],
+        columns: [],
+    }
+    plan.Operator.Limit(plan.Limit { below: .Scan(scan), count: .Some(int8_one()), offset: .None })
+}
+
+priv fn int8_one() -> plan.Expression {
+    let stored: Vec<u8> = []
+    let value = types.Value.Int8(1)
+    value.write(mut stored)
+    plan.Expression.Constant { stored: .Some(stored), type: plan.ColumnType { oid: 20 }, at: .None }
+}
+
+priv fn row_place(found: FoundTable, relation: catalog.Relation, database: u32) -> storage.RowPlace {
+    let .Table { is_shared, .. } = relation.body else { return .Table { database, table: found.oid } }
+    catalog.row_place(database, found.oid, is_shared)
+}
+
+priv fn table_layout(relation: catalog.Relation) -> storage.RowLayout {
+    let .Table { layout, .. } = relation.body else { return storage.RowLayout { parts: [] } }
+    layout.clone()
+}
+
+priv fn whole_row_range(place: storage.RowPlace) -> storage.Span {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, place)
+    storage.prefix_span(prefix)
+}
+
+priv fn rewrite_update(
+    found: FoundTable,
+    relation: catalog.Relation,
+    database: u32,
+    built_ins: catalog.BuiltIns,
+    inputs: Vec<plan.TableColumn>,
+    target_attnum: Option<u16>,
+    target_expression: plan.Expression,
+    target_type: plan.ColumnType,
+    target_name: str,
+) -> plan.Update {
+    let scan_columns: Vec<plan.TableColumn> = []
+    let seen: Set<u16> = Set.new()
+    let next_scan: u32 = 1
+    for input in inputs {
+        if !seen.insert(input.column) { continue }
+        if input.number >= next_scan { next_scan = input.number + 1 }
+        scan_columns.push(input.clone())
+    }
+    let live = live_columns(relation)
+    for column in live {
+        if seen.contains(column.number) { continue }
+        let scan = plan.TableColumn {
+            number: next_scan,
+            column: column.number,
+            type: stored_type(built_ins, found.oid, column),
+            missing: column.missing.clone(),
+        }
+        next_scan += 1
+        let _ = seen.insert(column.number)
+        scan_columns.push(scan)
+    }
+    scan_columns.sort_by({ a, b => a.column.cmp(b.column) })
+    let numbers: Map<u16, u32> = Map.new()
+    for column in scan_columns { numbers.insert(column.column, column.number) }
+    let assigned: Vec<plan.Target> = []
+    let written: Vec<plan.WrittenColumn> = []
+    let next_target: u32 = next_scan
+    for column in live {
+        let changed = match target_attnum {
+            .Some(wanted) => wanted == column.number,
+            .None => false,
+        }
+        let old_type = stored_type(built_ins, found.oid, column)
+        let number = next_target
+        next_target += 1
+        let value = if changed { target_expression.clone() } else {
+            plan.Expression.Column { number: numbers.get_cloned(column.number) ?? 1, type: old_type, at: .None }
+        }
+        assigned.push(plan.Target { number, value })
+        written.push(plan.WrittenColumn {
+            column: plan.TableColumn {
+                number,
+                column: column.number,
+                type: if changed { target_type } else { old_type },
+                missing: .None,
+            },
+            name: column.name.clone(),
+            is_not_null: false,
+        })
+    }
+    let width: u16 = if target_attnum is .None {
+        let number = next_target
+        next_target += 1
+        assigned.push(plan.Target { number, value: target_expression.clone() })
+        written.push(plan.WrittenColumn {
+            column: plan.TableColumn {
+                number,
+                column: relation.columns.len().to_u16() + 1,
+                type: target_type,
+                missing: .None,
+            },
+            name: target_name.clone(),
+            is_not_null: false,
+        })
+        relation.columns.len().to_u16() + 1
+    } else {
+        relation.columns.len().to_u16()
+    }
+    let stored_as = plan.StoredAs { key: next_target, pieces: next_target + 1 }
+    let place = row_place(found, relation, database)
+    plan.Update {
+        table: plan.TableSource {
+            table: found.oid,
+            place,
+            layout: table_layout(relation),
+            columns: scan_columns,
+            never_null: [],
+        },
+        stored_as,
+        columns: written,
+        schema: found.schema.clone(),
+        name: found.relation.name.clone(),
+        key_name: found.key_name.clone(),
+        filter: .None,
+        assigned,
+        moves_rows: false,
+        width,
+        returning: [],
+    }
+}
+
+pub fn changed_default(
+    column: catalog.Column,
+    type_oid: u32,
+    modifier: i32,
+    built_ins: catalog.BuiltIns,
+) -> Option<str> fails { wire.Report } {
+    let .Some(text) = column.default.clone() else { return .None }
+    if cast_pathway(built_ins, column.type_oid, type_oid, .Assignment) is .None {
+        fail default_cannot_cast(column.name, type_label(built_ins, type_oid))
+    }
+    let is_unchanged = column.type_oid == type_oid && column.modifier == modifier
+    if is_unchanged || !is_untyped_literal(text) { return .Some(text) }
+    .Some("($text)::${cast_type_sql(built_ins, column.type_oid, column.modifier)}")
+}
+
+priv fn is_untyped_literal(text: str) -> bool {
+    let first: u64 = if text.starts_with("E'") { 2 } else { 1 }
+    if first == 1 && !text.starts_with("'") { return false }
+    if text.len() <= first || !text.ends_with("'") { return false }
+    let inside: str = text[first..text.len() - 1].clone()
+    !inside.replace("''", "").contains("'")
+}
+
+priv fn cast_type_sql(built_ins: catalog.BuiltIns, oid: u32, modifier: i32) -> str {
+    let name: str = if oid == 18 { "\"char\"" } else { type_name(built_ins, oid) }
+    if modifier < 0 { return name }
+    match oid {
+        1042 | 1043 => "$name(${modifier - 4})",
+        1083 | 1114 | 1184 | 1266 => "$name($modifier)",
+        1186 => interval_cast_sql(name, modifier),
+        1700 => {
+            if modifier < 4 { return name }
+            let payload = modifier - 4
+            let precision = (payload >> 16) & 0xffff
+            let scale = ((payload & 0x7ff) ^ 1024) - 1024
+            "$name($precision,$scale)"
+        },
+        _ => name,
+    }
+}
+
+priv fn interval_cast_sql(name: str, modifier: i32) -> str {
+    let fields = (modifier >> 16) & 32_767
+    let precision = modifier & 65_535
+    let phrase: str = match fields {
+        4 => " year",
+        2 => " month",
+        8 => " day",
+        1024 => " hour",
+        2048 => " minute",
+        4096 => " second",
+        6 => " year to month",
+        1032 => " day to hour",
+        3080 => " day to minute",
+        7176 => " day to second",
+        3072 => " hour to minute",
+        7168 => " hour to second",
+        6144 => " minute to second",
+        _ => "",
+    }
+    if precision == 65_535 { return "$name$phrase" }
+    if phrase.is_empty() { return "$name($precision)" }
+    "$name$phrase($precision)"
+}
+
+pub fn is_key_column(relation: catalog.Relation, number: u16) -> bool {
+    let .Table { layout, .. } = relation.body else { return false }
+    for part in layout.parts {
+        if part.source is .Column(column) && column == number { return true }
+    }
+    false
+}
+
+priv fn type_label_with_modifier(built_ins: catalog.BuiltIns, oid: u32, modifier: i32) -> str {
+    if modifier < 0 { return type_label(built_ins, oid) }
+    match oid {
+        1042 => "character(${modifier - 4})",
+        1043 => "character varying(${modifier - 4})",
+        1083 => "time(${modifier}) without time zone",
+        1114 => "timestamp(${modifier}) without time zone",
+        1184 => "timestamp(${modifier}) with time zone",
+        1186 => interval_cast_sql(type_label(built_ins, oid), modifier),
+        1266 => "time(${modifier}) with time zone",
+        1700 => {
+            if modifier < 4 { return type_label(built_ins, oid) }
+            let payload = modifier - 4
+            let precision = (payload >> 16) & 0xffff
+            let scale = ((payload & 0x7ff) ^ 1024) - 1024
+            "numeric($precision,$scale)"
+        },
+        _ => type_label(built_ins, oid),
+    }
+}
+
+priv fn quoted_identifier(name: str) -> str {
+    let plain = !name.is_empty()
+    for at in 0..name.len() {
+        let byte = name.byte(at)
+        let is_letter = byte == '_' || (byte >= 'a' && byte <= 'z')
+        if !is_letter && (at == 0 || byte < '0' || byte > '9') { plain = false }
+    }
+    if plain { return name.clone() }
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn alter_cannot_cast(column: str, target: str, hinted: str) -> wire.Report {
+    let hint = "You might need to specify \"USING ${quoted_identifier(column)}::$hinted\"."
+    wire.Report {
+        hint: .Some(hint),
+        ..binder_error("42804", "column \"$column\" cannot be cast automatically to type $target", .None)
+    }
+}
+
+priv fn using_cannot_cast(column: str, target: str) -> wire.Report {
+    wire.Report {
+        hint: .Some("You might need to add an explicit cast."),
+        ..binder_error("42804", "result of USING clause for column \"$column\" cannot be cast automatically to type $target", .None)
+    }
+}
+
+priv fn default_cannot_cast(column: str, target: str) -> wire.Report {
+    binder_error("42804", "default for column \"$column\" cannot be cast automatically to type $target", .None)
+}

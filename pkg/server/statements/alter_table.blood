@@ -1,0 +1,398 @@
+namespace server
+
+@derive(Copy, Eq)
+priv enum AlterPass { Drop, Type, Add, Attributes }
+
+priv fn pass_of(change: parser.TableChange) -> AlterPass {
+    match change {
+        .DropColumn { .. } | .DropNotNull { .. } => .Drop,
+        .SetDefault { value: .None, .. } => .Drop,
+        .SetType { .. } => .Type,
+        .AddColumn { .. } => .Add,
+        .SetNotNull { .. } => .Attributes,
+        .SetDefault { value: .Some(_), .. } => .Attributes,
+    }
+}
+
+priv fn alter_table(mut b: Backend, mut lent: SessionTransaction, wanted: parser.AlterTable)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let .Some(found) = altered_target(mut b, mut lent, wanted.table, wanted.is_missing_ok)? else { return }
+    for table in tables_being_read(b) {
+        if table.oid == found.oid { fail binder.table_in_use("ALTER TABLE", found.relation.name) }
+    }
+    alter_table_passes(mut b, mut lent, found, wanted)?
+}
+
+priv fn alter_table_passes(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    wanted: parser.AlterTable,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let typed: Set<str> = Set.new()
+    let oid = found.oid
+    for pass in [AlterPass.Drop, AlterPass.Type, AlterPass.Add, AlterPass.Attributes] {
+        for change in wanted.changes {
+            if pass_of(change) != pass { continue }
+            if pass is .Type {
+                if change is .SetType { name, .. } {
+                    if !typed.insert(name.clone()) {
+                        fail server_error("0A000", "cannot alter type of column \"$name\" twice")
+                    }
+                }
+            }
+            run_one_change(mut b, mut lent, found, oid, wanted.table, wanted.at, change)?
+        }
+    }
+}
+
+priv fn run_one_change(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    oid: u32,
+    table: parser.TableName,
+    at: u32,
+    change: parser.TableChange,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let change_command = lent.t.begin_command()
+    errdefer lent.t.end_command(change_command)
+    run_change(mut b, mut lent, change_command, found, oid, table, at, change)?
+    lent.t.end_command(change_command)
+}
+
+priv fn run_change(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    table: parser.TableName,
+    at: u32,
+    change: parser.TableChange,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    match change {
+        .SetDefault { name, value } => set_column_default(mut b, mut lent, command, oid, name, value)?,
+        .DropNotNull { name } => set_not_null(mut b, mut lent, command, found, oid, name, false)?,
+        .SetNotNull { name } => set_not_null(mut b, mut lent, command, found, oid, name, true)?,
+        .AddColumn { column, is_existing_ok } => {
+            add_column(mut b, mut lent, command, oid, found, column, is_existing_ok)?
+        },
+        .DropColumn { name, is_missing_ok, .. } => {
+            drop_column(mut b, mut lent, command, oid, at, name, is_missing_ok)?
+        },
+        .SetType { name, type, using } => {
+            set_column_type(mut b, mut lent, command, found, oid, table, at, name, type, using)?
+        },
+    }
+}
+
+priv fn current_relation(mut lent: SessionTransaction, oid: u32) -> catalog.Relation
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let found = lent.held.look_up(mut lent.t, { held, mut uses => binder.altered_relation(held, mut uses, oid) }) catch {
+        error => fail store_report(error),
+    }
+    let .Some(relation) = found else { fail server_error("XX001", "the altered relation is missing") }
+    relation
+}
+
+priv fn alter_execute(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    operator: plan.Operator,
+) -> u64
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let rows = written_rows(mut b, mut lent, operator, plan.ValueList.new(), false, false)?
+    rows.written ?? 0
+}
+
+priv fn run_rewrite(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    update: plan.Update,
+) needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } fails { wire.Report } {
+    let operator = provide { StopWhenInterrupted } {
+        planner.plan_update(update, plan.ValueList.new(), mut b.context)?
+    }
+    let _ = alter_execute(mut b, mut lent, operator)?
+}
+
+priv fn set_column_default(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    name: str,
+    value: Option<parser.Expression>,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number = binder.find_alter_column(relation, name)?
+    let definition: Option<str> = match value {
+        .None => .None,
+        .Some(expression) => {
+            let around = surroundings(b)?
+            let facts = Databases.built_ins()
+            defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+            let column = relation.columns[number.to_u64() - 1].clone()
+            match facts.with({ known => try binder.bind_column_default(expression, column, around, known) }) {
+                .Ok(text) => text,
+                .Err(report) => fail report.clone(),
+            }
+        },
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    lent.held.set_column_default(mut lent.t, oids, command, oid, number, definition) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn set_not_null(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: str,
+    is_not_null: bool,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number = binder.find_alter_column(relation, name)?
+    let column = relation.columns[number.to_u64() - 1].clone()
+    if !is_not_null && binder.is_key_column(relation, number) {
+        fail server_error("42P16", "column \"${column.name}\" is in a primary key")
+    }
+    if column.is_not_null == is_not_null { return }
+    if is_not_null {
+        let facts = Databases.built_ins()
+        defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+        let database = lent.held.database()
+        let operator = facts.with({ known =>
+            binder.null_check_operator(found, relation, database, number, known)
+        })
+        if alter_execute(mut b, mut lent, operator)? > 0 {
+            fail server_error("23502", "column \"${column.name}\" of relation \"${relation.name}\" contains null values")
+        }
+    }
+    lent.held.set_column_not_null(mut lent.t, command, oid, number, is_not_null) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn add_column(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    found: binder.FoundTable,
+    definition: parser.ColumnDefinition,
+    is_existing_ok: bool,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let name = definition.name.clone()
+    let exists = relation.columns.any({ column => !column.is_dropped && column.name == name })
+    if exists {
+        let described = "column \"$name\" of relation \"${relation.name}\""
+        if is_existing_ok {
+            b.context.notices.push(already_there("42701", described))
+            return
+        }
+        fail server_error("42701", "$described already exists")
+    }
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let added = match facts.with({ known =>
+        try binder.bind_added_column(
+            relation.name.clone(), definition.clone(), relation.columns.len(), around, known,
+        )
+    }) {
+        .Ok(added) => added,
+        .Err(report) => fail report.clone(),
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let binder.AddedColumn { column, value, is_volatile } = move added
+    let is_not_null = column.is_not_null
+    let database = lent.held.database()
+    match value {
+        .None => {
+            if is_not_null {
+                let operator = binder.has_rows_operator(found, relation, database)
+                if alter_execute(mut b, mut lent, operator)? > 0 {
+                    fail server_error(
+                        "23502", "column \"$name\" of relation \"${relation.name}\" contains null values",
+                    )
+                }
+            }
+            lent.held.add_column(mut lent.t, oids, command, oid, column, false) catch {
+                error => fail change_report(error),
+            }
+        },
+        .Some(expression) => {
+            if is_volatile {
+                let update = facts.with({ known =>
+                    binder.rewrite_added_column(found, relation, database, column, expression, known)
+                })
+                run_rewrite(mut b, mut lent, update)?
+                let stored = catalog.NewColumn { has_missing: false, missing: .None, ..column }
+                lent.held.add_column(mut lent.t, oids, command, oid, stored, true) catch {
+                    error => fail change_report(error),
+                }
+                if is_not_null {
+                    let updated = current_relation(mut lent, oid)?
+                    let number = updated.columns.len().to_u16()
+                    let operator = facts.with({ known =>
+                        binder.null_check_operator(found, updated, database, number, known)
+                    })
+                    if alter_execute(mut b, mut lent, operator)? > 0 {
+                        fail server_error(
+                            "23502", "column \"$name\" of relation \"${relation.name}\" contains null values",
+                        )
+                    }
+                }
+            } else {
+                let no_input: Vec<u32> = []
+                let (is_null, stored_bytes) = provide { StopWhenInterrupted } {
+                    let ready = builtins.ready(expression, no_input, mut b.context)?
+                    let parameters = plan.ValueList.new()
+                    let input = plan.Batch.new(0)
+                    let out = plan.ValueList.new()
+                    ready.evaluate(parameters, input, 0, mut out, mut b.context)?
+                    let evaluated = out.at(0)
+                    let is_null = evaluated is .Null
+                    let stored_bytes: Vec<u8> = []
+                    if !is_null { evaluated.write(mut stored_bytes) }
+                    (is_null, stored_bytes)
+                }
+                if is_not_null && is_null {
+                    let operator = binder.has_rows_operator(found, relation, database)
+                    if alter_execute(mut b, mut lent, operator)? > 0 {
+                        fail server_error(
+                            "23502", "column \"$name\" of relation \"${relation.name}\" contains null values",
+                        )
+                    }
+                }
+                let stored = column
+                if !is_null {
+                    stored.has_missing = true
+                    stored.missing = .Some(stored_bytes)
+                }
+                lent.held.add_column(mut lent.t, oids, command, oid, stored, false) catch {
+                    error => fail change_report(error),
+                }
+            }
+        },
+    }
+}
+
+priv fn drop_column(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    at: u32,
+    name: str,
+    is_missing_ok: bool,
+)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number: Option<u16> = .None
+    for column in relation.columns {
+        if !column.is_dropped && column.name == name { number = .Some(column.number) }
+    }
+    let .Some(found) = number else {
+        if is_missing_ok {
+            let text = "column \"$name\" of relation \"${relation.name}\" does not exist, skipping"
+            b.context.notices.push(wire.Report { severity: "NOTICE", ..server_error("00000", text) })
+            return
+        }
+        fail server_error("42703", "column \"$name\" of relation \"${relation.name}\" does not exist")
+    }
+    if binder.is_key_column(relation, found) {
+        fail wire.Report { position: .Some(at), ..unsupported("dropping a primary key column") }
+    }
+    lent.held.drop_column(mut lent.t, command, oid, found) catch { error => fail change_report(error) }
+}
+
+priv fn set_column_type(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    table: parser.TableName,
+    at: u32,
+    name: str,
+    wanted_type: parser.TypeName,
+    using: Option<parser.Expression>,
+)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number = binder.find_alter_column(relation, name)?
+    let column = relation.columns[number.to_u64() - 1].clone()
+    if binder.is_key_column(relation, number) {
+        fail wire.Report { position: .Some(at), ..unsupported("changing the type of a primary key column") }
+    }
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound = match facts.with({ known =>
+        try binder.bind_column_type(
+            table, found, relation, number, wanted_type, using, around, known,
+        )
+    }) {
+        .Ok(type_bound) => type_bound,
+        .Err(report) => fail report.clone(),
+    }
+    let type_oid = bound.type_oid
+    let modifier = bound.modifier
+    let definition = match facts.with({ known =>
+        try binder.changed_default(column, type_oid, modifier, known)
+    }) {
+        .Ok(text) => text,
+        .Err(report) => fail report.clone(),
+    }
+    run_rewrite(mut b, mut lent, bound.update)?
+    lent.held.change_column_type(mut lent.t, command, oid, number, type_oid, modifier, definition) catch {
+        error => fail change_report(error),
+    }
+    if column.is_not_null {
+        let updated = current_relation(mut lent, oid)?
+        let database = lent.held.database()
+        let operator = facts.with({ known =>
+            binder.null_check_operator(found, updated, database, number, known)
+        })
+        if alter_execute(mut b, mut lent, operator)? > 0 {
+            fail server_error("23502", "column \"${column.name}\" of relation \"${relation.name}\" contains null values")
+        }
+    }
+}
