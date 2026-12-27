@@ -5,11 +5,11 @@ priv enum AlterPass { Drop, Type, Add, Attributes }
 
 priv fn pass_of(change: parser.TableChange) -> AlterPass {
     match change {
-        .DropColumn { .. } | .DropNotNull { .. } => .Drop,
+        .DropColumn { .. } | .DropNotNull { .. } | .DropConstraint { .. } => .Drop,
         .SetDefault { value: .None, .. } => .Drop,
         .SetType { .. } => .Type,
         .AddColumn { .. } => .Add,
-        .SetNotNull { .. } => .Attributes,
+        .SetNotNull { .. } | .AddCheck { .. } => .Attributes,
         .SetDefault { value: .Some(_), .. } => .Attributes,
     }
 }
@@ -106,6 +106,12 @@ priv fn run_change(
         },
         .SetType { name, type, using } => {
             set_column_type(mut b, mut lent, command, found, oid, table, at, name, type, using)?
+        },
+        .AddCheck { name, value, at: check_at } => {
+            add_check_constraint(mut b, mut lent, command, found, oid, name, value, check_at)?
+        },
+        .DropConstraint { name, is_missing_ok } => {
+            drop_check_constraint(mut b, mut lent, command, oid, name, is_missing_ok)?
         },
     }
 }
@@ -254,9 +260,7 @@ priv fn add_column(
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     let added = match facts.with({ known =>
-        try binder.bind_added_column(
-            relation.name.clone(), definition.clone(), relation.columns.len(), around, known,
-        )
+        try binder.bind_added_column(relation.name.clone(), relation.clone(), definition.clone(), around, known)
     }) {
         .Ok(added) => added,
         .Err(report) => {
@@ -268,7 +272,7 @@ priv fn add_column(
     }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    let binder.AddedColumn { column, value, is_volatile } = move added
+    let binder.AddedColumn { column, value, is_volatile, checks } = move added
     let is_not_null = column.is_not_null
     match value {
         .None => {
@@ -334,6 +338,27 @@ priv fn add_column(
             }
         },
     }
+    if !checks.is_empty() {
+        let updated = current_relation(mut lent, oid)?
+        for check in checks.clone() {
+            let still_around = surroundings(b)?
+            let outcome = facts.with({ known =>
+                try binder.stored_check_rows_query(found.clone(), updated.clone(), still_around, check.clone(), known)
+            })
+            let query = match move outcome {
+                .Ok(found_query) => found_query,
+                .Err(report) => fail report,
+            }
+            if finds_a_row(mut b, mut lent, query)? {
+                fail violated_check_row(found.clone(), check.name.clone())
+            }
+        }
+        for check in checks.clone() {
+            lent.held.add_check(mut lent.t, oids, command, oid, check.clone()) catch {
+                error => fail change_report(error),
+            }
+        }
+    }
 }
 
 priv fn drop_column(
@@ -345,7 +370,7 @@ priv fn drop_column(
     name: str,
     is_missing_ok: bool,
 )
-    needs { storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let relation = current_relation(mut lent, oid)?
@@ -360,6 +385,9 @@ priv fn drop_column(
             return
         }
         fail server_error("42703", "column \"$name\" of relation \"${relation.name}\" does not exist")
+    }
+    if binder.checks_use_column(relation.checks.clone(), name.clone()) {
+        fail unsupported("a column with a CHECK constraint")
     }
     if binder.is_key_column(relation, found) {
         fail wire.Report { position: .Some(at), ..unsupported("dropping a primary key column") }
@@ -386,6 +414,10 @@ priv fn set_column_type(
     let around = surroundings(b)?
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let exists = relation.columns.any({ column => !column.is_dropped && column.name == name })
+    if exists && binder.checks_use_column(relation.checks.clone(), name.clone()) {
+        fail unsupported("a column with a CHECK constraint")
+    }
     let bound = match facts.with({ known =>
         try binder.bind_column_type(
             table, found, relation, name, wanted_type, using, around, known, at,
@@ -425,4 +457,64 @@ priv fn set_column_type(
             fail contained_nulls(found, column.name)
         }
     }
+}
+
+priv fn add_check_constraint(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: Option<str>,
+    value: parser.Expression,
+    at: u32,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let _ = at
+    let relation = current_relation(mut lent, oid)?
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let taken = relation.checks.map({ one => one.name.clone() })
+    let bound_result = facts.with({ known =>
+        try binder.bind_relation_check(relation.clone(), taken, name, value, around, known, false)
+    })
+    let bound = match move bound_result {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let check = catalog.CheckConstraint { name: bound.name.clone(), text: bound.text.clone() }
+    let query = binder.check_rows_query(found.clone(), relation.clone(), around, bound)
+    if finds_a_row(mut b, mut lent, query)? {
+        fail violated_check_row(found, check.name.clone())
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    lent.held.add_check(mut lent.t, oids, command, oid, check) catch { error => fail change_report(error) }
+}
+
+priv fn drop_check_constraint(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    name: str,
+    is_missing_ok: bool,
+)
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let dropped = lent.held.drop_check(mut lent.t, command, oid, name.clone()) catch {
+        error => fail change_report(error),
+    }
+    if dropped { return }
+    if is_missing_ok {
+        let text = "constraint \"$name\" of relation \"${relation.name}\" does not exist, skipping"
+        b.context.notices.push(wire.Report { severity: "NOTICE", ..server_error("00000", text) })
+        return
+    }
+    fail server_error("42704", "constraint \"$name\" of relation \"${relation.name}\" does not exist")
 }
