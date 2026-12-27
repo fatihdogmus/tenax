@@ -903,6 +903,7 @@ testkit/out/testkit prove --mistakes
 | `model_renewal*.blood` | [Renewing the snapshot](../docs/transactions.md#renewing-the-snapshot), with lost answers, late helpers and shared commit versions | `pkg/txn/reads/snapshot.blood` |
 | `model_marker*.blood` | [Unknown commits](../docs/transactions.md#unknown-commits): the marker, the fence and the sweeper, wherever the original commit lands | `pkg/txn/commit/marker.blood` |
 | `model_foreign_key*.blood` | [Foreign keys](../docs/transactions.md#foreign-keys): no child without its parent, every answer fits the order of the commits, and nobody is refused without a reason | `pkg/txn/foreign_key.blood` |
+| `model_sequence*.blood` | [Sequences](../docs/transactions.md#sequences): no number twice between epoch changes, snapshots follow setval and ALTER, setval then nextval, altered sequences stay private, and nextval never conflicts | `pkg/txn/sequence.blood` |
 
 - The command prints one line for each configuration: `PROVED` with the number of states and steps, or the shortest run that breaks a rule. It also
   counts the states of situations that must occur, and fails if one never does. A run that reaches its limit of states counts as not proven.

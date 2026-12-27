@@ -1,0 +1,677 @@
+namespace testkit
+
+const SEQ_MAX_BLOCKS: u64 = 8
+const SEQ_EPOCHS: u64 = 6
+const SEQ_SESSIONS: u64 = 3
+const SEQ_INITIAL_FLOOR: i64 = 1
+const SEQ_ALTER_VALUE: i64 = 2
+const SEQ_SETVAL_VALUE: i64 = 5
+const SEQ_SETVAL_FLOOR: i64 = 6
+const SEQ_NO_ANCHOR: u64 = std.u64.MAX
+
+const SEQ_DUPLICATE: u8 = 1
+const SEQ_SNAPSHOT: u8 = 2
+const SEQ_SETVAL_NEXT: u8 = 4
+const SEQ_OWN_CHANGE: u8 = 8
+const SEQ_NEXTVAL_CONFLICT: u8 = 16
+
+const SEQ_INITIAL_STATE: txn.SequenceState = txn.SequenceState { last_value: 1, is_called: false, epoch: 0 }
+const SEQ_EMPTY_BLOCK: txn.SequenceBlock = txn.SequenceBlock { next: 0, left: 0, epoch: 0, increment: 1 }
+
+@derive(Copy, Eq)
+pub enum SequenceFault {
+    None
+    InstallIgnoresEpoch
+    ReserveWithoutConflictRange
+    NoteEpochKeepsBlocks
+    RepeatsUnknownSetval
+    SetvalKeepsEpoch
+}
+
+pub const SEQUENCE_MISTAKES: [(SequenceFault, str); 5] = [
+    (.InstallIgnoresEpoch, "a block of an older epoch is installed without looking at the epoch"),
+    (.ReserveWithoutConflictRange, "a reservation commits without a conflict range"),
+    (.NoteEpochKeepsBlocks, "blocks are not dropped when a newer epoch is seen"),
+    (.RepeatsUnknownSetval, "an unknown setval that committed is repeated"),
+    (.SetvalKeepsEpoch, "setval keeps the epoch"),
+]
+
+@derive(Copy, Eq)
+pub enum SequenceCheck {
+    NoDuplicate
+    SnapshotFollows
+    SetvalThenNextval
+    OwnChangePrivate
+    NextvalNeverConflicts
+}
+
+pub fn SequenceCheck.text(rule: SequenceCheck) -> str {
+    match rule {
+        .NoDuplicate => "between two changes of the epoch no number is given twice",
+        .SnapshotFollows => "a snapshot after setval or ALTER gets numbers that follow from it",
+        .SetvalThenNextval => "a session that called setval then nextval gets a number that follows from it",
+        .OwnChangePrivate => "an altered sequence is seen by its transaction alone, and a rollback leaves nothing",
+        .NextvalNeverConflicts => "nextval never fails its transaction with a conflict",
+    }
+}
+
+@derive(Copy)
+pub struct SequenceModel {
+    pub sessions: u8 = 2
+    pub calls: [u8; 3] = [1, 2, 0]
+    pub retries: u8 = 1
+    pub block_size: u8 = 1
+    pub server_of: [u8; 3] = [0, 0, 0]
+    pub alters: bool = false
+    pub fault: SequenceFault = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SeqServer {
+    pub epoch: u64 = 0
+    pub block_count: u8 = 0
+    pub blocks: [txn.SequenceBlock; 8] = [SEQ_EMPTY_BLOCK; 8]
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SeqMode {
+    NotBegun
+    Between
+    NeedReserve { tries_left: u8 }
+    NeedReserveAfterGap { tries_left: u8 }
+    Reserving { read_state: txn.SequenceState, read_version: u64, tries_left: u8 }
+    WaitingInstall { block: txn.SequenceBlock, tries_left: u8 }
+    RetryTake { tries_left: u8 }
+    RetryTakeDropped { tries_left: u8 }
+    SetvalReady { read_state: txn.SequenceState, read_version: u64, value: i64, is_called: bool }
+    SetvalInFlight { read_state: txn.SequenceState, read_version: u64, value: i64, is_called: bool, landed: bool }
+    Altering { read_state: txn.SequenceState, read_version: u64, own_state: txn.SequenceState, own_floor: i64, own_history: u64 }
+    Done
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SeqSession {
+    pub mode: SeqMode = .NotBegun
+    pub calls_left: u8 = 0
+    pub did_read_epoch: bool = false
+    pub snap_epoch: u64 = 0
+    pub snap_floor: i64 = 0
+    pub anchor_epoch: u64 = SEQ_NO_ANCHOR
+    pub anchor_floor: i64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SeqWorld {
+    pub latest: txn.SequenceState = SEQ_INITIAL_STATE
+    pub version: u64 = 0
+    pub servers: [SeqServer; 2] = [SeqServer {}, SeqServer {}]
+    pub sessions: [SeqSession; 3] = [SeqSession {}, SeqSession {}, SeqSession {}]
+    pub floors: [i64; 6] = [0i64; 6]
+    pub histories: [u64; 6] = [0u64; 6]
+    pub took_newer: bool = false
+    pub wrong: u8 = 0
+}
+
+@derive(Copy)
+pub enum SeqAct {
+    Begin(u8)
+    Nextval(u8)
+    TakeAgain(u8)
+    ReserveRead(u8)
+    ReserveCommit(u8)
+    ReserveUnknownCommitted(u8)
+    ReserveUnknownLost(u8)
+    Install(u8)
+    Setval(u8)
+    SetvalCommit(u8)
+    SetvalLose(u8)
+    SetvalLand(u8)
+    SetvalSettle(u8)
+    Alter(u8)
+    Commit(u8)
+    Rollback(u8)
+}
+
+priv fn sequence_rule() -> txn.SequenceRule {
+    txn.SequenceRule { increment: 1, min: 1, max: 1_000_000, cycles: false }
+}
+
+priv fn first_sequence_world() -> SeqWorld {
+    let w = SeqWorld {}
+    w.floors[0] = SEQ_INITIAL_FLOOR
+    w
+}
+
+priv fn sequence_known(server: SeqServer) -> txn.KnownSequence {
+    let blocks: Vec<txn.SequenceBlock> = []
+    let count = std.num.min(server.block_count.to_u64(), SEQ_MAX_BLOCKS)
+    let i: u64 = 0
+    while i < count {
+        blocks.push(server.blocks[i])
+        i += 1
+    }
+    txn.KnownSequence { epoch: server.epoch, blocks }
+}
+
+priv fn sequence_server_from_blocks(epoch: u64, blocks: Vec<txn.SequenceBlock>) -> SeqServer {
+    let s = SeqServer { epoch }
+    let count = std.num.min(blocks.len(), SEQ_MAX_BLOCKS)
+    let i: u64 = 0
+    while i < count {
+        s.blocks[i] = blocks[i]
+        i += 1
+    }
+    s.block_count = count.to_u8()
+    s
+}
+
+priv fn sequence_server(known: txn.KnownSequence) -> SeqServer {
+    sequence_server_from_blocks(known.epoch, known.blocks.clone())
+}
+
+priv fn sequence_note_epoch(m: SequenceModel, server: SeqServer, seen: u64) -> SeqServer {
+    if m.fault == .NoteEpochKeepsBlocks && seen > server.epoch {
+        let kept = server
+        kept.epoch = seen
+        return kept
+    }
+    sequence_server(txn.note_epoch(sequence_known(server), seen))
+}
+
+priv fn sequence_install_block(m: SequenceModel, server: SeqServer, block: txn.SequenceBlock) -> (SeqServer, bool) {
+    if m.fault == .InstallIgnoresEpoch && block.epoch < server.epoch {
+        let blocks: Vec<txn.SequenceBlock> = []
+        let i: u64 = 0
+        while i < server.block_count.to_u64() {
+            blocks.push(server.blocks[i])
+            i += 1
+        }
+        blocks.push(block)
+        return (sequence_server_from_blocks(server.epoch, blocks), false)
+    }
+    let dropped = block.epoch < server.epoch
+    (sequence_server(txn.install(sequence_known(server), block)), dropped)
+}
+
+priv fn sequence_next_block_epoch(server: SeqServer) -> Option<u64> {
+    let i: u64 = 0
+    while i < server.block_count.to_u64() {
+        if server.blocks[i].left > 0 { return .Some(server.blocks[i].epoch) }
+        i += 1
+    }
+    .None
+}
+
+priv fn sequence_take_one(server: SeqServer) -> (SeqServer, Option<i64>, u64) {
+    let used_epoch = match sequence_next_block_epoch(server) { .Some(epoch) => epoch, .None => 0 }
+    let (after, numbers) = txn.take(sequence_known(server), 1)
+    let next_server = sequence_server(after)
+    if numbers.len() == 0 { (next_server, .None, used_epoch) } else { (next_server, .Some(numbers[0]), used_epoch) }
+}
+
+priv fn sequence_bit(number: i64) -> u64 {
+    if number >= 0 && number < 64 { 1u64 << number.to_u64() } else { 0u64 }
+}
+
+priv fn first_allowed(state: txn.SequenceState) -> i64 {
+    if state.is_called { state.last_value + 1 } else { state.last_value }
+}
+
+priv fn sequence_set_state(m: SequenceModel, state: txn.SequenceState, value: i64, is_called: bool) -> txn.SequenceState {
+    let next = txn.set_state(state, value, is_called)
+    if m.fault == .SetvalKeepsEpoch {
+        let kept = next
+        kept.epoch = state.epoch
+        kept
+    } else {
+        next
+    }
+}
+
+priv fn sequence_session_done(w: SeqWorld, s: u8) -> SeqWorld {
+    let n = w
+    n.sessions[s.to_u64()] = SeqSession { mode: .Done }
+    n
+}
+
+priv fn sequence_hand_block(w: SeqWorld, s: u8, session: SeqSession, number: i64, epoch: u64) -> SeqWorld {
+    let n = w
+    let old = w.sessions[s.to_u64()]
+    let bit = sequence_bit(number)
+    if bit != 0 && epoch < SEQ_EPOCHS {
+        let bits = w.histories[epoch]
+        if (bits & bit) != 0 {
+            n.wrong |= SEQ_DUPLICATE
+        } else {
+            n.histories[epoch] = bits | bit
+        }
+    }
+    if epoch < old.snap_epoch {
+        n.wrong |= SEQ_SNAPSHOT
+    } else if epoch == old.snap_epoch {
+        if number < old.snap_floor { n.wrong |= SEQ_SNAPSHOT }
+    } else if epoch < SEQ_EPOCHS {
+        if number < w.floors[epoch] { n.wrong |= SEQ_SNAPSHOT }
+    }
+    if old.anchor_epoch != SEQ_NO_ANCHOR {
+        if epoch < old.anchor_epoch {
+            n.wrong |= SEQ_SETVAL_NEXT
+        } else if epoch == old.anchor_epoch {
+            if number < old.anchor_floor { n.wrong |= SEQ_SETVAL_NEXT }
+        } else if epoch < SEQ_EPOCHS {
+            if number < w.floors[epoch] { n.wrong |= SEQ_SETVAL_NEXT }
+        }
+    }
+    if epoch > w.latest.epoch { n.wrong |= SEQ_OWN_CHANGE }
+    if epoch > old.snap_epoch { n.took_newer = true }
+    n.sessions[s.to_u64()] = session
+    n
+}
+
+pub fn sequence_setval_met_reservation(w: SeqWorld) -> bool {
+    if w.latest.epoch >= SEQ_EPOCHS { return false }
+    if w.floors[w.latest.epoch] != SEQ_SETVAL_FLOOR { return false }
+    let i: u64 = 0
+    while i < SEQ_SESSIONS {
+        if w.sessions[i].mode is .Reserving { read_state, .. } {
+            if read_state.epoch < w.latest.epoch { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option<SeqWorld> {
+    match act {
+        .Begin(s) => {
+            let old = w.sessions[s.to_u64()]
+            if old.mode != .NotBegun { return .None }
+            let n = w
+            let floor = if w.latest.epoch < SEQ_EPOCHS { w.floors[w.latest.epoch] } else { 0 }
+            n.sessions[s.to_u64()] = SeqSession {
+                mode: .Between,
+                calls_left: m.calls[s.to_u64()],
+                did_read_epoch: false,
+                snap_epoch: w.latest.epoch,
+                snap_floor: floor,
+                anchor_epoch: SEQ_NO_ANCHOR,
+                anchor_floor: 0,
+            }
+            .Some(n)
+        },
+        .Nextval(s) => {
+            let old = w.sessions[s.to_u64()]
+            if old.calls_left == 0 { return .None }
+            match old.mode {
+                .Between => {
+                    let n = w
+                    let ns = old
+                    ns.calls_left = old.calls_left - 1
+                    ns.did_read_epoch = true
+                    let server_id = m.server_of[s.to_u64()].to_u64()
+                    if !old.did_read_epoch {
+                        let updated = sequence_note_epoch(m, w.servers[server_id], old.snap_epoch)
+                        n.servers[server_id] = updated
+                    }
+                    let (after_server, taken, epoch) = sequence_take_one(n.servers[server_id])
+                    n.servers[server_id] = after_server
+                    let .Some(number) = taken else {
+                        ns.mode = .NeedReserve { tries_left: m.retries }
+                        n.sessions[s.to_u64()] = ns
+                        return .Some(n)
+                    }
+                    ns.mode = .Between
+                    .Some(sequence_hand_block(n, s, ns, number, epoch))
+                },
+                .Altering { read_state, read_version, own_state, own_floor, own_history } => {
+                    let n = w
+                    let ns = old
+                    ns.calls_left = old.calls_left - 1
+                    ns.did_read_epoch = true
+                    let reservation = txn.reserved(own_state, sequence_rule(), 1)
+                    let answer = match reservation {
+                        .Reserved(answer) => answer,
+                        .AtLimit(_) => return .None,
+                    }
+                    let number = answer.block.next
+                    let epoch = own_state.epoch
+                    let bit = sequence_bit(number)
+                    if bit != 0 {
+                        if (own_history & bit) != 0 { n.wrong |= SEQ_DUPLICATE }
+                        if epoch < SEQ_EPOCHS && (w.histories[epoch] & bit) != 0 { n.wrong |= SEQ_DUPLICATE }
+                    }
+                    let next_history = if bit != 0 { own_history | bit } else { own_history }
+                    if old.anchor_epoch != SEQ_NO_ANCHOR {
+                        if epoch < old.anchor_epoch {
+                            n.wrong |= SEQ_SETVAL_NEXT
+                        } else if epoch == old.anchor_epoch {
+                            if number < old.anchor_floor { n.wrong |= SEQ_SETVAL_NEXT }
+                        } else if epoch < SEQ_EPOCHS {
+                            if number < w.floors[epoch] { n.wrong |= SEQ_SETVAL_NEXT }
+                        }
+                    }
+                    if number < own_floor { n.wrong |= SEQ_OWN_CHANGE }
+                    ns.mode = .Altering {
+                        read_state,
+                        read_version,
+                        own_state: answer.state,
+                        own_floor,
+                        own_history: next_history,
+                    }
+                    n.sessions[s.to_u64()] = ns
+                    .Some(n)
+                },
+                _ => .None,
+            }
+        },
+        .TakeAgain(s) => {
+            let old = w.sessions[s.to_u64()]
+            let tries = match old.mode {
+                .RetryTake { tries_left } => tries_left,
+                .RetryTakeDropped { tries_left } => tries_left,
+                _ => return .None,
+            }
+            let server_id = m.server_of[s.to_u64()].to_u64()
+            let (after_server, taken, epoch) = sequence_take_one(w.servers[server_id])
+            let n = w
+            n.servers[server_id] = after_server
+            let ns = old
+            let .Some(number) = taken else {
+                ns.mode = .NeedReserve { tries_left: tries }
+                n.sessions[s.to_u64()] = ns
+                return .Some(n)
+            }
+            ns.mode = .Between
+            .Some(sequence_hand_block(n, s, ns, number, epoch))
+        },
+        .ReserveRead(s) => {
+            let old = w.sessions[s.to_u64()]
+            let tries = match old.mode {
+                .NeedReserve { tries_left } => tries_left,
+                .NeedReserveAfterGap { tries_left } => tries_left,
+                _ => return .None,
+            }
+            if tries == 0 { return .None }
+            let n = w
+            let ns = old
+            ns.mode = .Reserving { read_state: w.latest, read_version: w.version, tries_left: tries - 1 }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .ReserveCommit(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .Reserving { read_state, read_version, tries_left } = old.mode else { return .None }
+            let applies = read_version == w.version || m.fault == .ReserveWithoutConflictRange
+            if !applies {
+                let n = w
+                let ns = old
+                ns.mode = .RetryTake { tries_left }
+                n.sessions[s.to_u64()] = ns
+                return .Some(n)
+            }
+            let answer = match txn.reserved(read_state, sequence_rule(), m.block_size.to_u64()) {
+                .Reserved(answer) => answer,
+                .AtLimit(_) => return .None,
+            }
+            let n = w
+            n.latest = answer.state
+            n.version = w.version + 1
+            let ns = old
+            ns.mode = .WaitingInstall { block: answer.block, tries_left }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .ReserveUnknownCommitted(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .Reserving { read_state, read_version, tries_left } = old.mode else { return .None }
+            let applies = read_version == w.version || m.fault == .ReserveWithoutConflictRange
+            if !applies { return .None }
+            let answer = match txn.reserved(read_state, sequence_rule(), m.block_size.to_u64()) {
+                .Reserved(answer) => answer,
+                .AtLimit(_) => return .None,
+            }
+            let n = w
+            n.latest = answer.state
+            n.version = w.version + 1
+            let ns = old
+            ns.mode = .NeedReserveAfterGap { tries_left }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .ReserveUnknownLost(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .Reserving { tries_left, .. } = old.mode else { return .None }
+            let n = w
+            let ns = old
+            ns.mode = .NeedReserve { tries_left }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .Install(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .WaitingInstall { block, tries_left } = old.mode else { return .None }
+            let server_id = m.server_of[s.to_u64()].to_u64()
+            let (new_server, dropped) = sequence_install_block(m, w.servers[server_id], block)
+            let n = w
+            n.servers[server_id] = new_server
+            let ns = old
+            ns.mode = if dropped { .RetryTakeDropped { tries_left } } else { .RetryTake { tries_left } }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .Setval(s) => {
+            let old = w.sessions[s.to_u64()]
+            if old.mode != .Between || old.calls_left == 0 { return .None }
+            let n = w
+            let ns = old
+            ns.calls_left = old.calls_left - 1
+            ns.mode = .SetvalReady {
+                read_state: w.latest,
+                read_version: w.version,
+                value: SEQ_SETVAL_VALUE,
+                is_called: true,
+            }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .SetvalCommit(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .SetvalReady { read_state, read_version, value, is_called } = old.mode else { return .None }
+            let n = w
+            let ns = old
+            if read_version != w.version {
+                ns.mode = .Between
+                n.sessions[s.to_u64()] = ns
+                return .Some(n)
+            }
+            let new_state = sequence_set_state(m, read_state, value, is_called)
+            let floor = first_allowed(new_state)
+            n.latest = new_state
+            n.version = w.version + 1
+            if new_state.epoch < SEQ_EPOCHS { n.floors[new_state.epoch] = floor }
+            let server_id = m.server_of[s.to_u64()].to_u64()
+            let updated = sequence_note_epoch(m, w.servers[server_id], new_state.epoch)
+            n.servers[server_id] = updated
+            ns.mode = .Between
+            ns.anchor_epoch = new_state.epoch
+            ns.anchor_floor = floor
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .SetvalLose(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .SetvalReady { read_state, read_version, value, is_called } = old.mode else { return .None }
+            let n = w
+            let ns = old
+            ns.mode = .SetvalInFlight { read_state, read_version, value, is_called, landed: false }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .SetvalLand(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .SetvalInFlight { read_state, read_version, value, is_called, landed } = old.mode else { return .None }
+            if landed || read_version != w.version { return .None }
+            let new_state = sequence_set_state(m, read_state, value, is_called)
+            let n = w
+            n.latest = new_state
+            n.version = w.version + 1
+            if new_state.epoch < SEQ_EPOCHS { n.floors[new_state.epoch] = first_allowed(new_state) }
+            let ns = old
+            ns.mode = .SetvalInFlight { read_state, read_version, value, is_called, landed: true }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .SetvalSettle(s) => {
+            let old = w.sessions[s.to_u64()]
+            let .SetvalInFlight { read_state, read_version, value, is_called, landed } = old.mode else { return .None }
+            let n = w
+            let ns = old
+            if m.fault == .RepeatsUnknownSetval {
+                if landed || read_version == w.version {
+                    let repeated = sequence_set_state(m, read_state, value, is_called)
+                    let floor = first_allowed(repeated)
+                    n.latest = repeated
+                    n.version = w.version + 1
+                    if repeated.epoch < SEQ_EPOCHS { n.floors[repeated.epoch] = floor }
+                    let server_id = m.server_of[s.to_u64()].to_u64()
+                    let updated = sequence_note_epoch(m, w.servers[server_id], repeated.epoch)
+                    n.servers[server_id] = updated
+                    ns.mode = .Between
+                    ns.anchor_epoch = repeated.epoch
+                    ns.anchor_floor = floor
+                } else {
+                    ns.mode = .Between
+                }
+                n.sessions[s.to_u64()] = ns
+                return .Some(n)
+            }
+            if landed {
+                let new_state = sequence_set_state(m, read_state, value, is_called)
+                let floor = first_allowed(new_state)
+                let server_id = m.server_of[s.to_u64()].to_u64()
+                let updated = sequence_note_epoch(m, w.servers[server_id], new_state.epoch)
+                n.servers[server_id] = updated
+                ns.mode = .Between
+                ns.anchor_epoch = new_state.epoch
+                ns.anchor_floor = floor
+            } else {
+                ns.mode = .Between
+            }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .Alter(s) => {
+            let old = w.sessions[s.to_u64()]
+            if old.mode != .Between || old.calls_left == 0 { return .None }
+            let n = w
+            let ns = old
+            ns.calls_left = old.calls_left - 1
+            let own_state = txn.set_state(w.latest, SEQ_ALTER_VALUE, false)
+            ns.mode = .Altering {
+                read_state: w.latest,
+                read_version: w.version,
+                own_state,
+                own_floor: first_allowed(own_state),
+                own_history: 0,
+            }
+            n.sessions[s.to_u64()] = ns
+            .Some(n)
+        },
+        .Commit(s) => {
+            let old = w.sessions[s.to_u64()]
+            match old.mode {
+                .Between => .Some(sequence_session_done(w, s)),
+                .Altering { read_version, own_state, own_floor, own_history, .. } => {
+                    if read_version != w.version { return .Some(sequence_session_done(w, s)) }
+                    let n = w
+                    n.latest = own_state
+                    n.version = w.version + 1
+                    let epoch = own_state.epoch
+                    if epoch < SEQ_EPOCHS {
+                        let bits = w.histories[epoch]
+                        if (bits & own_history) != 0 { n.wrong |= SEQ_DUPLICATE }
+                        n.histories[epoch] = bits | own_history
+                        n.floors[epoch] = own_floor
+                    }
+                    .Some(sequence_session_done(n, s))
+                },
+                _ => .None,
+            }
+        },
+        .Rollback(s) => {
+            let old = w.sessions[s.to_u64()]
+            match old.mode {
+                .Between => .Some(sequence_session_done(w, s)),
+                .Altering { .. } => .Some(sequence_session_done(w, s)),
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn sequence_check_bits(w: SeqWorld) -> Vec<SequenceCheck> {
+    let rules: Vec<SequenceCheck> = []
+    if (w.wrong & SEQ_DUPLICATE) != 0 { rules.push(.NoDuplicate) }
+    if (w.wrong & SEQ_SNAPSHOT) != 0 { rules.push(.SnapshotFollows) }
+    if (w.wrong & SEQ_SETVAL_NEXT) != 0 { rules.push(.SetvalThenNextval) }
+    if (w.wrong & SEQ_OWN_CHANGE) != 0 { rules.push(.OwnChangePrivate) }
+    if (w.wrong & SEQ_NEXTVAL_CONFLICT) != 0 { rules.push(.NextvalNeverConflicts) }
+    rules
+}
+
+impl verify.Model<SeqWorld, SeqAct> for SequenceModel {
+    fn init(_m: Self, mut out: Vec<SeqWorld>) { out.push(first_sequence_world()) }
+
+    fn actions(m: Self, w: SeqWorld, mut out: Vec<SeqAct>) {
+        let i: u64 = 0
+        while i < m.sessions.to_u64() {
+            let s = i.to_u8()
+            let session = w.sessions[i]
+            match session.mode {
+                .NotBegun => out.push(.Begin(s)),
+                .Between => {
+                    if session.calls_left > 0 {
+                        out.push(.Nextval(s))
+                        out.push(.Setval(s))
+                        if m.alters { out.push(.Alter(s)) }
+                    }
+                    out.push(.Commit(s))
+                    out.push(.Rollback(s))
+                },
+                .Altering { .. } => {
+                    if session.calls_left > 0 { out.push(.Nextval(s)) }
+                    out.push(.Commit(s))
+                    out.push(.Rollback(s))
+                },
+                .NeedReserve { .. } => out.push(.ReserveRead(s)),
+                .NeedReserveAfterGap { .. } => out.push(.ReserveRead(s)),
+                .Reserving { .. } => {
+                    out.push(.ReserveCommit(s))
+                    out.push(.ReserveUnknownCommitted(s))
+                    out.push(.ReserveUnknownLost(s))
+                },
+                .WaitingInstall { .. } => out.push(.Install(s)),
+                .RetryTake { .. } => out.push(.TakeAgain(s)),
+                .RetryTakeDropped { .. } => out.push(.TakeAgain(s)),
+                .SetvalReady { .. } => {
+                    out.push(.SetvalCommit(s))
+                    out.push(.SetvalLose(s))
+                },
+                .SetvalInFlight { landed, .. } => {
+                    if !landed { out.push(.SetvalLand(s)) }
+                    out.push(.SetvalSettle(s))
+                },
+                .Done => (),
+            }
+            i += 1
+        }
+    }
+
+    fn step(m: Self, w: SeqWorld, act: SeqAct) -> Option<SeqWorld> { next_sequence_world(m, w, act) }
+
+    fn check(_m: Self, w: SeqWorld, mut broken: Vec<verify.FailureId>) {
+        for rule in sequence_check_bits(w) {
+            broken.push(verify.FailureId.invariant(SequenceCheck.text(rule), .Custom("broken")))
+        }
+    }
+}
