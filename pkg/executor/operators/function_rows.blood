@@ -1,0 +1,230 @@
+namespace executor
+
+priv const FUNCTION_ROW_WORK: u64 = 1_024
+
+priv struct OpenedFunctionRows {
+    width: u64
+    state: u64
+}
+
+priv struct FunctionRowsRun {
+    arguments: Vec<builtins.Ready>
+    width: u64
+    oid: u32
+    has_ordinality: bool
+    is_strict: bool
+    effort: types.Effort
+    is_started: bool = false
+    is_done: bool = false
+    ordinality: i64 = 0
+    series: Option<builtins.Series> = .None
+}
+
+priv fn empty_function_rows() -> FunctionRowsRun {
+    FunctionRowsRun {
+        arguments: [],
+        width: 0,
+        oid: 0,
+        has_ordinality: false,
+        is_strict: true,
+        effort: types.Effort.new(),
+    }
+}
+
+priv fn open_function_rows(
+    rows: plan.FunctionRows,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedFunctionRows needs { types.StopSign } fails { wire.Report } {
+    let input: Vec<u32> = []
+    let arguments: Vec<builtins.Ready> = []
+    for expression in rows.arguments { arguments.push(open_expression(expression, input, mut run, mut context)?) }
+    let width = rows.numbers.len()
+    run.function_rows.push(FunctionRowsRun {
+        arguments,
+        width,
+        oid: rows.oid,
+        has_ordinality: rows.has_ordinality,
+        is_strict: rows.is_strict,
+        effort: types.Effort.new(),
+    })
+    OpenedFunctionRows { width, state: run.function_rows.len() - 1 }
+}
+
+priv fn step_function_rows(
+    opened: OpenedFunctionRows,
+    mut run: Run,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch> needs { types.Zones, types.StopSign, std.sys.Clock } {
+    if run.function_rows[opened.state].is_done { return .None }
+    let sizes = run.sizes
+    let state = std.mem.replace(mut run.function_rows[opened.state], empty_function_rows())
+    let batch = fill_function_batch(opened, mut state, run.parameters, mut context, most, sizes)
+    let is_done = state.is_done
+    run.function_rows[opened.state] = state
+    if batch.has_trouble() { return .Some(batch) }
+    if batch.count() == 0 && is_done { return .None }
+    .Some(batch)
+}
+
+priv fn fill_function_batch(
+    opened: OpenedFunctionRows,
+    mut state: FunctionRowsRun,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+    most: u64,
+    sizes: Sizes,
+) -> plan.Batch needs { types.Zones, types.StopSign, std.sys.Clock } {
+    if !state.is_started {
+        state.is_started = true
+        let arguments = std.mem.replace(mut state.arguments, [])
+        let evaluated = function_arguments(arguments, parameters, mut context)
+        let given = match evaluated {
+            .Ok(values) => values,
+            .Err(report) => return refuse_function_rows(opened, mut state, move report),
+        }
+        let started = try { builtins.series_of(state.oid, given.clone())? }
+        match started {
+            .Err(report) => return refuse_function_rows(opened, mut state, move report),
+            .Ok(.Some(series)) => state.series = .Some(series),
+            .Ok(.None) => return single_function_batch(opened, mut state, given, mut context),
+        }
+    }
+    if state.series is .None {
+        state.is_done = true
+        return plan.Batch.new(opened.width)
+    }
+    series_batch(opened, mut state, mut context, most, sizes)
+}
+
+priv fn function_arguments(
+    arguments: Vec<builtins.Ready>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Result<plan.ValueList, wire.Report> needs { types.Zones, types.StopSign, std.sys.Clock } {
+    let given = plan.ValueList.new()
+    let input = row_without_columns()
+    for argument in arguments {
+        let computed = try {
+            let held = context.hold_waiting(given)?
+            defer context.let_go(held)
+            if argument.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+            argument.evaluate(parameters, input, 0, mut given, mut context)?
+        }
+        if move computed is .Err(report) { return .Err(report) }
+    }
+    .Ok(given)
+}
+
+priv fn has_null_value(given: plan.ValueList) -> bool {
+    for place in 0..given.len() {
+        if given.at(place) is .Null { return true }
+    }
+    false
+}
+
+priv fn single_function_batch(
+    opened: OpenedFunctionRows,
+    mut state: FunctionRowsRun,
+    given: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Batch needs { types.Zones, types.StopSign } {
+    let batch = plan.Batch.new(opened.width)
+    let main_columns = if state.has_ordinality { state.width - 1 } else { state.width }
+    if state.is_strict && has_null_value(given) {
+        for _ in 0..main_columns { batch.values.push(.Null) }
+    } else {
+        let .Some(body) = builtins.body_of(state.oid) else {
+            batch.stop(executor_error("XX000", "the function with OID ${state.oid} has no code"))
+            state.is_done = true
+            return batch
+        }
+        let failed = try { body.run(given, mut batch.values, mut context)? }
+        if move failed is .Err(report) {
+            state.is_done = true
+            batch.drop_row()
+            batch.stop(report)
+            return batch
+        }
+    }
+    if state.has_ordinality {
+        state.ordinality += 1
+        batch.values.push(.Int8(state.ordinality))
+    }
+    batch.end_row()
+    state.is_done = true
+    batch
+}
+
+priv fn series_batch(
+    opened: OpenedFunctionRows,
+    mut state: FunctionRowsRun,
+    mut context: builtins.Context,
+    most: u64,
+    sizes: Sizes,
+) -> plan.Batch needs { types.Zones, types.StopSign } {
+    let batch = plan.Batch.new(opened.width)
+    while takes_more(batch, most, sizes) {
+        let stopped = look_for_function_stop(mut state, FUNCTION_ROW_WORK)
+        if move stopped is .Some(report) {
+            batch.stop(report)
+            state.is_done = true
+            state.series = .None
+            return batch
+        }
+        let series = std.mem.take(mut state.series)
+        let .Some(active) = series else {
+            state.is_done = true
+            return batch
+        }
+        let produced = try { active.next(mut batch.values, mut context)? }
+        match produced {
+            .Err(report) => {
+                state.is_done = true
+                state.series = .None
+                batch.drop_row()
+                batch.stop(report.clone())
+                return batch
+            },
+            .Ok(true) => (),
+            .Ok(false) => {
+                state.series = .None
+                state.is_done = true
+                return batch
+            },
+        }
+        if state.has_ordinality {
+            state.ordinality += 1
+            batch.values.push(.Int8(state.ordinality))
+        }
+        batch.end_row()
+        state.series = .Some(active)
+    }
+    batch
+}
+
+priv fn look_for_function_stop(mut state: FunctionRowsRun, work: u64) -> Option<wire.Report> needs { types.StopSign } {
+    let stopped: Option<wire.Report> = try {
+        state.effort.spend(work)?
+        Option.None
+    } catch {
+        error => .Some(builtins.type_report(error, .None)),
+    }
+    stopped
+}
+
+priv fn refuse_function_rows(opened: OpenedFunctionRows, mut state: FunctionRowsRun, move report: wire.Report) -> plan.Batch {
+    let batch = plan.Batch.new(opened.width)
+    batch.stop(report)
+    state.is_done = true
+    state.series = .None
+    batch
+}
+
+priv fn function_rows_held_bytes(state: FunctionRowsRun) -> u64 {
+    match state.series.clone() {
+        .Some(series) => builtins.Series.held_bytes(series),
+        .None => 0,
+    }
+}

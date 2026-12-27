@@ -11,7 +11,7 @@ The binder makes a *bound statement*, the planner turns it into a *plan*, and th
 * **Every column has one number in the whole statement:** a column of a table, a computed target, the output of an aggregate. Expressions name columns only by this number, before and after planning. Each operator lists the numbers that it puts out. Only the executor turns them into places in a row, once, when it opens the plan.
 * **A call names its function by OID,** together with what the row in `pg_proc` says about strictness, volatility and `proleakproof`. The binder copies this from the catalog of the transaction ([ADR-0054](decisions/0054-transaction-keeps-its-catalog.md)). `tenax-builtins` finds the code for the OID once, when the expression is made ready.
 * **Expressions are evaluated in `tenax-builtins`,** because both the executor and the planner need it: the planner computes [constants](#expressions-that-can-fail).
-* `VALUES` is a source of a query, like a table.
+* A query's sources are tables, `VALUES` lists, functions that return rows and subqueries. A subquery is planned into an ordinary operator tree in place, and a function that returns rows is a `FunctionRows` operator that makes its rows in batches like any other operator.
 
 | To add | Write | And add it to |
 |---|---|---|
