@@ -1,0 +1,344 @@
+namespace executor
+
+priv struct OpenedConflict {
+    arbiter_primary: bool
+    arbiter_indexes: Vec<u32>
+    action: OpenedConflictAction
+}
+
+priv enum OpenedConflictAction {
+    DoNothing
+    DoUpdate(OpenedConflictUpdate)
+}
+
+priv struct OpenedConflictUpdate {
+    filter: builtins.Ready
+    values: Vec<builtins.Ready>
+    old_columns: Vec<plan.TableColumn>
+    old_kinds: Vec<types.Kind>
+}
+
+priv enum RowOutcome {
+    Inserted
+    Updated(plan.Batch)
+    Skipped
+    Refused(wire.Report)
+}
+
+priv fn true_expression() -> plan.Expression {
+    let stored: Vec<u8> = []
+    types.Value.Bool(true).write(mut stored)
+    plan.Expression.Constant { stored: .Some(stored), type: plan.ColumnType { oid: 16 }, at: .None }
+}
+
+priv fn open_conflict(
+    conflict: plan.OnConflict,
+    output: Vec<u32>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedConflict needs { types.StopSign } fails { wire.Report } {
+    let action: OpenedConflictAction = match conflict.action {
+        .DoNothing => OpenedConflictAction.DoNothing,
+        .DoUpdate(update) => {
+            let input = output.clone()
+            for column in update.old_columns.clone() { input.push(column.number) }
+            let filter_expression = match update.filter {
+                .Some(expression) => expression.clone(),
+                .None => true_expression(),
+            }
+            let filter = open_expression(filter_expression, input.clone(), mut run, mut context)?
+            let values: Vec<builtins.Ready> = []
+            for number in output.clone() {
+                let .Some(at) = update.assigned.find_index({ column => column.number == number }) else {
+                    fail executor_error("XX000", "an ON CONFLICT update has no value for a column")
+                }
+                let target = update.assigned[at].clone()
+                values.push(open_expression(target.value.clone(), input.clone(), mut run, mut context)?)
+            }
+            OpenedConflictAction.DoUpdate(OpenedConflictUpdate {
+                filter,
+                values,
+                old_columns: update.old_columns.clone(),
+                old_kinds: [plan.stored_kind(column.type) for column in update.old_columns],
+            })
+        },
+    }
+    OpenedConflict {
+        arbiter_primary: conflict.arbiter_primary,
+        arbiter_indexes: conflict.arbiter_indexes.clone(),
+        action,
+    }
+}
+
+priv fn step_insert_with_conflict(
+    opened: OpenedInsert,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let conflict = match opened.conflict {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let .Some(batch) = next_batch(opened.below, mut run, mut t, mut context, most)? else { return .None }
+    let output = plan.Batch.new(batch.width())
+    let refused: Option<wire.Report> = .None
+    let input_trouble = batch.take_trouble()
+    for row in 0..batch.count() {
+        let outcome = conflict_row(opened, conflict, batch, row, mut run, mut t, mut context)?
+        match outcome {
+            .Inserted => {
+                for column in 0..batch.width() { output.values.push(batch.value(row, column)) }
+                output.end_row()
+            },
+            .Updated(new_batch) => {
+                for column in 0..new_batch.width() { output.values.push(new_batch.value(0, column)) }
+                output.end_row()
+            },
+            .Skipped => (),
+            .Refused(report) => {
+                refused = .Some(report)
+                break
+            },
+        }
+    }
+    match refused {
+        .Some(report) => output.stop(report),
+        .None => match input_trouble {
+            .Some(report) => output.stop(report),
+            .None => (),
+        },
+    }
+    return .Some(output)
+}
+
+priv fn conflict_row(
+    opened: OpenedInsert,
+    conflict: OpenedConflict,
+    batch: plan.Batch,
+    row: u64,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> RowOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let proposed = checked_row(opened, batch, row, run.parameters, mut context, run.sizes.row_limits) catch {
+        report => return .Refused(report),
+    }
+    let chosen_key: Option<Vec<u8>> = .None
+    let arbiter_found = false
+    let ordinary: Option<wire.Report> = .None
+    if !opened.into.key_order.is_empty() {
+        let read = start_key(mut t, proposed.key)?
+        let found = take_key(mut t, read)?
+        if found is .Some(_) {
+            if conflict.arbiter_primary {
+                chosen_key = .Some(proposed.key.clone())
+                arbiter_found = true
+            } else if ordinary is .None {
+                ordinary = .Some(duplicate_key(opened.into, batch, row, context))
+            }
+        }
+    }
+    for at in 0..opened.indexes.len() {
+        let index = opened.indexes[at].clone()
+        let entry = proposed.indexes[at].clone()
+        if !entry.checks_unique { continue }
+        let read = start_key(mut t, entry.key)?
+        let stored = match take_key(mut t, read)? {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if conflict.arbiter_indexes.contains(index.place.index) {
+            if !arbiter_found {
+                let prefix: Vec<u8> = []
+                storage.push_index_prefix(mut prefix, index.place)
+                let read_entry = storage.read_index_entry(
+                    entry.key, stored, prefix, index.layout.clone(), opened.into.layout.clone(),
+                ) catch {
+                    types.Damaged { reason } => return .Refused(damaged_data(reason)),
+                    storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
+                }
+                let key: Vec<u8> = []
+                storage.push_row_key_of(mut key, opened.into.place, read_entry.row_columns)
+                chosen_key = .Some(move key)
+                arbiter_found = true
+            }
+        } else if ordinary is .None {
+            ordinary = .Some(index_duplicate(opened.into, index, batch, row, context))
+        }
+    }
+    if arbiter_found {
+        let .Some(key) = chosen_key else {
+            return .Refused(damaged_data("an ON CONFLICT conflict has no row key"))
+        }
+        match conflict.action {
+            .DoNothing => return .Skipped,
+            .DoUpdate(update) => {
+                return conflict_update(opened, update, batch, row, key, mut run, mut t, mut context)?
+            },
+        }
+    }
+    if move ordinary is .Some(report) { return .Refused(report) }
+    let bytes = bytes_of_row(opened.into, batch, row)
+    t.write_row(run.command, proposed.key, 0, bytes, run.sizes.row_limits) catch {
+        storage.TooLarge { size, limit, .. } => return .Refused(row_too_big(size, limit)),
+        _ => ?,
+    }
+    for at in 0..opened.indexes.len() {
+        let index = opened.indexes[at].clone()
+        let entry = proposed.indexes[at].clone()
+        if write_index_entry(opened.into, index, entry, 0, run.command, run.sizes.row_limits, mut t)?
+            is .Some(report)
+        {
+            return .Refused(report)
+        }
+    }
+    return .Inserted
+}
+
+priv fn conflict_update(
+    opened: OpenedInsert,
+    update: OpenedConflictUpdate,
+    batch: plan.Batch,
+    row: u64,
+    existing_key: Vec<u8>,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> RowOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if t.latest_command(existing_key) is .Some(last) && last == run.command {
+        return .Refused(on_conflict_twice())
+    }
+    let read = t.start_row(existing_key, .Latest)?
+    let taken = t.take_row(read, existing_key) catch {
+        storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
+        _ => ?,
+    }
+    let .Some(stored) = taken else {
+        return .Refused(damaged_data("a conflicting row is missing"))
+    }
+    let below_width = batch.width()
+    let combined = plan.Batch.new(below_width + update.old_columns.len())
+    for place in 0..below_width { combined.values.push(batch.value(row, place)) }
+    push_columns(stored.bytes, update.old_columns, update.old_kinds, true, mut combined) catch {
+        types.Damaged { reason } => return .Refused(damaged_data(reason)),
+        storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
+    }
+    combined.end_row()
+    let passes = update.filter.is_true(run.parameters, combined, 0, mut context) catch {
+        report => return .Refused(report),
+    }
+    if !passes { return .Skipped }
+    let new_batch = plan.Batch.new(below_width)
+    compute_row(update.values, run.parameters, combined, 0, mut new_batch, mut context)
+    if new_batch.has_trouble() {
+        let report = new_batch.take_trouble() ?? damaged_data("an ON CONFLICT update failed")
+        return .Refused(report)
+    }
+    check_not_null(opened.into, new_batch, 0, context) catch {
+        report => return .Refused(report),
+    }
+    check_all_checks(opened.checks, opened.into, new_batch, 0, run.parameters, mut context) catch {
+        report => return .Refused(report),
+    }
+    let old_batch = plan.Batch.new(below_width)
+    for place in 0..below_width {
+        match opened.into.places.find_index({ known => known == place }) {
+            .Some(at) => old_batch.values.push(combined.value(0, below_width + at)),
+            .None => old_batch.values.push(.Null),
+        }
+    }
+    old_batch.end_row()
+    let old_row_columns = storage.row_columns_of_key(existing_key, opened.into.place).to_vec()
+    let new_key: Vec<u8> = if opened.into.key_order.is_empty() {
+        existing_key.clone()
+    } else {
+        row_key_for(opened.into, new_batch, 0, run.sizes.row_limits) catch {
+            report => return .Refused(report),
+        }
+    }
+    let new_row_columns: Vec<u8> = if std.bytes.eq(new_key, existing_key) {
+        old_row_columns.clone()
+    } else {
+        storage.row_columns_of_key(new_key, opened.into.place).to_vec()
+    }
+    if !std.bytes.eq(new_key, existing_key) {
+        let read = start_key(mut t, new_key)?
+        let found = take_key(mut t, read)?
+        if found is .Some(_) {
+            return .Refused(duplicate_key(opened.into, new_batch, 0, context))
+        }
+    }
+    let old_entries: Vec<IndexEntryBytes> = []
+    let new_entries: Vec<IndexEntryBytes> = []
+    for at in 0..opened.indexes.len() {
+        let index = opened.indexes[at].clone()
+        let old_entry = index_entry_of(
+            opened.into, index.clone(), old_batch, 0, old_row_columns, run.sizes.row_limits,
+        )
+        match old_entry {
+            .Err(error) => return .Refused(index_entry_too_large(opened.into, index, error)),
+            .Ok(entry) => old_entries.push(entry),
+        }
+        let new_entry = index_entry_of(
+            opened.into, index.clone(), new_batch, 0, new_row_columns, run.sizes.row_limits,
+        )
+        let entry = match new_entry {
+            .Err(error) => return .Refused(index_entry_too_large(opened.into, index, error)),
+            .Ok(entry) => entry,
+        }
+        if !std.bytes.eq(old_entries[at].key, entry.key) && entry.checks_unique {
+            let read = start_key(mut t, entry.key)?
+            let found = take_key(mut t, read)?
+            if found is .Some(_) {
+                return .Refused(index_duplicate(opened.into, index, new_batch, 0, context))
+            }
+        }
+        new_entries.push(entry)
+    }
+    let bytes = bytes_of_row(opened.into, new_batch, 0)
+    if !std.bytes.eq(new_key, existing_key) {
+        t.delete_row(run.command, existing_key, stored.pieces)?
+        t.write_row(run.command, new_key, 0, bytes, run.sizes.row_limits) catch {
+            storage.TooLarge { size, limit, .. } => return .Refused(row_too_big(size, limit)),
+            _ => ?,
+        }
+    } else {
+        t.write_row(run.command, existing_key, stored.pieces, bytes, run.sizes.row_limits) catch {
+            storage.TooLarge { size, limit, .. } => return .Refused(row_too_big(size, limit)),
+            _ => ?,
+        }
+    }
+    for at in 0..opened.indexes.len() {
+        let index = opened.indexes[at].clone()
+        let old_entry = old_entries[at].clone()
+        let new_entry = new_entries[at].clone()
+        let same_key = std.bytes.eq(old_entry.key, new_entry.key)
+        if !same_key { clear_index_entry(mut t, run.command, old_entry.key)? }
+        if same_key {
+            if std.bytes.eq(old_entry.value, new_entry.value) { continue }
+            if write_index_entry(opened.into, index, new_entry, 1, run.command, run.sizes.row_limits, mut t)?
+                is .Some(report)
+            {
+                return .Refused(report)
+            }
+        } else {
+            if write_index_entry(opened.into, index, new_entry, 0, run.command, run.sizes.row_limits, mut t)?
+                is .Some(report)
+            {
+                return .Refused(report)
+            }
+        }
+    }
+    return .Updated(new_batch)
+}

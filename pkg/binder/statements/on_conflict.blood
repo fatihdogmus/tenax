@@ -1,0 +1,174 @@
+namespace binder
+
+priv fn bind_on_conflict(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    wanted: parser.OnConflict,
+    entry: FromTable,
+    target_columns: Vec<plan.TableColumn>,
+    defaults: Vec<plan.Expression>,
+) -> plan.OnConflict needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let is_update = match wanted.action {
+        .DoUpdate { .. } => true,
+        _ => false,
+    }
+    if is_update && wanted.target is .NoTarget {
+        let message = "ON CONFLICT DO UPDATE requires inference specification or constraint name"
+        let hint = "For example, ON CONFLICT (column_name)."
+        fail wire.Report {
+            hint: .Some(hint),
+            ..binder_error("42601", message, .Some(wanted.at))
+        }
+    }
+    let arbiter_primary = false
+    let arbiter_indexes: Vec<u32> = []
+    if wanted.target is .NoTarget {
+        for index in entry.found.indexes.clone() {
+            if index.is_primary { arbiter_primary = true }
+            if !index.is_primary && index.layout.is_unique && !arbiter_indexes.contains(index.oid) {
+                arbiter_indexes.push(index.oid)
+            }
+        }
+    } else {
+        let (primary, indexes) = find_arbiters(entry.found.clone(), wanted.target.clone())?
+        arbiter_primary = primary
+        for index in indexes { arbiter_indexes.push(index) }
+    }
+    let action: plan.ConflictAction = match wanted.action {
+        .DoNothing => plan.ConflictAction.DoNothing,
+        .DoUpdate { assignments, filter } => {
+            let update = bind_conflict_update(
+                mut b, built_ins, entry.clone(), target_columns, defaults, assignments, filter,
+            )?
+            plan.ConflictAction.DoUpdate(update)
+        },
+    }
+    plan.OnConflict { action, arbiter_primary, arbiter_indexes }
+}
+
+priv fn same_column_set(left: Vec<u16>, right: Vec<u16>) -> bool {
+    for column in left.clone() {
+        if !right.contains(column) { return false }
+    }
+    for column in right {
+        if !left.contains(column) { return false }
+    }
+    true
+}
+
+priv fn find_arbiters(found: FoundTable, target: parser.ConflictTarget) -> (bool, Vec<u32>) fails { wire.Report } {
+    match target {
+        .NoTarget => (false, []),
+        .Constraint(name) => {
+            for check in found.relation.checks.clone() {
+                if check.name == name {
+                    let message = "constraint in ON CONFLICT clause has no associated index"
+                    fail binder_error("42809", message, .None)
+                }
+            }
+            for index in found.indexes.clone() {
+                if index.name != name { continue }
+                if !(index.is_primary || index.is_constraint) { continue }
+                if index.is_primary { return (true, []) }
+                return (false, [index.oid])
+            }
+            let message = "constraint \"$name\" for table \"${found.relation.name}\" does not exist"
+            fail binder_error("42704", message, .None)
+        },
+        .Columns { names, at } => {
+            let live = live_columns(found.relation.clone())
+            let numbers: Vec<u16> = []
+            for name in names {
+                let .Some(place) = live.find_index({ column => !column.is_dropped && column.name == name }) else {
+                    fail binder_error("42703", "column \"$name\" does not exist", .Some(at))
+                }
+                let number = live[place].number
+                if !numbers.contains(number) { numbers.push(number) }
+            }
+            let primary = false
+            let indexes: Vec<u32> = []
+            for index in found.indexes.clone() {
+                if !(index.is_primary || index.layout.is_unique) { continue }
+                let key_columns: Vec<u16> = []
+                for part in index.layout.parts.clone() {
+                    if part.source is .Column(column) { key_columns.push(column) }
+                }
+                if !same_column_set(key_columns, numbers) { continue }
+                if index.is_primary { primary = true } else { indexes.push(index.oid) }
+            }
+            if !primary && indexes.is_empty() {
+                let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                fail binder_error("42P10", message, .None)
+            }
+            (primary, indexes)
+        },
+    }
+}
+
+priv fn bind_conflict_update(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    entry: FromTable,
+    target_columns: Vec<plan.TableColumn>,
+    defaults: Vec<plan.Expression>,
+    assignments: Vec<parser.Assignment>,
+    filter: Option<parser.Expression>,
+) -> plan.ConflictUpdate needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let earlier = forbid_aggregates(mut b, "UPDATE")
+    let old_columns = every_column(mut b, built_ins, entry.clone())
+    let excluded_columns: Vec<plan.TableColumn> = []
+    for column in target_columns.clone() {
+        let excluded = plan.TableColumn { source: 1, ..column.clone() }
+        excluded_columns.push(excluded)
+    }
+    let columns = old_columns.clone()
+    columns.append_move(excluded_columns)
+    let excluded_found = FoundTable {
+        oid: entry.found.oid,
+        schema: entry.found.schema.clone(),
+        relation: catalog.Relation { name: "excluded".clone(), ..entry.found.relation.clone() },
+        version: entry.found.version.clone(),
+        key_name: "",
+        indexes: [],
+        is_temporary: entry.found.is_temporary,
+    }
+    let excluded_entry = FromTable {
+        reference: "excluded".clone(),
+        is_aliased: true,
+        found: excluded_found,
+        source: 1,
+    }
+    b.behind = []
+    b.from = [FromTable { source: 0, has_old_and_new: false, ..entry.clone() }, excluded_entry]
+    b.columns = columns
+    let live = live_columns(entry.found.relation.clone())
+    let values: Vec<Option<plan.Expression>> = []
+    for _ in 0..target_columns.len() { values.push(Option.None) }
+    for assignment in assignments {
+        let place = assigned_place(entry.clone(), assignment.clone())?
+        let name = live[place].name.clone()
+        if values[place] is .Some(_) { fail repeated_assignment(name) }
+        let type = target_columns[place].type
+        let value = match assignment.value {
+            .Default => defaults[place].clone(),
+            .Given(expression) => {
+                let bound = bind_expression(mut b, built_ins, expression)?
+                assigned_value(mut b, built_ins, bound, name, type)?
+            },
+            .Refused(report) => fail report.clone(),
+        }
+        values[place] = .Some(value)
+    }
+    let bound_filter = bind_condition(mut b, built_ins, filter)?
+    restore_aggregates(mut b, earlier)
+    let assigned: Vec<plan.Target> = []
+    for place in 0..target_columns.len() {
+        let old = old_columns[place].clone()
+        let value = match values[place].clone() {
+            .Some(given) => given,
+            .None => plan.Expression.Column { number: old.number, type: old.type, at: .None },
+        }
+        assigned.push(plan.Target { number: target_columns[place].number, value })
+    }
+    plan.ConflictUpdate { filter: bound_filter, assigned, old_columns }
+}
