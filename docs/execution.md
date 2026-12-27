@@ -37,6 +37,8 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 
+* **A `NestedLoop` reads its inner side once** and keeps those rows like a sort, counted in the memory of the statement. It reads no inner row when the outer side has none, holds at most one batch of the outer side, walks the inner rows for every outer batch, and gives batches no larger than asked for.
+
 ### Statements that write
 
 Records: [ADR-0020](decisions/0020-write-buffer.md), [ADR-0062](decisions/0062-checks-see-the-latest-write.md)
@@ -81,6 +83,13 @@ Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writ
 * A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
 * **An `ORDER BY` that the key already gives needs no sort.** A key column fixed to one value may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
 * `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
+
+### Joining tables
+
+* **Sources keep the written order, and the first one is outermost.** `FROM` with several tables and inner joins becomes a `NestedLoop` operator.
+* **Each condition that uses one source and cannot fail is checked at that source,** and can narrow its key ranges there. Inner join conditions are joined to `WHERE` with `AND`. All other conditions run above the join, in the written order.
+* **A condition of an inner key with an outer column stays a filter.** There is no reordering and no statistics yet.
+* **`ORDER BY` skips the sort for a key only when the query reads one source.**
 
 ### Tests for NULL
 
