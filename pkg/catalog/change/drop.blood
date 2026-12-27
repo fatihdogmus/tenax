@@ -13,7 +13,7 @@ pub struct Drop {
 
 @derive(Copy, Eq, Show)
 priv struct Fallen {
-    class: ObjectClass
+    class: FallenClass
     oid: u32
     on: u32
     is_silent: bool
@@ -22,7 +22,7 @@ priv struct Fallen {
 priv struct FallenObject {
     fallen: Fallen
     shown: ObjectRef
-    content: Content
+    content: DropContent
 }
 
 priv struct DropWalk {
@@ -57,10 +57,34 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
 {
     if wanted.oids.is_empty() { return [] }
     settled(c.look_up(mut t, { found, mut uses => try check_droppable(found, wanted, mut uses) })?)?
-    let walk = DropWalk { seen: Set.new(), silent: Set.new() }
+    let root_class: FallenClass = match wanted.class {
+        .Schema => .Schema,
+        .Relation => .Relation,
+    }
+    let roots: Vec<Fallen> = []
     for oid in wanted.oids {
-        collect_fallen(mut t, c.database(), Fallen { class: wanted.class, oid, on: oid, is_silent: false }, mut walk)?
-        if wanted.class is .Relation { add_temporary_indexes(c, oid, mut walk) }
+        roots.push(Fallen { class: root_class, oid, on: oid, is_silent: false })
+    }
+    run_drop(mut c, mut t, command, roots, wanted.behavior, wanted.path)?
+}
+
+priv fn run_drop(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    command: u32,
+    roots: Vec<Fallen>,
+    behavior: DropBehavior,
+    path: Vec<u32>,
+) -> Vec<Dependent>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let targets: Vec<u32> = []
+    for root in roots { targets.push(root.oid) }
+    let walk = DropWalk { seen: Set.new(), silent: Set.new() }
+    for root in roots {
+        collect_fallen(mut t, c.database(), root, mut walk)?
+        if root.class is .Relation { add_temporary_indexes(c, root.oid, mut walk) }
     }
     let whole_inherits = txn_rows(mut t, c.database(), PG_INHERITS, [])?
     let inherits: Vec<InheritRow> = []
@@ -80,12 +104,13 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
         let remains = inherits.any({ other => other.parent == parent && !fallen.contains(other.child) })
         if !remains { cleared_tables.push(parent) }
     }
+    let stored = load_drop_stored(mut t, c.database(), walk.fallen.clone())?
     let plan = settled(c.look_up(mut t, { found, mut uses =>
-        try plan_drop(found, walk.fallen, wanted.path, cleared_tables, mut uses)
+        try plan_drop(found, walk.fallen.clone(), path.clone(), cleared_tables.clone(), stored, mut uses)
     })?)?
-    let dependents = reported_dependents(plan, walk.silent, wanted.oids)
-    if wanted.behavior is .Restrict && !dependents.is_empty() {
-        let object: Option<ObjectRef> = if wanted.oids.len() == 1 {
+    let dependents = reported_dependents(plan, walk.silent, targets)
+    if behavior is .Restrict && !dependents.is_empty() {
+        let object: Option<ObjectRef> = if roots.len() == 1 {
             .Some(plan.objects[plan.objects.len() - 1].shown.clone())
         } else {
             .None
@@ -104,7 +129,7 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
     }
     let touches_ordinary = false
     for at in 0..plan.objects.len() {
-        if !is_temporary_content(c, plan.objects[at].content) { touches_ordinary = true }
+        if !is_temporary_content(c, plan.objects[at].content.clone()) { touches_ordinary = true }
     }
     let table_keys = plan.tables.keys_view()
     let cleared_keys = plan.cleared.keys_view()
@@ -114,7 +139,7 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
     }
 
     for object in plan.objects {
-        let writer = writer_of_temp(c, command, is_temporary_content(c, object.content))
+        let writer = writer_of_temp(c, command, is_temporary_content(c, object.content.clone()))
         clear_rows(mut t, writer, object, plan.tables)?
         remove_object(mut c, mut t, writer, object)?
     }
@@ -173,7 +198,7 @@ priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fa
     fails { Error }
 {
     let entries: Vec<DependRow> = []
-    for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [at.class.oid(), at.oid])? {
+    for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [catalog_table_of(at.class), at.oid])? {
         let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
         let is_part = entry.class == PG_REWRITE && entry.kind == INTERNAL_DEPENDENCY
         let is_known = entries.any({ other => other.object == entry.object && other.kind == entry.kind })
@@ -182,10 +207,23 @@ priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fa
     entries.sort_by({ a, b => b.object.cmp(a.object) })
     let dependents: Vec<Fallen> = []
     for entry in entries {
-        let oid = dependent_relation(mut t, database, entry)?
-        dependents.push(Fallen { class: .Relation, oid, on: at.oid, is_silent: entry.kind != NORMAL_DEPENDENCY })
+        let (class, oid) = dependent_object(mut t, database, entry)?
+        dependents.push(Fallen { class, oid, on: at.oid, is_silent: entry.kind != NORMAL_DEPENDENCY })
     }
     dependents
+}
+
+priv fn dependent_object(mut t: txn.ActiveTxn, database: u32, entry: DependRow) -> (FallenClass, u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if entry.class == PG_CLASS { return (.Relation, entry.object) }
+    if entry.class == PG_REWRITE || entry.class == PG_CONSTRAINT { return (.Relation, dependent_relation(mut t, database, entry)?) }
+    if entry.class == PG_TYPE { return (.Type, entry.object) }
+    if entry.class == PG_PROC { return (.Proc, entry.object) }
+    if entry.class == PG_OPCLASS { return (.OpClass, entry.object) }
+    if entry.class == PG_OPFAMILY { return (.OpFamily, entry.object) }
+    fail damaged("a dependency of the unknown class ${entry.class}")
 }
 
 priv fn dependent_relation(mut t: txn.ActiveTxn, database: u32, entry: DependRow) -> u32
@@ -213,12 +251,27 @@ priv fn dependent_relation(mut t: txn.ActiveTxn, database: u32, entry: DependRow
     fail damaged("rule ${entry.object} belongs to no view")
 }
 
-priv fn plan_drop(c: TxnCatalog, fallen: Vec<Fallen>, path: Vec<u32>, clear_parents: Vec<u32>, mut uses: Uses) -> DropPlan fails { Error } {
+priv fn plan_drop(
+    c: TxnCatalog,
+    fallen: Vec<Fallen>,
+    path: Vec<u32>,
+    clear_parents: Vec<u32>,
+    stored: DropStored,
+    mut uses: Uses,
+) -> DropPlan fails { Error } {
     let plan = DropPlan { tables: Map.new(), cleared: Map.new() }
     for one in fallen {
-        let content = fallen_content(c, one, mut uses)?
-        let shown = fallen_ref(c, content, path, mut uses)?
-        use_name(mut uses, name_of(one.oid, content))
+        let content = fallen_content(c, one, stored, mut uses)?
+        let shown = fallen_ref(c, content.clone(), path.clone(), mut uses)?
+        match content.clone() {
+            .Schema(name) => use_name(mut uses, ObjectName { schema: 0, kind: SCHEMA_NAME_KIND, name: name.clone() }),
+            .Relation(relation) => use_name(mut uses, ObjectName {
+                schema: relation.schema,
+                kind: RELATION_NAME_KIND,
+                name: relation.name.clone(),
+            }),
+            _ => (),
+        }
         if content is .Relation(relation) && relation.body is .Index { table, .. } {
             let falls_too = fallen.any({ other => other.oid == table })
             if !falls_too { plan.tables.insert(table, held_relation(c, table, mut uses)?) }
@@ -238,24 +291,86 @@ priv fn plan_drop(c: TxnCatalog, fallen: Vec<Fallen>, path: Vec<u32>, clear_pare
     plan
 }
 
-priv fn fallen_content(c: TxnCatalog, one: Fallen, mut uses: Uses) -> Content fails { Error } {
-    match (try held_content(c, one.class, one.oid, mut uses)) {
-        .Ok(content) => content.clone(),
-        .Err(_) => fail damaged("pg_depend names object ${one.oid}, which does not exist"),
+priv fn fallen_content(c: TxnCatalog, one: Fallen, stored: DropStored, mut uses: Uses) -> DropContent fails { Error } {
+    match one.class {
+        .Schema => match held_content(c, .Schema, one.oid, mut uses)? {
+            .Schema(name) => .Schema(name),
+            .Relation(_) => fail damaged("a schema dependency names a relation"),
+        },
+        .Relation => match held_content(c, .Relation, one.oid, mut uses)? {
+            .Relation(relation) => .Relation(relation),
+            .Schema(_) => fail damaged("a relation dependency names a schema"),
+        },
+        .Type => match stored.types.get_cloned(one.oid) {
+            .Some(found) => .Type(found),
+            .None => fail damaged("the type ${one.oid} of a dependency is missing"),
+        },
+        .Proc => match stored.procs.get_cloned(one.oid) {
+            .Some(found) => .Proc(found),
+            .None => fail damaged("the function ${one.oid} of a dependency is missing"),
+        },
+        .OpClass => match stored.opclasses.get_cloned(one.oid) {
+            .Some(found) => .OpClass(found),
+            .None => fail damaged("the operator class ${one.oid} of a dependency is missing"),
+        },
+        .OpFamily => match stored.opfamilies.get_cloned(one.oid) {
+            .Some(found) => .OpFamily(found),
+            .None => fail damaged("the operator family ${one.oid} of a dependency is missing"),
+        },
     }
 }
 
-priv fn fallen_ref(c: TxnCatalog, content: Content, path: Vec<u32>, mut uses: Uses) -> ObjectRef fails { Error } {
+priv fn fallen_ref(c: TxnCatalog, content: DropContent, path: Vec<u32>, mut uses: Uses) -> ObjectRef fails { Error } {
     match content {
-        .Schema(name) => ObjectRef { kind: .Schema, schema: "", name: name.clone() },
+        .Schema(name) => ObjectRef { kind: .Schema, schema: "", name: name.clone(), detail: "" },
         .Relation(relation) => {
             if is_visible(c, relation, path, mut uses) {
-                ObjectRef { kind: relation.kind(), schema: "", name: relation.name.clone() }
+                ObjectRef { kind: relation.kind(), schema: "", name: relation.name.clone(), detail: "" }
             } else {
                 relation_ref(c, relation, mut uses)?
             }
         },
+        .Type(one) => stored_ref(c, .Type, one.schema, one.name.clone(), "", path, mut uses)?,
+        .Proc(one) => stored_ref(c, .Function, one.schema, one.name.clone(), one.args.clone(), path, mut uses)?,
+        .OpClass(one) => stored_ref(
+            c,
+            .OperatorClass,
+            one.schema,
+            one.name.clone(),
+            "for access method ${drop_method_name(one.method)}",
+            path,
+            mut uses,
+        )?,
+        .OpFamily(one) => stored_ref(
+            c,
+            .OperatorFamily,
+            one.schema,
+            one.name.clone(),
+            "for access method ${drop_method_name(one.method)}",
+            path,
+            mut uses,
+        )?,
     }
+}
+
+priv fn stored_ref(
+    c: TxnCatalog,
+    kind: ObjectKind,
+    schema: u32,
+    name: str,
+    detail: str,
+    path: Vec<u32>,
+    mut uses: Uses,
+) -> ObjectRef fails { Error } {
+    let schema_name = held_schema(c, schema, mut uses)?
+    let shown_schema = if path.contains(schema) { "" } else { schema_name }
+    ObjectRef { kind, schema: shown_schema, name: name.clone(), detail: detail.clone() }
+}
+
+priv fn drop_method_name(method: u32) -> str {
+    if method == BTREE_AM_OID { return "btree" }
+    if method == HASH_AM_OID { return "hash" }
+    "unknown"
 }
 
 priv fn is_visible(c: TxnCatalog, relation: Relation, path: Vec<u32>, mut uses: Uses) -> bool {
@@ -311,18 +426,38 @@ priv fn remove_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, writer: RowWriter
     fails { Error }
 {
     let oid = object.fallen.oid
-    if !writer.is_temporary {
-        match object.content {
-            .Schema(_) => remove_rows(mut t, writer, PG_NAMESPACE, [oid])?,
-            .Relation(relation) => {
+    match object.content {
+        .Schema(name) => {
+            if !writer.is_temporary {
+                remove_rows(mut t, writer, PG_NAMESPACE, [oid])?
+                remove_dependencies(mut t, writer, PG_NAMESPACE, oid)?
+            }
+            stamp_name(mut t, writer, ObjectName { schema: 0, kind: SCHEMA_NAME_KIND, name: name.clone() })?
+            stamp_object(mut t, writer, oid, .Schema)?
+            put_own(mut c, writer.command, oid, .None)
+        },
+        .Relation(relation) => {
+            if !writer.is_temporary {
                 if relation.body is .View { rule, .. } { remove_dependencies(mut t, writer, PG_REWRITE, rule)? }
                 for table in RELATION_TABLES { remove_rows(mut t, writer, table, [oid])? }
                 remove_rows(mut t, writer, PG_INHERITS, [oid])?
-            },
-        }
-        remove_dependencies(mut t, writer, object.fallen.class.oid(), oid)?
+                remove_dependencies(mut t, writer, PG_CLASS, oid)?
+            }
+            stamp_name(mut t, writer, ObjectName {
+                schema: relation.schema,
+                kind: RELATION_NAME_KIND,
+                name: relation.name.clone(),
+            })?
+            stamp_object(mut t, writer, oid, .Relation)?
+            put_own(mut c, writer.command, oid, .None)
+        },
+        .Type(_) => c.drop_type(mut t, writer.command, oid)?,
+        .Proc(_) => {
+            let _ = c.delete_function(mut t, writer.command, oid)?
+        },
+        .OpClass(class) => {
+            let _ = c.delete_opclass(mut t, writer.command, oid, class.family)?
+        },
+        .OpFamily(_) => remove_operator_family(mut t, writer, oid)?,
     }
-    stamp_name(mut t, writer, name_of(oid, object.content))?
-    stamp_object(mut t, writer, oid, object.fallen.class)?
-    put_own(mut c, writer.command, oid, .None)
 }
