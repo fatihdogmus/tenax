@@ -1,0 +1,441 @@
+namespace executor
+
+priv const LATERAL_ROW_WORK: u64 = 1_024
+
+priv struct OpenedLateralJoin {
+    outer: Opened
+    outer_numbers: Vec<u32>
+    outer_width: u64
+    inner_width: u64
+    width: u64
+    state: u64
+    inner_plan: plan.Operator
+    kind: plan.JoinKind
+    has_condition: bool
+    condition: builtins.Ready
+}
+
+priv struct LateralJoinRun {
+    outer_batch: Option<plan.Batch> = .None
+    outer_row: u64 = 0
+    outer_done: bool = false
+    is_done: bool = false
+    outer_has_match: bool = false
+    inner_batch: Option<plan.Batch> = .None
+    inner_row: u64 = 0
+    inner_done: bool = false
+    child: Vec<Run> = []
+    inner_opened: Vec<Opened> = []
+    kept: Vec<KeptRowsRun> = []
+    effort: types.Effort
+}
+
+priv fn empty_lateral_join_state() -> LateralJoinRun {
+    LateralJoinRun { effort: types.Effort.new() }
+}
+
+priv fn option_batch_held_bytes(batch: Option<plan.Batch>) -> u64 {
+    match batch {
+        .Some(one) => one.held_bytes(),
+        .None => 0,
+    }
+}
+
+priv fn held_by_lateral_join(state: LateralJoinRun) -> u64 {
+    let held = option_batch_held_bytes(state.outer_batch) + option_batch_held_bytes(state.inner_batch)
+    for child in state.child { held += bytes_held_by(child) }
+    for kept in state.kept { held += kept_by_kept_rows(kept) }
+    held
+}
+
+priv fn kept_by_lateral_join(state: LateralJoinRun) -> u64 { held_by_lateral_join(state) }
+
+priv fn stop_run_scans(mut run: Run, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    for scan in run.scans {
+        if scan.read is .Some(read) { stop_range(mut t, read) }
+        for read in scan.ahead { stop_range(mut t, read) }
+    }
+    for at in 0..run.lateral_joins.len() {
+        stop_lateral_join_children(mut run.lateral_joins[at], mut t)
+    }
+}
+
+priv fn stop_lateral_join_children(mut state: LateralJoinRun, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    if state.child.is_empty() { return }
+    let child = state.child.pop() catch { NotFound => return }
+    stop_run_scans(mut child, mut t)
+    state.inner_opened.clear()
+    state.inner_batch = .None
+    state.inner_row = 0
+}
+
+priv fn close_lateral_child(mut state: LateralJoinRun, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    if state.child.is_empty() { return }
+    let child = state.child.pop() catch { NotFound => return }
+    stop_run_scans(mut child, mut t)
+    state.kept = clean_child_kept(mut child)
+    state.inner_opened.clear()
+    state.inner_batch = .None
+    state.inner_row = 0
+}
+
+priv fn drop_lateral_join(opened: OpenedLateralJoin, mut state: LateralJoinRun, mut t: txn.ActiveTxn)
+    needs { storage.KvStore }
+{
+    let _ = opened
+    close_lateral_child(mut state, mut t)
+    state.kept = []
+    state.inner_batch = .None
+    state.inner_row = 0
+    state.outer_batch = .None
+    state.outer_row = 0
+    state.outer_has_match = false
+    state.inner_done = false
+    state.inner_opened.clear()
+    state.is_done = true
+}
+
+priv fn look_for_lateral_stop(mut state: LateralJoinRun, work: u64) -> Option<wire.Report> needs { types.StopSign } {
+    let stopped: Option<wire.Report> = try {
+        state.effort.spend(work)?
+        Option.None
+    } catch {
+        error => .Some(builtins.type_report(error, .None)),
+    }
+    stopped
+}
+
+priv fn open_lateral_join(
+    lateral: plan.LateralJoin,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedLateralJoin needs { types.StopSign } fails { wire.Report } {
+    let outer = open_operator(lateral.outer, .None, mut run, mut context)?
+    let outer_numbers = lateral.outer.output()
+    let inner_numbers = lateral.inner.output()
+    let outer_width = outer_numbers.len()
+    let inner_width = inner_numbers.len()
+    let input_numbers = outer_numbers.clone()
+    input_numbers.append_move(inner_numbers.clone())
+    let has_condition = lateral.condition is .Some(_)
+    let condition_expression: plan.Expression = match lateral.condition.clone() {
+        .Some(written) => written,
+        .None => plan.Expression.Constant { stored: .Some([1]), type: plan.ColumnType { oid: 16 }, at: .None },
+    }
+    let condition = open_expression(condition_expression, input_numbers, mut run, mut context)?
+    run.lateral_joins.push(empty_lateral_join_state())
+    OpenedLateralJoin {
+        outer,
+        outer_numbers,
+        outer_width,
+        inner_width,
+        width: outer_width + inner_width,
+        state: run.lateral_joins.len() - 1,
+        inner_plan: lateral.inner.clone(),
+        kind: lateral.kind,
+        has_condition,
+        condition,
+    }
+}
+
+priv fn lateral_condition_matches(
+    opened: OpenedLateralJoin,
+    outer: plan.Batch,
+    outer_row: u64,
+    inner: plan.Batch,
+    inner_row: u64,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> bool needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
+    if !opened.has_condition { return true }
+    let pair = plan.Batch.new(opened.width)
+    let outer_start = outer.row_place(outer_row) * outer.width()
+    for column in 0..opened.outer_width { pair.values.push_from(outer.values, outer_start + column) }
+    let inner_start = inner.row_place(inner_row) * inner.width()
+    for column in 0..opened.inner_width { pair.values.push_from(inner.values, inner_start + column) }
+    pair.end_row()
+    plan.copy_troubles_shifted(mut pair, outer, outer_row, 0, 0)
+    plan.copy_troubles_shifted(mut pair, inner, inner_row, 0, opened.outer_width)
+    if opened.condition.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+    opened.condition.is_true(parameters, pair, 0, mut context)?
+}
+
+priv fn append_lateral_null_inner(
+    mut out: plan.Batch,
+    outer: plan.Batch,
+    outer_row: u64,
+    outer_width: u64,
+    inner_width: u64,
+) {
+    let outer_start = outer.row_place(outer_row) * outer.width()
+    for column in 0..outer_width { out.values.push_from(outer.values, outer_start + column) }
+    for _ in 0..inner_width { out.values.push(.Null) }
+    out.end_row()
+    let written = out.count() - 1
+    plan.copy_troubles_shifted(mut out, outer, outer_row, written, 0)
+}
+
+priv fn append_lateral_pair(
+    mut out: plan.Batch,
+    outer: plan.Batch,
+    outer_row: u64,
+    inner: plan.Batch,
+    inner_row: u64,
+    outer_width: u64,
+    inner_width: u64,
+) {
+    let outer_start = outer.row_place(outer_row) * outer.width()
+    for column in 0..outer_width { out.values.push_from(outer.values, outer_start + column) }
+    let inner_start = inner.row_place(inner_row) * inner.width()
+    for column in 0..inner_width { out.values.push_from(inner.values, inner_start + column) }
+    out.end_row()
+    let written = out.count() - 1
+    plan.copy_troubles_shifted(mut out, outer, outer_row, written, 0)
+    plan.copy_troubles_shifted(mut out, inner, inner_row, written, outer_width)
+}
+
+priv fn start_lateral_child(
+    opened: OpenedLateralJoin,
+    mut state: LateralJoinRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> Option<wire.Report>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let outer = std.mem.replace(mut state.outer_batch, .None)
+    if move outer is .Some(batch) {
+        let replaced = replace_outer_operator(
+            opened.inner_plan.clone(), batch, state.outer_row, opened.outer_numbers.clone()
+        )
+        let lent = std.mem.replace(mut state.kept, [])
+        let base = run.kept_base + run_kept_bytes(run) + held_by_lateral_join(state) + batch.held_bytes()
+        let child = Run {
+            sizes: run.sizes,
+            command: run.command,
+            parameters: run.parameters.clone(),
+            subqueries: [],
+            kept_rows: lent,
+            kept_base: base,
+        }
+        let opened_inner = open_operator(replaced, .None, mut child, mut context) catch {
+            report => {
+                stop_run_scans(mut child, mut t)
+                state.kept = clean_child_kept(mut child)
+                state.outer_batch = .Some(batch)
+                return .Some(report)
+            },
+        }
+        if child.uses_random {
+            let bytes = std.sys.Random.bytes(16) catch {
+                std.os.Errno { .. } => {
+                    stop_run_scans(mut child, mut t)
+                    state.kept = clean_child_kept(mut child)
+                    fail txn.Error.NoRandomBytes
+                },
+            }
+            context.begin_random(bytes)
+        }
+        state.outer_batch = .Some(batch)
+        state.child.push(child)
+        state.inner_opened.push(opened_inner)
+        state.inner_batch = .None
+        state.inner_row = 0
+        state.outer_has_match = false
+    }
+    Option.None
+}
+
+priv fn inner_ask(out: plan.Batch, most: u64, sizes: Sizes) -> u64 {
+    let left = most - out.count()
+    let rows = std.num.min(left, sizes.batch_rows)
+    std.num.max(rows, 1)
+}
+
+priv fn step_lateral_join(
+    opened: OpenedLateralJoin,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if run.lateral_joins[opened.state].is_done { return .None }
+    let sizes = run.sizes
+    let state = std.mem.replace(mut run.lateral_joins[opened.state], empty_lateral_join_state())
+    let answer = step_lateral_join_run(opened, mut state, mut run, mut t, mut context, most, sizes) catch {
+        error => {
+            run.lateral_joins[opened.state] = state
+            fail error
+        },
+    }
+    run.lateral_joins[opened.state] = state
+    answer
+}
+
+priv fn step_lateral_join_run(
+    opened: OpenedLateralJoin,
+    mut state: LateralJoinRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+    sizes: Sizes,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let out = plan.Batch.new(opened.width)
+    while takes_more(out, most, sizes) {
+        if state.is_done { break }
+        if state.outer_batch is .None && !state.outer_done {
+            let pulled = next_batch(opened.outer, mut run, mut t, mut context, sizes.batch_rows)?
+            match move pulled {
+                .None => {
+                    state.outer_done = true
+                },
+                .Some(input) => {
+                    let trouble = input.take_trouble()
+                    if move trouble is .Some(report) {
+                        drop_lateral_join(opened, mut state, mut t)
+                        out.stop(report)
+                        return .Some(out)
+                    }
+                    if input.count() == 0 { continue }
+                    state.outer_batch = .Some(input)
+                    state.outer_row = 0
+                    state.outer_has_match = false
+                    state.inner_done = false
+                    state.inner_batch = .None
+                    state.inner_row = 0
+                },
+            }
+        }
+        if state.outer_batch is .None {
+            drop_lateral_join(opened, mut state, mut t)
+            break
+        }
+        if state.inner_done {
+            if !state.outer_has_match && opened.kind is .Left {
+                if state.outer_batch is .Some(outer) {
+                    append_lateral_null_inner(
+                        mut out, outer, state.outer_row, opened.outer_width, opened.inner_width
+                    )
+                }
+                let stopped = look_for_lateral_stop(mut state, LATERAL_ROW_WORK)
+                if move stopped is .Some(report) {
+                    drop_lateral_join(opened, mut state, mut t)
+                    out.stop(report)
+                    return .Some(out)
+                }
+            }
+            state.outer_row += 1
+            state.outer_has_match = false
+            state.inner_done = false
+            let batch_done = false
+            if state.outer_batch is .Some(outer) { batch_done = state.outer_row >= outer.count() }
+            if batch_done {
+                state.outer_batch = .None
+                state.outer_row = 0
+            }
+            continue
+        }
+        if state.child.is_empty() {
+            let started = start_lateral_child(opened, mut state, mut run, mut t, mut context)?
+            if move started is .Some(report) {
+                drop_lateral_join(opened, mut state, mut t)
+                out.stop(report)
+                return .Some(out)
+            }
+            if state.child.is_empty() {
+                state.inner_done = true
+                continue
+            }
+        }
+        if state.inner_batch is .None {
+            if state.inner_opened.is_empty() {
+                close_lateral_child(mut state, mut t)
+                state.inner_done = true
+                continue
+            }
+            let inner = state.inner_opened.try_remove(0)
+            let .Some(inner) = inner else {
+                state.inner_done = true
+                continue
+            }
+            let ask = inner_ask(out, most, sizes)
+            let pulled = next_batch(inner, mut state.child[0], mut t, mut context, ask)?
+            state.inner_opened.push(inner)
+            match move pulled {
+                .None => {
+                    close_lateral_child(mut state, mut t)
+                    state.inner_done = true
+                    continue
+                },
+                .Some(input) => {
+                    let trouble = input.take_trouble()
+                    if move trouble is .Some(report) {
+                        drop_lateral_join(opened, mut state, mut t)
+                        out.stop(report)
+                        return .Some(out)
+                    }
+                    if input.count() == 0 { continue }
+                    state.inner_batch = .Some(input)
+                    state.inner_row = 0
+                },
+            }
+        }
+        let inner_batch_finished = false
+        let taken_batch = std.mem.take(mut state.inner_batch)
+        if move taken_batch is .Some(inner) {
+            let inner_count = inner.count()
+            while state.inner_row < inner_count && takes_more(out, most, sizes) {
+                let row = state.inner_row
+                let matched = false
+                let failure: Option<wire.Report> = .None
+                if state.outer_batch is .Some(outer) {
+                    matched = lateral_condition_matches(
+                        opened, outer, state.outer_row, inner, row, run.parameters.clone(), mut context
+                    ) catch {
+                        report => {
+                            failure = .Some(report)
+                            false
+                        },
+                    }
+                }
+                if move failure is .Some(report) {
+                    drop_lateral_join(opened, mut state, mut t)
+                    out.stop(report)
+                    return .Some(out)
+                }
+                if matched {
+                    state.outer_has_match = true
+                    if state.outer_batch is .Some(outer) {
+                        append_lateral_pair(
+                            mut out, outer, state.outer_row, inner, row,
+                            opened.outer_width, opened.inner_width
+                        )
+                    }
+                }
+                state.inner_row += 1
+                let stopped = look_for_lateral_stop(mut state, LATERAL_ROW_WORK)
+                if move stopped is .Some(report) {
+                    drop_lateral_join(opened, mut state, mut t)
+                    out.stop(report)
+                    return .Some(out)
+                }
+            }
+            inner_batch_finished = state.inner_row >= inner_count
+            if !inner_batch_finished { state.inner_batch = .Some(inner) }
+        }
+        if inner_batch_finished {
+            state.inner_batch = .None
+            state.inner_row = 0
+        }
+    }
+    if state.is_done && out.count() == 0 && !out.has_trouble() { return .None }
+    .Some(out)
+}

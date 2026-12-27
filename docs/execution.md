@@ -38,6 +38,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
 
 * **A `NestedLoop` reads its inner side once** and keeps those rows like a sort, counted in the memory of the statement. It reads no inner row when the outer side has none, holds at most one batch of the outer side, walks the inner rows for every outer batch, and gives batches no larger than asked for.
+* **A `LateralJoin` runs its inner side for each outer row,** with the outer columns replaced by that row's values, and keeps the inner rows like a subquery when it can. With `LEFT`, an outer row without a match gets one row of NULLs.
 
 ### Statements that write
 

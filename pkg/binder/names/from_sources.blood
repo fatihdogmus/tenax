@@ -35,8 +35,26 @@ priv fn source_relation(move name: str, move columns: Vec<catalog.Column>) -> ca
 priv fn hidden_neighbours(behind: Vec<FromTable>, neighbours: Vec<FromTable>) -> Vec<FromTable> {
     let hidden: Vec<FromTable> = []
     for entry in behind { hidden.push(entry.clone()) }
-    for entry in neighbours { hidden.push(FromTable { needs_lateral: true, ..entry.clone() }) }
+    for entry in neighbours {
+        if entry.lateral_forbidden {
+            hidden.push(entry.clone())
+        } else {
+            hidden.push(FromTable { needs_lateral: true, ..entry.clone() })
+        }
+    }
     hidden
+}
+
+priv fn restore_outer_used(
+    mut b: Binding,
+    move previous_outer: Vec<plan.OuterColumn>,
+    inner_outer: Vec<plan.OuterColumn>,
+) {
+    b.outer_used = previous_outer
+    for one in inner_outer {
+        if b.columns.any({ own => own.number == one.number }) { continue }
+        if !b.outer_used.any({ known => known.number == one.number }) { b.outer_used.push(one.clone()) }
+    }
 }
 
 priv fn bind_from_values(
@@ -48,13 +66,28 @@ priv fn bind_from_values(
     at: u32,
     source: u32,
     neighbours: Vec<FromTable>,
+    lateral: bool,
 ) -> FromTable needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let _ = at
     let previous_from: Vec<FromTable> = std.mem.replace(mut b.from, [])
-    let hidden = hidden_neighbours(b.behind.clone(), neighbours)
+    let old_behind = b.behind.clone()
+    let hidden = if lateral {
+        old_behind.clone()
+    } else {
+        hidden_neighbours(old_behind.clone(), neighbours.clone())
+    }
     let previous_behind: Vec<FromTable> = std.mem.replace(mut b.behind, hidden)
     let previous_columns: Vec<plan.TableColumn> = std.mem.replace(mut b.columns, [])
+    let previous_outer: Vec<plan.OuterColumn> = std.mem.replace(mut b.outer_used, [])
     let previous_tree = std.mem.replace(mut b.from_tree, .None)
+    if lateral {
+        b.parents.push(ParentScope {
+            from: neighbours.clone(),
+            behind: old_behind,
+            columns: previous_columns.clone(),
+            from_item_level: true,
+        })
+    }
     let previous_srf = forbid_set_returning(mut b, "VALUES")
     let previous_aggregates = forbid_aggregates(mut b, "VALUES")
     let bound_rows: Vec<Vec<plan.Expression>> = []
@@ -65,6 +98,7 @@ priv fn bind_from_values(
         bound_rows.push(row)
     }
     restore_set_returning(mut b, previous_srf)
+    let inner_outer = std.mem.replace(mut b.outer_used, [])
     let output_types: Vec<plan.ColumnType> = []
     for column in 0..rows[0].len() {
         output_types.push(settled_column(mut b, built_ins, mut bound_rows, column)?)
@@ -73,10 +107,20 @@ priv fn bind_from_values(
     if bound_rows.len() > 1 && first_sleep(bound_rows.clone()) is .Some(place) {
         fail unsupported("pg_sleep in VALUES with more than one row", .Some(place))
     }
+    let scope_used = false
+    let restored_columns = if lateral {
+        let scope = b.parents.pop() catch { NotFound => fail unknown_statement() }
+        scope_used = scope.used
+        scope.columns
+    } else {
+        previous_columns
+    }
     b.from = previous_from
     b.behind = previous_behind
-    b.columns = previous_columns
+    b.columns = restored_columns
     b.from_tree = previous_tree
+    restore_outer_used(mut b, previous_outer, inner_outer)
+    if scope_used { b.has_lateral = true }
     for value in bound_rows[0] { check_output(b, built_ins, value)? }
     let is_aliased = alias is .Some(_)
     let reference = match alias.clone() {
@@ -147,11 +191,20 @@ priv fn bind_from_function(
     let written = std.text.join(name, ".")
     let refused = "the function $written"
     if is_star || any_named(argument_names) { fail unsupported(refused, .Some(call_at)) }
-    let previous_from = std.mem.replace(mut b.from, neighbours.clone())
+    let previous_from = std.mem.replace(mut b.from, [])
+    let old_behind = b.behind.clone()
+    let previous_behind = std.mem.replace(mut b.behind, old_behind.clone())
     let previous_columns = std.mem.replace(mut b.columns, [])
+    let previous_outer: Vec<plan.OuterColumn> = std.mem.replace(mut b.outer_used, [])
     let previous_tree = std.mem.replace(mut b.from_tree, .None)
+    b.parents.push(ParentScope {
+        from: neighbours.clone(),
+        behind: old_behind,
+        columns: previous_columns.clone(),
+        from_item_level: true,
+    })
     let previous_srf = forbid_set_returning(mut b, "FROM")
-    let previous_aggregates = forbid_aggregates(mut b, "FROM")
+    let previous_aggregates = forbid_aggregates(mut b, "functions in FROM")
     let bound: Vec<plan.Expression> = []
     for argument in arguments { bound.push(bind_expression(mut b, built_ins, argument)?) }
     restore_aggregates(mut b, previous_aggregates)
@@ -161,17 +214,15 @@ priv fn bind_from_function(
             fail unsupported("a subquery in a function in FROM", start_of(argument))
         }
     }
-    let uses_neighbour = false
-    for at in 0..bound.len() {
-        for number in bound[at].columns() {
-            let .Some(used) = used_column(b, number) else { continue }
-            if neighbours.any({ entry => entry.source == used.source }) { uses_neighbour = true }
-        }
-    }
+    let inner_outer = std.mem.replace(mut b.outer_used, [])
+    let scope = b.parents.pop() catch { NotFound => fail unknown_statement() }
+    let scope_used = scope.used
     b.from = previous_from
-    b.columns = previous_columns
+    b.behind = previous_behind
+    b.columns = scope.columns
     b.from_tree = previous_tree
-    if uses_neighbour { fail unsupported("LATERAL", .Some(call_at)) }
+    restore_outer_used(mut b, previous_outer, inner_outer)
+    if scope_used { b.has_lateral = true }
     let given: Vec<u32> = bound.map({ argument => argument.result_type().oid })
     let searchable = function_name_is_built_in(b, name, call_at)?
     if !searchable {
@@ -279,13 +330,19 @@ priv fn bind_from_subquery(
     around: Home,
     mut next_table: u64,
     neighbours: Vec<FromTable>,
+    lateral: bool,
     is_cte: bool,
 ) -> FromTable
     needs { types.Zones, parser_ffi.SqlParser }
     fails { wire.Report }
 {
     let previous_from: Vec<FromTable> = std.mem.replace(mut b.from, [])
-    let hidden = hidden_neighbours(b.behind.clone(), neighbours)
+    let old_behind = b.behind.clone()
+    let hidden = if lateral {
+        old_behind.clone()
+    } else {
+        hidden_neighbours(old_behind.clone(), neighbours.clone())
+    }
     let previous_behind: Vec<FromTable> = std.mem.replace(mut b.behind, hidden)
     let previous_columns: Vec<plan.TableColumn> = std.mem.replace(mut b.columns, [])
     let previous_aggregates: Vec<plan.AggregateCall> = std.mem.replace(mut b.aggregates, [])
@@ -293,29 +350,45 @@ priv fn bind_from_subquery(
     let previous_tree = std.mem.replace(mut b.from_tree, .None)
     let previous_subqueries: Vec<plan.Subquery> = std.mem.replace(mut b.subqueries, [])
     let previous_outer: Vec<plan.OuterColumn> = std.mem.replace(mut b.outer_used, [])
-    let previous_parents: Vec<ParentScope> = std.mem.replace(mut b.parents, [])
     let previous_tables = std.mem.replace(mut b.tables, tables.clone())
     let previous_resolve = b.resolve_unknowns
     b.resolve_unknowns = true
     b.next_table = next_table
+    if lateral {
+        b.parents.push(ParentScope {
+            from: neighbours.clone(),
+            behind: old_behind,
+            columns: previous_columns.clone(),
+            from_item_level: true,
+        })
+    }
     refuse_locked_subquery(statement)?
     let BoundQueryBody { statement: bound, next_table: used } = bind_query_body(
         mut b, built_ins, statement, tables, next_table, around
     )?
     next_table = used
     let (query, output) = query_of(bound)?
+    let inner_outer = std.mem.replace(mut b.outer_used, [])
+    let scope_used = false
+    let restored_columns = if lateral {
+        let scope = b.parents.pop() catch { NotFound => fail unknown_statement() }
+        scope_used = scope.used
+        scope.columns
+    } else {
+        previous_columns
+    }
     b.from = previous_from
     b.behind = previous_behind
-    b.columns = previous_columns
+    b.columns = restored_columns
     b.aggregates = previous_aggregates
     b.set_returning_positions = previous_srf_positions
     b.from_tree = previous_tree
     b.resolve_unknowns = previous_resolve
     b.subqueries = previous_subqueries
-    b.outer_used = previous_outer
-    b.parents = previous_parents
     b.tables = previous_tables
     b.next_table = next_table
+    restore_outer_used(mut b, previous_outer, inner_outer)
+    if scope_used { b.has_lateral = true }
     let is_aliased = alias is .Some(_)
     let reference = match alias.clone() {
         .Some(given) => given.clone(),
