@@ -1,0 +1,293 @@
+namespace server
+
+priv fn stored_function_refusal(
+    mut lent: SessionTransaction,
+    body: parser.StatementBody,
+    report: wire.Report,
+    around: binder.Surroundings,
+) -> wire.Report
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if report.sqlstate != "42883" { return report.clone() }
+    let names = binder.called_functions(body)
+    if names.is_empty() { return report.clone() }
+    let functions = catalog.read_user_functions(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    let visible = binder.visible_stored_names(functions, around)
+    let position = report.position
+    for name in names {
+        if visible.contains(name) {
+            let answer = server_error("0A000", "the function $name is not supported yet")
+            return wire.Report { position, ..answer }
+        }
+    }
+    report.clone()
+}
+
+priv fn stored_function_refusal_borrowed(
+    mut b: Backend,
+    body: parser.StatementBody,
+    report: wire.Report,
+) -> wire.Report
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if report.sqlstate != "42883" { return report.clone() }
+    if binder.called_functions(body.clone()).is_empty() { return report.clone() }
+    let lent = b.borrow_transaction() catch { _ => return report.clone() }
+    defer b.return_transaction(move lent)
+    stored_function_refusal(mut lent, body, report, surroundings(b)?)?
+}
+
+priv fn expression_body(expression: parser.Expression) -> parser.StatementBody {
+    let targets: Vec<parser.Target> = [parser.Target { label: .None, value: expression.clone() }]
+    .Select { targets, filter: .None, ending: parser.Ending {} }
+}
+
+priv fn empty_select_body() -> parser.StatementBody {
+    let targets: Vec<parser.Target> = []
+    .Select { targets, filter: .None, ending: parser.Ending {} }
+}
+
+priv fn definition_body(name: str, definition: parser.ColumnDefinition) -> parser.StatementBody {
+    let table_name = parser.TableName { names: [name.clone()], alias: .None, at: 0 }
+    .CreateTable(parser.CreateTable {
+        name: table_name,
+        columns: [definition.clone()],
+        keys: [],
+        if_not_exists: false,
+    })
+}
+
+priv fn schemas_hold_stored_objects(mut lent: SessionTransaction, schema_oids: Vec<u32>) -> bool
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let functions = catalog.read_user_functions(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    let classes = catalog.read_opclasses(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    for one in functions {
+        if schema_oids.contains(one.schema) { return true }
+    }
+    for one in classes {
+        if schema_oids.contains(one.schema) { return true }
+    }
+    let known = catalog.types_in(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    for one in known {
+        if schema_oids.contains(one.schema) { return true }
+    }
+    false
+}
+
+priv fn make_function(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateFunction)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.function_schema(held, mut uses, wanted.name.clone(), around)
+    }) catch { error => fail store_report(error) }
+    let (schema_oid, schema_name) = match move looked {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound = match facts.with({ known =>
+        try binder.bind_function(wanted.clone(), known, b.superuser)
+    }) {
+        .Ok(found) => found.clone(),
+        .Err(report) => fail report.clone(),
+    }
+    let func_name = wanted.name[wanted.name.len() - 1].clone()
+    let built_in = facts.with({ known => known.functions_named(func_name.clone()).len() > 0 })
+    if built_in { fail unsupported("a function with the name of a built-in function") }
+    if !b.superuser { fail server_error("42501", "permission denied for schema $schema_name") }
+    let functions = catalog.read_user_functions(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    for one in functions {
+        if one.schema == schema_oid && one.name == func_name && one.argument_types == bound.argument_types {
+            fail server_error("42723", "function \"$func_name\" already exists with same argument types")
+        }
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let row = catalog.NewFunction {
+        schema: schema_oid,
+        name: func_name,
+        owner: 10,
+        language: bound.language,
+        volatility: bound.volatility,
+        parallel: bound.parallel,
+        strict: bound.strict,
+        security_definer: bound.security_definer,
+        leakproof: bound.leakproof,
+        cost: bound.cost,
+        rows: bound.rows,
+        argument_types: bound.argument_types.clone(),
+        argument_names: bound.argument_names.clone(),
+        result: bound.result,
+        source: bound.source.clone(),
+        binary: bound.binary.clone(),
+    }
+    let _ = lent.held.create_function(mut lent.t, oids, command, row) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn drop_functions(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.Drop)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if wanted.cascades { fail unsupported("DROP FUNCTION ... CASCADE") }
+    let notices: Vec<wire.Report> = []
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let functions = catalog.read_user_functions(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    for at in 0..wanted.names.len() {
+        let names = wanted.names[at].clone()
+        let arguments: Option<Vec<parser.TypeName>> = if at < wanted.arguments.len() {
+            wanted.arguments[at].clone()
+        } else {
+            .None
+        }
+        let whole = std.text.join(names, ".")
+        let count = names.len()
+        if count == 0 || count > 3 {
+            fail server_error("42601", "improper qualified name (too many dotted names): $whole")
+        }
+        if count == 3 && names[0] != around.database {
+            fail server_error("0A000", "cross-database references are not implemented: \"$whole\"")
+        }
+        let func_name = names[count - 1].clone()
+        let schema_filter: Option<(u32, str)> = if count == 1 {
+            .None
+        } else {
+            let schema_written = names[count - 2].clone()
+            let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+                try binder.find_schema(held, mut uses, schema_written.clone())
+            }) catch { error => fail store_report(error) }
+            let oid = match move looked {
+                .Ok(found) => found,
+                .Err(report) => fail report,
+            }
+            .Some((oid, schema_written))
+        }
+        let wanted_types: Option<Vec<u32>> = match arguments.clone() {
+            .Some(written) => {
+                let oids: Vec<u32> = []
+                let failed_type = false
+                for one in written.clone() {
+                    match facts.with({ known => try binder.named_type_oid(one.clone(), known) }) {
+                        .Ok(oid) => oids.push(oid),
+                        .Err(_) => {
+                            if wanted.if_exists {
+                                let shown = std.text.join(one.names, ".")
+                                notices.push(notice("type \"$shown\" does not exist, skipping"))
+                                failed_type = true
+                                break
+                            }
+                            let shown = std.text.join(one.names, ".")
+                            fail server_error("42704", "type \"$shown\" does not exist")
+                        },
+                    }
+                }
+                if failed_type { continue }
+                .Some(oids)
+            },
+            .None => .None,
+        }
+        let matches: Vec<catalog.FunctionRow> = []
+        if schema_filter is .Some(chosen) {
+            for one in functions.clone() {
+                if one.schema == chosen.0 && one.name == func_name { matches.push(one.clone()) }
+            }
+        } else {
+            let path = binder.search_path_schemas(around)
+            for schema in path {
+                for one in functions.clone() {
+                    if one.schema_name == schema && one.name == func_name { matches.push(one.clone()) }
+                }
+            }
+        }
+        let candidates: Vec<catalog.FunctionRow> = match wanted_types.clone() {
+            .Some(types) => matches.filter({ one => one.argument_types == types }),
+            .None => matches.clone(),
+        }
+        if candidates.is_empty() {
+            if wanted.if_exists {
+                let written_args = written_argument_list(arguments.clone())
+                notices.push(notice("function $whole($written_args) does not exist, skipping"))
+                continue
+            }
+            if arguments is .None {
+                fail server_error("42883", "could not find a function named \"$whole\"")
+            }
+            let types = wanted_types.clone() ?? []
+            let shown = facts.with({ known => binder.function_signature(whole.clone(), types, known, true) })
+            fail server_error("42883", "function $shown does not exist")
+        }
+        if arguments is .None && candidates.len() > 1 {
+            let hint = "Specify the argument list to select the function unambiguously."
+            let report = server_error("42725", "function name \"$whole\" is not unique")
+            fail wire.Report { hint: .Some(hint), ..report }
+        }
+        let target = candidates[0].clone()
+        if !b.superuser { fail server_error("42501", "must be owner of function $whole") }
+        let dependents = catalog.function_dependents(mut lent.t, lent.held.database(), target.oid) catch {
+            error => fail store_report(error),
+        }
+        let hard: Vec<catalog.ClassDependent> = dependents.filter({ one => one.is_hard })
+        if !hard.is_empty() {
+            let shown_name = if binder.schema_visible(target.schema_name, around) {
+                func_name.clone()
+            } else {
+                "${target.schema_name}.$func_name"
+            }
+            let signature = facts.with({ known =>
+                binder.function_signature(shown_name.clone(), target.argument_types.clone(), known, false)
+            })
+            let message = "cannot drop function $signature because other objects depend on it"
+            let lines: Vec<str> = []
+            for one in hard {
+                let class_name = if binder.schema_visible(one.schema, around) {
+                    one.opclass.clone()
+                } else {
+                    "${one.schema}.${one.opclass}"
+                }
+                let method = access_method_name(one.method)
+                lines.push("operator class $class_name for access method $method depends on function $signature")
+            }
+            let detail = std.text.join(lines, "\n")
+            let hint = "Use DROP ... CASCADE to drop the dependent objects too."
+            let report = with_detail(server_error("2BP01", message), detail)
+            fail wire.Report { hint: .Some(hint), ..report }
+        }
+        let _ = lent.held.delete_function(mut lent.t, command, target.oid) catch {
+            error => fail change_report(error),
+        }
+    }
+    for one in notices { b.context.notices.push(one.clone()) }
+}
+
+priv fn written_argument_list(arguments: Option<Vec<parser.TypeName>>) -> str {
+    match arguments {
+        .None => "",
+        .Some(written) => {
+            let shown: Vec<str> = []
+            for one in written { shown.push(std.text.join(one.names, ".")) }
+            std.text.join(shown, ",")
+        },
+    }
+}

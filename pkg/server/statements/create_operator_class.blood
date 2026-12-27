@@ -1,0 +1,311 @@
+namespace server
+
+priv fn known_access_method(name: str) -> bool {
+    name == "heap" || name == "gist" || name == "gin" || name == "spgist" || name == "brin"
+}
+
+priv fn access_method_name(method: u32) -> str {
+    if method == catalog.BTREE_AM_OID { return "btree" }
+    if method == catalog.HASH_AM_OID { return "hash" }
+    "unknown"
+}
+
+priv fn access_method_oid(name: str) -> u32 fails { wire.Report } {
+    match name {
+        "btree" => catalog.BTREE_AM_OID,
+        "hash" => catalog.HASH_AM_OID,
+        _ => {
+            if known_access_method(name) { fail unsupported("the access method $name") }
+            fail server_error("42704", "access method \"$name\" does not exist")
+        },
+    }
+}
+
+priv fn options_parser_signature() -> wire.Report {
+    let hint = "Valid signature of operator class options parsing function is (internal) RETURNS void."
+    let report = server_error("42P17", "invalid operator class options parsing function")
+    wire.Report { hint: .Some(hint), ..report }
+}
+
+priv fn make_operator_class(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    wanted: parser.CreateOpClass,
+)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.function_schema(held, mut uses, wanted.name.clone(), around)
+    }) catch { error => fail store_report(error) }
+    let (schema_oid, schema_name) = match move looked {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let _ = schema_name
+    let am_oid = access_method_oid(wanted.method.clone())?
+    let is_btree = am_oid == catalog.BTREE_AM_OID
+    let is_hash = am_oid == catalog.HASH_AM_OID
+    if !b.superuser { fail server_error("42501", "must be superuser to create an operator class") }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let type_oid = match facts.with({ known => try binder.named_type_oid(wanted.type.clone(), known) }) {
+        .Ok(found) => found,
+        .Err(report) => fail report.clone(),
+    }
+    let max_ops: i32 = if is_btree { 5 } else { 1 }
+    let max_procs: i32 = if is_btree { 6 } else { 3 }
+    let has_functions = wanted.items.any({ item => item.kind is .Function })
+    let user_functions = if has_functions {
+        catalog.read_user_functions(mut lent.t, lent.held.database()) catch { error => fail store_report(error) }
+    } else {
+        []
+    }
+    let (operators, functions) = match facts.with({ known =>
+        try checked_items(
+            wanted.items.clone(), known, type_oid, around, user_functions.clone(), max_ops, max_procs, is_btree,
+            is_hash
+        )
+    }) {
+        .Ok(found) => found,
+        .Err(report) => fail report.clone(),
+    }
+    let opclass_name = wanted.name[wanted.name.len() - 1].clone()
+    let classes = catalog.read_opclasses(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    let written_type = std.text.join(wanted.type.names, ".")
+    check_class_conflicts(
+        classes, opclass_name.clone(), am_oid, schema_oid, wanted.is_default, type_oid, written_type,
+        wanted.method.clone()
+    )?
+    let families = catalog.read_opfamilies(mut lent.t, lent.held.database()) catch {
+        error => fail store_report(error),
+    }
+    let family: Option<u32> = .None
+    for one in families {
+        if one.method == am_oid && one.name == opclass_name && one.schema == schema_oid {
+            family = .Some(one.oid)
+            break
+        }
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let wanted_class = catalog.NewOperatorClass {
+        schema: schema_oid,
+        name: opclass_name,
+        type_oid,
+        method: am_oid,
+        is_default: wanted.is_default,
+        family,
+        operators,
+        functions,
+    }
+    let _ = lent.held.create_operator_class(mut lent.t, oids, command, wanted_class) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn checked_items(
+    items: Vec<parser.OpClassItem>,
+    built_ins: catalog.BuiltIns,
+    type_oid: u32,
+    around: binder.Surroundings,
+    user_functions: Vec<catalog.FunctionRow>,
+    max_ops: i32,
+    max_procs: i32,
+    is_btree: bool,
+    is_hash: bool,
+) -> (Vec<catalog.NewOpMember>, Vec<catalog.NewProcMember>) fails { wire.Report } {
+    let operators: Vec<catalog.NewOpMember> = []
+    let functions: Vec<catalog.NewProcMember> = []
+    for item in items {
+        if item.kind is .Operator {
+            operators.push(checked_operator(built_ins, item, type_oid, max_ops, operators.clone())?)
+        } else {
+            functions.push(checked_function(
+                built_ins, item, type_oid, around, user_functions.clone(), max_procs, is_btree, is_hash,
+                functions.clone()
+            )?)
+        }
+    }
+    (operators, functions)
+}
+
+priv fn checked_operator(
+    built_ins: catalog.BuiltIns,
+    item: parser.OpClassItem,
+    type_oid: u32,
+    max_ops: i32,
+    earlier: Vec<catalog.NewOpMember>,
+) -> catalog.NewOpMember fails { wire.Report } {
+    if item.number <= 0 || item.number > max_ops {
+        fail server_error("42P17", "invalid operator number ${item.number}, must be between 1 and $max_ops")
+    }
+    let left_lookup = operator_argument_type(built_ins, item, type_oid, 0)?
+    let right_lookup = operator_argument_type(built_ins, item, type_oid, 1)?
+    let operator = binder.find_operator(item.name.clone(), left_lookup, right_lookup, built_ins)?
+    if !(operator.kind is .Binary) { fail server_error("42P17", "index operators must be binary") }
+    if operator.result != 16 { fail server_error("42P17", "index search operators must return boolean") }
+    for one in earlier {
+        if one.number == item.number.to_i16() && one.left == operator.left && one.right == operator.right {
+            let left = binder.display_type(operator.left, built_ins)
+            let right = binder.display_type(operator.right, built_ins)
+            fail server_error("42P17", "operator number ${item.number} for ($left,$right) appears more than once")
+        }
+    }
+    catalog.NewOpMember {
+        number: item.number.to_i16(),
+        left: operator.left,
+        right: operator.right,
+        operator: operator.oid,
+    }
+}
+
+priv fn operator_argument_type(
+    built_ins: catalog.BuiltIns,
+    item: parser.OpClassItem,
+    type_oid: u32,
+    place: u64,
+) -> u32 fails { wire.Report } {
+    if item.arguments.is_empty() { return type_oid }
+    if item.arguments.len() != 2 {
+        fail server_error("42883", "operator does not exist: ${std.text.join(item.name, ".")}")
+    }
+    binder.named_type_oid(item.arguments[place].clone(), built_ins)?
+}
+
+priv fn checked_function(
+    built_ins: catalog.BuiltIns,
+    item: parser.OpClassItem,
+    type_oid: u32,
+    around: binder.Surroundings,
+    user_functions: Vec<catalog.FunctionRow>,
+    max_procs: i32,
+    is_btree: bool,
+    is_hash: bool,
+    earlier: Vec<catalog.NewProcMember>,
+) -> catalog.NewProcMember fails { wire.Report } {
+    if item.number <= 0 || item.number > max_procs {
+        fail server_error("42P17", "invalid function number ${item.number}, must be between 1 and $max_procs")
+    }
+    let found = binder.find_function(
+        item.name.clone(), item.arguments.clone(), around, built_ins, user_functions
+    )?
+    let (left_side, right_side): (u32, u32) = if is_btree {
+        btree_function_sides(item, found.clone())?
+    } else if is_hash {
+        hash_function_sides(item, found.clone())?
+    } else {
+        (0, 0)
+    }
+    let left = if left_side == 0 { type_oid } else { left_side }
+    let right = if right_side == 0 { type_oid } else { right_side }
+    for one in earlier {
+        if one.number == item.number.to_i16() && one.left == left && one.right == right {
+            let left_label = binder.display_type(left, built_ins)
+            let right_label = binder.display_type(right, built_ins)
+            fail server_error(
+                "42P17",
+                "function number ${item.number} for ($left_label,$right_label) appears more than once"
+            )
+        }
+    }
+    catalog.NewProcMember {
+        number: item.number.to_i16(),
+        left,
+        right,
+        function: found.oid,
+    }
+}
+
+priv fn btree_function_sides(item: parser.OpClassItem, found: binder.FoundFunction) -> (u32, u32) fails { wire.Report } {
+    let count = found.argument_types.len()
+    match item.number {
+        1 => {
+            if count != 2 { fail server_error("42P17", "ordering comparison functions must have two arguments") }
+            if found.result != 23 { fail server_error("42P17", "ordering comparison functions must return integer") }
+            (found.argument_types[0], found.argument_types[1])
+        },
+        2 => {
+            if count != 1 { fail server_error("42P17", "ordering sort support functions must accept type \"internal\"") }
+            if found.argument_types[0] != 2281 {
+                fail server_error("42P17", "ordering sort support functions must accept type \"internal\"")
+            }
+            if found.result != 2278 { fail server_error("42P17", "ordering sort support functions must return void") }
+            (0, 0)
+        },
+        3 => {
+            if count != 5 { fail server_error("42P17", "ordering in_range functions must have five arguments") }
+            if found.result != 16 { fail server_error("42P17", "ordering in_range functions must return boolean") }
+            (found.argument_types[0], found.argument_types[2])
+        },
+        4 => {
+            if count != 1 { fail server_error("42P17", "ordering equal image functions must have one argument") }
+            if found.result != 16 { fail server_error("42P17", "ordering equal image functions must return boolean") }
+            (0, 0)
+        },
+        5 => {
+            if count != 1 { fail server_error("42P17", "btree skip support functions must accept type \"internal\"") }
+            if found.argument_types[0] != 2281 {
+                fail server_error("42P17", "btree skip support functions must accept type \"internal\"")
+            }
+            if found.result != 2278 { fail server_error("42P17", "btree skip support functions must return void") }
+            (0, 0)
+        },
+        _ => fail options_parser_signature(),
+    }
+}
+
+priv fn hash_function_sides(item: parser.OpClassItem, found: binder.FoundFunction) -> (u32, u32) fails { wire.Report } {
+    let count = found.argument_types.len()
+    match item.number {
+        1 => {
+            if count != 1 { fail server_error("42P17", "hash function 1 must have one argument") }
+            if found.result != 23 { fail server_error("42P17", "hash function 1 must return integer") }
+            (found.argument_types[0], found.argument_types[0])
+        },
+        2 => {
+            if count != 2 { fail server_error("42P17", "hash function 2 must have two arguments") }
+            if found.result != 20 { fail server_error("42P17", "hash function 2 must return bigint") }
+            (found.argument_types[0], found.argument_types[0])
+        },
+        3 => {
+            if count != 1 { fail options_parser_signature() }
+            if found.argument_types[0] != 2281 || found.result != 2278 { fail options_parser_signature() }
+            (0, 0)
+        },
+        _ => fail options_parser_signature(),
+    }
+}
+
+priv fn check_class_conflicts(
+    classes: Vec<catalog.OpClassRow>,
+    opclass_name: str,
+    am_oid: u32,
+    schema_oid: u32,
+    is_default: bool,
+    type_oid: u32,
+    written_type: str,
+    method: str,
+) fails { wire.Report } {
+    for one in classes.clone() {
+        if one.method == am_oid && one.name == opclass_name && one.schema == schema_oid {
+            fail server_error(
+                "42710",
+                "operator class \"$opclass_name\" for access method \"$method\" already exists"
+            )
+        }
+    }
+    if is_default {
+        for one in classes {
+            if one.method == am_oid && one.intype == type_oid && one.is_default {
+                let message = "could not make operator class \"$opclass_name\" be default for type $written_type"
+                let detail = "Operator class \"${one.name}\" already is the default."
+                fail with_detail(server_error("42710", message), detail)
+            }
+        }
+    }
+}
