@@ -1,0 +1,304 @@
+namespace binder
+
+priv const SUBQUERIES_COME_LATER: [str; 5] = [
+    "LIMIT", "OFFSET", "ON CONFLICT", "aggregate ORDER BY", "aggregate FILTER",
+]
+
+priv fn take_subqueries(mut b: Binding) -> Vec<plan.Subquery> {
+    std.mem.replace(mut b.subqueries, [])
+}
+
+priv fn subquery_only_one_column(at: u32) -> wire.Report {
+    binder_error("42601", "subquery must return only one column", .Some(at))
+}
+
+priv fn subquery_too_many_columns(at: u32) -> wire.Report {
+    binder_error("42601", "subquery has too many columns", .Some(at))
+}
+
+priv fn subquery_too_few_columns(at: u32) -> wire.Report {
+    binder_error("42601", "subquery has too few columns", .Some(at))
+}
+
+priv fn plan_subquery_kind(kind: parser.SubLinkKind) -> plan.SubqueryKind {
+    match kind {
+        .Scalar => .Scalar,
+        .Exists => .Exists,
+        .Any => .Any,
+        .All => .All,
+    }
+}
+
+priv fn optional_named_column(
+    from: Vec<FromTable>,
+    behind: Vec<FromTable>,
+    names: Vec<str>,
+    database: str,
+    at: u32,
+) -> Option<NamedColumn> fails { wire.Report } {
+    if from.is_empty() && behind.is_empty() { return .None }
+    let wanted = names[names.len() - 1].clone()
+    let qualifier = names.slice(0, names.len() - 1)
+    if !qualifier.is_empty() {
+        let count = qualifier.len()
+        let table = qualifier[count - 1].clone()
+        for entry in from.clone() {
+            let matches = if count == 1 {
+                table == entry.reference
+            } else {
+                names_the_table(entry.clone(), qualifier.clone()) && !entry.is_aliased
+            }
+            if matches {
+                return .Some(named_column(from, behind, names, database, at)?)
+            }
+        }
+        for entry in behind {
+            let matches = if count == 1 {
+                table == entry.reference
+            } else {
+                names_the_table(entry.clone(), qualifier.clone())
+            }
+            if matches {
+                return .Some(named_column(from, behind, names, database, at)?)
+            }
+        }
+        return .None
+    }
+    let found: Option<NamedColumn> = .None
+    for entry in from.clone() {
+        if !entry.cols_visible { continue }
+        if own_column(entry.clone(), wanted.clone(), at)? is .Some(named) {
+            if found is .Some(_) { fail ambiguous_column(wanted.clone(), at) }
+            found = .Some(named)
+        }
+    }
+    if move found is .Some(named) { return .Some(named) }
+    for hidden in behind.clone() {
+        if own_column(hidden, wanted.clone(), at)? is .Some(_) {
+            return .Some(named_column(from, behind, names, database, at)?)
+        }
+    }
+    for hidden in from.clone() {
+        if !hidden.cols_visible && own_column(hidden, wanted.clone(), at)? is .Some(_) {
+            return .Some(named_column(from, behind, names, database, at)?)
+        }
+    }
+    Option.None
+}
+
+priv fn find_outer_column(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    names: Vec<str>,
+    at: u32,
+) -> Option<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let index = b.parents.len()
+    while index > 0 {
+        index -= 1
+        let scope = b.parents[index].clone()
+        let found = optional_named_column(
+            scope.from.clone(), scope.behind.clone(), names.clone(), b.database, at
+        )?
+        if move found is .Some(named) {
+            if named.value is .Some(_) { continue }
+            let number: u32 = 0
+            let type: plan.ColumnType = own_type(built_ins, named.column.type_oid)
+            let known = scope.columns.any({ used =>
+                used.source == named.source && used.column == named.column.number
+            })
+            let updated = scope.clone()
+            if !known {
+                number = next_number(mut b)
+                let stored = stored_type(built_ins, named.table, named.column)
+                type = stored
+                updated.columns.push(plan.TableColumn {
+                    number,
+                    column: named.column.number,
+                    type: stored,
+                    source: named.source,
+                    missing: named.column.missing.clone(),
+                })
+            } else {
+                for used in scope.columns {
+                    if used.source == named.source && used.column == named.column.number {
+                        number = used.number
+                        type = used.type
+                    }
+                }
+            }
+            b.parents[index] = updated
+            let known_outer = b.outer_used.any({ one => one.number == number })
+            if !known_outer { b.outer_used.push(plan.OuterColumn { number, type }) }
+            return .Some(plan.Expression.Outer { number, type, at: .Some(at) })
+        }
+    }
+    Option.None
+}
+
+priv fn bind_scoped_column(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    names: Vec<str>,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if b.parents.is_empty() {
+        let column = named_column(b.from, b.behind, names, b.database, at)?
+        return column_expression(mut b, built_ins, column, at)?
+    }
+    let own = optional_named_column(
+        b.from.clone(), b.behind.clone(), names.clone(), b.database, at
+    )?
+    if move own is .Some(named) { return column_expression(mut b, built_ins, named, at)? }
+    let outer = find_outer_column(mut b, built_ins, names.clone(), at)?
+    if move outer is .Some(found) { return found }
+    let column = named_column(b.from, b.behind, names, b.database, at)?
+    column_expression(mut b, built_ins, column, at)?
+}
+
+priv fn bind_sublink_query(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    query: parser.StatementBody,
+) -> (plan.Query, Vec<plan.OutputColumn>) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    refuse_locked_subquery(query)?
+    let tables = b.tables.clone()
+    let home = b.home.clone()
+    let first_table = b.next_table
+    let BoundQueryBody { statement, next_table } = bind_query_body(
+        mut b, built_ins, query, tables, first_table, home
+    )?
+    b.next_table = next_table
+    query_of(statement)?
+}
+
+priv fn bind_sublink(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    kind: parser.SubLinkKind,
+    tested: Option<parser.Expression>,
+    operator: Vec<str>,
+    query: parser.StatementBody,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if b.forbids_subquery is .Some(clause) {
+        if SUBQUERIES_COME_LATER.any({ one => one == clause }) { fail unsupported("a subquery in $clause", .Some(at)) }
+        fail binder_error("0A000", "cannot use subquery in $clause", .Some(at))
+    }
+    let left: Option<plan.Expression> = .None
+    if kind is .Any || kind is .All {
+        let .Some(written) = tested else { fail unknown_statement() }
+        left = .Some(bind_expression(mut b, built_ins, written)?)
+    }
+    let saved_from = std.mem.replace(mut b.from, [])
+    let saved_behind = std.mem.replace(mut b.behind, [])
+    let saved_columns = std.mem.replace(mut b.columns, [])
+    let saved_tree = std.mem.replace(mut b.from_tree, .None)
+    let saved_aggregates: Vec<plan.AggregateCall> = std.mem.replace(mut b.aggregates, [])
+    let saved_subqueries: Vec<plan.Subquery> = std.mem.replace(mut b.subqueries, [])
+    let saved_outer: Vec<plan.OuterColumn> = std.mem.replace(mut b.outer_used, [])
+    let saved_positions: Vec<u32> = std.mem.replace(mut b.set_returning_positions, [])
+    let saved_resolve = b.resolve_unknowns
+    b.resolve_unknowns = true
+    let saved_allow = b.allow_aggregates
+    let saved_clause = b.aggregate_clause.clone()
+    b.allow_aggregates = true
+    b.aggregate_clause = ""
+    let saved_returning = b.forbids_set_returning.clone()
+    b.forbids_set_returning = .None
+    let saved_subquery_forbidden = b.forbids_subquery.clone()
+    b.forbids_subquery = .None
+    b.parents.push(ParentScope {
+        from: saved_from.clone(),
+        behind: saved_behind.clone(),
+        columns: saved_columns.clone(),
+    })
+    let bound = bind_sublink_query(mut b, built_ins, query)?
+    let (inner_query, output) = bound
+    let inner_outer = std.mem.replace(mut b.outer_used, [])
+    let parent = b.parents.pop() catch { NotFound => fail unknown_statement() }
+    b.columns = parent.columns
+    b.from = saved_from
+    b.behind = saved_behind
+    b.from_tree = saved_tree
+    b.aggregates = saved_aggregates
+    b.set_returning_positions = saved_positions
+    b.forbids_set_returning = saved_returning
+    b.forbids_subquery = saved_subquery_forbidden
+    b.resolve_unknowns = saved_resolve
+    b.allow_aggregates = saved_allow
+    b.aggregate_clause = saved_clause
+    b.subqueries = saved_subqueries
+    b.outer_used = saved_outer
+    let result_type: plan.ColumnType = match kind {
+        .Exists => BOOL,
+        .Scalar => {
+            if output.len() != 1 { fail subquery_only_one_column(at) }
+            b.scalar_names.push(ScalarName { at, name: output[0].name.clone() })
+            output[0].type
+        },
+        .Any | .All => {
+            if output.len() > 1 { fail subquery_too_many_columns(at) }
+            if output.len() < 1 { fail subquery_too_few_columns(at) }
+            BOOL
+        },
+    }
+    let comparison: Option<plan.Expression> = .None
+    let outer_columns = inner_outer.clone()
+    if kind is .Any || kind is .All {
+        let .Some(first) = left else { fail unknown_statement() }
+        let inner_number = inner_query.targets[0].number
+        let second = plan.Expression.Column {
+            number: inner_number,
+            type: output[0].type,
+            at: .Some(at),
+        }
+        let built = plan.Expression.Call(operator_call(mut b, built_ins, operator, first, second, at)?)
+        let _ = built.any({ part => add_comparison_outer(part, inner_number, mut outer_columns) })
+        comparison = .Some(assign_collations(built_ins, built)?.value)
+    }
+    let number = next_number(mut b)
+    b.subqueries.push(plan.Subquery {
+        number,
+        kind: plan_subquery_kind(kind),
+        query: inner_query,
+        comparison,
+        outer: outer_columns.clone(),
+    })
+    for one in inner_outer {
+        if b.columns.any({ own => own.number == one.number }) { continue }
+        if !b.outer_used.any({ known => known.number == one.number }) { b.outer_used.push(one.clone()) }
+    }
+    plan.Expression.Subquery { number, type: result_type, at: .Some(at) }
+}
+
+priv fn add_comparison_outer(
+    part: plan.Expression,
+    inner_number: u32,
+    mut columns: Vec<plan.OuterColumn>,
+) -> bool {
+    let used: Option<(u32, plan.ColumnType)> = match part {
+        .Column { number, type, .. } | .Subquery { number, type, .. } => .Some((number, type)),
+        _ => .None,
+    }
+    let .Some((number, type)) = used else { return false }
+    if number != inner_number {
+        if !columns.any({ known => known.number == number }) {
+            columns.push(plan.OuterColumn { number, type })
+        }
+    }
+    false
+}
+
+priv fn outer_only_aggregate(arguments: Vec<plan.Expression>) -> bool {
+    if arguments.is_empty() { return false }
+    let has_outer = arguments.any({ argument => argument.any({ part => part is .Outer { .. } }) })
+    if !has_outer { return false }
+    !arguments.any({ argument => argument.any({ part => part is .Column { .. } }) })
+}
+
+priv fn refuse_outer_aggregate(b: Binding, arguments: Vec<plan.Expression>, at: u32) fails { wire.Report } {
+    if b.parents.is_empty() { return }
+    if outer_only_aggregate(arguments) {
+        fail unsupported("an aggregate whose arguments are all from outside the subquery", .Some(at))
+    }
+}

@@ -1,0 +1,606 @@
+namespace executor
+
+priv const SUBQUERY_CACHE_ENTRIES: u64 = 1_000
+priv const SUBQUERY_ROW_WORK: u64 = 1_024
+priv const SUBQUERY_CACHE_ENTRY_BYTES: u64 = 32
+
+priv struct OpenedSubqueries {
+    below: Opened
+    below_numbers: Vec<u32>
+    width: u64
+    items: Vec<OpenedSubquery>
+    state: u64
+}
+
+priv struct OpenedSubquery {
+    kind: plan.SubqueryKind
+    query: plan.Operator
+    comparison: Option<builtins.Ready>
+    outer: Vec<u64>
+}
+
+priv enum SubqueryOutcome {
+    Value(plan.ValueList)
+    Failed(wire.Report)
+}
+
+priv fn only_value(value: types.Value) -> SubqueryOutcome {
+    let kept = plan.ValueList.new()
+    kept.push(value)
+    SubqueryOutcome.Value(kept)
+}
+
+priv struct SubqueryCacheEntry {
+    key: Vec<u8>
+    outcome: SubqueryOutcome
+}
+
+priv struct SubqueryItemRun {
+    entries: Vec<SubqueryCacheEntry> = []
+    evict_at: u64 = 0
+    bytes: u64 = 0
+}
+
+priv struct SubqueriesRun {
+    items: Vec<SubqueryItemRun> = []
+    is_done: bool = false
+    effort: types.Effort
+}
+
+priv fn empty_subqueries_run() -> SubqueriesRun { SubqueriesRun { effort: types.Effort.new() } }
+
+priv fn open_subqueries(
+    subqueries: plan.Subqueries,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedSubqueries needs { types.StopSign } fails { wire.Report } {
+    let below_numbers = subqueries.below.output()
+    let below = open_operator(subqueries.below, .None, mut run, mut context)?
+    let width = below_numbers.len()
+    let items: Vec<OpenedSubquery> = []
+    let states: Vec<SubqueryItemRun> = []
+    for item in subqueries.items {
+        let numbers = below_numbers.clone()
+        for number in item.query.output() { numbers.push(number) }
+        let comparison: Option<builtins.Ready> = match item.comparison {
+            .Some(written) => .Some(open_expression(written, numbers, mut run, mut context)?),
+            .None => .None,
+        }
+        let outer: Vec<u64> = []
+        for place in 0..width {
+            if item.outer.contains(below_numbers[place]) { outer.push(place) }
+        }
+        items.push(OpenedSubquery { kind: item.kind, query: item.query.clone(), comparison, outer })
+        states.push(SubqueryItemRun {})
+    }
+    run.subqueries.push(SubqueriesRun {
+        items: states,
+        effort: types.Effort.new(),
+    })
+    OpenedSubqueries {
+        below,
+        below_numbers,
+        width,
+        items,
+        state: run.subqueries.len() - 1,
+    }
+}
+
+priv fn step_subqueries(
+    opened: OpenedSubqueries,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    if run.subqueries[opened.state].is_done { return .None }
+    let pulled = next_batch(opened.below, mut run, mut t, mut context, most)?
+    let .Some(input) = pulled else {
+        run.subqueries[opened.state].is_done = true
+        return .None
+    }
+    let out_width = opened.width + opened.items.len()
+    let batch = plan.Batch.new(out_width)
+    let state = std.mem.replace(mut run.subqueries[opened.state], empty_subqueries_run())
+    if input.has_trouble() {
+        let report = input.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+        batch.stop(report)
+        close_subqueries(mut state)
+        run.subqueries[opened.state] = state
+        return .Some(batch)
+    }
+    for row in 0..input.count() {
+        state.effort.spend(SUBQUERY_ROW_WORK) catch {
+            error => {
+                batch.stop(builtins.type_report(error, .None))
+                close_subqueries(mut state)
+                run.subqueries[opened.state] = state
+                return .Some(batch)
+            },
+        }
+        let source_start = input.row_place(row) * input.width()
+        for column in 0..opened.width { batch.values.push_from(input.values, source_start + column) }
+        for at in 0..opened.items.len() {
+            let item = opened.items[at].clone()
+            let outcome = subquery_outcome(opened, mut state, at, item, input, row, mut run, mut t, mut context)?
+            match outcome.clone() {
+                SubqueryOutcome.Value(value) => batch.values.push_from(value, 0),
+                SubqueryOutcome.Failed(report) => {
+                    batch.values.push(.Null)
+                    batch.attach_trouble(opened.width + at, report)
+                },
+            }
+        }
+        batch.end_row()
+        let written_row = batch.count() - 1
+        plan.Batch.copy_troubles_from(mut batch, input, row, written_row)
+    }
+    run.subqueries[opened.state] = state
+    .Some(batch)
+}
+
+priv fn subquery_outcome(
+    opened: OpenedSubqueries,
+    mut state: SubqueriesRun,
+    item_at: u64,
+    item: OpenedSubquery,
+    input: plan.Batch,
+    row: u64,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SubqueryOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let key: Vec<u8> = []
+    for place in item.outer {
+        if input.has_cell_troubles() {
+            if input.trouble_at(row, place) is .Some(report) { return SubqueryOutcome.Failed(report) }
+        }
+        append_value_key(mut key, input.value(row, place))
+    }
+    for entry in state.items[item_at].entries {
+        if std.bytes.eq(entry.key.view_of(), key.view_of()) { return entry.outcome.clone() }
+    }
+    let outcome = evaluate_and_run(opened, item, input, row, mut run, mut t, mut context)?
+    let entry_bytes = key.len() + outcome_bytes(outcome.clone()) + SUBQUERY_CACHE_ENTRY_BYTES
+    let entries_count = state.items[item_at].entries.len()
+    if entries_count < SUBQUERY_CACHE_ENTRIES {
+        state.items[item_at].entries.push(SubqueryCacheEntry { key, outcome: outcome.clone() })
+        state.items[item_at].bytes += entry_bytes
+    } else {
+        let place = state.items[item_at].evict_at
+        let entry = SubqueryCacheEntry { key, outcome: outcome.clone() }
+        let old = std.mem.replace(mut state.items[item_at].entries[place], move entry)
+        let old_bytes = old.key.len() + outcome_bytes(old.outcome) + SUBQUERY_CACHE_ENTRY_BYTES
+        state.items[item_at].bytes = state.items[item_at].bytes - old_bytes + entry_bytes
+        state.items[item_at].evict_at = (place + 1) % SUBQUERY_CACHE_ENTRIES
+    }
+    context.expect_room(kept_by_subqueries(state)) catch {
+        report => return SubqueryOutcome.Failed(report),
+    }
+    outcome
+}
+
+priv fn outcome_bytes(outcome: SubqueryOutcome) -> u64 {
+    match outcome {
+        SubqueryOutcome.Value(value) => value.held_bytes(),
+        SubqueryOutcome.Failed(report) => report.message.len(),
+    }
+}
+
+priv fn evaluate_and_run(
+    opened: OpenedSubqueries,
+    item: OpenedSubquery,
+    input: plan.Batch,
+    row: u64,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SubqueryOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let operator = if item.outer.is_empty() {
+        item.query.clone()
+    } else {
+        replace_outer_operator(item.query, input, row, opened.below_numbers)
+    }
+    run_subquery_operator(operator, item, input, row, mut run, mut t, mut context)?
+}
+
+priv fn run_subquery_operator(
+    operator: plan.Operator,
+    item: OpenedSubquery,
+    outer: plan.Batch,
+    outer_row: u64,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SubqueryOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    let command = run.command
+    let parameters = run.parameters.clone()
+    let child = Run { sizes, command, parameters, subqueries: [] }
+    let opened_inner = open_operator(operator, .None, mut child, mut context) catch {
+        report => return SubqueryOutcome.Failed(report),
+    }
+    if child.uses_random {
+        let bytes = std.sys.Random.bytes(16) catch {
+            std.os.Errno { .. } => fail txn.Error.NoRandomBytes
+        }
+        context.begin_random(bytes)
+    }
+    let answer = run_inner_operator(
+        opened_inner, item, outer, outer_row, mut child, mut t, mut context
+    ) catch {
+        error => {
+            close_child_run(mut child, mut t)
+            fail error
+        },
+    }
+    close_child_run(mut child, mut t)
+    answer
+}
+
+priv fn close_child_run(mut child: Run, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    for scan in child.scans {
+        if scan.read is .Some(read) { stop_range(mut t, read) }
+        for read in scan.ahead { stop_range(mut t, read) }
+    }
+}
+
+priv fn run_inner_operator(
+    opened_inner: Opened,
+    item: OpenedSubquery,
+    outer: plan.Batch,
+    outer_row: u64,
+    mut child: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SubqueryOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let kind = item.kind
+    let sizes = child.sizes
+    if kind is .Exists {
+        loop {
+            let pulled = next_batch(opened_inner, mut child, mut t, mut context, 1)?
+            let .Some(batch) = pulled else { return only_value(.Bool(false)) }
+            if batch.has_trouble() {
+                let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+                return SubqueryOutcome.Failed(report)
+            }
+            if batch.count() > 0 { return only_value(.Bool(true)) }
+        }
+    }
+    if kind is .Scalar {
+        let found = plan.ValueList.new()
+        loop {
+            let pulled = next_batch(opened_inner, mut child, mut t, mut context, 2)?
+            let .Some(batch) = pulled else {
+                if found.len() == 0 { found.push(.Null) }
+                return SubqueryOutcome.Value(found)
+            }
+            if batch.has_trouble() {
+                let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+                return SubqueryOutcome.Failed(report)
+            }
+            for row in 0..batch.count() {
+                if found.len() > 0 { return SubqueryOutcome.Failed(scalar_too_many_rows()) }
+                if batch.has_cell_troubles() {
+                    if batch.trouble_at(row, 0) is .Some(report) { return SubqueryOutcome.Failed(report) }
+                }
+                found.push(batch.value(row, 0))
+            }
+        }
+    }
+    let has_null = false
+    loop {
+        let pulled = next_batch(opened_inner, mut child, mut t, mut context, sizes.batch_rows)?
+        let .Some(batch) = pulled else {
+            if has_null { return only_value(.Null) }
+            return only_value(.Bool(kind is .All))
+        }
+        if batch.has_trouble() {
+            let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+            return SubqueryOutcome.Failed(report)
+        }
+        for row in 0..batch.count() {
+            let compared = compare_rows(item, outer, outer_row, batch, row, child.parameters, mut context) catch {
+                report => return SubqueryOutcome.Failed(report),
+            }
+            match compared {
+                .None => has_null = true,
+                .Some(is_true) => {
+                    if kind is .Any && is_true { return only_value(.Bool(true)) }
+                    if kind is .All && !is_true { return only_value(.Bool(false)) }
+                },
+            }
+        }
+    }
+}
+
+priv fn compare_rows(
+    item: OpenedSubquery,
+    outer: plan.Batch,
+    outer_row: u64,
+    inner: plan.Batch,
+    inner_row: u64,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<bool> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let .Some(comparison) = item.comparison else { return .Some(true) }
+    let width = outer.width() + inner.width()
+    let pair = plan.Batch.new(width)
+    let outer_start = outer.row_place(outer_row) * outer.width()
+    for column in 0..outer.width() { pair.values.push_from(outer.values, outer_start + column) }
+    let inner_start = inner.row_place(inner_row) * inner.width()
+    for column in 0..inner.width() { pair.values.push_from(inner.values, inner_start + column) }
+    pair.end_row()
+    plan.copy_troubles_shifted(mut pair, outer, outer_row, 0, 0)
+    plan.copy_troubles_shifted(mut pair, inner, inner_row, 0, outer.width())
+    let values = plan.ValueList.new()
+    comparison.evaluate(parameters, pair, 0, mut values, mut context)?
+    match values.at(0) {
+        .Bool(is_true) => .Some(is_true),
+        _ => .None,
+    }
+}
+
+priv fn scalar_too_many_rows() -> wire.Report {
+    executor_error("21000", "more than one row returned by a subquery used as an expression")
+}
+
+priv fn close_subqueries(mut state: SubqueriesRun) {
+    state.is_done = true
+    state.items = []
+}
+
+priv fn kept_by_subqueries(state: SubqueriesRun) -> u64 {
+    let held: u64 = 0
+    for item in state.items { held += item.bytes }
+    held
+}
+
+priv fn replace_outer_operator(
+    operator: plan.Operator,
+    outer: plan.Batch,
+    outer_row: u64,
+    numbers: Vec<u32>,
+) -> plan.Operator {
+    match operator {
+        .Rows(rows) => {
+            let replaced: Vec<Vec<plan.Expression>> = []
+            for row in rows.rows.clone() {
+                let new_row: Vec<plan.Expression> = []
+                for value in row { new_row.push(replace_outer_expression(value, outer, outer_row, numbers)) }
+                replaced.push(new_row)
+            }
+            plan.Operator.Rows(plan.Rows { rows: replaced, ..rows.clone() })
+        },
+        .FunctionRows(rows) => {
+            let replaced: Vec<plan.Expression> = []
+            for argument in rows.arguments.clone() {
+                replaced.push(replace_outer_expression(argument, outer, outer_row, numbers))
+            }
+            plan.Operator.FunctionRows(plan.FunctionRows { arguments: replaced, ..rows.clone() })
+        },
+        .Filter(filter) => {
+            let below = replace_outer_operator(filter.below, outer, outer_row, numbers)
+            let condition = replace_outer_expression(filter.condition.clone(), outer, outer_row, numbers)
+            plan.Operator.Filter(plan.Filter { below, condition })
+        },
+        .Project(project) => {
+            let below = replace_outer_operator(project.below, outer, outer_row, numbers)
+            let columns = replace_outer_columns(project.columns, outer, outer_row, numbers)
+            plan.Operator.Project(plan.Project { below, columns, ..project.clone() })
+        },
+        .SetProjection(projection) => {
+            let below = replace_outer_operator(projection.below, outer, outer_row, numbers)
+            let columns = replace_outer_columns(projection.columns, outer, outer_row, numbers)
+            plan.Operator.SetProjection(plan.SetProjection { below, columns, ..projection.clone() })
+        },
+        .Limit(limit) => {
+            let below = replace_outer_operator(limit.below, outer, outer_row, numbers)
+            let count = replace_outer_optional(limit.count.clone(), outer, outer_row, numbers)
+            let offset = replace_outer_optional(limit.offset.clone(), outer, outer_row, numbers)
+            plan.Operator.Limit(plan.Limit { below, count, offset, ..limit.clone() })
+        },
+        .Sort(sort) => {
+            let below = replace_outer_operator(sort.below.clone(), outer, outer_row, numbers)
+            plan.Operator.Sort(plan.Sort { below, ..sort.clone() })
+        },
+        .NestedLoop(nested) => {
+            let outer_plan = replace_outer_operator(nested.outer, outer, outer_row, numbers)
+            let inner_plan = replace_outer_operator(nested.inner.clone(), outer, outer_row, numbers)
+            let condition = replace_outer_optional(nested.condition.clone(), outer, outer_row, numbers)
+            plan.Operator.NestedLoop(plan.NestedLoop {
+                outer: outer_plan,
+                inner: inner_plan,
+                condition,
+                ..nested.clone()
+            })
+        },
+        .Aggregate(aggregate) => {
+            let below = replace_outer_operator(aggregate.below.clone(), outer, outer_row, numbers)
+            let keys: Vec<plan.GroupKey> = []
+            for key in aggregate.keys.clone() {
+                keys.push(plan.GroupKey {
+                    number: key.number,
+                    value: replace_outer_expression(key.value, outer, outer_row, numbers),
+                })
+            }
+            let calls: Vec<plan.AggregateCall> = []
+            for call in aggregate.calls.clone() {
+                let arguments: Vec<plan.Expression> = []
+                for argument in call.arguments.clone() {
+                    arguments.push(replace_outer_expression(argument, outer, outer_row, numbers))
+                }
+                calls.push(plan.AggregateCall { arguments, ..call.clone() })
+            }
+            plan.Operator.Aggregate(plan.Aggregate { below, keys, calls })
+        },
+        .SetRows(rows) => {
+            let left = replace_outer_operator(rows.left.clone(), outer, outer_row, numbers)
+            let right = replace_outer_operator(rows.right.clone(), outer, outer_row, numbers)
+            plan.Operator.SetRows(plan.SetRows { left, right, ..rows.clone() })
+        },
+        .Subqueries(subqueries) => {
+            let below = replace_outer_operator(subqueries.below.clone(), outer, outer_row, numbers)
+            let items: Vec<plan.SubqueryItem> = []
+            for item in subqueries.items.clone() {
+                let query = replace_outer_operator(item.query.clone(), outer, outer_row, numbers)
+                let comparison = replace_outer_optional(item.comparison.clone(), outer, outer_row, numbers)
+                items.push(plan.SubqueryItem { query, comparison, ..item.clone() })
+            }
+            plan.Operator.Subqueries(plan.Subqueries { below, items })
+        },
+        .Scan(_) | .InsertRows(_) | .DeleteRows(_) | .UpdateRows(_) | .LockRows(_) => operator.clone(),
+    }
+}
+
+priv fn replace_outer_columns(
+    columns: Vec<plan.Computed>,
+    outer: plan.Batch,
+    outer_row: u64,
+    numbers: Vec<u32>,
+) -> Vec<plan.Computed> {
+    columns.map({ column =>
+        plan.Computed {
+            number: column.number,
+            value: replace_outer_expression(column.value, outer, outer_row, numbers),
+        }
+    })
+}
+
+priv fn replace_outer_optional(
+    value: Option<plan.Expression>,
+    outer: plan.Batch,
+    outer_row: u64,
+    numbers: Vec<u32>,
+) -> Option<plan.Expression> {
+    match value {
+        .Some(written) => .Some(replace_outer_expression(written, outer, outer_row, numbers)),
+        .None => .None,
+    }
+}
+
+priv fn replace_outer_expression(
+    expression: plan.Expression,
+    outer: plan.Batch,
+    outer_row: u64,
+    numbers: Vec<u32>,
+) -> plan.Expression {
+    match expression {
+        .Outer { number, type, at } => {
+            let place = numbers.find_index({ other => other == number })
+            if place is .Some(at_place) {
+                let value = outer.value(outer_row, at_place).clone()
+                if value is .Null {
+                    return .Constant { stored: .None, type, at }
+                }
+                let stored: Vec<u8> = Vec.with_capacity(value.stored_size())
+                value.write(mut stored)
+                return .Constant { stored: .Some(stored), type, at }
+            }
+            .Outer { number, type, at }
+        },
+        .Call(call) => {
+            let arguments: Vec<plan.Expression> = []
+            for argument in call.arguments.clone() {
+                arguments.push(replace_outer_expression(argument, outer, outer_row, numbers))
+            }
+            .Call(plan.Call { arguments, ..call.clone() })
+        },
+        .Relabel { operand, type, is_explicit, at } => .Relabel {
+            operand: replace_outer_expression(operand, outer, outer_row, numbers),
+            type,
+            is_explicit,
+            at,
+        },
+        .ViaText { operand, type, is_explicit, at } => .ViaText {
+            operand: replace_outer_expression(operand, outer, outer_row, numbers),
+            type,
+            is_explicit,
+            at,
+        },
+        .Collate { operand, type, at } => .Collate {
+            operand: replace_outer_expression(operand, outer, outer_row, numbers),
+            type,
+            at,
+        },
+        .And { parts, at } => {
+            let replaced: Vec<plan.Expression> = []
+            for part in parts { replaced.push(replace_outer_expression(part, outer, outer_row, numbers)) }
+            .And { parts: replaced, at }
+        },
+        .Or { parts, at } => {
+            let replaced: Vec<plan.Expression> = []
+            for part in parts { replaced.push(replace_outer_expression(part, outer, outer_row, numbers)) }
+            .Or { parts: replaced, at }
+        },
+        .Not { operand, at } => .Not {
+            operand: replace_outer_expression(operand, outer, outer_row, numbers),
+            at,
+        },
+        .IsNull { operand, is_negated, at } => .IsNull {
+            operand: replace_outer_expression(operand, outer, outer_row, numbers),
+            is_negated,
+            at,
+        },
+        .Case { operand, branches, otherwise, type, at } => {
+            let replaced_operand = replace_outer_optional(operand, outer, outer_row, numbers)
+            let replaced_branches: Vec<plan.CaseBranch> = []
+            for branch in branches {
+                replaced_branches.push(plan.CaseBranch {
+                    condition: replace_outer_expression(branch.condition, outer, outer_row, numbers),
+                    result: replace_outer_expression(branch.result, outer, outer_row, numbers),
+                })
+            }
+            .Case {
+                operand: replaced_operand,
+                branches: replaced_branches,
+                otherwise: replace_outer_expression(otherwise, outer, outer_row, numbers),
+                type,
+                at,
+            }
+        },
+        .Coalesce { choices, type, at } => {
+            let replaced: Vec<plan.Expression> = []
+            for choice in choices { replaced.push(replace_outer_expression(choice, outer, outer_row, numbers)) }
+            .Coalesce { choices: replaced, type, at }
+        },
+        .Extreme { is_greatest, arguments, function, type, at, collation_indeterminate } => {
+            let replaced: Vec<plan.Expression> = []
+            for argument in arguments { replaced.push(replace_outer_expression(argument, outer, outer_row, numbers)) }
+            .Extreme { is_greatest, arguments: replaced, function, type, at, collation_indeterminate }
+        },
+        .IsDistinct(call) => {
+            let arguments: Vec<plan.Expression> = []
+            for argument in call.arguments.clone() {
+                arguments.push(replace_outer_expression(argument, outer, outer_row, numbers))
+            }
+            .IsDistinct(plan.Call { arguments, ..call.clone() })
+        },
+        .InList(list) => {
+            let operand = replace_outer_expression(list.operand.clone(), outer, outer_row, numbers)
+            let items: Vec<plan.Expression> = []
+            for item in list.items.clone() {
+                items.push(replace_outer_expression(item, outer, outer_row, numbers))
+            }
+            .InList(plan.InList { operand, items, ..list.clone() })
+        },
+        .Constant { .. } | .Parameter { .. } | .Column { .. } | .CaseTest { .. }
+        | .Subquery { .. } => expression.clone(),
+    }
+}
