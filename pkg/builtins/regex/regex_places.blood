@@ -1,0 +1,936 @@
+// Parts are ported to Blood from src/backend/regex/regexec.c and src/backend/utils/adt/regexp.c of PostgreSQL 18.6, and modified by the Tenax authors.
+// Copyright (c) 1998, 1999 Henry Spencer.  All rights reserved.
+// Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+// Portions Copyright (c) 1994, Regents of the University of California
+namespace builtins
+
+priv const REGEX_FLAG_LONGER: u8 = 1
+priv const REGEX_FLAG_SHORTER: u8 = 2
+priv const REGEX_FLAG_MIXED: u8 = 4
+priv const REGEX_FLAG_CAP: u8 = 8
+
+pub struct RegexText {
+    pub chars: Vec<u32>
+    pub offsets: Vec<u64>
+}
+
+pub struct RegexFound {
+    pub found: bool
+    pub spans: Vec<u64>
+}
+
+pub struct RegexPattern {
+    pub program: RegexProgram
+    pub groups: u32
+    pub shorter: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegexSeed {
+    instruction: u64
+    start: u64
+}
+
+@derive(Eq, Show)
+pub struct RegexSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn regex_text(bytes: [u8], context: Context) -> RegexText fails { wire.Report } {
+    context.expect_room(12 * bytes.len())?
+    let chars: Vec<u32> = []
+    let offsets: Vec<u64> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        offsets.push(at)
+        let decoded = regex_decode(bytes, at)
+        chars.push(decoded.codepoint)
+        at += decoded.width
+    }
+    offsets.push(bytes.len())
+    RegexText { chars, offsets }
+}
+
+pub fn regex_group_count(node: RegexNode) -> u32 {
+    match node {
+        .Group { number, node: child } => {
+            let inner = regex_group_count(child)
+            if number > inner { number } else { inner }
+        },
+        .Sequence(parts) => {
+            let count: u32 = 0
+            for part in parts { count = std.num.max(count, regex_group_count(part)) }
+            count
+        },
+        .Alternative(branches) => {
+            let count: u32 = 0
+            for branch in branches { count = std.num.max(count, regex_group_count(branch)) }
+            count
+        },
+        .Repeat { node: child, .. } => regex_group_count(child),
+        _ => 0,
+    }
+}
+
+pub fn regex_node_flags(node: RegexNode) -> u8 {
+    match node {
+        .Empty | .Literal(_) | .Set(_) | .Any | .AnyNotNewline | .Start | .LineStart | .End | .LineEnd
+        | .TextStart | .TextEnd | .WordStart | .WordEnd | .WordBoundary | .NotWordBoundary => 0,
+        .Group { number, node: child } => {
+            let inner = regex_node_flags(child)
+            if number > 0 { inner | REGEX_FLAG_CAP } else { inner }
+        },
+        .Sequence(parts) => {
+            let flags: u8 = 0
+            for part in parts { flags = regex_flag_combine(flags, regex_node_flags(part)) }
+            flags
+        },
+        .Alternative(branches) => {
+            if branches.len() == 1 {
+                regex_node_flags(branches[0].clone())
+            } else {
+                let flags: u8 = REGEX_FLAG_LONGER
+                for branch in branches { flags = flags | regex_flag_up(flags | regex_node_flags(branch)) }
+                flags
+            }
+        },
+        .Repeat { node: child, max, greedy, passes_preference, .. } => {
+            if max == .Some(0) {
+                0
+            } else {
+                let child_flags = regex_node_flags(child)
+                let qprefer: u8 = if passes_preference {
+                    0
+                } else if greedy {
+                    REGEX_FLAG_LONGER
+                } else {
+                    REGEX_FLAG_SHORTER
+                }
+                regex_flag_combine(qprefer, child_flags)
+            }
+        },
+    }
+}
+
+priv fn regex_flag_up(flags: u8) -> u8 {
+    let up = flags & (REGEX_FLAG_MIXED | REGEX_FLAG_CAP)
+    if (flags & REGEX_FLAG_LONGER) != 0 && (flags & REGEX_FLAG_SHORTER) != 0 {
+        up | REGEX_FLAG_MIXED
+    } else {
+        up
+    }
+}
+
+priv fn regex_flag_combine(first: u8, second: u8) -> u8 {
+    let first_pref = first & (REGEX_FLAG_LONGER | REGEX_FLAG_SHORTER)
+    let second_pref = second & (REGEX_FLAG_LONGER | REGEX_FLAG_SHORTER)
+    let pref = if first_pref != 0 { first_pref } else { second_pref }
+    let both = first | second
+    let mixed = if (both & REGEX_FLAG_LONGER) != 0 && (both & REGEX_FLAG_SHORTER) != 0 {
+        REGEX_FLAG_MIXED
+    } else {
+        both & REGEX_FLAG_MIXED
+    }
+    pref | mixed | (both & REGEX_FLAG_CAP)
+}
+
+pub fn regex_compile_pattern(node: RegexNode) -> RegexPattern fails { wire.Report } {
+    let program = regex_program(node.clone())?
+    let groups = regex_group_count(node)
+    let shorter = (regex_node_flags(node) & REGEX_FLAG_SHORTER) != 0
+    RegexPattern { program, groups, shorter }
+}
+
+pub fn regex_find(
+    node: RegexNode,
+    pattern: RegexPattern,
+    chars: [u32],
+    start: u64,
+    want_groups: bool,
+    mut context: Context,
+) -> RegexFound needs { types.StopSign } fails { wire.Report } {
+    if start > chars.len() { return RegexFound { found: false, spans: [] } }
+    let found = regex_search_overall(pattern.program, chars, start, pattern.shorter, mut context)?
+    if found is .None { return RegexFound { found: false, spans: [] } }
+    let .Some(span) = found else { return RegexFound { found: false, spans: [] } }
+    let spans: Vec<u64> = Vec.filled(2 * (pattern.groups.to_u64() + 1), std.u64.MAX)
+    spans[0] = span.start
+    spans[1] = span.end
+    if want_groups && pattern.groups > 0 {
+        regex_dissect_node(chars, node, span.start, span.end, mut spans, mut context)?
+    }
+    RegexFound { found: true, spans }
+}
+
+priv fn regex_assertion_at(assertion: RegexAssertion, chars: [u32], at: u64) -> bool {
+    let has_previous = at > 0
+    let previous: u32 = if has_previous { chars[at - 1] } else { 0 }
+    let has_next = at < chars.len()
+    let current: u32 = if has_next { chars[at] } else { 0 }
+    regex_assertion_holds(assertion, has_previous, previous, has_next, current)
+}
+
+priv fn regex_instruction_takes(program: RegexProgram, index: u64, character: u32) -> bool {
+    match program.instructions[index] {
+        .Literal(codepoint) => codepoint == character,
+        .Set(at) => regex_set_matches(program.sets[at], character),
+        .Any => true,
+        .AnyNotNewline => character != '\n',
+        _ => false,
+    }
+}
+
+priv fn regex_search_overall(
+    program: RegexProgram,
+    chars: [u32],
+    start_search: u64,
+    shorter: bool,
+    mut context: Context,
+) -> Option<RegexSpan> needs { types.StopSign } fails { wire.Report } {
+    let length = chars.len()
+    if start_search > length { return .None }
+    let count = program.instructions.len()
+    let visited: Vec<u64> = Vec.filled(count, 0)
+    let frontier: Vec<RegexSeed> = []
+    let active: Vec<RegexSeed> = []
+    let stack: Vec<u64> = []
+    let generation: u64 = 0
+    let best_found = false
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    let position = start_search
+    let running = true
+    while running {
+        generation += 1
+        active.clear()
+        let work: u64 = 1
+        let source_count = frontier.len() + 1
+        for chosen in 0..source_count {
+            let source: RegexSeed = if chosen < frontier.len() {
+                frontier[chosen]
+            } else {
+                RegexSeed { instruction: 0, start: position }
+            }
+            if visited[source.instruction] == generation { continue }
+            stack.clear()
+            stack.push(source.instruction)
+            while stack.try_pop() is .Some(index) {
+                if visited[index] == generation { continue }
+                visited[index] = generation
+                work += 1
+                match program.instructions[index] {
+                    .Match => {
+                        if !best_found || source.start < best_start {
+                            best_found = true
+                            best_start = source.start
+                            best_end = position
+                        } else if source.start == best_start {
+                            if shorter {
+                                if position < best_end { best_end = position }
+                            } else {
+                                if position > best_end { best_end = position }
+                            }
+                        }
+                    },
+                    .Jump(target) => stack.push(target),
+                    .Split(first, second) => {
+                        stack.push(first)
+                        stack.push(second)
+                    },
+                    .Assert(assertion) => {
+                        if regex_assertion_at(assertion, chars, position) { stack.push(index + 1) }
+                    },
+                    .Literal(_) | .Set(_) | .Any | .AnyNotNewline => {
+                        active.push(RegexSeed { instruction: index, start: source.start })
+                    },
+                }
+            }
+        }
+        if context.effort.needs_look(work) { obey_stop_sign()? }
+        if position == length {
+            running = false
+        } else {
+            frontier.clear()
+            let current = chars[position]
+            for seed in active {
+                if regex_instruction_takes(program, seed.instruction, current) {
+                    frontier.push(RegexSeed { instruction: seed.instruction + 1, start: seed.start })
+                }
+            }
+            position += 1
+            if best_found && (frontier.is_empty() || frontier[0].start > best_start
+                || (shorter && frontier[0].start == best_start)) {
+                running = false
+            }
+        }
+    }
+    if best_found { .Some(RegexSpan { start: best_start, end: best_end }) } else { .None }
+}
+
+priv fn regex_forward_ends(
+    program: RegexProgram,
+    chars: [u32],
+    start: u64,
+    high: u64,
+    mut context: Context,
+) -> Vec<u8> needs { types.StopSign } fails { wire.Report } {
+    let result: Vec<u8> = Vec.filled(high - start + 1, 0)
+    let count = program.instructions.len()
+    let visited: Vec<u64> = Vec.filled(count, 0)
+    let seeds: Vec<u64> = []
+    let active: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let generation: u64 = 0
+    seeds.push(0)
+    let position = start
+    let running = true
+    while running {
+        generation += 1
+        active.clear()
+        stack.clear()
+        for seed in seeds { stack.push(seed) }
+        let work: u64 = 1
+        let accepted = false
+        while stack.try_pop() is .Some(index) {
+            if visited[index] == generation { continue }
+            visited[index] = generation
+            work += 1
+            match program.instructions[index] {
+                .Match => accepted = true,
+                .Jump(target) => stack.push(target),
+                .Split(first, second) => {
+                    stack.push(first)
+                    stack.push(second)
+                },
+                .Assert(assertion) => {
+                    if regex_assertion_at(assertion, chars, position) { stack.push(index + 1) }
+                },
+                .Literal(_) | .Set(_) | .Any | .AnyNotNewline => active.push(index),
+            }
+        }
+        if context.effort.needs_look(work) { obey_stop_sign()? }
+        if accepted { result[position - start] = 1 }
+        if position >= high {
+            running = false
+        } else {
+            seeds.clear()
+            let current = chars[position]
+            for index in active {
+                if regex_instruction_takes(program, index, current) { seeds.push(index + 1) }
+            }
+            if seeds.is_empty() {
+                running = false
+            } else {
+                position += 1
+            }
+        }
+    }
+    result
+}
+
+priv fn regex_reverse_closure(
+    program: RegexProgram,
+    chars: [u32],
+    position: u64,
+    good_next: Vec<u8>,
+    mut good: Vec<u8>,
+    mut queue: Vec<u64>,
+    consuming: Vec<u64>,
+    rev: Vec<Vec<u64>>,
+    match_index: u64,
+    has_match: bool,
+    may_end: bool,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    let count = good.len()
+    for at in 0..count { good[at] = 0 }
+    queue.clear()
+    if has_match && may_end {
+        good[match_index] = 1
+        queue.push(match_index)
+    }
+    if position < chars.len() {
+        let current = chars[position]
+        for at in 0..consuming.len() {
+            let index = consuming[at]
+            if good_next[index + 1] != 0 && regex_instruction_takes(program, index, current) {
+                if good[index] == 0 {
+                    good[index] = 1
+                    queue.push(index)
+                }
+            }
+        }
+    }
+    let work = count + consuming.len()
+    while queue.try_pop() is .Some(index) {
+        work += 1
+        for at in 0..rev[index].len() {
+            let pred = rev[index][at]
+            if good[pred] == 0 {
+                let allowed = match program.instructions[pred] {
+                    .Assert(assertion) => regex_assertion_at(assertion, chars, position),
+                    _ => true,
+                }
+                if allowed {
+                    good[pred] = 1
+                    queue.push(pred)
+                }
+            }
+        }
+    }
+    if context.effort.needs_look(work) { obey_stop_sign()? }
+}
+
+priv fn regex_backward_bits(
+    program: RegexProgram,
+    chars: [u32],
+    low: u64,
+    high: u64,
+    target: [u8],
+    mut context: Context,
+) -> Vec<u8> needs { types.StopSign } fails { wire.Report } {
+    let result: Vec<u8> = Vec.filled(high - low + 1, 0)
+    let count = program.instructions.len()
+    let rev: Vec<Vec<u64>> = []
+    for _ in 0..count { rev.push([]) }
+    let consuming: Vec<u64> = []
+    let match_index: u64 = 0
+    let has_match = false
+    for index in 0..count {
+        match program.instructions[index] {
+            .Split(first, second) => {
+                rev[first].push(index)
+                rev[second].push(index)
+            },
+            .Jump(target_at) => rev[target_at].push(index),
+            .Assert(_) => {
+                if index + 1 < count { rev[index + 1].push(index) }
+            },
+            .Match => {
+                match_index = index
+                has_match = true
+            },
+            .Literal(_) | .Set(_) | .Any | .AnyNotNewline => consuming.push(index),
+        }
+    }
+    let good_next: Vec<u8> = Vec.filled(count, 0)
+    let good: Vec<u8> = Vec.filled(count, 0)
+    let queue: Vec<u64> = []
+    let position = high
+    let running = true
+    while running {
+        regex_reverse_closure(
+            program,
+            chars,
+            position,
+            good_next,
+            mut good,
+            mut queue,
+            consuming,
+            rev,
+            match_index,
+            has_match,
+            target[position - low] != 0,
+            mut context,
+        )?
+        std.mem.swap(mut good, mut good_next)
+        if good_next[0] != 0 { result[position - low] = 1 }
+        if position == low {
+            running = false
+        } else {
+            position -= 1
+        }
+    }
+    result
+}
+
+priv fn regex_clear_captures(node: RegexNode, mut spans: Vec<u64>) {
+    match node {
+        .Group { number, node: child } => {
+            if number > 0 {
+                let at = number.to_u64() * 2
+                spans[at] = std.u64.MAX
+                spans[at + 1] = std.u64.MAX
+            }
+            regex_clear_captures(child, mut spans)
+        },
+        .Sequence(parts) => {
+            for part in parts { regex_clear_captures(part, mut spans) }
+        },
+        .Alternative(branches) => {
+            for branch in branches { regex_clear_captures(branch, mut spans) }
+        },
+        .Repeat { node: child, .. } => regex_clear_captures(child, mut spans),
+        _ => (),
+    }
+}
+
+priv fn regex_program_matches_exact(
+    program: RegexProgram,
+    chars: [u32],
+    begin: u64,
+    end: u64,
+    mut context: Context,
+) -> bool needs { types.StopSign } fails { wire.Report } {
+    let ends = regex_forward_ends(program, chars, begin, end, mut context)?
+    ends[end - begin] != 0
+}
+
+priv fn regex_dissect_node(
+    chars: [u32],
+    node: RegexNode,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    if (regex_node_flags(node) & REGEX_FLAG_CAP) == 0 { return }
+    match node {
+        .Group { number, node: child } => {
+            regex_dissect_node(chars, child, begin, end, mut spans, mut context)?
+            if number > 0 {
+                let at = number.to_u64() * 2
+                spans[at] = begin
+                spans[at + 1] = end
+            }
+        },
+        .Sequence(parts) => regex_dissect_sequence(chars, parts, begin, end, mut spans, mut context)?,
+        .Alternative(branches) => regex_dissect_alternative(chars, branches, begin, end, mut spans, mut context)?,
+        .Repeat { node: child, min, max, greedy, passes_preference } => {
+            regex_dissect_repeat(
+                chars,
+                child,
+                min,
+                max,
+                greedy,
+                passes_preference,
+                begin,
+                end,
+                mut spans,
+                mut context,
+            )?
+        },
+        _ => (),
+    }
+}
+
+priv fn regex_dissect_alternative(
+    chars: [u32],
+    branches: Vec<RegexNode>,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    if branches.len() == 1 {
+        regex_dissect_node(chars, branches[0].clone(), begin, end, mut spans, mut context)?
+        return
+    }
+    let chosen: Option<u64> = .None
+    for at in 0..branches.len() {
+        let branch = branches[at].clone()
+        let program = regex_program(branch)?
+        if regex_program_matches_exact(program, chars, begin, end, mut context)? {
+            chosen = .Some(at)
+            break
+        }
+    }
+    if chosen is .Some(at) {
+        regex_dissect_node(chars, branches[at].clone(), begin, end, mut spans, mut context)?
+    }
+}
+
+priv fn regex_dissect_sequence(
+    chars: [u32],
+    parts: Vec<RegexNode>,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    let k = parts.len()
+    if k == 0 { return }
+    if k == 1 {
+        regex_dissect_node(chars, parts[0].clone(), begin, end, mut spans, mut context)?
+        return
+    }
+    let places = end - begin + 1
+    context.expect_room((k + 1) * places)?
+    let sets: Vec<Vec<u8>> = []
+    for _ in 0..k { sets.push([]) }
+    sets.push(Vec.filled(places, 0))
+    sets[k][end - begin] = 1
+    let index = k
+    while index > 0 {
+        index -= 1
+        let program = regex_program(parts[index].clone())?
+        sets[index] = regex_backward_bits(program, chars, begin, end, sets[index + 1], mut context)?
+    }
+    let current = begin
+    for at in 0..k {
+        let part = parts[at].clone()
+        let program = regex_program(part)?
+        let ends = regex_forward_ends(program, chars, current, end, mut context)?
+        let prefer_short = (regex_node_flags(part) & REGEX_FLAG_SHORTER) != 0
+        let mid: u64 = 0
+        let found = false
+        if prefer_short {
+            let q = current
+            while q <= end {
+                if ends[q - current] != 0 && sets[at + 1][q - begin] != 0 {
+                    mid = q
+                    found = true
+                    break
+                }
+                q += 1
+            }
+        } else {
+            let q = end
+            while true {
+                if ends[q - current] != 0 && sets[at + 1][q - begin] != 0 {
+                    mid = q
+                    found = true
+                    break
+                }
+                if q == current { break }
+                q -= 1
+            }
+        }
+        if !found { fail function_error("XX000", "regular expression match is inconsistent") }
+        regex_dissect_node(chars, part, current, mid, mut spans, mut context)?
+        current = mid
+    }
+}
+
+priv fn regex_longest_child_end(
+    program: RegexProgram,
+    chars: [u32],
+    start: u64,
+    limit: u64,
+    mut context: Context,
+) -> Option<u64> needs { types.StopSign } fails { wire.Report } {
+    if start > limit { return .None }
+    let ends = regex_forward_ends(program, chars, start, limit, mut context)?
+    let q = limit
+    while true {
+        if ends[q - start] != 0 { return .Some(q) }
+        if q == start { break }
+        q -= 1
+    }
+    .None
+}
+
+priv fn regex_shortest_child_end(
+    program: RegexProgram,
+    chars: [u32],
+    start: u64,
+    lower: u64,
+    limit: u64,
+    mut context: Context,
+) -> Option<u64> needs { types.StopSign } fails { wire.Report } {
+    let minimum = std.num.max(start, lower)
+    if minimum > limit { return .None }
+    let count = program.instructions.len()
+    let visited: Vec<u64> = Vec.filled(count, 0)
+    let seeds: Vec<u64> = []
+    let active: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let generation: u64 = 0
+    seeds.push(0)
+    let position = start
+    let running = true
+    let found: Option<u64> = .None
+    while running {
+        generation += 1
+        active.clear()
+        stack.clear()
+        for seed in seeds { stack.push(seed) }
+        let work: u64 = 1
+        let accepted = false
+        while stack.try_pop() is .Some(index) {
+            if visited[index] == generation { continue }
+            visited[index] = generation
+            work += 1
+            match program.instructions[index] {
+                .Match => accepted = true,
+                .Jump(target) => stack.push(target),
+                .Split(first, second) => {
+                    stack.push(first)
+                    stack.push(second)
+                },
+                .Assert(assertion) => {
+                    if regex_assertion_at(assertion, chars, position) { stack.push(index + 1) }
+                },
+                .Literal(_) | .Set(_) | .Any | .AnyNotNewline => active.push(index),
+            }
+        }
+        if context.effort.needs_look(work) { obey_stop_sign()? }
+        if accepted && position >= minimum {
+            found = .Some(position)
+            running = false
+        } else if position >= limit {
+            running = false
+        } else {
+            seeds.clear()
+            let current = chars[position]
+            for index in active {
+                if regex_instruction_takes(program, index, current) { seeds.push(index + 1) }
+            }
+            if seeds.is_empty() {
+                running = false
+            } else {
+                position += 1
+            }
+        }
+    }
+    found
+}
+
+priv fn regex_dissect_repeat(
+    chars: [u32],
+    child: RegexNode,
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    passes_preference: bool,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    if max == .Some(0) { return }
+    let child_flags = regex_node_flags(child)
+    let qprefer: u8 = if passes_preference {
+        0
+    } else if greedy {
+        REGEX_FLAG_LONGER
+    } else {
+        REGEX_FLAG_SHORTER
+    }
+    let node_flags = regex_flag_combine(qprefer, child_flags)
+    let child_shorter = (child_flags & REGEX_FLAG_SHORTER) != 0
+    if min >= 1 {
+        let prefix_min = min - 1
+        let prefix_max: Option<u32> = match max {
+            .None => .None,
+            .Some(limit) => .Some(limit - 1),
+        }
+        let prefix_node = RegexNode.Repeat {
+            node: child.clone(),
+            min: prefix_min,
+            max: prefix_max,
+            greedy: true,
+            passes_preference: true,
+        }
+        let prefix_program = regex_program(prefix_node)?
+        let child_program = regex_program(child.clone())?
+        let prefix_ends = regex_forward_ends(prefix_program, chars, begin, end, mut context)?
+        let target: Vec<u8> = Vec.filled(end - begin + 1, 0)
+        target[end - begin] = 1
+        let child_starts = regex_backward_bits(child_program, chars, begin, end, target, mut context)?
+        let prefer_short = (node_flags & REGEX_FLAG_SHORTER) != 0
+        let mid: u64 = 0
+        let found = false
+        if prefer_short {
+            let q = begin
+            while q <= end {
+                if prefix_ends[q - begin] != 0 && child_starts[q - begin] != 0 {
+                    mid = q
+                    found = true
+                    break
+                }
+                q += 1
+            }
+        } else {
+            let q = end
+            while true {
+                if prefix_ends[q - begin] != 0 && child_starts[q - begin] != 0 {
+                    mid = q
+                    found = true
+                    break
+                }
+                if q == begin { break }
+                q -= 1
+            }
+        }
+        if !found { fail function_error("XX000", "regular expression match is inconsistent") }
+        regex_clear_captures(child, mut spans)
+        regex_dissect_node(chars, child, mid, end, mut spans, mut context)?
+        return
+    }
+    let child_program = regex_program(child.clone())?
+    if child_shorter {
+        regex_iterate_shortest(chars, child, child_program, max, begin, end, mut spans, mut context)?
+    } else {
+        regex_iterate_longest(chars, child, child_program, max, begin, end, mut spans, mut context)?
+    }
+}
+
+priv fn regex_iterate_longest(
+    chars: [u32],
+    child: RegexNode,
+    program: RegexProgram,
+    max: Option<u32>,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    let min_matches: u64 = 1
+    let span = end - begin
+    let cap = match max {
+        .None => span,
+        .Some(limit) => std.num.min(span, limit.to_u64()),
+    }
+    let max_matches = std.num.max(cap, min_matches)
+    context.expect_room(8 * (max_matches + 1))?
+    let endpts: Vec<u64> = Vec.filled(max_matches + 1, 0)
+    endpts[0] = begin
+    let k: u64 = 1
+    let limit = end
+    let accepted = false
+    let finished = false
+    while !finished && k > 0 {
+        let backtrack = false
+        let advance = false
+        let matched = regex_longest_child_end(program, chars, endpts[k - 1], limit, mut context)?
+        if matched is .Some(value) {
+            endpts[k] = value
+            if value != end {
+                if k >= max_matches {
+                    backtrack = true
+                } else if value == endpts[k - 1] && (k >= min_matches || min_matches - k < end - value) {
+                    backtrack = true
+                } else {
+                    advance = true
+                }
+            } else if k < min_matches {
+                backtrack = true
+            } else {
+                accepted = true
+                finished = true
+            }
+        } else {
+            backtrack = true
+        }
+        if finished { break }
+        if advance {
+            k += 1
+            limit = end
+            continue
+        }
+        if backtrack {
+            k -= 1
+            let searching = true
+            while searching && k > 0 {
+                let previous_end = endpts[k - 1]
+                if endpts[k] > previous_end {
+                    limit = endpts[k] - 1
+                    if limit > previous_end || (k < min_matches && min_matches - k >= end - previous_end) {
+                        searching = false
+                    } else {
+                        k -= 1
+                    }
+                } else {
+                    k -= 1
+                }
+            }
+            if searching { finished = true }
+        }
+    }
+    if accepted {
+        for step in 1..=k {
+            regex_clear_captures(child, mut spans)
+            regex_dissect_node(chars, child, endpts[step - 1], endpts[step], mut spans, mut context)?
+        }
+    } else {
+        regex_clear_captures(child, mut spans)
+        if begin != end { fail function_error("XX000", "regular expression match is inconsistent") }
+    }
+}
+
+priv fn regex_iterate_shortest(
+    chars: [u32],
+    child: RegexNode,
+    program: RegexProgram,
+    max: Option<u32>,
+    begin: u64,
+    end: u64,
+    mut spans: Vec<u64>,
+    mut context: Context,
+) needs { types.StopSign } fails { wire.Report } {
+    if begin == end {
+        regex_clear_captures(child, mut spans)
+        return
+    }
+    let min_matches: u64 = 1
+    let span = end - begin
+    let cap = match max {
+        .None => span,
+        .Some(limit) => std.num.min(span, limit.to_u64()),
+    }
+    let max_matches = std.num.max(cap, min_matches)
+    context.expect_room(8 * (max_matches + 1))?
+    let endpts: Vec<u64> = Vec.filled(max_matches + 1, 0)
+    endpts[0] = begin
+    let k: u64 = 1
+    let limit = begin
+    let accepted = false
+    let finished = false
+    while !finished && k > 0 {
+        let start_pos = endpts[k - 1]
+        if limit == start_pos && limit != end && (k >= min_matches || min_matches - k < end - limit) {
+            limit += 1
+        }
+        if k >= max_matches { limit = end }
+        let matched = regex_shortest_child_end(program, chars, start_pos, limit, end, mut context)?
+        let backtrack = false
+        let advance = false
+        if matched is .Some(value) {
+            endpts[k] = value
+            if value != end {
+                if k >= max_matches {
+                    backtrack = true
+                } else {
+                    advance = true
+                }
+            } else if k < min_matches {
+                backtrack = true
+            } else {
+                accepted = true
+                finished = true
+            }
+        } else {
+            backtrack = true
+        }
+        if finished { break }
+        if advance {
+            k += 1
+            limit = endpts[k - 1]
+            continue
+        }
+        if backtrack {
+            k -= 1
+            let searching = true
+            while searching && k > 0 {
+                if endpts[k] < end {
+                    limit = endpts[k] + 1
+                    searching = false
+                } else {
+                    k -= 1
+                }
+            }
+            if searching { finished = true }
+        }
+    }
+    if accepted {
+        for step in 1..=k {
+            regex_clear_captures(child, mut spans)
+            regex_dissect_node(chars, child, endpts[step - 1], endpts[step], mut spans, mut context)?
+        }
+    } else {
+        regex_clear_captures(child, mut spans)
+        fail function_error("XX000", "regular expression match is inconsistent")
+    }
+}
