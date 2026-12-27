@@ -1,0 +1,169 @@
+namespace server
+
+priv const FETCH_ALL_COUNT: i64 = 9_223_372_036_854_775_807
+
+priv fn missing_cursor(name: str) -> wire.Report {
+    server_error("34000", "cursor \"${name}\" does not exist")
+}
+
+priv fn cursor_number(b: Backend, name: str) -> Option<u64> {
+    let wanted = std.bytes.of_str(name)
+    b.portals.find_index({ portal => portal.is_kept && portal.name == wanted })
+}
+
+priv fn cursor_columns(b: Backend, name: str) -> Option<Vec<plan.OutputColumn>> {
+    let .Some(number) = cursor_number(b, name) else { return .None }
+    b.portals[number].columns.clone()
+}
+
+priv fn start_declare_cursor(
+    mut b: Backend,
+    portal: Portal,
+    wanted: parser.DeclareCursor,
+    in_block: bool,
+) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if !in_block { fail server_error("25P01", "DECLARE CURSOR can only be used in transaction blocks") }
+    if wanted.is_scroll { fail unsupported("SCROLL in DECLARE") }
+    if wanted.is_hold { fail unsupported("WITH HOLD in DECLARE") }
+    if wanted.is_binary { fail unsupported("BINARY in DECLARE") }
+    if cursor_number(b, wanted.name) is .Some(_) {
+        fail server_error("42P03", "cursor \"${wanted.name}\" already exists")
+    }
+    b.has_queried = true
+    let bytes = written_bytes(b, portal)
+    b.memory.grow(bytes)?
+    let prepared = prepared_query(mut b, portal.fingerprint, wanted.query.clone(), .NotAllowed)?
+    let shell = Portal {
+        name: std.bytes.of_str(wanted.name),
+        is_kept: true,
+        fingerprint: portal.fingerprint,
+        bytes,
+        ..no_portal()
+    }
+    let made = portal_from(mut b, prepared, move shell) catch { event => fail report_of(event) }
+    if only_reads(made) { made.command = .Some(b.begin_command()) }
+    let number = b.portals.find_index({ known => !known.is_kept }) ?? b.portals.len()
+    if number == b.portals.len() { b.portals.push(no_portal()) }
+    b.put_portal(number, made)
+    let rows = only_notices(mut b)
+    rows.told.push(.DeclaredPortal {
+        name: std.bytes.of_str(wanted.name),
+        number,
+        kind: .Some(.Other),
+        returns_rows: true,
+    })
+    rows
+}
+
+priv fn start_close_cursor(mut b: Backend, wanted: parser.CloseCursor) -> PortalRows fails { wire.Report } {
+    let rows = only_notices(mut b)
+    match wanted.name {
+        .Some(name) => {
+            if cursor_number(b, name) is .None { fail missing_cursor(name) }
+            rows.told.push(.ClosedPortal { name: std.bytes.of_str(name) })
+        },
+        .None => rows.told.push(.ClosedAllPortals),
+    }
+    rows
+}
+
+priv fn start_fetch(mut b: Backend, fetch: parser.Fetch, in_block: bool) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let .Some(number) = cursor_number(b, fetch.name) else { fail missing_cursor(fetch.name) }
+    if b.portals[number].has_failed { fail server_error("55000", "portal \"${fetch.name}\" cannot be run") }
+    match fetch.direction {
+        .Forward => if fetch.count <= 0 { fail unsupported("FETCH of no row or backward") },
+        .Backward => fail unsupported("FETCH BACKWARD"),
+        .Absolute => fail unsupported("FETCH ABSOLUTE"),
+        .Relative => fail unsupported("FETCH RELATIVE"),
+    }
+    let portal = std.mem.replace(mut b.portals[number], Portal { is_kept: true, ..no_portal() })
+    let before = portal_bytes(portal)
+    let answer = try { fetched_rows(mut b, mut portal, fetch, in_block)? }
+    if answer is .Err(_) {
+        end_portal(mut b, mut portal)
+        portal.has_failed = true
+    }
+    b.memory.portals -= before
+    b.put_portal(number, portal)
+    answer?
+}
+
+priv fn fetched_rows(mut b: Backend, mut portal: Portal, fetch: parser.Fetch, in_block: bool) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let begun = std.mem.take(mut portal.rows)
+    let rows = match move begun {
+        .Some(known) => known,
+        .None => start_rows(mut b, portal, in_block, false)?,
+    }
+    let wanted: u64 = if fetch.count == FETCH_ALL_COUNT { std.u64.MAX } else { fetch.count.to_u64() }
+    let taken = try { take_rows(mut b, mut rows, wanted, !fetch.is_move)? }
+    portal.rows = .Some(rows)
+    taken?
+}
+
+priv fn take_rows(mut b: Backend, mut rows: PortalRows, wanted: u64, keeps_rows: bool) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let kept: Vec<KeptBatch> = []
+    let taken: u64 = 0
+    take_kept(mut b, mut rows, wanted, keeps_rows, mut taken, mut kept)?
+    if taken < wanted && rows.execution is .Some(_) {
+        let awake = b.wake_transaction()
+        defer b.rest_transaction(move awake)
+        let room = b.context.memory_limit
+        while taken < wanted && compute_batch(mut b.context, mut rows, mut awake.t, wanted - taken)? {
+            for one in rows.kept { take_room(mut room, one.batch, b.context)? }
+            take_kept(mut b, mut rows, wanted, keeps_rows, mut taken, mut kept)?
+        }
+    }
+    kept.reverse()
+    PortalRows { kept, written: .Some(taken) }
+}
+
+priv fn take_kept(
+    mut b: Backend,
+    mut rows: PortalRows,
+    wanted: u64,
+    keeps_rows: bool,
+    mut taken: u64,
+    mut kept: Vec<KeptBatch>,
+) needs { Databases } fails { wire.Report } {
+    let held: u64 = 0
+    for one in kept { held += one.batch.held_bytes() }
+    while taken < wanted && !rows.kept.is_empty() {
+        let last = rows.kept.len() - 1
+        let left = rows.kept[last].batch.count() - rows.passed
+        let count = std.num.min(left, wanted - taken)
+        let batch = if keeps_rows { copied_rows(rows.kept[last].batch, rows.passed, count) } else { plan.Batch.new(0) }
+        held += batch.held_bytes()
+        b.memory.grow(held + kept_bytes(rows) + execution_bytes(rows))?
+        kept.push(KeptBatch { notices: std.mem.take(mut rows.kept[last].notices), batch })
+        rows.passed += count
+        taken += count
+        if taken == wanted { return }
+        let trouble = rows.kept[last].batch.take_trouble()
+        if move trouble is .Some(report) { fail report }
+        let _ = rows.kept.try_pop()
+        rows.passed = 0
+    }
+}
+
+priv fn copied_rows(batch: plan.Batch, from: u64, count: u64) -> plan.Batch {
+    let width = batch.width()
+    let copy = plan.Batch.new(width)
+    for row in from..from + count {
+        let place = batch.row_place(row) * width
+        for column in 0..width { copy.values.push_from(batch.values, place + column) }
+        copy.end_row()
+    }
+    copy
+}

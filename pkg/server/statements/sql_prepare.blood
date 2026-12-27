@@ -1,0 +1,164 @@
+namespace server
+
+priv fn statement_number(b: Backend, name: str) -> Option<u64> {
+    let wanted = std.bytes.of_str(name)
+    b.statements.find_index({ statement => statement.is_kept && statement.name == wanted })
+}
+
+priv fn execute_columns(b: Backend, name: str) -> Option<Vec<plan.OutputColumn>> {
+    let .Some(number) = statement_number(b, name) else { return .None }
+    b.statements[number].columns.clone()
+}
+
+priv fn written_bytes(b: Backend, portal: Portal) -> u64 { std.num.max(portal.bytes, b.memory.parsed) }
+
+priv fn missing_statement(name: str) -> wire.Report {
+    server_error("26000", "prepared statement \"${name}\" does not exist")
+}
+
+priv fn wrong_execute_arguments(name: str, wanted: u64, given: u64) -> wire.Report {
+    wire.Report {
+        detail: .Some("Expected $wanted parameters but got $given."),
+        ..server_error("42601", "wrong number of parameters for prepared statement \"${name}\"")
+    }
+}
+
+priv fn report_of(move event: wire.Event) -> wire.Report {
+    match move event {
+        .Failed(report) => report,
+        .FailedAfterPlanning { report, .. } => report,
+        _ => server_error("XX000", "a statement could not be started"),
+    }
+}
+
+priv fn is_session_statement(body: parser.StatementBody) -> bool {
+    body is .Prepare(_) | .Execute(_) | .Deallocate(_) | .DeclareCursor(_) | .Fetch(_) | .CloseCursor(_)
+}
+
+priv fn start_prepare(mut b: Backend, portal: Portal, prepare: parser.Prepare) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    b.has_queried = true
+    let tree_bytes = written_bytes(b, portal)
+    b.memory.grow(2 * tree_bytes)?
+    let given = written_types(prepare.types)?
+    let prepared = prepared_query(mut b, portal.fingerprint, prepare.query.clone(), .Given(given))?
+    if statement_number(b, prepare.name) is .Some(_) {
+        fail server_error("42P05", "prepared statement \"${prepare.name}\" already exists")
+    }
+    prepared.name = std.bytes.of_str(prepare.name)
+    prepared.bytes = 2 * tree_bytes
+    let parameters = prepared.parameters.len()
+    let returns_rows = prepared.columns is .Some(_)
+    let number = b.statements.find_index({ known => !known.is_kept }) ?? b.statements.len()
+    if number == b.statements.len() { b.statements.push(no_statement()) }
+    b.put_statement(number, prepared)
+    let rows = only_notices(mut b)
+    rows.told.push(.SavedStatement {
+        name: std.bytes.of_str(prepare.name),
+        number,
+        kind: .Some(.Other),
+        parameters,
+        returns_rows,
+    })
+    rows
+}
+
+priv fn written_types(written: Vec<parser.TypeName>) -> Vec<u32> needs { Databases } fails { wire.Report } {
+    if written.is_empty() { return [] }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let found: Result<Vec<u32>, wire.Report> = facts.with({ known =>
+        try binder.prepared_parameter_types(written, known)
+    })
+    found?
+}
+
+priv fn start_deallocate(mut b: Backend, wanted: parser.Deallocate) -> PortalRows fails { wire.Report } {
+    let rows = only_notices(mut b)
+    match wanted.name {
+        .Some(name) => {
+            if statement_number(b, name) is .None { fail missing_statement(name) }
+            rows.told.push(.ForgottenStatement { name: std.bytes.of_str(name) })
+        },
+        .None => rows.told.push(.ForgottenAllStatements),
+    }
+    rows
+}
+
+priv fn executed_portal(mut b: Backend, execute: parser.Execute, formats: Vec<i16>) -> Portal
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let .Some(number) = statement_number(b, execute.name) else { fail missing_statement(execute.name) }
+    let prepared = b.statements[number].clone()
+    if !(prepared.meaning is .Bound(_)) { fail unsupported("an EXECUTE of a statement that is no query") }
+    b.has_queried = true
+    if execute.arguments.len() != prepared.parameters.len() {
+        fail wrong_execute_arguments(execute.name, prepared.parameters.len(), execute.arguments.len())
+    }
+    let values = argument_values(mut b, execute.arguments, prepared.parameters)?
+    b.memory.grow(prepared.bytes / 2 + values.held_bytes())?
+    let shell = Portal { fingerprint: prepared.fingerprint, values, formats: formats.clone(), ..no_portal() }
+    portal_from(mut b, prepared, move shell) catch { event => fail report_of(event) }
+}
+
+priv fn argument_values(
+    mut b: Backend,
+    arguments: Vec<parser.Expression>,
+    wanted: Vec<plan.ColumnType>,
+) -> plan.ValueList
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let values = plan.ValueList.new()
+    if arguments.is_empty() { return values }
+    refresh_context(mut b.context)
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let found: Result<Vec<plan.Expression>, wire.Report> = facts.with({ known =>
+        try binder.bind_execute_parameters(arguments, wanted, around, known)
+    })
+    let bound = found?
+    let no_parameters = plan.ValueList.new()
+    let no_rows = plan.Batch.new(0)
+    provide { StopWhenInterrupted } {
+        for expression in bound {
+            let ready = builtins.ready(expression, [], mut b.context)?
+            ready.evaluate(no_parameters, no_rows, 0, mut values, mut b.context)?
+        }
+    }
+    values
+}
+
+priv fn run_execute(mut b: Backend, execute: parser.Execute, in_block: bool) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let portal = try { executed_portal(mut b, execute, [])? } catch { report => return only(.Failed(report)) }
+    let first: Vec<wire.Event> = []
+    if portal.columns is .Some(shown) { first.push(.Columns(wire_columns(shown, []))) }
+    b.forget_unnamed_portal()
+    refresh_context(mut b.context)
+    advance_portal(mut b, mut portal, 0, in_block, .Simple, first)
+}
+
+priv fn start_execute(
+    mut b: Backend,
+    portal: Portal,
+    execute: parser.Execute,
+    in_block: bool,
+    may_suspend: bool,
+) -> PortalRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let inner = executed_portal(mut b, execute, portal.formats)?
+    if !has_same_rows(portal.columns, inner.columns) {
+        fail server_error("0A000", "cached plan must not change result type")
+    }
+    let rows = start_rows(mut b, inner, in_block, may_suspend)?
+    if inner.body is .Query(operator) { rows.tag_word = .Some(statement_word(operator)) }
+    rows
+}
