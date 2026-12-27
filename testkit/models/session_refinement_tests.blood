@@ -22,6 +22,7 @@ priv struct StandIn {
     depth: u64
     doomed_at: Option<u64>
     is_closed: bool
+    copying: bool
 }
 
 priv fn new_stand_in() -> StandIn {
@@ -34,6 +35,7 @@ priv fn new_stand_in() -> StandIn {
         depth: 0,
         doomed_at: .None,
         is_closed: false,
+        copying: false,
     }
 }
 
@@ -44,6 +46,9 @@ priv fn statement_named(text: str) -> SessionStatement fails { BadSuite } {
         if statement_text(statement) == text { return statement }
     }
     for statement in SAVEPOINT_STATEMENTS {
+        if statement_text(statement) == text { return statement }
+    }
+    for statement in [SessionStatement.CopyIn, SessionStatement.CopyOut] {
         if statement_text(statement) == text { return statement }
     }
     fail misuse("parses unknown SQL: $text")
@@ -104,6 +109,7 @@ priv fn tag_of(statement: SessionStatement, rows: u64) -> str {
         .Begin => "BEGIN",
         .SetSameValue => "SET",
         .InsertOrphan => "INSERT 0 1",
+        .CopyIn | .CopyOut => "COPY 1",
         _ => "SELECT $rows",
     }
 }
@@ -137,6 +143,32 @@ priv fn StandIn.portal_at(e: StandIn, number: u64) -> HeldPortal fails { BadSuit
     e.portals.get_cloned(number) ?? fail misuse("uses the portal $number, which nobody holds")
 }
 
+priv fn copy_out_events() -> Vec<wire.Event> {
+    let data = std.bytes.of_str("1\n")
+    [
+        wire.Event.CopyOut { format: 0, columns: 1 },
+        wire.Event.CopyData([data]),
+        wire.Event.CopyDone,
+        wire.Event.Finished { tag: "COPY 1" },
+    ]
+}
+
+priv fn StandIn.take_copy_data(mut e: StandIn) fails { BadSuite } {
+    if !e.copying { fail misuse("takes COPY data without a copy") }
+}
+
+priv fn StandIn.take_copy_done(mut e: StandIn) -> Vec<wire.Event> fails { BadSuite } {
+    if !e.copying { fail misuse("ends a COPY that never began") }
+    e.copying = false
+    [.Finished { tag: "COPY 1" }]
+}
+
+priv fn StandIn.take_copy_fail(mut e: StandIn, message: str) -> Vec<wire.Event> fails { BadSuite } {
+    if !e.copying { fail misuse("fails a COPY that never began") }
+    e.copying = false
+    failed_with("${server_error("57014", "COPY from stdin failed: ${message}")}")?
+}
+
 priv fn StandIn.answer(mut e: StandIn, work: wire.Work) -> Vec<wire.Event> fails { BadSuite } {
     if !(work is .Parse { .. } | .Commit { .. }) { e.in_transaction = true }
     match work {
@@ -148,6 +180,13 @@ priv fn StandIn.answer(mut e: StandIn, work: wire.Work) -> Vec<wire.Event> fails
         .RunParsed { index } => e.run_parsed(index)?,
         .RunPortal { portal, max_rows } => e.run_portal(portal, max_rows)?,
         .CallFunction { function, arguments, .. } => call_function(function, arguments)?,
+        .CopyData { .. } => {
+            e.take_copy_data()?
+            let kept: Vec<wire.Event> = []
+            kept
+        },
+        .CopyDone => e.take_copy_done()?,
+        .CopyFail { message } => e.take_copy_fail(message)?,
         .Commit { chain } => e.commit(chain)?,
     }
 }
@@ -191,6 +230,11 @@ priv fn StandIn.run_parsed(mut e: StandIn, index: u64) -> Vec<wire.Event> fails 
     let statement = statements[index]
     if statement is .MissingColumn { return failed_with(missing_column_in(query))? }
     if statement is .FailPlanning { return failed_with(division_error())? }
+    if statement is .CopyIn {
+        e.copying = true
+        return [.CopyIn { format: 0, columns: 1 }]
+    }
+    if statement is .CopyOut { return copy_out_events() }
     let events: Vec<wire.Event> = []
     let columns = columns_for(.Some(statement))?
     if columns is .Some(shown) { events.push(.Columns(shown.clone())) }
@@ -202,6 +246,11 @@ priv fn StandIn.run_parsed(mut e: StandIn, index: u64) -> Vec<wire.Event> fails 
 
 priv fn StandIn.run_portal(mut e: StandIn, number: u64, max_rows: i32) -> Vec<wire.Event> fails { BadSuite } {
     let portal = e.portal_at(number)?
+    if portal.statement is .Some(.CopyIn) {
+        e.copying = true
+        return [.CopyIn { format: 0, columns: 1 }]
+    }
+    if portal.statement is .Some(.CopyOut) { return copy_out_events() }
     let limit: u64 = if max_rows > 0 { max_rows.to_u64() } else { 0 }
     let events = e.run(mut portal, limit, false)?
     e.portals.insert(number, portal)
@@ -264,6 +313,7 @@ priv fn StandIn.roll_back(mut e: StandIn, chain: bool) fails { BadSuite } {
     e.doomed_at = .None
     e.depth = 0
     e.has_told_an_error = false
+    e.copying = false
     e.in_transaction = chain
 }
 
@@ -288,7 +338,10 @@ priv fn StandIn.release(mut e: StandIn, savepoint: u64) fails { BadSuite } {
 }
 
 priv fn StandIn.hear(mut e: StandIn, message: wire.ServerMessage) {
-    if message is .ErrorResponse(_) && e.in_transaction { e.has_told_an_error = true }
+    if message is .ErrorResponse(_) {
+        e.copying = false
+        if e.in_transaction { e.has_told_an_error = true }
+    }
 }
 
 priv fn StandIn.forget_statement(mut e: StandIn, number: u64) fails { BadSuite } {
@@ -420,6 +473,7 @@ priv fn RealSession.hear(mut r: RealSession, action: SessionAction, bytes: Vec<u
 }
 
 priv fn RealSession.cancel(mut r: RealSession) {
+    if r.moment.session.is_copying() { return }
     let before = r.moment.session.clone()
     let actions: Option<Vec<wire.Action>> = (try r.moment.session.handle(.Cancel)).ok()
     let is_silent = actions is .Some(heard) && heard.is_empty()
@@ -435,9 +489,11 @@ priv fn RealSession.receive(mut r: RealSession, bytes: [u8]) {
     }
 }
 
+priv fn awaits_message(s: wire.Session) -> bool { s.wants_message() || s.is_copying() }
+
 priv fn RealSession.take_in(mut r: RealSession, bytes: [u8]) fails { BadSuite } {
     r.reader.push(bytes)
-    while r.moment.session.wants_message() {
+    while awaits_message(r.moment.session) {
         let .Some(event) = next_client_event(mut r.reader) else { break }
         r.follow(event)?
         if r.sabotage is .ForgetsToSkip && is_skipping(r.moment.session) { let _ = try r.moment.session.handle(.Message(.Sync)) }
@@ -458,7 +514,7 @@ priv fn RealSession.follow(mut r: RealSession, move event: wire.Event) fails { B
         }
         if !events.is_empty() && r.moment.session.wants_message() { fail misuse("asks for a message while work runs") }
     }
-    if !r.moment.session.wants_message() && !r.moment.engine.is_closed { fail misuse("waits for work that it did not start") }
+    if !awaits_message(r.moment.session) && !r.moment.engine.is_closed { fail misuse("waits for work that it did not start") }
     r.moment.engine.query = .None
 }
 
@@ -496,7 +552,7 @@ impl verify.Sut<SessionState, SessionAction> for RealSession {
     fn reset(mut sut: Self) { sut.start_at(first_moment()) }
 
     fn apply(mut sut: Self, a: SessionAction) fails { verify.Refused } {
-        if !sut.moment.session.wants_message() { fail verify.Refused {} }
+        if !awaits_message(sut.moment.session) { fail verify.Refused {} }
         let bytes = bytes_sent_by(a) ?? fail verify.Refused {}
         sut.hear(a, bytes, 0, false)
     }
@@ -556,7 +612,7 @@ priv fn disagreement(model: SessionModel, before: SessionState, action: SessionA
         "the model answers [${std.text.join(expected, " | ")}], the session [${std.text.join(real.said, " | ")}]"
     } else if real.moment.session.status() != wanted_status(after) {
         "the session has another transaction status than the model"
-    } else if real.moment.session.wants_message() == model.is_closed(after) {
+    } else if awaits_message(real.moment.session) == model.is_closed(after) {
         "the session and the model do not agree on the end"
     } else if !holds_what_is_open(real.moment.engine, after) {
         "the engine holds something else than the model"
@@ -838,4 +894,19 @@ test "long random conversations end like the model says, however their bytes arr
         talk_agrees(mut t, mut reached, model) ?? false
     }
     reached.assert_all()
+}
+
+test "the session function answers like its copy model in every state" {
+    let model = copy_model()
+    let proof = refinement_of(model, .None)
+    assert where_it_differs(model, .None, proof)? == ""
+    proof.assert_proved()
+}
+
+test "random copy conversations end like the model says, however their bytes arrive" {
+    let model = copy_model()
+    let reached = verify.ReachTracker.new()
+    verify.property(name: "copy refinement", seed: 72, trials: 150, shrink_replays: 1000) { mut t =>
+        talk_agrees(mut t, mut reached, model) ?? false
+    }
 }

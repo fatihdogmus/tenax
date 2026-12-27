@@ -1,0 +1,152 @@
+namespace server
+
+priv fn run_copy(mut b: Backend, copy: parser.Copy) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if copy.is_from { return copy_from_at_once(mut b, copy) }
+    copy_to_at_once(mut b, copy)
+}
+
+priv fn copy_to_at_once(mut b: Backend, copy: parser.Copy) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let events: Vec<wire.Event> = []
+    try { run_copy_to(mut b, copy, mut events)? } catch {
+        report => {
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            events.push(.Failed(report))
+        },
+    }
+    Answer { events, pause: .None }
+}
+
+priv fn advance_copy_portal(
+    mut b: Backend,
+    copy: parser.Copy,
+    protocol: Protocol,
+    move first: Vec<wire.Event>,
+) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let is_from = copy.is_from
+    let rest: Vec<wire.Event> = []
+    try {
+        if is_from {
+            let (format, columns) = copy_start(mut b, copy)?
+            rest.push(.CopyIn { format, columns })
+        } else {
+            run_copy_to(mut b, copy, mut rest)?
+        }
+    } catch {
+        report => {
+            tell_notices(std.mem.take(mut b.context.notices), mut rest)
+            rest.push(failure(protocol, report, false))
+        },
+    }
+    first.append_move(rest)
+    Answer { events: first, pause: .None }
+}
+
+priv fn run_copy_to(mut b: Backend, wanted: parser.Copy, mut events: Vec<wire.Event>)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    b.has_queried = true
+    refresh_context(mut b.context)
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let around = surroundings(b)?
+    let body = parser.StatementBody.Copy(wanted.clone())
+    let tables = look_up_tables(mut lent, body.clone(), around)?
+    let bound_now = bind_statement(body, tables, around, .NotAllowed)?
+    let .CopyTo(copy_plan) = bound_now.body else {
+        fail server_error("XX000", "the statement is not a COPY TO")
+    }
+    check_permission(b.superuser, copy_plan.query)?
+    let shape = copy_plan.shape.clone()
+    let columns = copy_plan.columns.clone()
+    let binary = shape.options.format is .Binary
+    let format_byte: u8 = if binary { 1 } else { 0 }
+    let field_format: i16 = if binary { 1 } else { 0 }
+    let values = plan.ValueList.new()
+    refresh_context(mut b.context)
+    let operator = provide { StopWhenInterrupted } {
+        planner.plan_copy_to(copy_plan, values, mut b.context)?
+    }
+    refresh_context(mut b.context)
+    executor.expect_reads(operator, executor.Sizes {}, mut lent.t)
+    defer lent.t.expect_no_more()
+    let execution = provide { StopWhenInterrupted } {
+        executor.Execution.open(operator, values, executor.Sizes {}, mut lent.t, mut b.context)?
+    }
+    errdefer execution.close(mut lent.t)
+    let writer = copy.Writer.new(shape)
+    let started: Vec<u8> = []
+    copy.Writer.start(writer, mut started)
+    let limit = b.context.memory_limit
+    let total: u64 = started.len()
+    if total > limit { fail answer_too_large(limit) }
+    events.push(.CopyOut { format: format_byte, columns: columns.len() })
+    let mark = events.len()
+    let headed = if shape.options.format is .Binary { std.mem.take(mut started) } else { [] }
+    if !started.is_empty() { events.push(.CopyData([started])) }
+    let rows: u64 = 0
+    loop {
+        let .Some(batch) = asked_batch(mut execution, mut lent.t, mut b.context, std.u64.MAX)? else { break }
+        tell_notices(std.mem.take(mut b.context.notices), mut events)
+        let trouble = batch.take_trouble()
+        let output = builtins.output_settings(b.context.styles, b.context.zone)
+        let chunks: Vec<Vec<u8>> = []
+        for row in 0..batch.count() {
+            let values_row = copy_row_values(columns, batch, row, output, field_format)?
+            let bytes = std.mem.take(mut headed)
+            let before = bytes.len()
+            copy.Writer.row(writer, values_row, mut bytes)
+            let added = bytes.len() - before
+            if total + added > limit {
+                events.truncate(mark)
+                fail answer_too_large(limit)
+            }
+            total += added
+            chunks.push(bytes)
+        }
+        if !chunks.is_empty() { events.push(.CopyData(chunks)) }
+        rows += batch.count()
+        b.memory.grow(total + execution.held_bytes() + lent.t.held_bytes())?
+        if move trouble is .Some(report) { fail report }
+    }
+    let ended = std.mem.take(mut headed)
+    let before_end = ended.len()
+    copy.Writer.end(writer, mut ended)
+    if !ended.is_empty() {
+        if total + ended.len() - before_end > limit {
+            events.truncate(mark)
+            fail answer_too_large(limit)
+        }
+        events.push(.CopyData([ended]))
+    }
+    events.push(.CopyDone)
+    events.push(.Finished { tag: "COPY $rows" })
+}
+
+priv fn copy_row_values(
+    columns: Vec<plan.OutputColumn>,
+    batch: plan.Batch,
+    row: u64,
+    output: types.OutputSettings,
+    format: i16,
+) -> Vec<Option<Vec<u8>>> fails { wire.Report } {
+    let values: Vec<Option<Vec<u8>>> = []
+    for at in 0..columns.len() {
+        let value = batch.value(row, at)
+        if value is .Null {
+            values.push(.None)
+            continue
+        }
+        let kind = columns[at].type
+        let bytes: Vec<u8> = []
+        builtins.write_in_form(builtins.output_form(kind.oid), kind.oid, value, format, output, mut bytes)?
+        values.push(.Some(bytes))
+    }
+    values
+}

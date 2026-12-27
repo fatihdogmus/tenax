@@ -1,0 +1,434 @@
+namespace server
+
+priv const COPY_ROW_LIMIT: u64 = 1_000_000_000
+priv const COPY_ROWS_PER_INSERT: u64 = 1_024
+priv const COPY_BYTES_PER_INSERT: u64 = 1_048_576
+priv const COPY_ROW_COST: u64 = 64
+
+@derive(Eq, Show)
+priv struct CopyLoadedRow {
+    expressions: Vec<plan.Expression>
+    line: u64
+    context: str
+}
+
+priv struct CopyInState {
+    plan: plan.CopyFrom
+    reader: copy.Reader
+    rows: u64 = 0
+    is_ended: bool = false
+    pending: Vec<CopyLoadedRow> = []
+    pending_bytes: u64 = 0
+}
+
+priv fn CopyInState.held(state: CopyInState) -> u64 { state.reader.held() + state.pending_bytes }
+
+priv fn copy_report(error: copy.Error) -> wire.Report {
+    wire.Report {
+        severity: "ERROR",
+        sqlstate: error.sqlstate.clone(),
+        message: std.bytes.of_str(error.message),
+        detail: error.detail.clone(),
+        hint: error.hint.clone(),
+        context: error.context.clone(),
+        position: error.position,
+    }
+}
+
+priv fn copy_notice(notice: copy.Notice) -> wire.Report {
+    wire.Report {
+        severity: "NOTICE",
+        sqlstate: "00000",
+        message: std.bytes.of_str(notice.message),
+        context: notice.context.clone(),
+    }
+}
+
+priv fn copy_format_byte(shape: copy.Shape) -> u8 {
+    if shape.options.format is .Binary { 1 } else { 0 }
+}
+
+priv fn copy_chunked_on(s: settings.Settings) -> bool {
+    let found: Result<settings.Shown, wire.Report> = try {
+        .Ok(s.show("tenax.copy_chunked")?)
+    } catch { error => .Err(error) }
+    match found {
+        .Err(_) => false,
+        .Ok(shown) => {
+            let text = shown.value.clone()
+            std.text.eq_ignore_ascii_case(text, "on") || std.text.eq_ignore_ascii_case(text, "true")
+                || text == "1"
+        },
+    }
+}
+
+priv fn copy_store_report(error: txn.Error) -> wire.Report needs { Interruption } {
+    match error {
+        .TooBig(size) => {
+            let message = "the transaction needs ${size.bytes} bytes, but it can have at most ${size.limit}"
+            let hint = "Use SET tenax.copy_chunked = on or COPY ... WITH (CHUNKED true) to load in parts."
+            wire.Report { hint: .Some(hint), ..server_error("54000", message) }
+        },
+        _ => store_report(.Txn(error.clone())),
+    }
+}
+
+priv fn copy_from_at_once(mut b: Backend, copy_body: parser.Copy) -> Answer
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let started: Result<(u8, u64), wire.Report> = try {
+        .Ok(copy_start(mut b, copy_body)?)
+    } catch { error => .Err(error) }
+    match started {
+        .Err(report) => Answer { events: [.Failed(report)], pause: .None },
+        .Ok(pair) => Answer { events: [.CopyIn { format: pair.0, columns: pair.1 }], pause: .None },
+    }
+}
+
+priv fn copy_start(mut b: Backend, copy_body: parser.Copy) -> (u8, u64)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    b.has_queried = true
+    refresh_context(mut b.context)
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let around = surroundings(b)?
+    let body = parser.StatementBody.Copy(copy_body.clone())
+    let tables = look_up_tables(mut lent, body.clone(), around)?
+    let bound_now = bind_statement(body, tables, around, .NotAllowed)?
+    let .CopyFrom(copy_plan) = bound_now.body else {
+        fail server_error("XX000", "the statement is not a COPY FROM")
+    }
+    if !b.superuser { fail only_for_superusers() }
+    check_writable(b.context.settings, "COPY FROM")?
+    let chunked = copy_plan.chunked ?? copy_chunked_on(b.context.settings)
+    if chunked { fail unsupported("a chunked COPY") }
+    let shape = copy_plan.shape.clone()
+    let format = copy_format_byte(shape)
+    let columns = shape.columns.len()
+    let reader = copy.Reader.new(shape, COPY_ROW_LIMIT)
+    b.memory.grow(lent.t.held_bytes())?
+    b.copy = .Some(CopyInState {
+        plan: copy_plan, reader, rows: 0, is_ended: false, pending: [], pending_bytes: 0,
+    })
+    (format, columns)
+}
+
+priv fn copy_in_data(mut b: Backend, data: Vec<u8>) -> Answer
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let .Some(state) = std.mem.take(mut b.copy) else {
+        return only(.Failed(server_error("XX000", "no COPY is in progress")))
+    }
+    if state.is_ended {
+        b.copy = .Some(state)
+        return Answer { events: [], pause: .None }
+    }
+    copy.Reader.push(mut state.reader, data)
+    let events: Vec<wire.Event> = []
+    let outcome: Result<(), wire.Report> = try {
+        .Ok(copy_step(mut b, mut state, mut events, false)?)
+    } catch { error => .Err(error) }
+    match outcome {
+        .Err(report) => copy_failed_answer(mut b, state, move events, move report),
+        .Ok(_) => {
+            let held = state.held()
+            b.copy = .Some(state)
+            b.memory.running = b.memory.parsed + held
+            Answer { events, pause: .None }
+        },
+    }
+}
+
+priv fn copy_in_done(mut b: Backend) -> Answer
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let .Some(state) = std.mem.take(mut b.copy) else {
+        return only(.Failed(server_error("XX000", "no COPY is in progress")))
+    }
+    let events: Vec<wire.Event> = []
+    let outcome: Result<(), wire.Report> = try {
+        .Ok(copy_step(mut b, mut state, mut events, true)?)
+    } catch { error => .Err(error) }
+    match outcome {
+        .Err(report) => copy_failed_answer(mut b, state, move events, move report),
+        .Ok(_) => {
+            if copy.Reader.skipped_rows(state.reader) is .Some(notice) {
+                events.push(.Notice(copy_notice(notice)))
+            }
+            events.push(.Finished { tag: "COPY ${state.rows}" })
+            b.memory.running = 0
+            Answer { events, pause: .None }
+        },
+    }
+}
+
+priv fn copy_failed_answer(
+    mut b: Backend,
+    state: CopyInState,
+    move events: Vec<wire.Event>,
+    move report: wire.Report,
+) -> Answer {
+    b.memory.running = 0
+    let report = if report.sqlstate == "57014" { copy_line_report(state, report) } else { report }
+    events.push(.Failed(report))
+    Answer { events, pause: .None }
+}
+
+priv fn copy_in_failed(mut b: Backend, message: str) -> Answer {
+    if b.copy is .None { return only(.Failed(server_error("XX000", "no COPY is in progress"))) }
+    let report = b.while_copying(server_error("57014", "COPY from stdin failed: ${message}"))
+    b.copy = .None
+    b.memory.running = 0
+    Answer { events: [.Failed(report)], pause: .None }
+}
+
+pub fn Backend.placed_in_copy(b: Backend, move message: wire.ServerMessage) -> wire.ServerMessage {
+    match move message {
+        .ErrorResponse(report) => .ErrorResponse(b.while_copying(report)),
+        other => other,
+    }
+}
+
+priv fn Backend.while_copying(b: Backend, move report: wire.Report) -> wire.Report {
+    if report.context is .Some(_) { return report }
+    let .Some(state) = b.copy else { return report }
+    match copy.Reader.waiting_line(state.reader) {
+        .Some(line) => in_context(report, copy.line_context(state.plan.shape.relation, line)),
+        .None => report,
+    }
+}
+
+priv fn copy_line_report(state: CopyInState, move report: wire.Report) -> wire.Report {
+    if report.context is .Some(_) { return report }
+    match copy.Reader.line(state.reader) {
+        .Some(line) => in_context(report, copy.line_context(state.plan.shape.relation, line)),
+        .None => report,
+    }
+}
+
+priv fn copy_step(mut b: Backend, mut state: CopyInState, mut events: Vec<wire.Event>, is_done: bool)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    copy_take(mut b, mut state, mut events, is_done)?
+    if !is_done {
+        let held = state.held()
+        b.memory.running = b.memory.parsed
+        b.memory.grow(held)?
+        b.memory.running = b.memory.parsed + held
+    }
+}
+
+priv fn copy_take(mut b: Backend, mut state: CopyInState, mut events: Vec<wire.Event>, finish: bool)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if finish { copy.Reader.finish(mut state.reader) }
+    loop {
+        if Interruption.cause() is .Some(_) { fail copy_line_report(state, cancellation_report()) }
+        let step = copy.Reader.next(mut state.reader) catch { error => fail copy_report(error) }
+        match step {
+            .NeedMore => {
+                if finish { fail server_error("XX000", "COPY asked for more data after its end") }
+                break
+            },
+            .End => {
+                state.is_ended = true
+                break
+            },
+            .Row(row) => {
+                let context = copy.Reader.row_context(state.reader)
+                let line = row.line
+                let converted = copy_row_expressions(mut state, row, mut events, b.context.input_settings())?
+                if converted is .Some(expressions) {
+                    let output = builtins.output_settings(b.context.styles, b.context.zone)
+                    copy_check_not_null(state.plan, expressions, output, context)?
+                    state.pending_bytes += copy_row_bytes(expressions)
+                    state.pending.push(CopyLoadedRow { expressions, line, context })
+                    if state.pending.len() >= COPY_ROWS_PER_INSERT || state.pending_bytes >= COPY_BYTES_PER_INSERT {
+                        copy_flush(mut b, mut state)?
+                    }
+                }
+            },
+        }
+    }
+    if finish || state.is_ended { copy_flush(mut b, mut state)? }
+}
+
+priv fn copy_flush(mut b: Backend, mut state: CopyInState)
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if state.pending.is_empty() { return }
+    let loaded = std.mem.take(mut state.pending)
+    state.pending_bytes = 0
+    state.rows += copy_insert_rows(mut b, state.plan, move loaded)?
+}
+
+priv fn copy_row_bytes(expressions: Vec<plan.Expression>) -> u64 {
+    let bytes: u64 = COPY_ROW_COST
+    for at in 0..expressions.len() {
+        match expressions[at] {
+            .Constant { stored: .Some(value), .. } => bytes += value.len(),
+            _ => (),
+        }
+    }
+    bytes
+}
+
+priv fn copy_constant_value(kind: plan.ColumnType, expression: plan.Expression) -> types.Value from expression
+    fails { wire.Report }
+{
+    let .Constant { stored: .Some(bytes), .. } = expression else { return .Null }
+    plan.stored_value(kind, bytes) catch { types.Damaged { reason } => fail damaged_input(reason) }
+}
+
+priv fn copy_check_not_null(
+    copy_plan: plan.CopyFrom,
+    expressions: Vec<plan.Expression>,
+    output: types.OutputSettings,
+    context: str,
+) fails { wire.Report } {
+    let bad: Option<u64> = .None
+    for at in 0..expressions.len() {
+        if !(expressions[at] is .Constant { .. }) { return }
+        if bad is .None && copy_plan.columns[at].is_not_null
+            && expressions[at] is .Constant { stored: .None, .. } {
+            bad = .Some(at)
+        }
+    }
+    let .Some(at) = bad else { return }
+    let values: Vec<types.Value> = []
+    for column in 0..expressions.len() {
+        values.push(copy_constant_value(copy_plan.columns[column].column.type, expressions[column])?)
+    }
+    let name = copy_plan.columns[at].name.clone()
+    let report = executor.copy_not_null_report(
+        copy_plan.schema, copy_plan.table, copy_plan.columns, values, name, output,
+    )?
+    fail in_context(report, context.clone())
+}
+
+priv fn copy_row_expressions(
+    mut state: CopyInState,
+    row: copy.Row,
+    mut events: Vec<wire.Event>,
+    input: types.InputSettings,
+) -> Option<Vec<plan.Expression>> needs { types.Zones } fails { wire.Report } {
+    let expressions = state.plan.defaults.clone()
+    let format: i16 = if state.plan.shape.options.format is .Binary { 1 } else { 0 }
+    let fields = std.num.min(row.fields.len(), state.plan.shape.columns.len())
+    let skipped = false
+    for field_index in 0..fields {
+        let table_column = state.plan.shape.columns[field_index].table_column
+        let kind = state.plan.columns[table_column].column.type
+        match row.fields[field_index] {
+            .Null => {
+                expressions[table_column] = plan.Expression.Constant { stored: .None, type: kind, at: .None }
+            },
+            .Default => (),
+            .Bytes { start, end } => {
+                let bytes = row.bytes[start..end]
+                let read: Result<Vec<u8>, wire.Report> = try {
+                    .Ok(builtins.read_input(kind, bytes, format, .Copy, input)?)
+                } catch { error => .Err(error) }
+                match read {
+                    .Ok(stored) => {
+                        expressions[table_column] = plan.Expression.Constant {
+                            stored: .Some(stored),
+                            type: kind,
+                            at: .None,
+                        }
+                    },
+                    .Err(error) => {
+                        let column = state.plan.shape.columns[field_index].name.clone()
+                        let context = if state.plan.shape.options.format is .Binary {
+                            copy.column_context(state.plan.shape.relation, row.line, column)
+                        } else {
+                            copy.value_context(state.plan.shape.relation, row.line, column, row.value(field_index))
+                        }
+                        let report = in_context(error, context)
+                        if state.plan.shape.options.on_error is .Ignore {
+                            let skipped_row = copy.Reader.skip_row(mut state.reader, row.clone(), field_index)
+                            if skipped_row.notice.clone() is .Some(notice) {
+                                events.push(.Notice(copy_notice(notice)))
+                            }
+                            if skipped_row.error.clone() is .Some(limit_error) { fail copy_report(limit_error) }
+                            skipped = true
+                            break
+                        }
+                        fail report
+                    },
+                }
+            },
+        }
+    }
+    if skipped { return Option.None }
+    match row.missing.clone() {
+        .Some(error) => fail copy_report(error),
+        .None => (),
+    }
+    Option.Some(expressions)
+}
+
+priv fn copy_insert_rows(mut b: Backend, copy_plan: plan.CopyFrom, move rows: Vec<CopyLoadedRow>) -> u64
+    needs { Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let contexts: Vec<(u64, str)> = []
+    let given: Vec<Vec<plan.Expression>> = []
+    for row in move rows {
+        let CopyLoadedRow { expressions, line, context } = move row
+        contexts.push((line, context))
+        given.push(expressions)
+    }
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let operator = plan.Operator.InsertRows(plan.InsertRows {
+        below: .Rows(plan.Rows { numbers: copy_plan.numbers.clone(), rows: given }),
+        place: copy_plan.place,
+        layout: copy_plan.layout.clone(),
+        columns: copy_plan.columns.clone(),
+        schema: copy_plan.schema.clone(),
+        table: copy_plan.table.clone(),
+        key_name: copy_plan.key_name.clone(),
+        width: copy_plan.width,
+    })
+    let values = plan.ValueList.new()
+    let execution = provide { StopWhenInterrupted } {
+        executor.Execution.open(operator, values, executor.Sizes {}, mut lent.t, mut b.context)?
+    }
+    errdefer execution.close(mut lent.t)
+    let written: u64 = 0
+    loop {
+        let next: Result<Option<plan.Batch>, txn.Error> = provide { StopWhenInterrupted } {
+            try {
+                .Ok(execution.next(mut lent.t, mut b.context, std.u64.MAX)?)
+            } catch { error => .Err(error) }
+        }
+        let given = match next {
+            .Err(error) => fail copy_store_report(error),
+            .Ok(given) => given,
+        }
+        let .Some(batch) = given else { break }
+        let trouble = batch.take_trouble()
+        let failed_at = written + batch.count()
+        written += batch.count()
+        b.memory.grow(execution.held_bytes() + lent.t.held_bytes())?
+        if move trouble is .Some(report) {
+            fail copy_row_report(copy_plan.shape.relation, report, failed_at, contexts)
+        }
+    }
+    written
+}
+
+priv fn copy_row_report(relation: str, move report: wire.Report, at: u64, contexts: Vec<(u64, str)>) -> wire.Report {
+    if at >= contexts.len() { return report }
+    let line = contexts[at].0
+    if report.sqlstate == "23505" {
+        return in_context(report, copy.line_context(relation, line))
+    }
+    in_context(report, contexts[at].1.clone())
+}

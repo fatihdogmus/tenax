@@ -36,6 +36,9 @@ pub enum Work {
         arguments: Vec<Option<Vec<u8>>>
         result_format: i16
     }
+    CopyData { data: Vec<u8> }
+    CopyDone
+    CopyFail { message: str }
     Commit { chain: bool }
 }
 
@@ -56,6 +59,10 @@ pub enum Event {
     ConnectionLost
     Columns(Vec<Column>)
     Rows(RowMessages)
+    CopyOut { format: u8, columns: u64 }
+    CopyData(Vec<Vec<u8>>)
+    CopyDone
+    CopyIn { format: u8, columns: u64 }
     Notice(Report)
     Parsed(Vec<StatementKind>)
     Prepared { parameters: u64, returns_rows: bool }
@@ -146,6 +153,12 @@ priv enum AfterCommit {
 }
 
 @derive(Eq)
+priv enum CopyFinish {
+    Query { kinds: Vec<StatementKind>, index: u64 }
+    Portal { name: Vec<u8>, kind: StatementKind }
+}
+
+@derive(Eq)
 priv enum SessionStep {
     ParseQuery
     RunQuery { kinds: Vec<StatementKind>, index: u64 }
@@ -155,6 +168,7 @@ priv enum SessionStep {
     DescribeStatement
     DescribePortal
     RunPortal { name: Vec<u8>, kind: StatementKind, can_suspend: bool }
+    CopyIn { finish: CopyFinish }
     CallFunction
     Commit { chain: bool, next: AfterCommit }
 }
@@ -215,6 +229,8 @@ pub fn Session.new() -> Session {
 
 pub fn Session.wants_message(s: Session) -> bool { s.phase is .Ready | .Skipping }
 
+pub fn Session.is_copying(s: Session) -> bool { s.phase is .Working { step: .CopyIn { .. }, .. } }
+
 pub fn Session.has_statement(s: Session) -> bool {
     s.phase is .Working { step, .. } && !(step is .Commit { next: .Ready, .. })
 }
@@ -239,6 +255,15 @@ pub fn Session.handle(mut s: Session, move event: Event) -> Vec<Action> fails { 
         .ConnectionLost => s.lose_connection(mut out),
         .Columns(columns) => if s.shows_columns() { out.push(.Send(.RowDescription(columns))) },
         .Rows(rows) => if s.shows_rows() { out.push(.Send(.DataRows(rows))) },
+        .CopyOut { format, columns } => if s.shows_copy_out() {
+            let formats: Vec<i16> = Vec.filled(columns, format.to_i16())
+            out.push(.Send(.CopyOutResponse { format, column_formats: formats }))
+        },
+        .CopyData(chunks) => if s.shows_copy_out() {
+            for chunk in chunks { out.push(.Send(.CopyData(chunk.clone()))) }
+        },
+        .CopyDone => if s.shows_copy_out() { out.push(.Send(.CopyDone)) },
+        .CopyIn { format, columns } => s.begin_copy_in(format, columns, mut out),
         .Notice(report) => if !s.is_lost() { out.push(.Send(.NoticeResponse(report))) },
         result => s.finish(result, mut out),
     }
@@ -267,14 +292,17 @@ priv fn belongs_to_login(message: ClientMessage) -> bool {
 
 priv fn SessionStep.accepts(step: SessionStep, event: Event) -> bool {
     match event {
-        .Message(_) | .BadMessage(_) => false,
+        .Message(_) => step is .CopyIn { .. },
+        .BadMessage(_) => step is .CopyIn { .. },
         .Cancel | .Shutdown | .TimedOut(_) | .ConnectionLost | .Notice(_) | .Failed(_) => true,
         .Columns(_) | .Rows(_) => step is .RunQuery { .. } | .RunPortal { .. } | .CallFunction,
+        .CopyOut { .. } | .CopyData(_) | .CopyDone => step is .RunQuery { .. } | .RunPortal { .. },
+        .CopyIn { .. } => step is .RunQuery { .. } | .RunPortal { .. },
         .Parsed(_) => step is .ParseQuery | .ParseStatement { .. },
         .Prepared { .. } => step is .Prepare { .. },
         .Bound => step is .Bind { .. },
         .Described { .. } => step is .DescribeStatement | .DescribePortal,
-        .Finished { .. } => step is .RunQuery { .. } | .RunPortal { .. },
+        .Finished { .. } => step is .RunQuery { .. } | .RunPortal { .. } | .CopyIn { .. },
         .Suspended => step is .RunPortal { can_suspend: true, .. },
         .Returned(_) => step is .CallFunction,
         .Committed => step is .Commit { .. },
@@ -285,6 +313,7 @@ priv fn SessionStep.accepts(step: SessionStep, event: Event) -> bool {
 priv fn SessionStep.ends_with_ready(step: SessionStep) -> bool {
     match step {
         .ParseQuery | .RunQuery { .. } | .CallFunction => true,
+        .CopyIn { finish } => finish is .Query { .. },
         .Commit { next, .. } => !(next is .Execute { .. }),
         _ => false,
     }
@@ -300,8 +329,17 @@ priv fn Session.shows_rows(s: Session) -> bool {
     !s.is_lost() && !(s.phase is .Working { step: .CallFunction, .. })
 }
 
+priv fn Session.shows_copy_out(s: Session) -> bool {
+    if s.is_lost() { return false }
+    match s.phase {
+        .Working { step: .RunQuery { .. }, .. } | .Working { step: .RunPortal { .. }, .. } => true,
+        _ => false,
+    }
+}
+
 priv fn Session.receive(mut s: Session, move message: ClientMessage, mut out: Vec<Action>) {
     if s.phase is .Skipping && !ends_skipping(message) { return }
+    if s.phase is .Working { step: .CopyIn { .. }, .. } { return s.receive_copy(message, mut out) }
     match move message {
         .Query(query) => s.query(query, mut out),
         .Parse { name, query, types } => s.parse_statement(name, query, types, mut out),
@@ -339,7 +377,85 @@ priv fn ends_skipping(message: ClientMessage) -> bool {
     }
 }
 
+priv fn Session.receive_copy(mut s: Session, move message: ClientMessage, mut out: Vec<Action>) {
+    match move message {
+        .CopyData(data) => out.push(.Start(.CopyData { data })),
+        .CopyDone => out.push(.Start(.CopyDone)),
+        .CopyFail(message) => out.push(.Start(.CopyFail { message })),
+        .Flush | .Sync => (),
+        .Skipped { .. } => s.copy_failed(out_of_memory(), mut out),
+        other => s.copy_lost(copy_message_refused(client_message_kind(other)), mut out),
+    }
+}
+
+priv fn client_message_kind(message: ClientMessage) -> u8 {
+    match message {
+        .Query(_) => 'Q',
+        .Parse { .. } => 'P',
+        .Bind { .. } => 'B',
+        .Describe { .. } => 'D',
+        .Execute { .. } => 'E',
+        .Close { .. } => 'C',
+        .Flush => 'H',
+        .Sync => 'S',
+        .Terminate => 'X',
+        .FunctionCall { .. } => 'F',
+        .CopyData(_) => 'd',
+        .CopyDone => 'c',
+        .CopyFail(_) => 'f',
+        _ => 0,
+    }
+}
+
+priv fn Session.begin_copy_in(mut s: Session, format: u8, columns: u64, mut out: Vec<Action>) {
+    let .Working { step, disturbance } = std.mem.replace(mut s.phase, .Ready) else { return }
+    match step {
+        .RunQuery { kinds, index } if disturbance is .Undisturbed => {
+            let formats: Vec<i16> = Vec.filled(columns, format.to_i16())
+            out.push(.Send(.CopyInResponse { format, column_formats: formats }))
+            out.push(.Flush)
+            s.phase = .Working { step: .CopyIn { finish: .Query { kinds, index } }, disturbance }
+        },
+        .RunPortal { name, kind, .. } if disturbance is .Undisturbed => {
+            let formats: Vec<i16> = Vec.filled(columns, format.to_i16())
+            out.push(.Send(.CopyInResponse { format, column_formats: formats }))
+            out.push(.Flush)
+            s.phase = .Working { step: .CopyIn { finish: .Portal { name, kind } }, disturbance }
+        },
+        other => s.phase = .Working { step: other, disturbance },
+    }
+}
+
+priv fn Session.copy_failed(mut s: Session, move report: Report, mut out: Vec<Action>) {
+    match s.phase {
+        .Working { step: .CopyIn { finish: .Portal { .. } }, .. } => s.fail_command(report, mut out),
+        _ => s.fail_query(report, mut out),
+    }
+}
+
+priv fn Session.copy_lost(mut s: Session, move report: Report, mut out: Vec<Action>) {
+    out.push(.Send(.ErrorResponse(report)))
+    if !(s.transaction is .Idle) { out.push(.Rollback { chain: false }) }
+    out.push(.Send(.ErrorResponse(protocol_sync_lost())))
+    out.push(.Flush)
+    out.push(.Close)
+    s = Session { phase: .Closed, ..Session.new() }
+}
+
 priv fn Session.receive_bad(mut s: Session, move error: BadMessage, mut out: Vec<Action>) {
+    if s.is_copying() {
+        let kind = error.kind
+        if error.reaction is .Close {
+            return s.copy_lost(
+                session_error("08006", "unexpected EOF on client connection with an open transaction"),
+                mut out,
+            )
+        }
+        if kind == 'd' || kind == 'c' || kind == 'f' || kind == 'H' || kind == 'S' {
+            return s.copy_failed(report_of("ERROR", error), mut out)
+        }
+        return s.copy_lost(copy_message_refused(kind), mut out)
+    }
     let reaction = error.reaction
     match reaction {
         .Close => s.close(.None, mut out),
@@ -359,6 +475,7 @@ priv fn Session.fail_message(mut s: Session, kind: u8, move report: Report, mut 
         'Q' | 'F' | 'S' => s.fail_query(report, mut out),
         'P' | 'B' | 'D' | 'E' | 'C' | 'H' => s.fail_command(report, mut out),
         'X' => s.close(.None, mut out),
+        'd' | 'c' | 'f' => if s.is_copying() { s.copy_failed(report, mut out) },
         _ => (),
     }
 }
@@ -419,6 +536,10 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
     match (move step, move result) {
         (.ParseQuery, .Parsed(kinds)) => s.begin_query(kinds, mut out),
         (.RunQuery { kinds, index }, .Finished { tag }) => s.end_statement(kinds, index, tag, mut out),
+        (.CopyIn { finish: .Query { kinds, index } }, .Finished { tag }) => s.end_statement(kinds, index, tag, mut out),
+        (.CopyIn { finish: .Portal { name, kind } }, .Finished { tag }) => {
+            s.end_portal_run(name, kind, tag, mut out)
+        },
         (.ParseStatement { name, types }, .Parsed(kinds)) => s.prepare(name, types, kinds, mut out),
         (.Prepare { name, number, kind }, .Prepared { parameters, returns_rows }) => {
             s.keep_statement(name, StatementEntry { number, kind, parameters, returns_rows }, mut out)
@@ -432,15 +553,7 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
             out.push(.Send(description_of(columns)))
         },
         (.DescribePortal, .Described { columns, .. }) => out.push(.Send(description_of(columns))),
-        (.RunPortal { name, kind, .. }, .Finished { tag }) => {
-            if kind is .Alone {
-                s.rule_out_repeat()
-                return s.commit(false, .Execute { tag }, mut out)
-            }
-            s.let_run_again(name)
-            if kind is .Begin { s.transaction = .Block } else { s.keep_pipeline_open() }
-            out.push(.Send(.CommandComplete(tag)))
-        },
+        (.RunPortal { name, kind, .. }, .Finished { tag }) => s.end_portal_run(name, kind, tag, mut out),
         (.RunPortal { name, .. }, .Suspended) => {
             s.let_run_again(name)
             s.keep_pipeline_open()
@@ -470,11 +583,29 @@ priv fn Session.advance(mut s: Session, move step: SessionStep, move result: Eve
             s.fail_query(report, mut out)
             if s.transaction is .Failed { s.keep_portal(stored_name(""), .Dead { returns_rows }) }
         },
+        (.CopyIn { finish: .Query { .. } }, .Failed(report)) => s.fail_query(report, mut out),
+        (.CopyIn { finish: .Portal { .. } }, .Failed(report)) => s.fail_command(report, mut out),
         (_, .Failed(report)) => {
             if ends_with_ready { s.fail_query(report, mut out) } else { s.fail_command(report, mut out) }
         },
         _ => (),
     }
+}
+
+priv fn Session.end_portal_run(
+    mut s: Session,
+    name: Vec<u8>,
+    kind: StatementKind,
+    move tag: str,
+    mut out: Vec<Action>,
+) {
+    if kind is .Alone {
+        s.rule_out_repeat()
+        return s.commit(false, .Execute { tag }, mut out)
+    }
+    s.let_run_again(name)
+    if kind is .Begin { s.transaction = .Block } else { s.keep_pipeline_open() }
+    out.push(.Send(.CommandComplete(tag)))
 }
 
 priv fn Session.query(mut s: Session, move query: str, mut out: Vec<Action>) {
