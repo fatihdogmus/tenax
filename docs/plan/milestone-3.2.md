@@ -19,7 +19,7 @@
 ## Exit criteria
 
 * [ ] Generated SQL of several sessions, with savepoints and failing statements, agrees with its replay on PostgreSQL. The replay fails when a conflict range is left out on purpose.
-* [ ] [Every order of two small transactions](../testing.md#simulation-generated-input-and-model-checking) runs again as SQL statements, and each result fits the order of the commits.
+* [x] [Every order of two small transactions](../testing.md#simulation-generated-input-and-model-checking) runs again as SQL statements, and each result fits the order of the commits.
 * [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
 * [ ] Transactions that touch unrelated rows never conflict, for every kind of plan that exists by now.
 * [ ] In tests, every `40001` from a conflict names the table or index that was hit, and the commit that wrote there ([isolation tests](../testing.md#isolation-tests)). The check fails when a statement records a range it did not need.
