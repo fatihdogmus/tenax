@@ -79,7 +79,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
-| `testkit/out/testkit cluster --tenax PROGRAM` | Checks that a cancel request finds its server among [two servers on one cluster](#two-servers-on-one-cluster) |
+| `testkit/out/testkit cluster --tenax PROGRAM` | Checks cancel requests, rows and long transactions with [two servers on one cluster](#two-servers-on-one-cluster) |
 | `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
 | `testkit/out/testkit faults` | Kills, freezes and cuts off processes of a [replicated cluster](#faults-on-a-real-cluster) while clients write, and judges what they were told |
 
@@ -637,7 +637,7 @@ testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax).
 
-It takes less than a minute. The programs and their drivers are in the image `tenax-drivers:1`, so nothing is installed on your computer. After a change
+It takes a few minutes. The programs and their drivers are in the image `tenax-drivers:2`, so nothing is installed on your computer. After a change
 in `testkit/drivers/`, build the image again.
 
 | File in `testkit/out/drivers/` | Contents |
@@ -645,10 +645,10 @@ in `testkit/drivers/`, build the image again.
 | `<name>.postgresql.txt`, `<name>.tenax.txt` | What the program printed against each server |
 | `<name>.diff` | The difference between them, empty if there is none |
 
-Every program prints the same 22 sections: five about the login, then simple queries, several statements in one text, parameters, `NULL`, a statement
-that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, isolation levels, application name, time
-zone, cancel, query timeout and a second connection. A program that leaves one out, prints one twice or empty, ends early or writes to standard error
-counts as failed, also if it does so against both servers.
+Every program prints the same 25 sections: five about the login, then simple queries, several statements in one text, parameters, `NULL`, a statement
+that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, a table in text and binary form, savepoints,
+a transaction that lost its snapshot, isolation levels, application name, time zone, cancel, query timeout and a second connection. A program that
+leaves one out, prints one twice or empty, ends early or writes to standard error counts as failed, also if it does so against both servers.
 
 To run one program alone, against any server on this computer: `docker compose run --rm drivers /drivers/psql 127.0.0.1 15418`.
 
@@ -658,7 +658,6 @@ The programs use only what Tenax has. When a milestone adds something that drive
 |---|---|---|
 | psycopg: `rollback()` after it has prepared a statement by itself | `DEALLOCATE ALL` | Milestone 5 |
 | JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
-| JDBC with `autosave`, nested `transaction()` in psycopg and tokio-postgres | `SAVEPOINT` | Milestone 3 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
 | psql: `\d`, `\gdesc` | Queries on the catalog, `format_type` | Milestone 5 |
 
@@ -685,7 +684,7 @@ fails if a value is out of its bound. All scenarios of a run share [one cluster]
 | `slow` | 1,000 clients ask for large results and never read them | The server closes them after `tenax.client_write_timeout`, others are still served, and memory stays bounded |
 | `nested` | Statements as large as a message may be (64 MiB), nested in six ways, and one text of many small statements | Each gets an answer or an error, and the same client is served afterwards |
 | `large` | One client sends messages of 64 MiB, one after the other and of five kinds. Another runs `SELECT 1` in a loop | Every message is answered, and no `SELECT 1` waits long. The table names the kind with the longest wait |
-| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error, and what the clients held is free again once they are gone |
+| `greedy` | With a budget of 256 MB for statements, clients send texts that cost too much to parse, and then prepare one large statement after the other | What does not fit gets error 53200, memory stays near the budget, another client that runs `SELECT 1` gets no error and 99 in 100 of its answers come within a bound, and what the clients held is free again once they are gone |
 
 `slow` measures the rate of the other clients three times: while the large answers are made, while nobody reads them, and while the server closes
 those clients. The first rate is much lower, because the others then share the queue with 1,000 large statements.
@@ -702,7 +701,7 @@ if the server holds more than the limit in `load_plan.blood`, and it stops as a 
 ## Two servers on one cluster
 
 A cancel request may arrive at another server than the one of its session. That server
-[passes it on](../docs/server.md#cancel-requests) through FoundationDB. `cluster` checks this with two real `tenax` programs, A and B.
+[passes it on](../docs/server.md#cancel-requests) through FoundationDB. `cluster` checks this, and what both servers read and write, with two real `tenax` programs, A and B.
 
 ```
 blood build testkit.main -o testkit/out/testkit
@@ -718,8 +717,11 @@ to the bounds, and fails if a value is out of its bound.
 | Clients log in to both servers | Each server has one number, and the two differ |
 | Sleeping statements are cancelled through the other server, one at a time and several at once | Each ends with `57014` within 2 seconds |
 | A request with a wrong secret, and one for an idle session, go through the other server | No statement is cancelled by them |
+| A creates, fills and changes a table. B reads it and changes a row | Each reads what the other wrote |
+| Transactions on A stay idle for 30 seconds, and after 10 of them B changes rows | A transaction commits if nothing it read changed, or if it only read. Otherwise it gets `40001`, and nothing of it stays |
 | B is killed, and a request for one of its sessions goes to A | A goes on serving its clients and cancelling their statements |
 | A stops | The record of A is gone, and that of B is still there |
+| A server is started again | It reads the same rows, every column, and the tables are dropped |
 
 Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
 [removes it](../docs/server.md#the-server-number). The command does not wait for that.

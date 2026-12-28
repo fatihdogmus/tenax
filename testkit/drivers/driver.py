@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import time
+from decimal import Decimal
 
 import psycopg
 from psycopg import pq
@@ -352,6 +353,144 @@ def commit(conn):
     conn.autocommit = False
 
 
+TABLE_ROWS = (
+    (5, 5000000000, "fifth", False, Decimal("99999999999999999999.5")),
+    (2, None, None, None, None),
+    (1, 9223372036854775807, "first", True, Decimal("12345.6789")),
+    (4, 0, "", True, Decimal("100.00")),
+    (3, -9223372036854775808, SPECIAL_TEXT, False, Decimal("-0.000001")),
+)
+
+
+def forget(table):
+    with psycopg.connect(host=HOST, port=PORT, user="postgres", dbname="postgres", autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+def plain_login(**settings):
+    conn = login(**settings)
+    conn.prepare_threshold = None
+    return conn
+
+
+def show_formatted(cursor):
+    result = cursor.pgresult
+    print("formats " + " ".join(str(result.fformat(column)) for column in range(result.nfields)))
+    show(cursor)
+
+
+def show_count(cursor):
+    show(cursor)
+    print(f"rowcount {cursor.rowcount}")
+
+
+def table_in_form(conn, form, mark, binary):
+    print(f"form {form}")
+    five = f"(%{mark}, %{mark}, %{mark}, %{mark}, %{mark})"
+    read = "SELECT id, big, label, flag, amount FROM psycopg_table ORDER BY id"
+    cursor = conn.cursor(binary=binary)
+    show(cursor.execute("CREATE TABLE psycopg_table (id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric)"))
+    for row in TABLE_ROWS:
+        show_count(cursor.execute(f"INSERT INTO psycopg_table VALUES {five}", row))
+    show_formatted(cursor.execute(read))
+    show_count(
+        cursor.execute(
+            f"UPDATE psycopg_table SET amount = amount + %{mark}, label = %{mark} WHERE id >= %{mark}",
+            (Decimal("1.5"), "changed", 3),
+        )
+    )
+    show_count(cursor.execute(f"UPDATE psycopg_table SET label = %{mark} WHERE id = %{mark}", ("nobody", 99)))
+    show_count(cursor.execute(f"DELETE FROM psycopg_table WHERE flag = %{mark}", (False,)))
+    show_formatted(
+        cursor.execute(
+            f"INSERT INTO psycopg_table VALUES {five} RETURNING id, big, label, flag, amount",
+            (6, -1, "sixth", True, Decimal("7.25")),
+        )
+    )
+    show_formatted(cursor.execute(read))
+    show(cursor.execute("DROP TABLE psycopg_table"))
+    with planned_failure():
+        show(cursor.execute("SELECT id FROM psycopg_table"))
+
+
+def table():
+    forget("psycopg_table")
+    conn = plain_login(autocommit=True)
+    table_in_form(conn, "text", "t", False)
+    table_in_form(conn, "binary", "b", True)
+    conn.close()
+
+
+def savepoints():
+    forget("psycopg_saved")
+    read = "SELECT id, label FROM psycopg_saved ORDER BY id"
+    conn = plain_login()
+    show(conn.execute("CREATE TABLE psycopg_saved (id int4 PRIMARY KEY, label text)"))
+    conn.commit()
+    with conn.transaction():
+        show(conn.execute("INSERT INTO psycopg_saved VALUES (1, 'kept')"))
+        with planned_failure():
+            with conn.transaction():
+                show(conn.execute("UPDATE psycopg_saved SET label = 'changed' WHERE id = 1"))
+                show(conn.execute("INSERT INTO psycopg_saved VALUES (2, 'undone')"))
+                conn.execute("INSERT INTO psycopg_saved VALUES (1, 'duplicate')")
+        show_transaction(conn)
+        show(conn.execute(read))
+        with conn.transaction():
+            show(conn.execute("INSERT INTO psycopg_saved VALUES (3, 'released')"))
+        with conn.transaction():
+            with conn.transaction():
+                show(conn.execute("INSERT INTO psycopg_saved VALUES (4, 'released and then undone')"))
+            show(conn.execute(read))
+            raise psycopg.Rollback
+        show_transaction(conn)
+        show(conn.execute("INSERT INTO psycopg_saved VALUES (5, 'after')"))
+    show_transaction(conn)
+    show(conn.execute(read))
+    show(conn.execute("DROP TABLE psycopg_saved"))
+    conn.commit()
+    conn.close()
+
+
+def attempt(conn, step, query):
+    try:
+        conn.execute(query)
+    except psycopg.DatabaseError as error:
+        print(f"{step} {error.sqlstate}")
+    else:
+        print(f"{step} ok")
+
+
+def lost_snapshot():
+    forget("psycopg_lost")
+    third = plain_login(autocommit=True)
+    show(third.execute("CREATE TABLE psycopg_lost (id int4 PRIMARY KEY, v int4)"))
+    show(third.execute("INSERT INTO psycopg_lost VALUES (1, 10), (2, 20)"))
+    first = plain_login(autocommit=True)
+    second = plain_login(autocommit=True)
+    read = "SELECT v FROM psycopg_lost ORDER BY id"
+    attempt(first, "begin", "BEGIN ISOLATION LEVEL SERIALIZABLE")
+    attempt(first, "savepoint", "SAVEPOINT before_reading")
+    attempt(first, "first read", read)
+    attempt(second, "second begin", "BEGIN ISOLATION LEVEL SERIALIZABLE")
+    attempt(second, "second read", read)
+    attempt(first, "first change", "UPDATE psycopg_lost SET v = 11 WHERE id = 1")
+    attempt(second, "second change", "UPDATE psycopg_lost SET v = 21 WHERE id = 2")
+    attempt(second, "second commit", "COMMIT")
+    time.sleep(7)
+    attempt(first, "next select", read)
+    attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading")
+    attempt(first, "same select again", read)
+    attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading")
+    attempt(first, "select 1", "SELECT 1")
+    attempt(first, "commit", "COMMIT")
+    show(third.execute("SELECT id, v FROM psycopg_lost ORDER BY id"))
+    show(third.execute("DROP TABLE psycopg_lost"))
+    first.close()
+    second.close()
+    third.close()
+
+
 def show_transaction_settings(conn):
     for name in ("transaction_isolation", "transaction_read_only", "transaction_deferrable"):
         show(conn.execute(f"SHOW {name}"))
@@ -492,6 +631,12 @@ def main():
     error_in_a_transaction(conn)
     section("commit")
     commit(conn)
+    section("table")
+    table()
+    section("savepoints")
+    savepoints()
+    section("a lost snapshot")
+    lost_snapshot()
     section("isolation level")
     isolation_level(conn)
     section("application name")

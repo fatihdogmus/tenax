@@ -583,6 +583,314 @@ static void commit(PGconn *conn)
 	run_and_show_transaction(conn, "SELECT 2 AS a");
 }
 
+struct decimal {
+	const char *text;
+	int16_t weight;
+	uint16_t sign;
+	uint16_t scale;
+	uint16_t count;
+	uint16_t digits[6];
+};
+
+struct arguments {
+	int binary;
+	int count;
+	Oid types[5];
+	const char *values[5];
+	int lengths[5];
+	int formats[5];
+	unsigned char bytes[5][32];
+};
+
+static int add_argument(struct arguments *arguments, Oid type)
+{
+	const int at = arguments->count++;
+
+	arguments->types[at] = type;
+	arguments->formats[at] = arguments->binary;
+	arguments->values[at] = (const char *) arguments->bytes[at];
+	return at;
+}
+
+static void add_null(struct arguments *arguments, Oid type)
+{
+	const int at = add_argument(arguments, type);
+
+	arguments->values[at] = NULL;
+	arguments->lengths[at] = 0;
+}
+
+static void add_integer(struct arguments *arguments, Oid type, int64_t value)
+{
+	const int at = add_argument(arguments, type);
+
+	if (!arguments->binary) {
+		arguments->lengths[at] = snprintf((char *) arguments->bytes[at], sizeof arguments->bytes[at],
+			"%lld", (long long) value);
+	} else if (type == 23) {
+		const uint32_t wire = htobe32((uint32_t) value);
+
+		memcpy(arguments->bytes[at], &wire, sizeof wire);
+		arguments->lengths[at] = sizeof wire;
+	} else {
+		const uint64_t wire = htobe64((uint64_t) value);
+
+		memcpy(arguments->bytes[at], &wire, sizeof wire);
+		arguments->lengths[at] = sizeof wire;
+	}
+}
+
+static void add_text(struct arguments *arguments, const char *value)
+{
+	const int at = add_argument(arguments, 25);
+
+	arguments->values[at] = value;
+	arguments->lengths[at] = (int) strlen(value);
+}
+
+static void add_bool(struct arguments *arguments, int value)
+{
+	const int at = add_argument(arguments, 16);
+
+	if (arguments->binary) {
+		arguments->bytes[at][0] = (unsigned char) value;
+		arguments->lengths[at] = 1;
+	} else {
+		arguments->values[at] = value ? "t" : "f";
+		arguments->lengths[at] = 1;
+	}
+}
+
+static void add_numeric(struct arguments *arguments, const struct decimal *value)
+{
+	const int at = add_argument(arguments, 1700);
+	const uint16_t header[] = {value->count, (uint16_t) value->weight, value->sign, value->scale};
+	int length = 0;
+
+	if (!arguments->binary) {
+		arguments->values[at] = value->text;
+		arguments->lengths[at] = (int) strlen(value->text);
+		return;
+	}
+	for (size_t part = 0; part < COUNT_OF(header); part++, length += 2) {
+		const uint16_t wire = htobe16(header[part]);
+
+		memcpy(arguments->bytes[at] + length, &wire, sizeof wire);
+	}
+	for (int digit = 0; digit < value->count; digit++, length += 2) {
+		const uint16_t wire = htobe16(value->digits[digit]);
+
+		memcpy(arguments->bytes[at] + length, &wire, sizeof wire);
+	}
+	arguments->lengths[at] = length;
+}
+
+static void execute_with(PGconn *conn, const char *query, const struct arguments *arguments)
+{
+	show(conn, PQexecParams(conn, query, arguments->count, arguments->binary ? arguments->types : NULL,
+		arguments->values, arguments->lengths, arguments->formats, arguments->binary));
+}
+
+static void insert_row(PGconn *conn, const char *query, int binary, int32_t id, const int64_t *big,
+	const char *label, const int *flag, const struct decimal *amount)
+{
+	struct arguments arguments = {.binary = binary};
+
+	add_integer(&arguments, 23, id);
+	if (big != NULL)
+		add_integer(&arguments, 20, *big);
+	else
+		add_null(&arguments, 20);
+	if (label != NULL)
+		add_text(&arguments, label);
+	else
+		add_null(&arguments, 25);
+	if (flag != NULL)
+		add_bool(&arguments, *flag);
+	else
+		add_null(&arguments, 16);
+	if (amount != NULL)
+		add_numeric(&arguments, amount);
+	else
+		add_null(&arguments, 1700);
+	execute_with(conn, query, &arguments);
+}
+
+static void ignore_notice(void *argument, const PGresult *result)
+{
+	(void) argument;
+	(void) result;
+}
+
+static void forget(const char *table)
+{
+	PGconn *conn = connect_to((struct login) {.user = "postgres"});
+	PGresult *result;
+	char query[128];
+
+	PQsetNoticeReceiver(conn, ignore_notice, NULL);
+	snprintf(query, sizeof query, "DROP TABLE IF EXISTS %s", table);
+	result = PQexec(conn, query);
+	if (PQresultStatus(result) != PGRES_COMMAND_OK)
+		surprise("drop", PQresultErrorMessage(result));
+	PQclear(result);
+	PQfinish(conn);
+}
+
+static void table_in_form(PGconn *conn, int binary)
+{
+	static const struct decimal huge = {
+		.text = "99999999999999999999.5", .weight = 4, .scale = 1, .count = 6,
+		.digits = {9999, 9999, 9999, 9999, 9999, 5000},
+	};
+	static const struct decimal mixed = {
+		.text = "12345.6789", .weight = 1, .scale = 4, .count = 3, .digits = {1, 2345, 6789},
+	};
+	static const struct decimal hundred = {.text = "100.00", .scale = 2, .count = 1, .digits = {100}};
+	static const struct decimal tiny = {
+		.text = "-0.000001", .weight = -2, .sign = 0x4000, .scale = 6, .count = 1, .digits = {100},
+	};
+	static const struct decimal added = {.text = "1.5", .scale = 1, .count = 2, .digits = {1, 5000}};
+	static const struct decimal returned = {.text = "7.25", .scale = 2, .count = 2, .digits = {7, 2500}};
+	static const int64_t five_billion = 5000000000;
+	static const int64_t largest = INT64_MAX;
+	static const int64_t smallest = INT64_MIN;
+	static const int64_t zero = 0;
+	static const int64_t minus_one = -1;
+	static const int yes = 1;
+	static const int no = 0;
+	const char *const insert = "INSERT INTO libpq_table VALUES ($1, $2, $3, $4, $5)";
+	const char *const read = "SELECT id, big, label, flag, amount FROM libpq_table ORDER BY id";
+	struct arguments nothing = {.binary = binary};
+	struct arguments change = {.binary = binary};
+	struct arguments nobody = {.binary = binary};
+	struct arguments removal = {.binary = binary};
+
+	printf("form %s\n", binary ? "binary" : "text");
+	run(conn, "CREATE TABLE libpq_table (id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric)");
+	insert_row(conn, insert, binary, 5, &five_billion, "fifth", &no, &huge);
+	insert_row(conn, insert, binary, 2, NULL, NULL, NULL, NULL);
+	insert_row(conn, insert, binary, 1, &largest, "first", &yes, &mixed);
+	insert_row(conn, insert, binary, 4, &zero, "", &yes, &hundred);
+	insert_row(conn, insert, binary, 3, &smallest, SPECIAL_TEXT, &no, &tiny);
+	execute_with(conn, read, &nothing);
+	add_numeric(&change, &added);
+	add_text(&change, "changed");
+	add_integer(&change, 23, 3);
+	execute_with(conn, "UPDATE libpq_table SET amount = amount + $1, label = $2 WHERE id >= $3", &change);
+	add_text(&nobody, "nobody");
+	add_integer(&nobody, 23, 99);
+	execute_with(conn, "UPDATE libpq_table SET label = $1 WHERE id = $2", &nobody);
+	add_bool(&removal, 0);
+	execute_with(conn, "DELETE FROM libpq_table WHERE flag = $1", &removal);
+	insert_row(conn, "INSERT INTO libpq_table VALUES ($1, $2, $3, $4, $5) RETURNING id, big, label, flag, amount",
+		binary, 6, &minus_one, "sixth", &yes, &returned);
+	execute_with(conn, read, &nothing);
+	run(conn, "DROP TABLE libpq_table");
+	execute_with(conn, "SELECT id FROM libpq_table", &nothing);
+}
+
+static void table(PGconn *conn)
+{
+	forget("libpq_table");
+	table_in_form(conn, 0);
+	table_in_form(conn, 1);
+}
+
+static void savepoints(PGconn *conn)
+{
+	static const char *const statements[] = {
+		"CREATE TABLE libpq_saved (id int4 PRIMARY KEY, label text)",
+		"BEGIN",
+		"INSERT INTO libpq_saved VALUES (1, 'kept')",
+		"SAVEPOINT before_error",
+		"UPDATE libpq_saved SET label = 'changed' WHERE id = 1",
+		"INSERT INTO libpq_saved VALUES (2, 'undone')",
+		"INSERT INTO libpq_saved VALUES (1, 'duplicate')",
+		"SELECT 1 AS refused",
+		"ROLLBACK TO SAVEPOINT before_error",
+		"SELECT id, label FROM libpq_saved ORDER BY id",
+		"SAVEPOINT released",
+		"INSERT INTO libpq_saved VALUES (3, 'released')",
+		"RELEASE SAVEPOINT released",
+		"SAVEPOINT outer_point",
+		"SAVEPOINT inner_point",
+		"INSERT INTO libpq_saved VALUES (4, 'released and then undone')",
+		"RELEASE SAVEPOINT inner_point",
+		"SELECT id, label FROM libpq_saved ORDER BY id",
+		"ROLLBACK TO SAVEPOINT inner_point",
+		"ROLLBACK TO SAVEPOINT outer_point",
+		"INSERT INTO libpq_saved VALUES (5, 'after')",
+		"COMMIT",
+		"SELECT id, label FROM libpq_saved ORDER BY id",
+		"DROP TABLE libpq_saved",
+	};
+
+	forget("libpq_saved");
+	for (size_t at = 0; at < COUNT_OF(statements); at++)
+		run_and_show_transaction(conn, statements[at]);
+}
+
+static void attempt(PGconn *conn, const char *step, const char *query)
+{
+	PGresult *result = PQexec(conn, query);
+	const char *sqlstate;
+
+	if (result == NULL)
+		surprise("no result", PQerrorMessage(conn));
+	if (PQresultStatus(result) == PGRES_COMMAND_OK || PQresultStatus(result) == PGRES_TUPLES_OK) {
+		printf("%s ok\n", step);
+	} else {
+		sqlstate = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+		if (sqlstate == NULL)
+			surprise(step, PQresultErrorMessage(result));
+		printf("%s %s\n", step, sqlstate);
+	}
+	PQclear(result);
+}
+
+static void wait_for_a_renewal(void)
+{
+	const struct timespec delay = {.tv_sec = 7};
+
+	nanosleep(&delay, NULL);
+}
+
+static void lost_snapshot(void)
+{
+	const char *const read = "SELECT v FROM libpq_lost ORDER BY id";
+	PGconn *first;
+	PGconn *second;
+	PGconn *third;
+
+	forget("libpq_lost");
+	third = connect_to((struct login) {.user = "postgres"});
+	run(third, "CREATE TABLE libpq_lost (id int4 PRIMARY KEY, v int4)");
+	run(third, "INSERT INTO libpq_lost VALUES (1, 10), (2, 20)");
+	first = connect_to((struct login) {.user = "postgres"});
+	second = connect_to((struct login) {.user = "postgres"});
+	attempt(first, "begin", "BEGIN ISOLATION LEVEL SERIALIZABLE");
+	attempt(first, "savepoint", "SAVEPOINT before_reading");
+	attempt(first, "first read", read);
+	attempt(second, "second begin", "BEGIN ISOLATION LEVEL SERIALIZABLE");
+	attempt(second, "second read", read);
+	attempt(first, "first change", "UPDATE libpq_lost SET v = 11 WHERE id = 1");
+	attempt(second, "second change", "UPDATE libpq_lost SET v = 21 WHERE id = 2");
+	attempt(second, "second commit", "COMMIT");
+	wait_for_a_renewal();
+	attempt(first, "next select", read);
+	attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading");
+	attempt(first, "same select again", read);
+	attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading");
+	attempt(first, "select 1", "SELECT 1");
+	attempt(first, "commit", "COMMIT");
+	run(third, "SELECT id, v FROM libpq_lost ORDER BY id");
+	run(third, "DROP TABLE libpq_lost");
+	PQfinish(first);
+	PQfinish(second);
+	PQfinish(third);
+}
+
 static void show_in_transaction(PGconn *conn, const char *begin)
 {
 	run(conn, begin);
@@ -770,6 +1078,15 @@ int main(int argc, char **argv)
 
 	section("commit");
 	commit(conn);
+
+	section("table");
+	table(conn);
+
+	section("savepoints");
+	savepoints(conn);
+
+	section("a lost snapshot");
+	lost_snapshot();
 
 	section("isolation level");
 	isolation_level(conn);

@@ -1,6 +1,7 @@
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.BatchUpdateException;
 import java.sql.Connection;
@@ -11,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.Duration;
@@ -39,6 +41,11 @@ public final class Driver {
             "VALUES (1), (2), (3), (1 / current_setting('lock_timeout')::int4), (5)";
     private static final Duration CANCEL_AFTER = Duration.ofMillis(500);
     private static final Duration EARLY = Duration.ofSeconds(10);
+    private static final Duration RENEWAL = Duration.ofSeconds(7);
+    private static final String TABLE_ROWS =
+            "SELECT id, big, label, flag, amount FROM jdbc_table ORDER BY id";
+    private static final String SAVED_ROWS = "SELECT id, label FROM jdbc_saved ORDER BY id";
+    private static final String LOST_ROWS = "SELECT v FROM jdbc_lost ORDER BY id";
 
     private final PrintStream out =
             new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
@@ -80,6 +87,12 @@ public final class Driver {
         errorInATransaction();
         section("commit");
         commit();
+        section("table");
+        table();
+        section("savepoints");
+        savepoints();
+        section("a lost snapshot");
+        lostSnapshot();
         section("isolation level");
         isolationLevel();
         section("application name");
@@ -426,6 +439,206 @@ public final class Driver {
             commit(connection);
             rollback(connection);
             run(connection, "SELECT 2");
+        }
+    }
+
+    private void table() throws SQLException {
+        forget("jdbc_table");
+        tableInForm("text", "binaryTransfer", "false");
+        tableInForm("binary", "prepareThreshold", "-1");
+    }
+
+    private void tableInForm(String form, String setting, String value) throws SQLException {
+        line("form " + form);
+        try (Connection connection = openAsPostgres(setting, value)) {
+            run(connection, "CREATE TABLE jdbc_table "
+                    + "(id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric)");
+            try (PreparedStatement statement =
+                    connection.prepareStatement("INSERT INTO jdbc_table VALUES (?, ?, ?, ?, ?)")) {
+                insertRow(statement, 5, 5000000000L, "fifth", false, "99999999999999999999.5");
+                insertRow(statement, 2, null, null, null, null);
+                insertRow(statement, 1, Long.MAX_VALUE, "first", true, "12345.6789");
+                insertRow(statement, 4, 0L, "", true, "100.00");
+                insertRow(statement, 3, Long.MIN_VALUE, SPECIAL, false, "-0.000001");
+            }
+            tableRows(connection, TABLE_ROWS);
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE jdbc_table SET amount = amount + ?, label = ? WHERE id >= ?")) {
+                statement.setBigDecimal(1, new BigDecimal("1.5"));
+                statement.setString(2, "changed");
+                statement.setInt(3, 3);
+                count(statement);
+            }
+            try (PreparedStatement statement =
+                    connection.prepareStatement("UPDATE jdbc_table SET label = ? WHERE id = ?")) {
+                statement.setString(1, "nobody");
+                statement.setInt(2, 99);
+                count(statement);
+            }
+            try (PreparedStatement statement =
+                    connection.prepareStatement("DELETE FROM jdbc_table WHERE flag = ?")) {
+                statement.setBoolean(1, false);
+                count(statement);
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO jdbc_table VALUES (?, ?, ?, ?, ?) "
+                            + "RETURNING id, big, label, flag, amount")) {
+                bindRow(statement, 6, -1L, "sixth", true, "7.25");
+                try (ResultSet rows = statement.executeQuery()) {
+                    formattedRows(rows);
+                } catch (SQLException failure) {
+                    serverError(failure);
+                }
+                warnings(statement.getWarnings());
+            }
+            tableRows(connection, TABLE_ROWS);
+            run(connection, "DROP TABLE jdbc_table");
+            tableRows(connection, "SELECT id FROM jdbc_table");
+            connectionWarnings(connection);
+        }
+    }
+
+    private static void bindRow(PreparedStatement statement, int id, Long big, String label,
+            Boolean flag, String amount) throws SQLException {
+        statement.setInt(1, id);
+        statement.setObject(2, big, Types.BIGINT);
+        statement.setObject(3, label, Types.VARCHAR);
+        statement.setObject(4, flag, Types.BOOLEAN);
+        statement.setObject(5, amount == null ? null : new BigDecimal(amount), Types.NUMERIC);
+    }
+
+    private void insertRow(PreparedStatement statement, int id, Long big, String label,
+            Boolean flag, String amount) throws SQLException {
+        bindRow(statement, id, big, label, flag, amount);
+        count(statement);
+    }
+
+    private void count(PreparedStatement statement) throws SQLException {
+        try {
+            line("count " + statement.executeUpdate());
+        } catch (SQLException failure) {
+            serverError(failure);
+        }
+        warnings(statement.getWarnings());
+    }
+
+    private void tableRows(Connection connection, String sql) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            try (ResultSet rows = statement.executeQuery()) {
+                formattedRows(rows);
+            } catch (SQLException failure) {
+                serverError(failure);
+            }
+            warnings(statement.getWarnings());
+        }
+    }
+
+    private void formattedRows(ResultSet rows) throws SQLException {
+        ResultSetMetaData columns = rows.getMetaData();
+        PGResultSetMetaData known = columns.unwrap(PGResultSetMetaData.class);
+        StringBuilder names = new StringBuilder("columns");
+        StringBuilder formats = new StringBuilder("formats");
+        for (int column = 1; column <= columns.getColumnCount(); column++) {
+            names.append(' ').append(columns.getColumnLabel(column));
+            formats.append(' ').append(known.getFormat(column));
+        }
+        line(names.toString());
+        line(formats.toString());
+        while (rows.next()) {
+            row(rows);
+            objects(rows);
+        }
+        warnings(rows.getWarnings());
+    }
+
+    private void savepoints() throws SQLException {
+        forget("jdbc_saved");
+        savepointsWith("always");
+        savepointsWith("conservative");
+    }
+
+    private void savepointsWith(String autosave) throws SQLException {
+        line("autosave " + autosave);
+        try (Connection connection = openAsPostgres("autosave", autosave)) {
+            run(connection, "CREATE TABLE jdbc_saved (id int4 PRIMARY KEY, label text)");
+            connection.setAutoCommit(false);
+            step(connection, "INSERT INTO jdbc_saved VALUES (1, 'before the error')");
+            step(connection, "INSERT INTO jdbc_saved VALUES (2, 'undone'), (1, 'duplicate')");
+            step(connection, "INSERT INTO jdbc_saved VALUES (3, 'after the error')");
+            tableRows(connection, SAVED_ROWS);
+            commit(connection);
+            tableRows(connection, SAVED_ROWS);
+            commit(connection);
+
+            Savepoint outer = connection.setSavepoint();
+            step(connection, "INSERT INTO jdbc_saved VALUES (4, 'undone')");
+            Savepoint inner = connection.setSavepoint("inner_point");
+            step(connection, "INSERT INTO jdbc_saved VALUES (5, 'released and then undone')");
+            connection.releaseSavepoint(inner);
+            step(connection, "INSERT INTO jdbc_saved VALUES (4, 'duplicate')");
+            attempt("rollback to", () -> connection.rollback(outer));
+            transactionState(connection);
+            step(connection, "INSERT INTO jdbc_saved VALUES (6, 'after the savepoint')");
+            commit(connection);
+            tableRows(connection, SAVED_ROWS);
+            commit(connection);
+            connection.setAutoCommit(true);
+            run(connection, "DROP TABLE jdbc_saved");
+            connectionWarnings(connection);
+        }
+    }
+
+    private void lostSnapshot() throws Exception {
+        forget("jdbc_lost");
+        try (Connection third = openAsPostgres()) {
+            run(third, "CREATE TABLE jdbc_lost (id int4 PRIMARY KEY, v int4)");
+            run(third, "INSERT INTO jdbc_lost VALUES (1, 10), (2, 20)");
+            try (Connection first = openAsPostgres();
+                    Connection second = openAsPostgres();
+                    Statement firstStatement = first.createStatement();
+                    Statement secondStatement = second.createStatement()) {
+                for (Connection connection : List.of(first, second)) {
+                    connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+                    connection.setAutoCommit(false);
+                }
+                Savepoint beforeReading = first.setSavepoint("before_reading");
+                attempt("first read", () -> firstStatement.executeQuery(LOST_ROWS).close());
+                attempt("second read", () -> secondStatement.executeQuery(LOST_ROWS).close());
+                attempt("first change", () -> firstStatement.executeUpdate(
+                        "UPDATE jdbc_lost SET v = 11 WHERE id = 1"));
+                attempt("second change", () -> secondStatement.executeUpdate(
+                        "UPDATE jdbc_lost SET v = 21 WHERE id = 2"));
+                attempt("second commit", second::commit);
+                Thread.sleep(RENEWAL);
+                attempt("next select", () -> firstStatement.executeQuery(LOST_ROWS).close());
+                attempt("rollback to", () -> first.rollback(beforeReading));
+                attempt("same select again", () -> firstStatement.executeQuery(LOST_ROWS).close());
+                attempt("rollback to", () -> first.rollback(beforeReading));
+                attempt("select 1", () -> firstStatement.executeQuery("SELECT 1").close());
+                attempt("commit", first::commit);
+            }
+            tableRows(third, "SELECT id, v FROM jdbc_lost ORDER BY id");
+            run(third, "DROP TABLE jdbc_lost");
+        }
+    }
+
+    private interface Action {
+        void run() throws SQLException;
+    }
+
+    private void attempt(String step, Action action) {
+        try {
+            action.run();
+            line(step + " ok");
+        } catch (SQLException failure) {
+            line(step + " " + failure.getSQLState());
+        }
+    }
+
+    private void forget(String table) throws SQLException {
+        try (Connection connection = openAsPostgres();
+                Statement statement = connection.createStatement()) {
+            statement.execute("DROP TABLE IF EXISTS " + table);
         }
     }
 

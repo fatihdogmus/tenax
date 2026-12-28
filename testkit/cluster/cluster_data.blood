@@ -1,0 +1,197 @@
+namespace testkit
+
+const CLUSTER_ANSWER_MS: u64 = 10_000
+const CLUSTER_CONNECT_SECONDS: u64 = 5
+const CLUSTER_CHANGE_AFTER_NS: u64 = 10_000_000_000
+
+priv struct ClusterAfterRestart {
+    kept: ReplayAnswer
+    dropped: Vec<ReplayAnswer>
+    stopped: Option<str>
+}
+
+priv fn cluster_connect(server: TenaxServer) -> ReplayClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    provide { WireNet.Tcp(WireTarget { port: server.port, timeout: CLUSTER_CONNECT_SECONDS }) } {
+        replay_connect("postgres", "postgres", CLUSTER_ANSWER_MS)?
+    }
+}
+
+priv fn cluster_say(mut client: ReplayClient, sql: str) -> ReplayAnswer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    provide { WireNet.Tcp(WireTarget {}) } { replay_query(mut client, sql)? }
+}
+
+priv fn cluster_hang_up(client: ReplayClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { WireNet.Tcp(WireTarget {}) } { replay_close(client) }
+}
+
+priv fn cluster_hang_up_all(clients: Vec<ReplayClient>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    for client in clients { cluster_hang_up(client) }
+}
+
+priv fn cluster_set_up(mut client: ReplayClient, sql: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let answer = cluster_say(mut client, sql)?
+    if !answer.code.is_empty() { fail BadSuite { reason: "$sql: ${answer.code} ${answer.message}" } }
+}
+
+priv fn cluster_table(part: str) -> str needs { std.sys.Process } { "cluster_${part}_${std.sys.Process.pid()}" }
+
+priv fn cluster_long_table(kind: ClusterLong) -> str needs { std.sys.Process } {
+    match kind {
+        .Quiet => cluster_table("quiet"),
+        .ReadThenChanged => cluster_table("read"),
+        .CommitAfterChange => cluster_table("committed"),
+        .OtherRowChanged => cluster_table("beside"),
+        .OnlyRead => cluster_table("reader"),
+    }
+}
+
+priv fn cluster_tables() -> Vec<str> needs { std.sys.Process } {
+    let tables: Vec<str> = [cluster_table("kept")]
+    for kind in CLUSTER_LONG_KINDS { tables.push(cluster_long_table(kind)) }
+    tables
+}
+
+priv fn check_cluster_rows(mut run: ClusterRun, a: TenaxServer, b: TenaxServer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process }
+    fails { BadSuite }
+{
+    let table = cluster_table("kept")
+    let read = "SELECT * FROM $table ORDER BY id"
+    let on_a = cluster_connect(a)?
+    defer cluster_hang_up(on_a)
+    let on_b = cluster_connect(b)?
+    defer cluster_hang_up(on_b)
+
+    let made = cluster_say(mut on_a, "CREATE TABLE $table (id int4 PRIMARY KEY, label text, amount int8, flag bool)")?
+    let values = "(1, 'one', 10000000000, true), (2, 'two', 20, false), (3, 'three', NULL, true), (4, NULL, -40, NULL), (5, 'five', 50, false)"
+    let filled = cluster_say(mut on_a, "INSERT INTO $table VALUES $values")?
+    let updated = cluster_say(mut on_a, "UPDATE $table SET label = 'changed by A', amount = 31 WHERE id = 3")?
+    let deleted = cluster_say(mut on_a, "DELETE FROM $table WHERE id = 2 OR id = 5")?
+    let read_by_b = cluster_say(mut on_b, read)?
+    let changed_by_b = cluster_say(mut on_b, "UPDATE $table SET label = 'changed by B', flag = false WHERE id = 1")?
+    let read_by_a = cluster_say(mut on_a, read)?
+
+    run.kept = .Some(read_by_a.clone())
+    judge_rows(mut run.table, ClusterRows { made, filled, updated, deleted, read_by_b, changed_by_b, read_by_a })
+}
+
+priv fn cluster_long_read(kind: ClusterLong, table: str) -> str {
+    if kind == .OtherRowChanged { return "SELECT id, v FROM $table WHERE id = 1" }
+    "SELECT id, v FROM $table ORDER BY id"
+}
+
+priv fn cluster_long_change(kind: ClusterLong, table: str) -> str {
+    let row: u64 = if kind == .OtherRowChanged { 2 } else { 1 }
+    "UPDATE $table SET v = v + 1 WHERE id = $row"
+}
+
+priv fn check_long_transactions(mut run: ClusterRun, a: TenaxServer, b: TenaxServer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let setup = cluster_connect(a)?
+    defer cluster_hang_up(setup)
+    let on_b = cluster_connect(b)?
+    defer cluster_hang_up(on_b)
+    for kind in CLUSTER_LONG_KINDS {
+        let table = cluster_long_table(kind)
+        cluster_set_up(mut setup, "CREATE TABLE $table (id int4 PRIMARY KEY, v int4 NOT NULL)")?
+        cluster_set_up(mut setup, "INSERT INTO $table VALUES (1, 10), (2, 20)")?
+    }
+
+    let clients: Vec<ReplayClient> = []
+    defer cluster_hang_up_all(clients)
+    let records: Vec<ClusterLongRecord> = []
+    let idle_since: Vec<u64> = []
+    for kind in CLUSTER_LONG_KINDS {
+        let table = cluster_long_table(kind)
+        let at = clients.len()
+        clients.push(cluster_connect(a)?)
+        let began = cluster_say(mut clients[at], "BEGIN")?
+        let first_read = cluster_say(mut clients[at], cluster_long_read(kind, table))?
+        let written = if kind == .OnlyRead {
+            ReplayAnswer {}
+        } else {
+            cluster_say(mut clients[at], "INSERT INTO $table VALUES (3, 30)")?
+        }
+        records.push(ClusterLongRecord {
+            kind,
+            began,
+            first_read,
+            written,
+            changed: ReplayAnswer {},
+            second_read: ReplayAnswer {},
+            ended: ReplayAnswer {},
+            left: ReplayAnswer {},
+            idle_ns: 0,
+        })
+        idle_since.push(std.sys.Clock.now())
+    }
+
+    let all_idle = std.sys.Clock.now()
+    cluster_wait(mut run, all_idle + CLUSTER_CHANGE_AFTER_NS)?
+    for at in 0..records.len() {
+        let kind = records[at].kind
+        if kind == .Quiet { continue }
+        records[at].changed = cluster_say(mut on_b, cluster_long_change(kind, cluster_long_table(kind)))?
+    }
+    cluster_wait(mut run, all_idle + CLUSTER_IDLE_TRANSACTION_NS)?
+
+    for at in 0..records.len() {
+        let kind = records[at].kind
+        records[at].idle_ns = std.sys.Clock.now() - idle_since[at]
+        if kind == .Quiet || kind == .ReadThenChanged || kind == .OtherRowChanged {
+            records[at].second_read = cluster_say(mut clients[at], cluster_long_read(kind, cluster_long_table(kind)))?
+        }
+        records[at].ended = cluster_say(mut clients[at], "COMMIT")?
+    }
+    for at in 0..records.len() {
+        let table = cluster_long_table(records[at].kind)
+        records[at].left = cluster_say(mut on_b, "SELECT id, v FROM $table ORDER BY id")?
+        judge_long(mut run.table, records[at])
+    }
+}
+
+priv fn cluster_after_restart(server: TenaxServer) -> ClusterAfterRestart
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process }
+{
+    let after = ClusterAfterRestart { kept: ReplayAnswer {}, dropped: [], stopped: .None }
+    let stopped: Option<str> = try {
+        let client = cluster_connect(server)?
+        defer cluster_hang_up(client)
+        after.kept = cluster_say(mut client, "SELECT * FROM ${cluster_table("kept")} ORDER BY id")?
+        for table in cluster_tables() {
+            after.dropped.push(cluster_say(mut client, "DROP TABLE IF EXISTS $table")?)
+        }
+        .None
+    } catch { BadSuite { reason } => .Some(reason) }
+    after.stopped = stopped
+    after
+}
+
+priv fn check_cluster_restart(mut run: ClusterRun, spec: TenaxSpec) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
+{
+    try {
+        let (after, end): (ClusterAfterRestart, TenaxEnd) = with_tenax<ClusterAfterRestart>(spec, { server =>
+            cluster_after_restart(server)
+        })?
+        let before = run.kept.clone()
+        if before is .Some(kept) { judge_restart(mut run.table, kept, after.kept) }
+        judge_dropped(mut run.table, cluster_tables().len(), after.dropped)
+        run.table.check("the server started again after SIGTERM", end.how, "exit code 0", end.is_clean)
+        after.stopped.clone()
+    } catch {
+        NotReady { reason } => .Some("the server started again: $reason"),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+    }
+}

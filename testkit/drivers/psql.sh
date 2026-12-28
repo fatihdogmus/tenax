@@ -35,6 +35,15 @@ refused() {
     run_psql 2 -c 'SELECT 1' "$server $1"
 }
 
+forget() {
+    local output status=0
+    output=$(psql -X -w -q -c "DROP TABLE IF EXISTS $1" "$trust" 2>&1) || status=$?
+    if (( status != 0 )); then
+        printf '%s\n' "$output"
+    fi
+    expect_status 0 "$status"
+}
+
 ended_early() {
     if (( SECONDS - $1 < 10 )); then
         printf 'ended early yes\n'
@@ -208,8 +217,101 @@ BEGIN;
 SELECT 1/0;
 COMMIT;
 SELECT 3 AS a;
+SQL
 
-\echo '== isolation level'
+section 'table'
+forget psql_table
+run_psql 0 -e "$trust" <<'SQL'
+\echo form text
+\pset null '<null>'
+CREATE TABLE psql_table (id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric);
+INSERT INTO psql_table VALUES ($1, $2, $3, $4, $5) \bind 5 5000000000 fifth false 99999999999999999999.5 \g
+INSERT INTO psql_table VALUES ($1, NULL, NULL, NULL, NULL) \bind 2 \g
+INSERT INTO psql_table VALUES ($1, $2, $3, $4, $5) \bind 1 9223372036854775807 first true 12345.6789 \g
+INSERT INTO psql_table VALUES ($1, $2, $3, $4, $5) \bind 4 0 '' true 100.00 \g
+INSERT INTO psql_table VALUES ($1, $2, $3, $4, $5) \bind 3 -9223372036854775808 'çğü € 𝄞 "double" ''single'' back\\slash line\nbreak' false -0.000001 \g
+SELECT id, big, label, flag, amount FROM psql_table ORDER BY id;
+UPDATE psql_table SET amount = amount + $1, label = $2 WHERE id >= $3 \bind 1.5 changed 3 \g
+\echo :ROW_COUNT
+UPDATE psql_table SET label = $1 WHERE id = $2 \bind nobody 99 \g
+\echo :ROW_COUNT
+DELETE FROM psql_table WHERE flag = $1 \bind false \g
+\echo :ROW_COUNT
+INSERT INTO psql_table VALUES ($1, $2, $3, $4, $5) RETURNING id, big, label, flag, amount \bind 6 -1 sixth true 7.25 \g
+\echo :ROW_COUNT
+SELECT id, big, label, flag, amount FROM psql_table ORDER BY id;
+DROP TABLE psql_table;
+SELECT id FROM psql_table;
+\echo :SQLSTATE
+SQL
+
+section 'savepoints'
+forget psql_saved
+run_psql 0 -e "$trust" <<'SQL'
+CREATE TABLE psql_saved (id int4 PRIMARY KEY, label text);
+BEGIN;
+INSERT INTO psql_saved VALUES (1, 'kept');
+SAVEPOINT before_error;
+UPDATE psql_saved SET label = 'changed' WHERE id = 1;
+INSERT INTO psql_saved VALUES (2, 'undone');
+INSERT INTO psql_saved VALUES (1, 'duplicate');
+\echo :SQLSTATE
+SELECT 1 AS refused;
+\echo :SQLSTATE
+ROLLBACK TO SAVEPOINT before_error;
+SELECT id, label FROM psql_saved ORDER BY id;
+SAVEPOINT released;
+INSERT INTO psql_saved VALUES (3, 'released');
+RELEASE SAVEPOINT released;
+SAVEPOINT outer_point;
+SAVEPOINT inner_point;
+INSERT INTO psql_saved VALUES (4, 'released and then undone');
+RELEASE SAVEPOINT inner_point;
+SELECT id, label FROM psql_saved ORDER BY id;
+ROLLBACK TO SAVEPOINT inner_point;
+\echo :SQLSTATE
+ROLLBACK TO SAVEPOINT outer_point;
+INSERT INTO psql_saved VALUES (5, 'after');
+COMMIT;
+SELECT id, label FROM psql_saved ORDER BY id;
+DROP TABLE psql_saved;
+SQL
+
+section 'a lost snapshot'
+forget psql_lost
+export trust
+run_psql 0 -q "$trust" <<'SQL'
+CREATE TABLE psql_lost (id int4 PRIMARY KEY, v int4);
+INSERT INTO psql_lost VALUES (1, 10), (2, 20);
+\set VERBOSITY sqlstate
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+\echo begin :SQLSTATE
+SAVEPOINT before_reading;
+\echo savepoint :SQLSTATE
+SELECT v FROM psql_lost ORDER BY id \g /dev/null
+\echo first read :SQLSTATE
+UPDATE psql_lost SET v = 11 WHERE id = 1;
+\echo first change :SQLSTATE
+\! psql -X -w -q -o /dev/null -v VERBOSITY=sqlstate -c 'BEGIN ISOLATION LEVEL SERIALIZABLE' -c 'SELECT v FROM psql_lost ORDER BY id' -c 'UPDATE psql_lost SET v = 21 WHERE id = 2' -c 'COMMIT' -c '\echo second commit :SQLSTATE' "$trust"
+\! sleep 7
+SELECT v FROM psql_lost ORDER BY id \g /dev/null
+\echo next select :SQLSTATE
+ROLLBACK TO SAVEPOINT before_reading;
+\echo rollback to :SQLSTATE
+SELECT v FROM psql_lost ORDER BY id \g /dev/null
+\echo same select again :SQLSTATE
+ROLLBACK TO SAVEPOINT before_reading;
+\echo rollback to :SQLSTATE
+SELECT 1 \g /dev/null
+\echo select 1 :SQLSTATE
+COMMIT;
+\echo commit :SQLSTATE
+SQL
+run_psql 0 -c 'SELECT id, v FROM psql_lost ORDER BY id' "$trust"
+run_psql 0 -q -c 'DROP TABLE psql_lost' "$trust"
+
+section 'isolation level'
+run_psql 0 -e "$trust" <<'SQL'
 SHOW transaction_isolation;
 SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 BEGIN;

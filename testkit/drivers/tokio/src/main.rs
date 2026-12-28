@@ -9,7 +9,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::error::{DbError, ErrorPosition};
 use tokio_postgres::tls::NoTlsStream;
-use tokio_postgres::types::{FromSql, ToSql, Type};
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{
     AsyncMessage, Client, Column, Config, Connection, Error, IsolationLevel, NoTls, Row, RowStream,
     SimpleQueryMessage, Socket, Statement, ToStatement, Transaction,
@@ -53,6 +54,10 @@ const FAILING: [&str; 6] = [
 ];
 const CANCEL_AFTER: Duration = Duration::from_millis(500);
 const EARLY: Duration = Duration::from_secs(10);
+const RENEWAL: Duration = Duration::from_secs(7);
+const TABLE_ROWS: &str = "SELECT id, big, label, flag, amount FROM tokio_table ORDER BY id";
+const SAVED_ROWS: &str = "SELECT id, label FROM tokio_saved ORDER BY id";
+const LOST_ROWS: &str = "SELECT v FROM tokio_lost ORDER BY id";
 
 static PORT: OnceLock<String> = OnceLock::new();
 
@@ -657,6 +662,305 @@ async fn commit(server: &Server) -> Result<(), Failure> {
     session.close().await
 }
 
+async fn forget(server: &Server, table: &str) -> Result<(), Failure> {
+    let session = Session::open(&server.config("postgres")).await?;
+    session
+        .client
+        .batch_execute(&format!("DROP TABLE IF EXISTS {table}"))
+        .await?;
+    session.notices.lock().unwrap().clear();
+    session.close().await
+}
+
+#[derive(Debug)]
+struct Decimal {
+    weight: i16,
+    sign: u16,
+    scale: u16,
+    digits: &'static [u16],
+}
+
+impl ToSql for Decimal {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Failure> {
+        out.extend_from_slice(&(self.digits.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.weight.to_be_bytes());
+        out.extend_from_slice(&self.sign.to_be_bytes());
+        out.extend_from_slice(&self.scale.to_be_bytes());
+        for digit in self.digits {
+            out.extend_from_slice(&digit.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+
+    to_sql_checked!();
+}
+
+async fn count(
+    client: &Client,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<(), Error> {
+    let statement = client.prepare(sql).await?;
+    let affected = client.execute(&statement, params).await?;
+    println!("count {affected}");
+    Ok(())
+}
+
+async fn table_in_text(client: &Client) -> Result<(), Error> {
+    println!("form text");
+    simple(
+        client,
+        "CREATE TABLE tokio_table (id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric)",
+    )
+    .await?;
+    let insert = format!(
+        "INSERT INTO tokio_table VALUES \
+         (5, 5000000000, 'fifth', false, 99999999999999999999.5), \
+         (2, NULL, NULL, NULL, NULL), \
+         (1, 9223372036854775807, 'first', true, 12345.6789), \
+         (4, 0, '', true, 100.00), \
+         (3, -9223372036854775808, '{}', false, -0.000001)",
+        SPECIAL.replace('\'', "''")
+    );
+    simple(client, &insert).await?;
+    simple(client, TABLE_ROWS).await?;
+    simple(
+        client,
+        "UPDATE tokio_table SET amount = amount + 1.5, label = 'changed' WHERE id >= 3",
+    )
+    .await?;
+    simple(client, "UPDATE tokio_table SET label = 'nobody' WHERE id = 99").await?;
+    simple(client, "DELETE FROM tokio_table WHERE flag = false").await?;
+    simple(
+        client,
+        "INSERT INTO tokio_table VALUES (6, -1, 'sixth', true, 7.25) RETURNING id, big, label, flag, amount",
+    )
+    .await?;
+    simple(client, TABLE_ROWS).await?;
+    simple(client, "DROP TABLE tokio_table").await?;
+    simple(client, "SELECT id FROM tokio_table").await
+}
+
+async fn table_in_binary(client: &Client) -> Result<(), Error> {
+    println!("form binary");
+    run(
+        client,
+        "CREATE TABLE tokio_table (id int4 PRIMARY KEY, big int8, label text, flag bool, amount numeric)",
+    )
+    .await?;
+    let insert = client
+        .prepare("INSERT INTO tokio_table VALUES ($1, $2, $3, $4, $5)")
+        .await?;
+    print_parameter_types(&insert);
+    let rows: [(i32, Option<i64>, Option<&str>, Option<bool>, Option<Decimal>); 5] = [
+        (
+            5,
+            Some(5_000_000_000),
+            Some("fifth"),
+            Some(false),
+            Some(Decimal {
+                weight: 4,
+                sign: 0,
+                scale: 1,
+                digits: &[9999, 9999, 9999, 9999, 9999, 5000],
+            }),
+        ),
+        (2, None, None, None, None),
+        (
+            1,
+            Some(i64::MAX),
+            Some("first"),
+            Some(true),
+            Some(Decimal {
+                weight: 1,
+                sign: 0,
+                scale: 4,
+                digits: &[1, 2345, 6789],
+            }),
+        ),
+        (
+            4,
+            Some(0),
+            Some(""),
+            Some(true),
+            Some(Decimal {
+                weight: 0,
+                sign: 0,
+                scale: 2,
+                digits: &[100],
+            }),
+        ),
+        (
+            3,
+            Some(i64::MIN),
+            Some(SPECIAL),
+            Some(false),
+            Some(Decimal {
+                weight: -2,
+                sign: 0x4000,
+                scale: 6,
+                digits: &[100],
+            }),
+        ),
+    ];
+    for (id, big, label, flag, amount) in &rows {
+        let affected = client.execute(&insert, &[id, big, label, flag, amount]).await?;
+        println!("count {affected}");
+    }
+    run(client, TABLE_ROWS).await?;
+    let added = Decimal {
+        weight: 0,
+        sign: 0,
+        scale: 1,
+        digits: &[1, 5000],
+    };
+    count(
+        client,
+        "UPDATE tokio_table SET amount = amount + $1, label = $2 WHERE id >= $3",
+        &[&added, &"changed", &3_i32],
+    )
+    .await?;
+    count(
+        client,
+        "UPDATE tokio_table SET label = $1 WHERE id = $2",
+        &[&"nobody", &99_i32],
+    )
+    .await?;
+    count(client, "DELETE FROM tokio_table WHERE flag = $1", &[&false]).await?;
+    let returned = Decimal {
+        weight: 0,
+        sign: 0,
+        scale: 2,
+        digits: &[7, 2500],
+    };
+    query(
+        client,
+        "INSERT INTO tokio_table VALUES ($1, $2, $3, $4, $5) RETURNING id, big, label, flag, amount",
+        &[&6_i32, &-1_i64, &"sixth", &true, &returned],
+    )
+    .await?;
+    run(client, TABLE_ROWS).await?;
+    run(client, "DROP TABLE tokio_table").await?;
+    run(client, "SELECT id FROM tokio_table").await
+}
+
+async fn table(server: &Server) -> Result<(), Failure> {
+    forget(server, "tokio_table").await?;
+    let session = Session::open(&server.config("postgres")).await?;
+    report(table_in_text(&session.client).await)?;
+    report(table_in_binary(&session.client).await)?;
+    session.close().await
+}
+
+async fn nested(transaction: &mut Transaction<'_>) -> Result<(), Error> {
+    simple(transaction.client(), "INSERT INTO tokio_saved VALUES (1, 'kept')").await?;
+    let failing = transaction.transaction().await?;
+    simple(
+        failing.client(),
+        "UPDATE tokio_saved SET label = 'changed' WHERE id = 1",
+    )
+    .await?;
+    simple(failing.client(), "INSERT INTO tokio_saved VALUES (2, 'undone')").await?;
+    simple(failing.client(), "INSERT INTO tokio_saved VALUES (1, 'duplicate')").await?;
+    simple(failing.client(), "SELECT 1").await?;
+    failing.rollback().await?;
+    println!("rollback done");
+    simple(transaction.client(), SAVED_ROWS).await?;
+    let dropped = transaction.transaction().await?;
+    simple(dropped.client(), "INSERT INTO tokio_saved VALUES (10, 'dropped')").await?;
+    drop(dropped);
+    let committed = transaction.transaction().await?;
+    simple(
+        committed.client(),
+        "INSERT INTO tokio_saved VALUES (3, 'released')",
+    )
+    .await?;
+    committed.commit().await?;
+    println!("commit done");
+    let mut outer = transaction.transaction().await?;
+    let inner = outer.transaction().await?;
+    simple(
+        inner.client(),
+        "INSERT INTO tokio_saved VALUES (4, 'released and then undone')",
+    )
+    .await?;
+    inner.commit().await?;
+    println!("commit done");
+    simple(outer.client(), SAVED_ROWS).await?;
+    outer.rollback().await?;
+    println!("rollback done");
+    simple(transaction.client(), "INSERT INTO tokio_saved VALUES (5, 'after')").await
+}
+
+async fn savepoints(server: &Server) -> Result<(), Failure> {
+    forget(server, "tokio_saved").await?;
+    let mut session = Session::open(&server.config("postgres")).await?;
+    simple(
+        &session.client,
+        "CREATE TABLE tokio_saved (id int4 PRIMARY KEY, label text)",
+    )
+    .await?;
+    let mut transaction = session.client.transaction().await?;
+    report(nested(&mut transaction).await)?;
+    transaction.commit().await?;
+    println!("commit done");
+    simple(&session.client, SAVED_ROWS).await?;
+    simple(&session.client, "DROP TABLE tokio_saved").await?;
+    session.close().await
+}
+
+async fn attempt(client: &Client, step: &str, sql: &str) -> Result<(), Error> {
+    match client.batch_execute(sql).await {
+        Ok(()) => println!("{step} ok"),
+        Err(error) => match error.code() {
+            Some(code) => println!("{step} {}", code.code()),
+            None => return Err(error),
+        },
+    }
+    Ok(())
+}
+
+async fn lost(first: &Client, second: &Client) -> Result<(), Error> {
+    attempt(first, "begin", "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+    attempt(first, "savepoint", "SAVEPOINT before_reading").await?;
+    attempt(first, "first read", LOST_ROWS).await?;
+    attempt(second, "second begin", "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+    attempt(second, "second read", LOST_ROWS).await?;
+    attempt(first, "first change", "UPDATE tokio_lost SET v = 11 WHERE id = 1").await?;
+    attempt(second, "second change", "UPDATE tokio_lost SET v = 21 WHERE id = 2").await?;
+    attempt(second, "second commit", "COMMIT").await?;
+    sleep(RENEWAL).await;
+    attempt(first, "next select", LOST_ROWS).await?;
+    attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading").await?;
+    attempt(first, "same select again", LOST_ROWS).await?;
+    attempt(first, "rollback to", "ROLLBACK TO SAVEPOINT before_reading").await?;
+    attempt(first, "select 1", "SELECT 1").await?;
+    attempt(first, "commit", "COMMIT").await
+}
+
+async fn lost_snapshot(server: &Server) -> Result<(), Failure> {
+    forget(server, "tokio_lost").await?;
+    let third = Session::open(&server.config("postgres")).await?;
+    simple(
+        &third.client,
+        "CREATE TABLE tokio_lost (id int4 PRIMARY KEY, v int4)",
+    )
+    .await?;
+    simple(&third.client, "INSERT INTO tokio_lost VALUES (1, 10), (2, 20)").await?;
+    let first = Session::open(&server.config("postgres")).await?;
+    let second = Session::open(&server.config("postgres")).await?;
+    lost(&first.client, &second.client).await?;
+    simple(&third.client, "SELECT id, v FROM tokio_lost ORDER BY id").await?;
+    simple(&third.client, "DROP TABLE tokio_lost").await?;
+    first.close().await?;
+    second.close().await?;
+    third.close().await
+}
+
 async fn show_transaction(client: &Client) -> Result<(), Error> {
     run(client, "SHOW transaction_isolation").await?;
     run(client, "SHOW transaction_read_only").await?;
@@ -857,6 +1161,12 @@ async fn main() -> Result<(), Failure> {
     error_in_a_transaction(&server).await?;
     section("commit");
     commit(&server).await?;
+    section("table");
+    table(&server).await?;
+    section("savepoints");
+    savepoints(&server).await?;
+    section("a lost snapshot");
+    lost_snapshot(&server).await?;
     section("isolation level");
     isolation_level(&server).await?;
     section("application name");
