@@ -221,6 +221,9 @@ Some statements have several right answers. Rows of a table without a key come i
 one decides which error it is. The entry of such a statement names the others as `other_answers`. Then the statement may give PostgreSQL's
 answer or one of these, and any other still fails the run.
 
+If there are too many right answers to list, the entry says `varies = true` instead. Then the statement is not checked at all: it may pass or fail,
+and `--record` never puts it on a list. So use `other_answers` wherever the answers can be listed.
+
 `check-history` fails if a list has ever held a line, in any commit before the current one or in it, that it does not hold now.
 So a line that was taken off stays visible. It also fails if [counted work](#counted-work) rose without a new reason. It needs Git and the whole
 history, so it fails in a shallow clone.

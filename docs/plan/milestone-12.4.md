@@ -18,4 +18,5 @@
 * [ ] Multi-node Blood DST passes for concurrent `ATTACH`/`DETACH PARTITION` under partitions of the network. No row is ever lost or seen twice.
 * [ ] `std.Tape`-shrunk differential fuzzing covers triggers and partitions too, and runs clean against the oracle.
 * [ ] The entries of `updatable_views` in `testkit/given_up.toml`, which wait for `INHERITS`, are gone.
+* [ ] The entries of `constraints`, `identity` and `triggers` there that wait for partitions are gone too. The one of `triggers` (line 2665) drops a partitioned table. It passed by accident while foreign keys were missing, because an earlier `DROP TABLE` then failed and left a table of the same name.
 * [ ] The tests of Umami and Synapse, and Temporal with its search database, give the same results as on PostgreSQL 18.

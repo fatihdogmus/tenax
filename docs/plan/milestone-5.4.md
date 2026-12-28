@@ -18,3 +18,4 @@
 * [ ] Multi-node Blood DST + `pkg/verify` pass for concurrent `nextval`/`setval`/`ALTER SEQUENCE`, and for prepared-statement invalidation under concurrent DDL. No number is given out twice.
 * [ ] Creating a table with a `SERIAL` or `IDENTITY` column and inserting into it works in one transaction. `nextval`, `setval`, `nextval` in one transaction gives what PostgreSQL gives, also after a rollback. Two databases never share cached sequence numbers.
 * [ ] A prepared statement is planned again after `ALTER TABLE` and after `ROLLBACK TO SAVEPOINT` in the same transaction, and fails as in PostgreSQL when its columns changed.
+* [ ] The entry of `truncate` in `testkit/given_up.toml`, which waits for `SERIAL` columns, is gone.

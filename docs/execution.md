@@ -88,8 +88,9 @@ Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writ
 ### Joining tables
 
 * **Sources keep the written order, and the first one is outermost.** `FROM` with several tables and inner joins becomes a `NestedLoop` operator.
+* **One exception: a `LATERAL` item is joined before a table that only it gives a key.** Otherwise each pair of rows before it would run it again. It moves only if it [cannot fail](#expressions-that-can-fail) and is not volatile, because it then runs for rows that the table would have removed.
 * **Each condition that uses one source and cannot fail is checked at that source,** and can narrow its key ranges there. Inner join conditions are joined to `WHERE` with `AND`. All other conditions run above the join, in the written order.
-* **A condition of an inner key with an outer column stays a filter.** There is no reordering and no statistics yet.
+* **A condition of an inner key with an outer column stays a filter.** There are no statistics yet.
 * **`ORDER BY` skips the sort for a key only when the query reads one source.**
 
 ### Tests for NULL
