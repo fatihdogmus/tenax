@@ -20,4 +20,4 @@ The widest part: many types and functions that hardly depend on each other, so s
 * [x] Generated expressions that mix untyped literals, numbers and text, in operators, comparisons, `IN` and set operations, give the same type, result or error as PostgreSQL 18. The first cases are examples E1 to E13 of [Ye and others, 2026](https://i.cs.hku.hk/~bruno/papers/toplas26.pdf), such as `'1.1' + 1`, which is an error, and `'1.1' + 1.1`, which is not. Set operations join in Milestone 5.2.
 * [x] Constant expressions that fail give the same error or result as PostgreSQL 18, also in a branch of `CASE` that is never taken ([ADR-0073](../decisions/0073-the-planner-causes-no-errors.md)).
 * [x] CI fails on a change that breaks one passing statement while fixing others, and on one that adds needless trips to FoundationDB. Both are shown once with a deliberately bad change.
-* [ ] The scoreboard shows what to fix next, and the nightly rate on newly generated queries.
+* [x] The scoreboard shows what to fix next, and the nightly rate on newly generated queries.
