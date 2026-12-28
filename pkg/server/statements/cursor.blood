@@ -70,10 +70,19 @@ priv fn start_close_cursor(mut b: Backend, wanted: parser.CloseCursor) -> Portal
     rows
 }
 
-priv fn start_fetch(mut b: Backend, fetch: parser.Fetch, in_block: bool) -> PortalRows
-    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
-    fails { wire.Report }
-{
+priv struct OpenFetch {
+    name: str
+    left: u64
+    keeps_rows: bool
+}
+
+priv struct TakenRows {
+    kept: Vec<KeptBatch>
+    count: u64
+    is_last: bool
+}
+
+priv fn start_fetch(b: Backend, fetch: parser.Fetch) -> PortalRows fails { wire.Report } {
     let .Some(number) = cursor_number(b, fetch.name) else { fail missing_cursor(fetch.name) }
     if b.portals[number].has_failed { fail server_error("55000", "portal \"${fetch.name}\" cannot be run") }
     match fetch.direction {
@@ -82,74 +91,100 @@ priv fn start_fetch(mut b: Backend, fetch: parser.Fetch, in_block: bool) -> Port
         .Absolute => fail unsupported("FETCH ABSOLUTE"),
         .Relative => fail unsupported("FETCH RELATIVE"),
     }
-    let portal = std.mem.replace(mut b.portals[number], Portal { is_kept: true, ..no_portal() })
-    let before = portal_bytes(portal)
-    let answer = try { fetched_rows(mut b, mut portal, fetch, in_block)? }
-    if answer is .Err(_) {
-        end_portal(mut b, mut portal)
-        portal.has_failed = true
-    }
-    b.memory.portals -= before
-    b.put_portal(number, portal)
-    answer?
+    let left: u64 = if fetch.count == FETCH_ALL_COUNT { std.u64.MAX } else { fetch.count.to_u64() }
+    let open = OpenFetch { name: fetch.name.clone(), left, keeps_rows: !fetch.is_move }
+    PortalRows { fetch: .Some(open), written: .Some(0) }
 }
 
-priv fn fetched_rows(mut b: Backend, mut portal: Portal, fetch: parser.Fetch, in_block: bool) -> PortalRows
+priv fn fetch_more(mut b: Backend, mut rows: PortalRows, room: u64)
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
-    let begun = std.mem.take(mut portal.rows)
+    let .Some(open) = std.mem.take(mut rows.fetch) else { return }
+    let .Some(number) = cursor_number(b, open.name) else { fail missing_cursor(open.name) }
+    let cursor = std.mem.replace(mut b.portals[number], Portal { is_kept: true, ..no_portal() })
+    let before = portal_bytes(cursor)
+    let answer = try { taken_rows(mut b, mut cursor, open, room)? }
+    b.memory.portals -= before
+    b.put_portal(number, cursor)
+    if answer is .Err(_) { fail_cursor(mut b, open.name) }
+    let taken = answer?
+    rows.written = .Some((rows.written ?? 0) + taken.count)
+    open.left -= taken.count
+    if !taken.is_last && open.left > 0 { rows.fetch = .Some(open) }
+    rows.kept = taken.kept
+}
+
+priv fn fail_cursor(mut b: Backend, name: str) needs { Databases } {
+    let .Some(number) = cursor_number(b, name) else { return }
+    let cursor = b.take_portal(number)
+    end_portal(mut b, mut cursor)
+    cursor.has_failed = true
+    b.put_portal(number, cursor)
+}
+
+priv fn taken_rows(mut b: Backend, mut cursor: Portal, open: OpenFetch, room: u64) -> TakenRows
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let begun = std.mem.take(mut cursor.rows)
+    let in_block = b.in_block
     let rows = match move begun {
         .Some(known) => known,
-        .None => start_rows(mut b, portal, in_block, false)?,
+        .None => start_rows(mut b, cursor, in_block, false)?,
     }
-    let wanted: u64 = if fetch.count == FETCH_ALL_COUNT { std.u64.MAX } else { fetch.count.to_u64() }
-    let taken = try { take_rows(mut b, mut rows, wanted, !fetch.is_move)? }
-    portal.rows = .Some(rows)
+    let taken = try { take_rows(mut b, mut rows, open, room)? }
+    cursor.rows = .Some(rows)
     taken?
 }
 
-priv fn take_rows(mut b: Backend, mut rows: PortalRows, wanted: u64, keeps_rows: bool) -> PortalRows
+priv fn take_rows(mut b: Backend, mut rows: PortalRows, open: OpenFetch, room: u64) -> TakenRows
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
-    let kept: Vec<KeptBatch> = []
-    let taken: u64 = 0
-    take_kept(mut b, mut rows, wanted, keeps_rows, mut taken, mut kept)?
-    if taken < wanted && rows.execution is .Some(_) {
+    let wanted = open.left
+    let taken = TakenRows { kept: [], count: 0, is_last: false }
+    let bytes: u64 = 0
+    take_kept(mut b, mut rows, open, room, mut taken, mut bytes)?
+    if taken.count < wanted && rows.execution is .Some(_) && bytes <= room {
         let awake = b.wake_transaction()
         defer b.rest_transaction(move awake)
-        let room = b.context.memory_limit
-        while taken < wanted && compute_batch(mut b.context, mut rows, mut awake.t, wanted - taken)? {
-            for one in rows.kept { take_room(mut room, one.batch, b.context)? }
-            take_kept(mut b, mut rows, wanted, keeps_rows, mut taken, mut kept)?
+        while taken.count < wanted && rows.execution is .Some(_) && bytes <= room {
+            read_more(mut b, mut rows, mut awake.t, wanted - taken.count, room - bytes, 0)?
+            take_kept(mut b, mut rows, open, room, mut taken, mut bytes)?
         }
     }
-    kept.reverse()
-    PortalRows { kept, written: .Some(taken) }
+    taken.kept.reverse()
+    taken.is_last = rows.kept.is_empty() && rows.execution is .None
+    taken
 }
 
 priv fn take_kept(
     mut b: Backend,
     mut rows: PortalRows,
-    wanted: u64,
-    keeps_rows: bool,
-    mut taken: u64,
-    mut kept: Vec<KeptBatch>,
+    open: OpenFetch,
+    room: u64,
+    mut taken: TakenRows,
+    mut bytes: u64,
 ) needs { Databases } fails { wire.Report } {
     let held: u64 = 0
-    for one in kept { held += one.batch.held_bytes() }
-    while taken < wanted && !rows.kept.is_empty() {
+    for one in taken.kept { held += one.batch.held_bytes() }
+    while taken.count < open.left && bytes <= room && !rows.kept.is_empty() {
         let last = rows.kept.len() - 1
         let left = rows.kept[last].batch.count() - rows.passed
-        let count = std.num.min(left, wanted - taken)
-        let batch = if keeps_rows { copied_rows(rows.kept[last].batch, rows.passed, count) } else { plan.Batch.new(0) }
+        let count = std.num.min(left, open.left - taken.count)
+        let batch = if open.keeps_rows {
+            copied_rows(rows.kept[last].batch, rows.passed, count)
+        } else {
+            plan.Batch.new(0)
+        }
         held += batch.held_bytes()
         b.memory.grow(held + kept_bytes(rows) + execution_bytes(rows))?
-        kept.push(KeptBatch { notices: std.mem.take(mut rows.kept[last].notices), batch })
+        bytes += checked_size(batch, b.context)?
+        taken.kept.push(KeptBatch { notices: std.mem.take(mut rows.kept[last].notices), batch })
         rows.passed += count
-        taken += count
-        if taken == wanted { return }
+        taken.count += count
+        if taken.count == open.left { return }
         let trouble = rows.kept[last].batch.take_trouble()
         if move trouble is .Some(report) { fail report }
         let _ = rows.kept.try_pop()

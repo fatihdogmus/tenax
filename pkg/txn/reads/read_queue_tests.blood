@@ -1,0 +1,597 @@
+namespace txn
+
+priv const QUEUE_SEED: u64 = 620
+priv const QUEUE_TRIALS: u64 = 1_500
+priv const QUEUE_LARGE_VALUE: u64 = 3_000
+priv const QUEUE_FIRST_READ: u64 = 3
+priv const QUEUE_FULL: str = "the queue was full"
+priv const QUEUE_ALONE: str = "a read ran over budget because it was the only one of its operator"
+priv const QUEUE_OVERTAKEN: str = "an answer overtook an older one"
+priv const QUEUE_GIVEN_BACK: str = "an answer larger than expected was given back"
+priv const QUEUE_RENEWED: str = "the snapshot was renewed while reads were open"
+priv const QUEUE_OWN: str = "an own write decided"
+
+@derive(Copy)
+priv struct QueueAsked {
+    read: u64
+    place: u64
+}
+
+priv struct QueueCase {
+    stored: Vec<u64>
+    asked: Vec<u64>
+    bytes: u64
+    delays: Vec<storage.SimFault>
+    writes_at: u64
+    written: u64
+    is_cleared: bool
+    renews_at: u64
+}
+
+priv struct QueueSeen {
+    complaint: str = ""
+    was_full: bool = false
+    was_alone: bool = false
+    was_overtaken: bool = false
+    was_given_back: bool = false
+    was_renewed: bool = false
+    was_own: bool = false
+}
+
+priv fn queue_draw(mut t: std.Tape) -> QueueCase {
+    let stored: Vec<u64> = []
+    for _ in 0..8 {
+        stored.push(match t.pick(4) {
+            0 => 0,
+            1 => QUEUE_LARGE_VALUE,
+            _ => 1 + t.pick(5),
+        })
+    }
+    let asked: Vec<u64> = []
+    for _ in 0..1 + t.pick(14) { asked.push(t.pick(8)) }
+    let delays: Vec<storage.SimFault> = []
+    for _ in 0..t.pick(6) {
+        let operation = QUEUE_FIRST_READ + t.pick(16)
+        delays.push(.SlowAnswer { server: 0, operation, by_ns: 100_000 * (1 + t.pick(9)) })
+    }
+    QueueCase {
+        stored,
+        asked,
+        bytes: match t.pick(4) {
+            0 => 0,
+            1 => 2_500,
+            2 => 1 + t.pick(8_000),
+            _ => 8_388_608,
+        },
+        delays,
+        writes_at: t.pick(16),
+        written: t.pick(8),
+        is_cleared: t.bool(),
+        renews_at: t.pick(16),
+    }
+}
+
+priv fn queue_values(c: QueueCase) -> Vec<Option<Vec<u8>>> {
+    let values: Vec<Option<Vec<u8>>> = []
+    for at in 0..c.stored.len() {
+        let value: Option<Vec<u8>> = if c.stored[at] == 0 { .None } else { .Some(Vec.filled(c.stored[at], at.to_u8())) }
+        values.push(value)
+    }
+    values
+}
+
+priv fn queue_store(c: QueueCase) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    let values = queue_values(c)
+    for at in 0..values.len() {
+        if values[at] is .Some(value) { storage.KvStore.set(tx, LIVE_KEYS[at], value) }
+    }
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn queue_sum(t: ActiveTxn, queue: ReadQueue) -> u64 {
+    let held: u64 = 0
+    for read in t.reads {
+        let is_in_queue = read.is_expected || (read.queue is .Some(own) && own.statement == queue.statement)
+        if is_in_queue { held += bytes_of_read(read) }
+    }
+    held
+}
+
+priv fn queue_note(mut seen: QueueSeen, t: ActiveTxn, queue: ReadQueue) {
+    let held = t.queue_bytes(queue)
+    if held != queue_sum(t, queue) { seen.complaint = "$held bytes are counted, not ${queue_sum(t, queue)}" }
+    if held > queue.bytes { seen.was_alone = true }
+    if held > queue.bytes + QUEUE_LARGE_VALUE { seen.complaint = "$held bytes are held of ${queue.bytes}" }
+    let is_waiting = t.reads.any({ read =>
+        read.stage is .NotAsked && !read.is_over && t.buffer.get(read.rest.begin, read.sight) is .None
+    })
+    if is_waiting { seen.was_given_back = true }
+}
+
+priv fn queue_run(c: QueueCase, renewals: Renewals) -> QueueSeen
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings {})
+    errdefer ActiveTxn.roll_back(move t)
+    let queue = ReadQueue { statement: .Some(1), bytes: c.bytes }
+    let reader = QueueReader.new(queue)
+    let now = queue_values(c)
+    let seen = QueueSeen {}
+    let open: Vec<QueueAsked> = []
+    let offered: u64 = 0
+    for taken in 0..c.asked.len() {
+        if taken == c.writes_at {
+            let command = t.begin_command()
+            if c.is_cleared {
+                t.write(command, LIVE_KEYS[c.written], .Clear)?
+                now[c.written] = .None
+            } else {
+                t.write(command, LIVE_KEYS[c.written], .Set(b"own"))?
+                now[c.written] = .Some(b"own")
+            }
+            t.end_command(command)
+        }
+        while offered < c.asked.len() {
+            let place = c.asked[offered]
+            let .Some(read) = t.offer_key(mut reader, LIVE_KEYS[place], .Latest)? else {
+                seen.was_full = true
+                break
+            }
+            open.push(QueueAsked { read, place })
+            offered += 1
+        }
+        queue_note(mut seen, t, queue)
+        if taken == c.renews_at {
+            live_sleep(2_600)
+            if renewals.renew_due(TxnSettings {}) == 1 { seen.was_renewed = true }
+        }
+        let .Some(read) = t.next_arrived(reader)? else {
+            seen.complaint = "no read is open after $taken answers"
+            break
+        }
+        queue_note(mut seen, t, queue)
+        let .Some(at) = open.find_index({ one => one.read == read }) else {
+            seen.complaint = "read $read is not open"
+            break
+        }
+        if at > 0 { seen.was_overtaken = true }
+        let place = open[at].place
+        let _ = open.try_remove(at)
+        if t.buffer.get(LIVE_KEYS[place], .Latest) is .Some(_) { seen.was_own = true }
+        let value = t.take_value(read)?
+        reader.saw(if value is .Some(bytes) { bytes.len() } else { 0 })
+        if value != now[place] { seen.complaint = "a wrong answer for ${LIVE_KEYS[place]}" }
+        queue_note(mut seen, t, queue)
+    }
+    if seen.complaint.is_empty() && t.next_arrived(reader)? is .Some(_) { seen.complaint = "an answer too many" }
+    if seen.complaint.is_empty() && t.queue_bytes(queue) != 0 { seen.complaint = "bytes are held after the end" }
+    t.roll_back()
+    seen
+}
+
+priv fn queue_seen(c: QueueCase) -> QueueSeen needs { std.sys.Clock, std.tasks.Tasks } {
+    let world = live_world(c.delays)
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        try {
+            queue_store(c)?
+            queue_run(c, renewals)?
+        } catch {
+            storage.KvError { code } => QueueSeen { complaint: "store code $code" },
+            storage.CommitError { error, .. } => QueueSeen { complaint: "commit code ${error.code}" },
+            error => QueueSeen { complaint: "$error" },
+        }
+    }
+}
+
+test "keys taken as they arrive each give their own answer once, within the budget, in any order of arrival" {
+    let reached = verify.ReachTracker.new()
+    for goal in [QUEUE_FULL, QUEUE_ALONE, QUEUE_OVERTAKEN, QUEUE_GIVEN_BACK, QUEUE_RENEWED, QUEUE_OWN] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        verify.property(name: "read queue", seed: QUEUE_SEED, trials: QUEUE_TRIALS) { mut t =>
+            let c = queue_draw(mut t)
+            let seen = queue_seen(c)
+            let _ = reached.sometimes(QUEUE_FULL, seen.was_full)
+            let _ = reached.sometimes(QUEUE_ALONE, seen.was_alone)
+            let _ = reached.sometimes(QUEUE_OVERTAKEN, seen.was_overtaken)
+            let _ = reached.sometimes(QUEUE_GIVEN_BACK, seen.was_given_back)
+            let _ = reached.sometimes(QUEUE_RENEWED, seen.was_renewed)
+            let _ = reached.sometimes(QUEUE_OWN, seen.was_own)
+            if !seen.complaint.is_empty() { t.show("complaint", seen.complaint) }
+            seen.complaint.is_empty()
+        }
+    }
+    reached.assert_all()
+}
+
+priv const TALLY_SEED: u64 = 621
+priv const TALLY_TRIALS: u64 = 2_000
+priv const TALLY_BLANK: str = "a read that was taken or stopped had left a blank"
+priv const TALLY_AHEAD: str = "a page ahead was counted"
+priv const TALLY_EXPECTED: str = "an expected scan was taken"
+priv const TALLY_RENEWED: str = "the snapshot was renewed while reads were open"
+priv const TALLY_BROUGHT_BACK: str = "a rollback took back the clear that had answered a read"
+
+priv enum TallyStep {
+    Key { place: u64, reader: u64 }
+    Scan { span: storage.Span, is_reverse: bool, reader: u64, rows: Option<u64> }
+    Lone { place: u64 }
+    Take { at: u64, most: u64 }
+    TakeArrived { reader: u64 }
+    Stop { at: u64 }
+    Write { place: u64 }
+    Clear { span: storage.Span }
+    RollBack
+    Renew
+}
+
+@derive(Copy)
+priv struct TallyOpen {
+    read: u64
+    is_key: bool
+}
+
+priv struct TallyCase {
+    expected: Vec<storage.Span>
+    steps: Vec<TallyStep>
+    bytes: u64
+    page_bytes: u32
+    delays: Vec<storage.SimFault>
+}
+
+priv struct TallySeen {
+    complaint: str = ""
+    had_blank: bool = false
+    had_ahead: bool = false
+    took_expected: bool = false
+    was_renewed: bool = false
+    brought_back: bool = false
+}
+
+priv fn tally_draw_span(mut t: std.Tape) -> storage.Span {
+    let from = t.pick(3)
+    live_span(LIVE_KEYS[from], LIVE_KEYS[from + 1 + t.pick(4)])
+}
+
+priv fn tally_draw_step(mut t: std.Tape) -> TallyStep {
+    match t.pick(16) {
+        0 | 1 | 2 | 3 => .Key { place: t.pick(8), reader: t.pick(3) },
+        4 | 5 | 6 => .Scan {
+            span: tally_draw_span(mut t),
+            is_reverse: t.pick(4) == 1,
+            reader: t.pick(3),
+            rows: if t.pick(3) == 1 { .Some(1 + t.pick(3)) } else { .None },
+        },
+        7 => .Lone { place: t.pick(8) },
+        8 | 9 | 10 => .Take { at: t.pick(3), most: 1 + t.pick(3) },
+        11 => .TakeArrived { reader: t.pick(3) },
+        12 => .Stop { at: t.pick(6) },
+        13 => if t.bool() { .Write { place: t.pick(8) } } else { .Clear { span: tally_draw_span(mut t) } },
+        14 => .RollBack,
+        _ => .Renew,
+    }
+}
+
+priv fn tally_draw(mut t: std.Tape) -> TallyCase {
+    let expected: Vec<storage.Span> = []
+    for _ in 0..t.pick(4) { expected.push(tally_draw_span(mut t)) }
+    let steps: Vec<TallyStep> = []
+    for _ in 0..1 + t.pick(24) { steps.push(tally_draw_step(mut t)) }
+    let delays: Vec<storage.SimFault> = []
+    for _ in 0..t.pick(4) {
+        let operation = QUEUE_FIRST_READ + t.pick(16)
+        delays.push(.SlowAnswer { server: 0, operation, by_ns: 100_000 * (1 + t.pick(9)) })
+    }
+    TallyCase {
+        expected,
+        steps,
+        bytes: match t.pick(3) {
+            0 => 8_388_608,
+            1 => t.pick(100),
+            _ => 1 + t.pick(5_000),
+        },
+        page_bytes: match t.pick(3) {
+            0 => 60,
+            1 => 1,
+            _ => 1_000,
+        },
+        delays,
+    }
+}
+
+priv fn tally_note(mut seen: TallySeen, t: ActiveTxn, open: Vec<TallyOpen>) {
+    let statements: Vec<Option<u32>> = [.None, .Some(1), .Some(2)]
+    for statement in statements {
+        let queue = ReadQueue { statement, bytes: 0 }
+        let counted = t.queue_bytes(queue)
+        let sum = queue_sum(t, queue)
+        if counted != sum { seen.complaint = "statement $statement counts $counted bytes, not $sum" }
+    }
+    for one in open {
+        if place_of(t, one.read) is .None { seen.complaint = "read ${one.read} is lost" }
+    }
+    let blanks = t.reads.filter({ read => read.is_blank }).len()
+    if blanks != t.tally.blanks || (blanks > 0 && 2 * blanks >= t.reads.len()) {
+        seen.complaint = "${t.tally.blanks} blanks are counted, not $blanks of ${t.reads.len()}"
+    }
+    if blanks > 0 { seen.had_blank = true }
+    if t.reads.any({ read => read.queue is .Some(_) && !(read.ahead is .NotAsked) }) { seen.had_ahead = true }
+}
+
+priv fn tally_take(mut t: ActiveTxn, mut open: Vec<TallyOpen>, at: u64, most: u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let one = open[at]
+    if one.is_key {
+        let _ = t.take_value(one.read)?
+    } else {
+        if !t.next_rows(one.read, most)?.is_over { return }
+        t.stop_read(one.read)
+    }
+    let _ = open.try_remove(at)
+}
+
+priv fn tally_run(c: TallyCase, renewals: Renewals) -> TallySeen
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: c.page_bytes, ..TxnSettings {} })
+    errdefer ActiveTxn.roll_back(move t)
+    let expecting = QueueReader.new(ReadQueue { bytes: c.bytes })
+    for span in c.expected { let _ = t.expect_scan(mut expecting, span, false) }
+    let savepoint = t.savepoint()
+    let first = ReadQueue { statement: .Some(1), bytes: c.bytes }
+    let second = ReadQueue { statement: .Some(2), bytes: c.bytes }
+    let readers: Vec<QueueReader> = [QueueReader.new(first), QueueReader.new(first), QueueReader.new(second)]
+    let open: Vec<TallyOpen> = []
+    let seen = TallySeen {}
+    tally_note(mut seen, t, open)
+    for step in c.steps {
+        match step {
+            .Key { place, reader } => {
+                if t.offer_key(mut readers[reader], LIVE_KEYS[place], .Latest)? is .Some(read) {
+                    open.push(TallyOpen { read, is_key: true })
+                }
+            },
+            .Scan { span, is_reverse, reader, rows } => {
+                let before = t.tally.expected
+                if t.offer_scan(mut readers[reader], span, is_reverse, .Latest, rows)? is .Some(read) {
+                    open.push(TallyOpen { read, is_key: false })
+                }
+                if t.tally.expected < before { seen.took_expected = true }
+            },
+            .Lone { place } => {
+                let read = t.start_get(LIVE_KEYS[place], .Latest)?
+                open.push(TallyOpen { read, is_key: true })
+            },
+            .Take { at, most } => {
+                if at < open.len() { tally_take(mut t, mut open, at, most)? }
+            },
+            .TakeArrived { reader } => {
+                if t.next_arrived(readers[reader])? is .Some(read) {
+                    if open.find_index({ one => one.read == read }) is .Some(at) { tally_take(mut t, mut open, at, 1)? }
+                }
+            },
+            .Stop { at } => {
+                if open.try_remove(at) is .Some(one) { t.stop_read(one.read) }
+            },
+            .Write { place } => live_write(mut t, LIVE_KEYS[place], "own")?,
+            .Clear { span } => {
+                let command = t.begin_command()
+                t.clear_range(command, span)?
+                t.end_command(command)
+            },
+            .RollBack => {
+                if t.reads.any({ read => read.is_assumed && read.queue is .Some(_) }) { seen.brought_back = true }
+                t.rollback_to(savepoint)
+            },
+            .Renew => {
+                live_sleep(2_600)
+                if renewals.renew_due(TxnSettings {}) == 1 && !open.is_empty() { seen.was_renewed = true }
+            },
+        }
+        tally_note(mut seen, t, open)
+        if !seen.complaint.is_empty() { break }
+    }
+    for one in open { t.stop_read(one.read) }
+    t.expect_no_more()
+    if seen.complaint.is_empty() {
+        tally_note(mut seen, t, [])
+        if !t.reads.is_empty() { seen.complaint = "${t.reads.len()} reads are left" }
+    }
+    t.roll_back()
+    seen
+}
+
+priv fn tally_seen(c: TallyCase) -> TallySeen needs { std.sys.Clock, std.tasks.Tasks } {
+    let world = live_world(c.delays)
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        try {
+            for key in LIVE_KEYS { live_put(key, "a stored value")? }
+            tally_run(c, renewals)?
+        } catch {
+            storage.KvError { code } => TallySeen { complaint: "store code $code" },
+            storage.CommitError { error, .. } => TallySeen { complaint: "commit code ${error.code}" },
+            error => TallySeen { complaint: "$error" },
+        }
+    }
+}
+
+test "after every step the counted bytes of each statement are the sum over its open reads" {
+    let reached = verify.ReachTracker.new()
+    for goal in [TALLY_BLANK, TALLY_AHEAD, TALLY_EXPECTED, TALLY_RENEWED, TALLY_BROUGHT_BACK] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        verify.property(name: "read tally", seed: TALLY_SEED, trials: TALLY_TRIALS) { mut t =>
+            let c = tally_draw(mut t)
+            let seen = tally_seen(c)
+            let _ = reached.sometimes(TALLY_BLANK, seen.had_blank)
+            let _ = reached.sometimes(TALLY_AHEAD, seen.had_ahead)
+            let _ = reached.sometimes(TALLY_EXPECTED, seen.took_expected)
+            let _ = reached.sometimes(TALLY_RENEWED, seen.was_renewed)
+            let _ = reached.sometimes(TALLY_BROUGHT_BACK, seen.brought_back)
+            if !seen.complaint.is_empty() { t.show("complaint", seen.complaint) }
+            seen.complaint.is_empty()
+        }
+    }
+    reached.assert_all()
+}
+
+test "an expected scan that an own clear had answered counts again after the clear is rolled back" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let queue = ReadQueue { bytes: 1_000_000 }
+        let expecting = QueueReader.new(queue)
+        assert t.expect_scan(mut expecting, live_span("a", "c"), false)
+        let savepoint = t.savepoint()
+        let command = t.begin_command()
+        t.clear_range(command, live_span("a", "c"))?
+        t.end_command(command)
+        let _ = live_get(mut t, "z")?
+        assert live_renew(renewals, 1) == 1
+        let _ = live_get(mut t, "z")?
+        std.test.assert_eq("while it is cleared", t.queue_bytes(queue), 0)
+        t.rollback_to(savepoint)
+        assert t.queue_bytes(queue) > 0
+        std.test.assert_eq("after the rollback", t.queue_bytes(queue), queue_sum(t, queue))
+        t.roll_back()
+    }
+}
+
+test "an operator always gets one read, more only while they fit, and other statements do not count" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let queue = ReadQueue { statement: .Some(1), bytes: 2 * ROW_GUESS_BYTES }
+        let first = QueueReader.new(queue)
+        let .Some(a) = t.offer_key(mut first, "a", .Latest)? else { fail Error.Cancelled }
+        assert t.offer_key(mut first, "b", .Latest)? is .Some(_)
+        assert t.offer_key(mut first, "c", .Latest)? is .None
+        std.test.assert_eq("two under way", t.queue_bytes(queue), 2 * ROW_GUESS_BYTES)
+        let second = QueueReader.new(queue)
+        assert t.offer_key(mut second, "d", .Latest)? is .Some(_)
+        assert t.offer_key(mut second, "e", .Latest)? is .None
+        let other_queue = ReadQueue { statement: .Some(2), bytes: 2 * ROW_GUESS_BYTES }
+        let other = QueueReader.new(other_queue)
+        assert t.offer_key(mut other, "f", .Latest)? is .Some(_)
+        assert t.offer_key(mut other, "g", .Latest)? is .Some(_)
+        std.test.assert_eq("three of the statement", t.queue_bytes(queue), 3 * ROW_GUESS_BYTES)
+        assert t.take_value(a)? == .Some(b"1")
+        first.saw(1)
+        assert t.offer_key(mut first, "c", .Latest)? is .None
+        t.roll_back()
+    }
+}
+
+test "after the first answer an operator expects as much of the next one" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let queue = ReadQueue { bytes: 7 }
+        let reader = QueueReader.new(queue)
+        let .Some(a) = t.offer_key(mut reader, "a", .Latest)? else { fail Error.Cancelled }
+        assert t.offer_key(mut reader, "b", .Latest)? is .None
+        assert t.take_value(a)? == .Some(b"1")
+        reader.saw(1)
+        for key in ["b", "c", "d", "e", "f", "g", "h"] { assert t.offer_key(mut reader, key, .Latest)? is .Some(_) }
+        assert t.offer_key(mut reader, "a", .Latest)? is .None
+        t.roll_back()
+    }
+}
+
+priv struct QueueAheadCase {
+    label: str
+    bytes: u64
+    spans: u64
+}
+
+test "a scan asks for the page ahead only while it fits, and gives the same rows without it" {
+    for c in [
+        QueueAheadCase { label: "no room", bytes: 1, spans: 1 },
+        QueueAheadCase { label: "room", bytes: 100_000, spans: 2 },
+    ] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let spans = std.sync.Shared.new_mutex<Vec<storage.Span>>([])
+        defer std.sync.Shared.release_mutex<Vec<storage.Span>>(move spans)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LiveSpans(spans) } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 60, ..TxnSettings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            let reader = QueueReader.new(ReadQueue { bytes: c.bytes })
+            let .Some(scan) = t.offer_scan(mut reader, live_span("a", "i"), false, .Latest, .None)? else {
+                fail Error.Cancelled
+            }
+            let shown: Vec<str> = []
+            let is_over = false
+            while !is_over && shown.len() < LIVE_MOST_PORTIONS {
+                let portion = t.next_rows(scan, 1)?
+                if shown.is_empty() { std.test.assert_eq("${c.label}: asked", live_span_count(spans), c.spans) }
+                for at in 0..portion.rows.len() { shown.push(live_text(portion.rows.key(at))) }
+                is_over = portion.is_over
+            }
+            std.test.assert_eq_str(c.label, std.text.join(shown, " "), "a b c d e f g h")
+            t.stop_read(scan)
+            t.roll_back()
+        }
+    }
+}
+
+test "scans that are expected share the budget, and each of them gets one read" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let t = ActiveTxn.begin(renewals, TxnSettings { page_bytes: 1_000, ..TxnSettings {} })
+        errdefer ActiveTxn.roll_back(move t)
+        let expected = ReadQueue { bytes: 2_500 }
+        let first = QueueReader.new(expected)
+        assert t.expect_scan(mut first, live_span("a", "b"), false)
+        assert t.expect_scan(mut first, live_span("b", "c"), false)
+        assert !t.expect_scan(mut first, live_span("c", "d"), false)
+        let second = QueueReader.new(expected)
+        assert t.expect_scan(mut second, live_span("d", "e"), false)
+        assert !t.expect_scan(mut second, live_span("e", "f"), false)
+        let queue = ReadQueue { statement: .Some(1), bytes: 2_500 }
+        std.test.assert_eq("they count for the statement that takes them", t.queue_bytes(queue), 3_000)
+        let reader = QueueReader.new(queue)
+        let .Some(a) = t.offer_scan(mut reader, live_span("a", "b"), false, .Latest, .None)? else {
+            fail Error.Cancelled
+        }
+        assert t.offer_scan(mut reader, live_span("b", "c"), false, .Latest, .None)? is .Some(_)
+        assert t.offer_scan(mut reader, live_span("c", "d"), false, .Latest, .None)? is .None
+        std.test.assert_eq("rows", t.next_rows(a, 10)?.rows.len(), 1)
+        t.roll_back()
+    }
+}

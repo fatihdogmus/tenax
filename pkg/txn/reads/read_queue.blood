@@ -1,0 +1,275 @@
+namespace txn
+
+priv const ROW_GUESS_BYTES: u64 = 1_024
+priv const ROW_END_BYTES: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct ReadQueue {
+    pub statement: Option<u32> = .None
+    pub bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueueReader {
+    priv queue: ReadQueue
+    priv number: Option<u64> = .None
+    priv seen_bytes: Option<u64> = .None
+}
+
+pub fn QueueReader.new(queue: ReadQueue) -> QueueReader { QueueReader { queue } }
+
+pub fn QueueReader.saw(mut reader: QueueReader, bytes: u64) {
+    let before = reader.seen_bytes ?? bytes
+    reader.seen_bytes = .Some(std.num.max(bytes, (before + bytes) / 2))
+}
+
+priv struct ReadTally {
+    blanks: u64 = 0
+    expected: u64 = 0
+    expected_bytes: u64 = 0
+    statements: Vec<StatementBytes> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct StatementBytes {
+    statement: Option<u32>
+    bytes: u64
+}
+
+pub fn ActiveTxn.queue_bytes(t: ActiveTxn, queue: ReadQueue) -> u64 {
+    let place = t.tally.statements.find_index({ one => one.statement == queue.statement })
+    let own: u64 = if place is .Some(at) { t.tally.statements[at].bytes } else { 0 }
+    t.tally.expected_bytes + own
+}
+
+priv fn count_read(mut t: ActiveTxn, at: u64) {
+    let bytes: u64 = if t.reads[at].queue is .None { 0 } else { bytes_of_read(t.reads[at]) }
+    count_read_as(mut t, at, bytes)
+}
+
+priv fn count_read_as(mut t: ActiveTxn, at: u64, bytes: u64) {
+    let before = t.reads[at].counted_bytes
+    if bytes == before { return }
+    t.reads[at].counted_bytes = bytes
+    if t.reads[at].is_expected {
+        t.tally.expected_bytes = t.tally.expected_bytes + bytes - before
+    } else if t.reads[at].queue is .Some(queue) {
+        count_in_statement(mut t.tally, queue.statement, before, bytes)
+    }
+}
+
+priv fn count_in_statement(mut tally: ReadTally, statement: Option<u32>, before: u64, bytes: u64) {
+    let place = tally.statements.find_index({ one => one.statement == statement })
+    let .Some(at) = place else {
+        tally.statements.push(StatementBytes { statement, bytes })
+        return
+    }
+    tally.statements[at].bytes = tally.statements[at].bytes + bytes - before
+    if tally.statements[at].bytes == 0 { let _ = tally.statements.try_remove(at) }
+}
+
+priv fn place_of(t: ActiveTxn, read: u64) -> Option<u64> {
+    let at = t.reads.view_of().partition_point({ open => open.tag < read })
+    if at < t.reads.len() && t.reads[at].tag == read && !t.reads[at].is_blank { .Some(at) } else { .None }
+}
+
+priv fn remove_read(mut t: ActiveTxn, at: u64) {
+    count_read_as(mut t, at, 0)
+    if t.reads[at].is_expected { t.tally.expected -= 1 }
+    t.reads[at] = blank_read(t.reads[at].tag)
+    t.tally.blanks += 1
+    if 2 * t.tally.blanks < t.reads.len() { return }
+    t.reads.retain({ read => !read.is_blank })
+    t.tally.blanks = 0
+}
+
+pub fn ActiveTxn.offer_key(mut t: ActiveTxn, mut reader: QueueReader, key: [u8], sight: Sight) -> Option<u64>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    offer_read(mut t, mut reader, .Key, key_span(key), sight, 0)?
+}
+
+pub fn ActiveTxn.offer_scan(
+    mut t: ActiveTxn,
+    mut reader: QueueReader,
+    span: storage.Span,
+    is_reverse: bool,
+    sight: Sight,
+    rows: Option<u64>,
+) -> Option<u64>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    offer_read(mut t, mut reader, scan_kind(is_reverse), span.clone(), sight, rows_of_first_page(rows))?
+}
+
+pub fn ActiveTxn.expect_scan(
+    mut t: ActiveTxn,
+    mut reader: QueueReader,
+    span: storage.Span,
+    is_reverse: bool,
+) -> bool {
+    if t.has_view { return false }
+    if span.begin >= span.end { return true }
+    let kind = scan_kind(is_reverse)
+    if !has_room(t, reader, guessed_bytes(reader, kind, 0, t.settings.page_bytes)) { return false }
+    let tag = t.next_tag
+    t.next_tag += 1
+    t.reads.push(OpenRead { tag, kind, sight: .Latest, rest: span.clone(), is_expected: true })
+    t.tally.expected += 1
+    t.enter_queue(mut reader, tag)
+    true
+}
+
+pub fn ActiveTxn.enter_queue(mut t: ActiveTxn, mut reader: QueueReader, read: u64) {
+    if reader.number is .None {
+        reader.number = .Some(t.next_tag)
+        t.next_tag += 1
+    }
+    let at = read_place(t, read)
+    if t.reads[at].queue is .None {
+        let bytes = guessed_bytes(reader, t.reads[at].kind, t.reads[at].page_rows, t.settings.page_bytes)
+        t.reads[at].expected_bytes = bytes
+    }
+    count_read_as(mut t, at, 0)
+    t.reads[at].queue = .Some(reader.queue)
+    t.reads[at].reader = reader.number
+    count_read(mut t, at)
+}
+
+pub fn ActiveTxn.next_arrived(mut t: ActiveTxn, reader: QueueReader) -> Option<u64>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = patience_end(t.settings)
+    loop {
+        check_not_lost(t)?
+        let .Some(oldest) = first_read_of(t, reader.number) else { return .None }
+        refresh_store(mut t, until)?
+        ask_what_fits(mut t, reader, oldest)
+        if answered_read_of(t, reader.number) is .Some(read) { return .Some(read) }
+        take_one_answer(mut t, oldest, until)?
+    }
+}
+
+priv fn offer_read(
+    mut t: ActiveTxn,
+    mut reader: QueueReader,
+    kind: ReadKind,
+    move span: storage.Span,
+    sight: Sight,
+    page_rows: u32,
+) -> Option<u64>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let bytes = guessed_bytes(reader, kind, page_rows, t.settings.page_bytes)
+    if !has_room(t, reader, bytes) && expected_place(t, kind, span, sight, page_rows) is .None { return .None }
+    let read = start_read(mut t, kind, move span, sight, page_rows)?
+    t.enter_queue(mut reader, read)
+    .Some(read)
+}
+
+priv fn scan_kind(is_reverse: bool) -> ReadKind { if is_reverse { .Reverse } else { .Forward } }
+
+priv fn rows_of_first_page(rows: Option<u64>) -> u32 {
+    if rows is .Some(count) { std.num.min(count, std.u32.MAX.to_u64()).to_u32() } else { 0 }
+}
+
+priv fn guessed_bytes(reader: QueueReader, kind: ReadKind, page_rows: u32, page_bytes: u32) -> u64 {
+    if kind is .Key { return reader.seen_bytes ?? ROW_GUESS_BYTES }
+    let whole_page = page_bytes.to_u64()
+    let first = if page_rows == 0 { whole_page } else { page_rows.to_u64() * ROW_GUESS_BYTES }
+    std.num.min(reader.seen_bytes ?? first, whole_page)
+}
+
+priv fn rows_bytes(rows: storage.Rows) -> u64 { rows.bytes.len() + rows.ends.len() * ROW_END_BYTES }
+
+priv fn answer_bytes(read: OpenRead) -> u64 {
+    let value_bytes: u64 = if read.value is .Some(value) { value.len() } else { 0 }
+    rows_bytes(read.page) + value_bytes
+}
+
+priv fn bytes_of_read(read: OpenRead) -> u64 {
+    let answer: u64 = match read.stage {
+        .Asked => read.expected_bytes,
+        .Arrived => answer_bytes(read),
+        .NotAsked => if read.is_expected { read.expected_bytes } else { 0 },
+        .TooOld => 0,
+    }
+    let ahead: u64 = match read.ahead {
+        .Asked => read.ahead_expected_bytes,
+        .Arrived => rows_bytes(read.ahead_page),
+        .NotAsked | .TooOld => 0,
+    }
+    answer + ahead
+}
+
+priv fn is_read_of(read: OpenRead, number: Option<u64>) -> bool { number is .Some(_) && read.reader == number }
+
+priv fn first_read_of(t: ActiveTxn, number: Option<u64>) -> Option<u64> {
+    let .Some(at) = t.reads.find_index({ read => is_read_of(read, number) }) else { return .None }
+    .Some(t.reads[at].tag)
+}
+
+priv fn has_room(t: ActiveTxn, reader: QueueReader, bytes: u64) -> bool {
+    fits_beside(t, reader.queue, bytes) || first_read_of(t, reader.number) is .None
+}
+
+priv fn fits_beside(t: ActiveTxn, queue: ReadQueue, bytes: u64) -> bool {
+    t.queue_bytes(queue) + bytes <= queue.bytes
+}
+
+priv fn has_own_value(t: ActiveTxn, read: OpenRead) -> bool {
+    read.kind is .Key && t.buffer.get(read.rest.begin, read.sight) is .Some(_)
+}
+
+priv fn answered_read_of(t: ActiveTxn, number: Option<u64>) -> Option<u64> {
+    for read in t.reads {
+        if !is_read_of(read, number) { continue }
+        if read.is_over || (read.stage is .Arrived | .TooOld) || has_own_value(t, read) { return .Some(read.tag) }
+    }
+    .None
+}
+
+priv fn ask_what_fits(mut t: ActiveTxn, reader: QueueReader, oldest: u64) needs { storage.KvStore } {
+    for at in 0..t.reads.len() {
+        if !is_read_of(t.reads[at], reader.number) || !(t.reads[at].stage is .NotAsked) { continue }
+        if t.reads[at].is_over || has_own_value(t, t.reads[at]) { continue }
+        if t.reads[at].tag == oldest || fits_beside(t, reader.queue, t.reads[at].expected_bytes) { ask_for(mut t, at) }
+    }
+}
+
+priv fn may_ask_ahead(mut t: ActiveTxn, at: u64) -> bool {
+    let .Some(queue) = t.reads[at].queue else { return true }
+    let bytes = std.num.max(t.reads[at].ahead_expected_bytes, rows_bytes(t.reads[at].page))
+    if !fits_beside(t, queue, bytes) { return false }
+    t.reads[at].ahead_expected_bytes = bytes
+    true
+}
+
+priv fn give_back_what_is_too_much(mut t: ActiveTxn, at: u64, awaited: u64) {
+    let .Some(queue) = t.reads[at].queue else { return }
+    let bytes = answer_bytes(t.reads[at])
+    let tag = t.reads[at].tag
+    if bytes <= t.reads[at].expected_bytes || tag == awaited { return }
+    if fits_beside(t, queue, 0) || first_read_of(t, t.reads[at].reader) == .Some(tag) { return }
+    t.reads[at].expected_bytes = bytes
+    t.reads[at].page = storage.Rows {}
+    t.reads[at].has_more = false
+    t.reads[at].value = .None
+    t.reads[at].stage = .NotAsked
+    count_read(mut t, at)
+}
+
+priv fn give_back_ahead_that_is_too_much(mut t: ActiveTxn, at: u64) {
+    let .Some(queue) = t.reads[at].queue else { return }
+    let bytes = rows_bytes(t.reads[at].ahead_page)
+    if bytes <= t.reads[at].ahead_expected_bytes || fits_beside(t, queue, 0) { return }
+    t.reads[at].ahead_expected_bytes = bytes
+    t.reads[at].ahead_page = storage.Rows {}
+    t.reads[at].ahead_has_more = false
+    t.reads[at].ahead = .NotAsked
+    count_read(mut t, at)
+}

@@ -1,0 +1,582 @@
+namespace server
+
+priv const SNAPSHOT_LOST_SEED: u64 = 71_001
+priv const SNAPSHOT_LOST_TRIALS: u64 = 120
+priv const SNAPSHOT_LOST_ONE: str = "(?column?:23/4) | [1] | SELECT 1 | open"
+priv const SNAPSHOT_LOST_NO_ROWS: str = "(a:23/4 with a table,b:25/-1 with a table) | SELECT 0 | idle"
+priv const SNAPSHOT_LOST_THEIR_ROW: str = "(a:23/4 with a table,b:25/-1 with a table) | [2,theirs] | SELECT 1 | idle"
+priv const SNAPSHOT_LOST_QUERIES: [str; 18] = [
+    "SELECT id, n FROM t",
+    "SELECT a, b FROM k",
+    "SELECT n FROM t WHERE id = 1",
+    "SELECT t.id, k.b FROM t JOIN k ON t.id = k.a",
+    "SELECT id FROM t WHERE id IN (SELECT a FROM k)",
+    "INSERT INTO t (id, n) VALUES (3, 30)",
+    "UPDATE t SET n = 5 WHERE id = 2",
+    "DELETE FROM t WHERE id = 2",
+    "INSERT INTO k (a, b) SELECT id, 'copied' FROM t",
+    "SELECT id FROM t FOR UPDATE",
+    "SELECT id FROM t FOR SHARE",
+    "COPY t TO STDOUT",
+    "COPY k FROM STDIN",
+    "TRUNCATE t",
+    "CREATE TABLE made (a int4)",
+    "ALTER TABLE t ADD COLUMN extra int4",
+    "DROP TABLE k",
+    "SELECT nextval('numbers')",
+]
+priv const SNAPSHOT_LOST_GOALS: [str; 4] = [
+    "a statement behind a ROLLBACK TO failed again",
+    "SELECT 1 succeeded in a block that was brought back",
+    "COMMIT failed",
+    "a statement was refused because the block had failed",
+]
+
+@derive(Copy)
+priv enum SnapshotLostMove {
+    Data(u64)
+    Prepared
+    Harmless(u64)
+    Save
+    Back(u64)
+    Release(u64)
+    Commit
+    Rollback
+}
+
+priv struct SnapshotLostModel {
+    saved: Vec<u64> = [0]
+    made: u64 = 1
+    has_failed: bool = false
+    was_brought_back: bool = false
+    is_over: bool = false
+}
+
+priv fn snapshot_lost_database() -> PreparedDatabase
+    needs { std.sys.Clock, parser_ffi.SqlParser, Interruption, std.test.Asserts }
+    fails { catalog.Error, types.Damaged, wire.Report }
+{
+    let prepared = prepared_database(writing_boot())?
+    errdefer release_prepared(move prepared)
+    provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.CatalogCache.release(move cache)
+        std.test.assert_msg(make_written_tables(cache), "the tables were not made")
+        provide { GivenCatalog(cache, prepared.shared_facts()) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("INSERT INTO t (id, n) VALUES (1, 10), (2, 20)", "INSERT 0 2 | idle"),
+                ("CREATE SEQUENCE numbers", "CREATE SEQUENCE | idle"),
+            ])
+        }
+    }
+    prepared
+}
+
+priv fn snapshot_lost_read() -> (str, str) {
+    ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,10] | [2,20] | SELECT 2 | open")
+}
+
+priv fn snapshot_lost_write(a: u64) -> (str, str) { ("INSERT INTO k VALUES ($a, 'mine')", "INSERT 0 1 | open") }
+
+priv fn snapshot_lost_savepoint(name: str) -> (str, str) { ("SAVEPOINT $name", "SAVEPOINT | open") }
+
+priv fn snapshot_lost_release(name: str) -> (str, str) { ("RELEASE $name", "RELEASE | open") }
+
+priv fn snapshot_lost_bound() -> Vec<wire.ClientMessage> {
+    [
+        .Bind { portal: "", statement: "p", parameter_formats: [], parameters: [], result_formats: [] },
+        execute(0),
+        .Sync,
+    ]
+}
+
+priv fn snapshot_lost_expect(name: str, mut session: Client, steps: Vec<(str, str)>)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption, std.test.Asserts }
+{
+    for (sql, wanted) in steps { std.test.assert_eq_str("$name: $sql", session.ask(sql), wanted) }
+}
+
+priv fn snapshot_lost_prepare(mut session: Client)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption, std.test.Asserts }
+{
+    let prepared = session.talk([parse_as("p", "SELECT id, n FROM t", []), .Sync])
+    std.test.assert_eq_str("p is prepared", prepared, "parsed | idle")
+}
+
+priv fn snapshot_lost_change(mut other: Client)
+    needs {
+        parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random,
+        std.tasks.Tasks, Interruption, std.test.Asserts,
+    }
+{
+    std.test.assert_eq_str("the other session", other.ask("UPDATE t SET n = 99 WHERE id = 1"), "UPDATE 1 | idle")
+    std.sys.Clock.Test.advance(std.time.seconds(3))
+    renew_open_transactions()
+}
+
+priv fn snapshot_lost_block(mut session: Client, mut other: Client, steps: Vec<(str, str)>)
+    needs {
+        parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random,
+        std.tasks.Tasks, Interruption, std.test.Asserts,
+    }
+{
+    snapshot_lost_expect("before the loss", mut session, [("BEGIN", "BEGIN | open")])
+    snapshot_lost_expect("before the loss", mut session, steps)
+    snapshot_lost_change(mut other)
+}
+
+priv fn snapshot_lost_requests() -> Vec<(str, Vec<wire.ClientMessage>, str)> {
+    let requests: Vec<(str, Vec<wire.ClientMessage>, str)> = []
+    for sql in SNAPSHOT_LOST_QUERIES {
+        requests.push((sql.clone(), [.Query(sql.clone())], "$REFUSED_COMMIT | failed"))
+    }
+    requests.push(("FETCH 1 FROM c", [.Query("FETCH 1 FROM c")], "$REFUSED_COMMIT | failed"))
+    requests.push(("Bind and Execute", snapshot_lost_bound(), "bound | $REFUSED_COMMIT | failed"))
+    requests.push(("COMMIT", [.Query("COMMIT")], "$REFUSED_COMMIT | idle"))
+    requests
+}
+
+@tag("simulation")
+test "after the renewal of a writing block has failed, every statement that touches data gives 40001, and so does COMMIT" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        for saves_first in [false, true] {
+            for (request, messages, wanted) in snapshot_lost_requests() {
+                let name = "$request, saves_first = $saves_first"
+                let world = prepared.trial_world(storage.SimPlan {})
+                defer std.sync.Shared.release_mutex(move world)
+                provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                    let cache = prepared.trial_catalog()?
+                    defer catalog.CatalogCache.release(move cache)
+                    provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                        let session = select_client(cache.database)?
+                        let other = select_client(cache.database)?
+                        snapshot_lost_prepare(mut session)
+                        let steps: Vec<(str, str)> = if saves_first {
+                            [snapshot_lost_savepoint("s"), snapshot_lost_read(), snapshot_lost_write(1)]
+                        } else {
+                            [snapshot_lost_read(), snapshot_lost_write(1), snapshot_lost_savepoint("s")]
+                        }
+                        steps.push(("SELECT nextval('numbers') AS n", "(n:20/8) | [1] | SELECT 1 | open"))
+                        steps.push(("DECLARE c CURSOR FOR SELECT id FROM t", "DECLARE CURSOR | open"))
+                        snapshot_lost_block(mut session, mut other, steps)
+                        std.test.assert_eq_str(name, session.talk(messages), wanted)
+                        std.test.assert_eq_str(name, other.ask("SELECT a, b FROM k"), SNAPSHOT_LOST_NO_ROWS)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "after a lost snapshot ROLLBACK TO succeeds, data stays refused, SELECT 1 works and COMMIT writes nothing" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, Vec<(str, str)>, str, str)> = [
+            (
+                "saved after the write",
+                [snapshot_lost_read(), snapshot_lost_write(1), snapshot_lost_savepoint("s")],
+                "s", "s",
+            ),
+            (
+                "saved before the first read",
+                [snapshot_lost_savepoint("s"), snapshot_lost_read(), snapshot_lost_write(1)],
+                "s", "s",
+            ),
+            (
+                "nested",
+                [
+                    snapshot_lost_savepoint("outermost"), snapshot_lost_read(), snapshot_lost_write(1),
+                    snapshot_lost_savepoint("innermost"), snapshot_lost_write(2),
+                ],
+                "innermost", "outermost",
+            ),
+            (
+                "released before the loss",
+                [
+                    snapshot_lost_savepoint("s"), snapshot_lost_savepoint("r"), snapshot_lost_read(),
+                    snapshot_lost_write(1), snapshot_lost_release("r"),
+                ],
+                "s", "s",
+            ),
+            (
+                "read before, written and released behind the savepoint",
+                [
+                    snapshot_lost_read(), snapshot_lost_savepoint("s"), snapshot_lost_savepoint("r"),
+                    snapshot_lost_write(1), snapshot_lost_release("r"),
+                ],
+                "s", "s",
+            ),
+        ]
+        for (name, steps, first, second) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.CatalogCache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                    let session = select_client(cache.database)?
+                    let other = select_client(cache.database)?
+                    snapshot_lost_block(mut session, mut other, steps)
+                    snapshot_lost_expect(name, mut session, [
+                        ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                        ("ROLLBACK TO $first", "ROLLBACK | open"),
+                        ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                        ("ROLLBACK TO $second", "ROLLBACK | open"),
+                        ("SELECT 1", SNAPSHOT_LOST_ONE.clone()),
+                        ("COMMIT", "$REFUSED_COMMIT | idle"),
+                    ])
+                    snapshot_lost_expect(name, mut other, [
+                        ("SELECT a, b FROM k", SNAPSHOT_LOST_NO_ROWS.clone()),
+                        ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,99] | [2,20] | SELECT 2 | idle"),
+                    ])
+                }
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "rows that a cursor or a portal already holds are still given after the loss, and a failed cursor stays failed" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.CatalogCache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                let session = select_client(cache.database)?
+                let other = select_client(cache.database)?
+                snapshot_lost_prepare(mut session)
+                snapshot_lost_expect("before the loss", mut session, [
+                    ("BEGIN", "BEGIN | open"),
+                    snapshot_lost_write(1),
+                    ("DECLARE held CURSOR FOR SELECT id FROM t", "DECLARE CURSOR | open"),
+                    ("DECLARE unread CURSOR FOR SELECT id FROM t", "DECLARE CURSOR | open"),
+                    ("FETCH 1 FROM held", "(id:23/4 with a table) | [1] | FETCH 1 | open"),
+                    snapshot_lost_savepoint("s"),
+                ])
+                let suspended = session.talk([bind_same("p"), .Execute { portal: "p", max_rows: 1 }, .Sync])
+                std.test.assert_eq_str("the portal", suspended, "bound | [1,10] | suspended | open")
+                snapshot_lost_change(mut other)
+                snapshot_lost_expect("after the loss", mut session, [
+                    ("FETCH 1 FROM held", "(id:23/4 with a table) | [2] | FETCH 1 | open"),
+                ])
+                let resumed = session.talk([execute_named("p"), .Sync])
+                std.test.assert_eq_str("the portal", resumed, "[2,20] | SELECT 1 | open")
+                snapshot_lost_expect("after the loss", mut session, [
+                    ("FETCH 1 FROM unread", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("FETCH 1 FROM unread", "ERROR 55000 portal \"unread\" cannot be run | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("COMMIT", "$REFUSED_COMMIT | idle"),
+                ])
+                snapshot_lost_expect("the store", mut other, [("SELECT a, b FROM k", SNAPSHOT_LOST_NO_ROWS.clone())])
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "a block that only read keeps its old snapshot after a refused renewal, until it needs more than that gives" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let old_rows = "$TWO_COLUMNS | [1,10] | [2,20] | SELECT 2 | open"
+        let cases: Vec<(str, Vec<(str, str)>, Vec<(str, str)>)> = [
+            (
+                "reads on and commits",
+                [
+                    ("SELECT id, n FROM t", old_rows.clone()),
+                    ("SELECT a, b FROM k", "(a:23/4 with a table,b:25/-1 with a table) | SELECT 0 | open"),
+                    ("SELECT id FROM t FOR SHARE", "(id:23/4 with a table) | [1] | [2] | SELECT 2 | open"),
+                    ("COMMIT", "COMMIT | idle"),
+                    ("SELECT id, n FROM t", "$TWO_COLUMNS | [1,99] | [2,20] | SELECT 2 | idle"),
+                ],
+                [],
+            ),
+            (
+                "asks for data that the expired snapshot cannot give",
+                [("SELECT id, n FROM t", old_rows.clone())],
+                [
+                    ("SELECT id, n FROM t", "$TWO_COLUMNS | $REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("SELECT 1", SNAPSHOT_LOST_ONE.clone()),
+                    ("COMMIT", "$REFUSED_COMMIT | idle"),
+                ],
+            ),
+            (
+                "asks for nothing after its snapshot expired",
+                [("SELECT id, n FROM t", old_rows.clone())],
+                [("SELECT 1", SNAPSHOT_LOST_ONE.clone()), ("COMMIT", "COMMIT | idle")],
+            ),
+            (
+                "writes",
+                [
+                    ("INSERT INTO k VALUES (1, 'mine')", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("COMMIT", "$REFUSED_COMMIT | idle"),
+                ],
+                [],
+            ),
+            (
+                "locks for update",
+                [
+                    ("SELECT id FROM t FOR UPDATE", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                    ("ROLLBACK TO s", "ROLLBACK | open"),
+                    ("COMMIT", "$REFUSED_COMMIT | idle"),
+                ],
+                [],
+            ),
+        ]
+        for (name, steps, after_expiry) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.CatalogCache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                    let session = select_client(cache.database)?
+                    let other = select_client(cache.database)?
+                    snapshot_lost_expect(name, mut session, [
+                        ("BEGIN", "BEGIN | open"),
+                        snapshot_lost_savepoint("s"),
+                        snapshot_lost_read(),
+                    ])
+                    snapshot_lost_expect(name, mut other, [("INSERT INTO k VALUES (2, 'theirs')", "INSERT 0 1 | idle")])
+                    snapshot_lost_change(mut other)
+                    snapshot_lost_expect(name, mut session, steps)
+                    std.sys.Clock.Test.advance(std.time.seconds(10))
+                    snapshot_lost_expect(name, mut session, after_expiry)
+                    snapshot_lost_expect(name, mut other, [("SELECT a, b FROM k", SNAPSHOT_LOST_THEIR_ROW.clone())])
+                }
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "the next transaction of a session that lost a snapshot reads, is renewed and commits" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, Vec<(str, str)>)> = [
+            ("refused COMMIT", [("COMMIT", "$REFUSED_COMMIT | idle"), ("BEGIN", "BEGIN | open")]),
+            ("ROLLBACK", [("ROLLBACK", "ROLLBACK | idle"), ("BEGIN", "BEGIN | open")]),
+            (
+                "COMMIT of a failed block",
+                [
+                    ("SELECT id, n FROM t", "$REFUSED_COMMIT | failed"),
+                    ("COMMIT", "ROLLBACK | idle"),
+                    ("BEGIN", "BEGIN | open"),
+                ],
+            ),
+            ("ROLLBACK AND CHAIN", [("ROLLBACK AND CHAIN", "ROLLBACK | open")]),
+        ]
+        for (name, ending) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.CatalogCache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                    let session = select_client(cache.database)?
+                    let other = select_client(cache.database)?
+                    snapshot_lost_prepare(mut session)
+                    snapshot_lost_block(mut session, mut other, [
+                        snapshot_lost_read(), snapshot_lost_write(1), snapshot_lost_savepoint("s"),
+                    ])
+                    snapshot_lost_expect(name, mut session, ending)
+                    let new_rows = "$TWO_COLUMNS | [1,99] | [2,20] | SELECT 2 | open"
+                    snapshot_lost_expect(name, mut session, [
+                        ("SELECT id, n FROM t", new_rows.clone()),
+                        ("INSERT INTO k VALUES (3, 'next')", "INSERT 0 1 | open"),
+                    ])
+                    for _ in 0..2 {
+                        std.sys.Clock.Test.advance(std.time.seconds(3))
+                        renew_open_transactions()
+                    }
+                    snapshot_lost_expect(name, mut session, [
+                        ("SELECT id, n FROM t", new_rows.clone()),
+                        ("COMMIT", "COMMIT | idle"),
+                        (
+                            "SELECT a, b FROM k",
+                            "(a:23/4 with a table,b:25/-1 with a table) | [3,next] | SELECT 1 | idle",
+                        ),
+                    ])
+                    let again = session.talk([bind_same("p"), execute_named("p"), .Sync])
+                    std.test.assert_eq_str(name, again, "bound | [1,99] | [2,20] | SELECT 2 | idle")
+                }
+            }
+        }
+    }
+}
+
+priv fn snapshot_lost_drawn(mut t: std.Tape) -> SnapshotLostMove {
+    match t.pick(16) {
+        0 | 1 | 2 | 3 | 4 => .Data(t.pick(SNAPSHOT_LOST_QUERIES.len())),
+        5 => .Prepared,
+        6 | 7 => .Harmless(t.pick(2)),
+        8 => .Save,
+        9 | 10 | 11 => .Back(t.pick(4)),
+        12 | 13 => .Release(t.pick(4)),
+        14 => .Commit,
+        _ => .Rollback,
+    }
+}
+
+priv fn SnapshotLostModel.answer(m: SnapshotLostModel, open: str) -> str {
+    if m.has_failed { return "$PAIR_ABORTED | failed" }
+    "$open | open"
+}
+
+priv fn SnapshotLostModel.refuses(mut m: SnapshotLostModel, before: str, mut reached: verify.ReachTracker) -> str {
+    if m.has_failed {
+        let _ = reached.sometimes("a statement was refused because the block had failed", true)
+        return "$PAIR_ABORTED | failed"
+    }
+    let _ = reached.sometimes("a statement behind a ROLLBACK TO failed again", m.was_brought_back)
+    m.has_failed = true
+    "$before$REFUSED_COMMIT | failed"
+}
+
+priv fn SnapshotLostModel.next_step(
+    mut m: SnapshotLostModel,
+    one: SnapshotLostMove,
+    mut reached: verify.ReachTracker,
+) -> Option<(str, Vec<wire.ClientMessage>, str)> {
+    let sql = ""
+    let wanted = ""
+    match one {
+        .Data(which) => {
+            sql = SNAPSHOT_LOST_QUERIES[which].clone()
+            wanted = m.refuses("", mut reached)
+        },
+        .Prepared => return .Some(("Bind and Execute", snapshot_lost_bound(), m.refuses("bound | ", mut reached))),
+        .Harmless(which) => {
+            sql = if which == 0 { "SELECT 1" } else { "SET work_mem = 100" }
+            if which == 0 {
+                let _ = reached.sometimes(
+                    "SELECT 1 succeeded in a block that was brought back",
+                    m.was_brought_back && !m.has_failed,
+                )
+            }
+            wanted = m.answer(if which == 0 { "(?column?:23/4) | [1] | SELECT 1" } else { "SET" })
+        },
+        .Save => {
+            sql = "SAVEPOINT s${m.made}"
+            wanted = m.answer("SAVEPOINT")
+            if !m.has_failed {
+                m.saved.push(m.made)
+                m.made += 1
+            }
+        },
+        .Back(pick) => {
+            let at = pick % m.saved.len()
+            sql = "ROLLBACK TO s${m.saved[at]}"
+            wanted = "ROLLBACK | open"
+            if m.has_failed { m.was_brought_back = true }
+            m.has_failed = false
+            m.saved.truncate(at + 1)
+        },
+        .Release(pick) => {
+            if m.saved.len() < 2 { return .None }
+            let at = 1 + pick % (m.saved.len() - 1)
+            sql = "RELEASE s${m.saved[at]}"
+            wanted = m.answer("RELEASE")
+            if !m.has_failed { m.saved.truncate(at) }
+        },
+        .Commit => {
+            sql = "COMMIT"
+            let _ = reached.sometimes("COMMIT failed", !m.has_failed)
+            wanted = if m.has_failed { "ROLLBACK | idle" } else { "$REFUSED_COMMIT | idle" }
+            m.is_over = true
+        },
+        .Rollback => {
+            sql = "ROLLBACK"
+            wanted = "ROLLBACK | idle"
+            m.is_over = true
+        },
+    }
+    .Some((sql.clone(), [.Query(sql.clone())], wanted))
+}
+
+priv fn snapshot_lost_trial(
+    database: u32,
+    saves_first: bool,
+    moves: Vec<SnapshotLostMove>,
+    mut reached: verify.ReachTracker,
+) -> str
+    needs {
+        parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random,
+        std.tasks.Tasks, Interruption, std.test.Asserts,
+    }
+{
+    let .Ok(session) = try select_client(database) else { return "no session" }
+    let .Ok(other) = try select_client(database) else { return "no other session" }
+    snapshot_lost_prepare(mut session)
+    let read = ("SELECT id FROM t", "(id:23/4 with a table) | [1] | [2] | SELECT 2 | open")
+    let steps: Vec<(str, str)> = if saves_first {
+        [snapshot_lost_savepoint("s0"), read, snapshot_lost_write(1)]
+    } else {
+        [read, snapshot_lost_write(1), snapshot_lost_savepoint("s0")]
+    }
+    snapshot_lost_block(mut session, mut other, steps)
+    let model = SnapshotLostModel {}
+    for one in moves {
+        if model.is_over { break }
+        let .Some(step) = model.next_step(one, mut reached) else { continue }
+        let (said, messages, wanted) = step
+        let heard = session.talk(messages)
+        if heard != wanted { return "$said: heard $heard, wanted $wanted" }
+    }
+    let stored = other.ask("SELECT a, b FROM k")
+    if stored != SNAPSHOT_LOST_NO_ROWS { return "the store holds $stored" }
+    ""
+}
+
+@tag("simulation")
+test "after a lost snapshot drawn statements, savepoints and rollbacks are answered as a small model says" {
+    let reached = verify.ReachTracker.new()
+    for goal in SNAPSHOT_LOST_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.CatalogCache.release(move cache)
+            let database = cache.database
+            provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                verify.property(name: "after a lost snapshot", trials: SNAPSHOT_LOST_TRIALS, seed: SNAPSHOT_LOST_SEED) { mut t =>
+                    let saves_first = t.bool()
+                    let moves: Vec<SnapshotLostMove> = []
+                    let count_slot = t.at
+                    for _ in 0..1 + t.pick(10) {
+                        let start = t.at
+                        moves.push(snapshot_lost_drawn(mut t))
+                        t.mark(count_slot, start)
+                    }
+                    moves.push(.Commit)
+                    let problem = snapshot_lost_trial(database, saves_first, moves, mut reached)
+                    if !problem.is_empty() { t.show("problem", problem.clone()) }
+                    problem.is_empty()
+                }
+            }
+        }
+    }
+    reached.assert_all()
+}

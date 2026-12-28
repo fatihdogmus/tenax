@@ -890,8 +890,22 @@ priv fn fk_format_raw_values(
     std.text.from_utf8_lossy(line)
 }
 
-priv fn fk_stop_reads(mut t: txn.ActiveTxn, reads: Vec<u64>, from: u64) needs { storage.KvStore } {
-    for at in from..reads.len() { t.stop_read(reads[at]) }
+priv struct ParentLookup {
+    read: u64
+    entry: u64
+    keys: txn.ForeignKeyKeys
+}
+
+priv fn fk_stop_lookups(mut t: txn.ActiveTxn, lookups: Vec<ParentLookup>) needs { storage.KvStore } {
+    for lookup in lookups { t.stop_read(lookup.read) }
+}
+
+priv fn fk_lookup_keys(fk: plan.ForeignKeyCheck, encoded: [u8]) -> txn.ForeignKeyKeys {
+    txn.ForeignKeyKeys {
+        parent_row: fk_parent_row_key(fk.parent_place, fk.parent_index_place, fk.parent_is_primary, encoded),
+        reference_key: fk_reference_key(fk.parent_index_place, encoded),
+        children_key: fk_children_key(fk.parent_index_place.database, fk.oid, encoded),
+    }
 }
 
 priv fn fk_whole_row(
@@ -957,6 +971,7 @@ priv fn fk_check_child_group(
     group: PendingChildGroup,
     mut best: Option<FkViolation>,
     mut t: txn.ActiveTxn,
+    queue: txn.ReadQueue,
     sizes: Sizes,
     input: types.InputSettings,
     output: types.OutputSettings,
@@ -973,44 +988,35 @@ priv fn fk_check_child_group(
     }
     let still_missing: Vec<PendingChildEntry> = []
     let still_missing_map: Map<Vec<u8>, u64> = Map.new()
-    let pos: u64 = 0
-    while pos < lookup_indices.len() {
-        let end = std.num.min(pos + FK_LOOKUP_BATCH, lookup_indices.len())
-        let reads: Vec<u64> = []
-        let keys_list: Vec<txn.ForeignKeyKeys> = []
-        let taken: u64 = 0
-        errdefer fk_stop_reads(mut t, reads, taken)
-        for i in pos..end {
-            let entry = group.entries[lookup_indices[i]].clone()
-            let .Some(encoded) = entry.encoded else { continue }
-            let parent_row = fk_parent_row_key(
-                fk.parent_place, fk.parent_index_place, fk.parent_is_primary, encoded,
-            )
-            let reference_key = fk_reference_key(fk.parent_index_place, encoded)
-            let children_key = fk_children_key(fk.parent_index_place.database, fk.oid, encoded)
-            let read = t.start_foreign_key_parent(parent_row)?
-            reads.push(read)
-            keys_list.push(txn.ForeignKeyKeys { parent_row, reference_key, children_key })
+    let reader = txn.QueueReader.new(queue)
+    let lookups: Vec<ParentLookup> = []
+    errdefer fk_stop_lookups(mut t, lookups)
+    let offered: u64 = 0
+    while offered < lookup_indices.len() || !lookups.is_empty() {
+        while offered < lookup_indices.len() && lookups.len() < sizes.reads_at_once {
+            let entry = lookup_indices[offered]
+            let keys = fk_lookup_keys(fk, group.entries[entry].encoded.clone() ?? [])
+            let .Some(read) = t.offer_foreign_key_parent(mut reader, keys.parent_row)? else { break }
+            lookups.push(ParentLookup { read, entry, keys })
+            offered += 1
         }
-        for j in 0..reads.len() {
-            let read = reads[j]
-            let found = t.take_foreign_key_parent(read, keys_list[j].clone())?
-            taken = j + 1
-            if found is .Some(_) {
-                t.declare_foreign_key(.ChildGetsParent, keys_list[j].clone())?
+        let oldest = lookups[0].clone()
+        let found = t.take_foreign_key_parent(oldest.read, oldest.keys)?
+        let _ = lookups.try_remove(0)
+        reader.saw(bytes_found(found))
+        if found is .Some(_) {
+            t.declare_foreign_key(.ChildGetsParent, oldest.keys)?
+        } else {
+            let entry = group.entries[oldest.entry].clone()
+            if must_still_hold {
+                let .Some(encoded) = entry.encoded.clone() else { continue }
+                let idx = still_missing.len()
+                still_missing_map.insert(encoded.clone(), idx)
+                still_missing.push(entry.clone())
             } else {
-                let entry = group.entries[lookup_indices[pos + j]].clone()
-                if must_still_hold {
-                    let .Some(encoded) = entry.encoded.clone() else { continue }
-                    let idx = still_missing.len()
-                    still_missing_map.insert(encoded.clone(), idx)
-                    still_missing.push(entry.clone())
-                } else {
-                    fk_keep_earlier(mut best, fk_child_violation_of(group, entry, output))
-                }
+                fk_keep_earlier(mut best, fk_child_violation_of(group, entry, output))
             }
         }
-        pos = end
     }
     if !must_still_hold || still_missing.is_empty() { return }
     let match_info = fk_child_match_of_group(group)
@@ -1019,6 +1025,7 @@ priv fn fk_check_child_group(
     let child_span = storage.prefix_span(child_prefix.clone())
     let scan = t.start_foreign_key_children(child_span)?
     errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue, scan)
     let found = fk_collect_lost_children(
         scan, child_prefix, match_info, still_missing_map, sizes, input, mut t,
     )?
@@ -1048,33 +1055,30 @@ priv fn fk_filter_still_present_parents(
     reference: plan.ReferencingKey,
     entries: Vec<PendingParentEntry>,
     mut t: txn.ActiveTxn,
+    queue: txn.ReadQueue,
+    sizes: Sizes,
 ) -> Vec<PendingParentEntry> needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
     let parent_place = storage.RowPlace.Table {
         database: reference.parent_index_place.database,
         table: reference.parent_index_place.table,
     }
     let active: Vec<PendingParentEntry> = []
-    let pos: u64 = 0
-    while pos < entries.len() {
-        let end = std.num.min(pos + FK_LOOKUP_BATCH, entries.len())
-        let reads: Vec<u64> = []
-        let taken: u64 = 0
-        errdefer fk_stop_reads(mut t, reads, taken)
-        for i in pos..end {
+    let reader = txn.QueueReader.new(queue)
+    let reads: Vec<u64> = []
+    errdefer stop_reads(mut t, reads)
+    let offered: u64 = 0
+    for entry in entries {
+        while offered < entries.len() && reads.len() < sizes.reads_at_once {
             let parent_key = fk_parent_row_key(
-                parent_place, reference.parent_index_place, reference.parent_is_primary, entries[i].encoded,
+                parent_place, reference.parent_index_place, reference.parent_is_primary, entries[offered].encoded,
             )
-            reads.push(t.start_get(parent_key, .Latest)?)
+            let .Some(read) = t.offer_key(mut reader, parent_key, .Latest)? else { break }
+            reads.push(read)
+            offered += 1
         }
-        for j in 0..reads.len() {
-            let read = reads[j]
-            let found = t.take_value(read)?
-            taken = j + 1
-            if found is .None {
-                active.push(entries[pos + j].clone())
-            }
-        }
-        pos = end
+        let found = take_offered_key(mut t, mut reader, reads[0])?
+        let _ = reads.try_remove(0)
+        if found is .None { active.push(entry.clone()) }
     }
     active
 }
@@ -1346,6 +1350,7 @@ priv fn fk_check_parent_group(
     group: PendingParentGroup,
     mut best: Option<FkViolation>,
     mut t: txn.ActiveTxn,
+    queue: txn.ReadQueue,
     sizes: Sizes,
     input: types.InputSettings,
     output: types.OutputSettings,
@@ -1353,7 +1358,7 @@ priv fn fk_check_parent_group(
     let rf = group.reference
     let action = fk_parent_action(group)
     let active: Vec<PendingParentEntry> = if !group.is_delete && (action is .NoAction) {
-        fk_filter_still_present_parents(rf.clone(), group.entries.clone(), mut t)?
+        fk_filter_still_present_parents(rf.clone(), group.entries.clone(), mut t, queue, sizes)?
     } else {
         group.entries.clone()
     }
@@ -1373,6 +1378,7 @@ priv fn fk_check_parent_group(
     let scan_cols = fk_child_scan_cols(match_info.clone())
     let scan = t.start_foreign_key_children(child_span)?
     errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue, scan)
     let found = fk_first_lost_parent(
         scan, child_prefix, scan_cols, match_info, lost_map, sizes, input, mut t,
     )?
@@ -1626,6 +1632,7 @@ priv fn fk_scan_action_children(
     let child_span = storage.prefix_span(child_prefix.clone())
     let scan = t.start_foreign_key_children(child_span)?
     errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue_outside_executions(sizes), scan)
     let attempted = try fk_collect_lost_children(
         scan, child_prefix, match_info, lost_map, sizes, input, mut t,
     )
@@ -1735,14 +1742,16 @@ pub fn next_foreign_key_action(
                 let subset = fk_subset_child_group(group, child_parts[gi].clone())
                 let still = pending.action_has_run
                 fk_check_child_group(
-                    subset, mut best, mut t, sizes, input, output, still,
+                    subset, mut best, mut t, queue_outside_executions(sizes), sizes, input, output, still,
                 )?
             }
             for gi in 0..parent_parts.len() {
                 if parent_parts[gi].is_empty() { continue }
                 let group = pending.parent_groups[gi].clone()
                 let subset = fk_subset_parent_group(group, parent_parts[gi].clone())
-                fk_check_parent_group(subset, mut best, mut t, sizes, input, output)?
+                fk_check_parent_group(
+                    subset, mut best, mut t, queue_outside_executions(sizes), sizes, input, output,
+                )?
             }
             if move best is .Some(violation) { return .Err(violation.report) }
             fk_remove_child_entries(mut pending, drop_child)
@@ -1898,6 +1907,19 @@ pub fn check_pending_foreign_keys(
     needs { storage.KvStore, std.sys.Clock }
     fails { txn.Error }
 {
+    check_foreign_keys_through(queue_outside_executions(sizes), mut pending, mut t, mut context, sizes)?
+}
+
+priv fn check_foreign_keys_through(
+    queue: txn.ReadQueue,
+    mut pending: PendingForeignKeys,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    sizes: Sizes,
+) -> Option<wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
     if pending.is_empty() { return .None }
     let taken = std.mem.replace(mut pending, PendingForeignKeys.new())
     let output = builtins.output_settings(context.styles, context.zone)
@@ -1916,10 +1938,10 @@ pub fn check_pending_foreign_keys(
         t.declare_foreign_key(.ChildGetsParent, txn.ForeignKeyKeys { children_key: ch_key.clone() })?
     }
     for group in taken.child_groups {
-        fk_check_child_group(group, mut best, mut t, sizes, input, output, false)?
+        fk_check_child_group(group, mut best, mut t, queue, sizes, input, output, false)?
     }
     for group in taken.parent_groups {
-        fk_check_parent_group(group, mut best, mut t, sizes, input, output)?
+        fk_check_parent_group(group, mut best, mut t, queue, sizes, input, output)?
     }
     match best {
         .Some(violation) => .Some(violation.report),
@@ -2041,6 +2063,7 @@ pub fn validate_foreign_key(
     }
     let scan = t.start_scan(span, false, .Latest)?
     errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue_outside_executions(sizes), scan)
     let answer = fk_first_invalid_row(
         scan, prefix, child_layout, table_columns, kinds, into, fk, sizes, mut t, mut context,
     )?

@@ -24,16 +24,7 @@ pub fn ActiveTxn.start_scan_expecting(
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
-    let page_rows = if rows is .Some(count) { std.num.min(count, std.u32.MAX.to_u64()).to_u32() } else { 0 }
-    start_read(mut t, if is_reverse { .Reverse } else { .Forward }, span.clone(), sight, page_rows)?
-}
-
-pub fn ActiveTxn.expect_scan(mut t: ActiveTxn, span: storage.Span, is_reverse: bool) {
-    if t.has_view || span.begin >= span.end { return }
-    let tag = t.next_tag
-    t.next_tag += 1
-    let kind: ReadKind = if is_reverse { .Reverse } else { .Forward }
-    t.reads.push(OpenRead { tag, kind, sight: .Latest, rest: span.clone(), is_expected: true })
+    start_read(mut t, scan_kind(is_reverse), span.clone(), sight, rows_of_first_page(rows))?
 }
 
 pub fn ActiveTxn.expect_no_more(mut t: ActiveTxn) needs { storage.KvStore } {
@@ -43,9 +34,9 @@ pub fn ActiveTxn.expect_no_more(mut t: ActiveTxn) needs { storage.KvStore } {
 priv fn is_expected(read: OpenRead) -> bool { read.is_expected }
 
 pub fn ActiveTxn.stop_read(mut t: ActiveTxn, read: u64) needs { storage.KvStore } {
-    let .Some(at) = t.reads.find_index({ open => open.tag == read }) else { return }
+    let .Some(at) = place_of(t, read) else { return }
     let is_asked = (t.reads[at].stage is .Asked) || (t.reads[at].ahead is .Asked)
-    let _ = t.reads.try_remove(at)
+    remove_read(mut t, at)
     if is_asked && t.store is .Some(on) { storage.KvStore.stop_read(on, read) }
 }
 
@@ -78,7 +69,7 @@ pub fn ActiveTxn.take_value_declaring(
         let spans: Vec<storage.Span> = if is_too_old { [] } else { depends_on(t.reads[at].value) }
         if is_taken(t, move spans, is_too_old)? {
             let value = std.mem.take(mut t.reads[at].value)
-            let _ = t.reads.try_remove(at)
+            remove_read(mut t, at)
             check_size(t)?
             return value
         }
@@ -117,6 +108,7 @@ pub fn ActiveTxn.next_rows_declaring(
         let spans = depends_on(given.rows, given.covered)
         if is_taken(t, move spans, false)? {
             let portion = hand_over(mut t.reads[at], move given)
+            count_read(mut t, at)
             check_size(t)?
             if portion.is_over || !portion.rows.is_empty() { return portion }
             until = patience_end(t.settings)
@@ -153,18 +145,35 @@ priv fn take_expected(
     sight: Sight,
     page_rows: u32,
 ) -> Option<u64> {
-    if t.buffer.clears_whole(rest, sight) { return .None }
-    let at = t.reads.find_index({ read =>
-        read.is_expected && read.kind == kind && read.page_rows == page_rows && read.rest == rest
-    })?
+    let at = expected_place(t, kind, rest, sight, page_rows)?
+    count_read_as(mut t, at, 0)
     t.reads[at].is_expected = false
+    t.tally.expected -= 1
+    count_read(mut t, at)
     t.reads[at].sight = sight
     .Some(t.reads[at].tag)
 }
 
-priv fn read_place(t: ActiveTxn, read: u64) -> u64 { t.reads.find_index({ open => open.tag == read }) ?? t.reads.len() }
+priv fn expected_place(
+    t: ActiveTxn,
+    kind: ReadKind,
+    rest: storage.Span,
+    sight: Sight,
+    page_rows: u32,
+) -> Option<u64> {
+    if kind is .Key || t.tally.expected == 0 { return .None }
+    let at = t.reads.find_index({ read =>
+        read.is_expected && read.kind == kind && read.page_rows == page_rows && read.rest == rest
+    })?
+    if t.buffer.clears_whole(rest, sight) { .None } else { .Some(at) }
+}
+
+priv fn read_place(t: ActiveTxn, read: u64) -> u64 { place_of(t, read) ?? t.reads.len() }
 
 priv fn ask_for(mut t: ActiveTxn, at: u64) needs { storage.KvStore } {
+    if t.reads[at].stage is .Arrived && !t.reads[at].is_assumed {
+        t.reads[at].expected_bytes = answer_bytes(t.reads[at])
+    }
     t.reads[at].ahead = .NotAsked
     t.reads[at].ahead_page = storage.Rows {}
     t.reads[at].ahead_has_more = false
@@ -175,10 +184,11 @@ priv fn ask_for(mut t: ActiveTxn, at: u64) needs { storage.KvStore } {
         t.reads[at].value = .None
         t.reads[at].stage = .Arrived
         t.reads[at].is_assumed = true
-        return
+        return count_read(mut t, at)
     }
     let page_bytes = t.settings.page_bytes
     if t.store is .Some(on) { ask_store(on, mut t.reads[at], page_bytes) }
+    count_read(mut t, at)
 }
 
 priv fn ask_ahead(mut t: ActiveTxn, at: u64) needs { storage.KvStore } {
@@ -189,8 +199,10 @@ priv fn ask_ahead(mut t: ActiveTxn, at: u64) needs { storage.KvStore } {
     if !(store_version(t) == .Some(current_version(t))) { return }
     let .Some(span) = ahead_span(t.reads[at]) else { return }
     if t.buffer.clears_whole(span, t.reads[at].sight) { return }
+    if !may_ask_ahead(mut t, at) { return }
     let page_bytes = t.settings.page_bytes
     if t.store is .Some(on) { ask_store_ahead(on, mut t.reads[at], page_bytes, move span) }
+    count_read(mut t, at)
 }
 
 priv fn refresh_store(mut t: ActiveTxn, until: u64) needs { storage.KvStore, std.sys.Clock } fails { Error } {
@@ -213,25 +225,34 @@ priv fn wait_until_arrived(mut t: ActiveTxn, read: u64, until: u64)
         refresh_store(mut t, until)?
         if t.reads[at].stage is .NotAsked { ask_for(mut t, at) }
         if t.reads[at].stage is .Arrived | .TooOld { return }
-        take_one_answer(mut t, until)?
+        take_one_answer(mut t, read, until)?
     }
 }
 
-priv fn take_one_answer(mut t: ActiveTxn, until: u64) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+priv fn take_one_answer(mut t: ActiveTxn, awaited: u64, until: u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
     let arrived: Option<storage.Answer> = if t.store is .Some(on) { storage.KvStore.wait_answer(on) } else { .None }
     let .Some(answer) = arrived else { return drop_store(mut t) }
     let storage.Answer { tag, found } = move answer
-    let .Some(at) = t.reads.find_index({ open => open.tag == tag }) else { return }
+    let .Some(at) = place_of(t, tag) else { return }
     match move found {
         .Value(value) => {
             t.reads[at].value = value
             t.reads[at].stage = .Arrived
+            count_read(mut t, at)
+            give_back_what_is_too_much(mut t, at, awaited)
         },
         .Rows { rows, has_more } => {
             if t.reads[at].stage is .Asked {
                 keep_page(mut t.reads[at], move rows, has_more)
+                count_read(mut t, at)
+                give_back_what_is_too_much(mut t, at, awaited)
             } else {
                 keep_ahead(mut t.reads[at], move rows, has_more)
+                count_read(mut t, at)
+                give_back_ahead_that_is_too_much(mut t, at)
             }
         },
         .Failed(error) => {
@@ -241,6 +262,7 @@ priv fn take_one_answer(mut t: ActiveTxn, until: u64) needs { storage.KvStore, s
                 } else {
                     t.reads[at].ahead = .TooOld
                 }
+                count_read(mut t, at)
             } else {
                 drop_store(mut t)
                 pause_after(until, error)?

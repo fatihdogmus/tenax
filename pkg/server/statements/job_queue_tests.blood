@@ -1,0 +1,579 @@
+namespace server
+
+priv const JOB_SIM_GOALS: [str; 5] = [
+    "two workers held the same job",
+    "a worker got 40001",
+    "an unknown commit had landed",
+    "an unknown commit was lost",
+    "all jobs were done by more than one worker",
+]
+
+priv const JOB_SELECT_SQL: str =
+    "SELECT id FROM jobs WHERE done_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+priv const JOB_SETTING_SQL: str = "SET tenax.skip_locked = for_update"
+priv const JOB_DRAIN_LIMIT: u64 = 300
+
+@derive(Copy, Eq, Show)
+priv enum JobStage {
+    Idle
+    Begun
+    Selected
+    Updated
+    Inserted
+    Empty
+    Failed
+}
+
+priv struct JobState {
+    worker: i64
+    attempt: i64
+    job: Option<i64>
+    stage: JobStage
+    is_open: bool
+    saw_no_job: bool
+}
+
+priv struct JobTally {
+    committed_workers: Vec<i64> = []
+    committed_jobs: u64 = 0
+    refusal_seen: bool = false
+    refusal_text: str = ""
+    unknown_landed: bool = false
+    unknown_lost: bool = false
+}
+
+priv fn job_prepare_database(prepared: PreparedDatabase, rows: u64) -> str
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    let cache = prepared.trial_catalog()?
+    defer catalog.CatalogCache.release(move cache)
+    provide { GivenCatalog(cache, prepared.shared_facts()) } {
+        let setup = select_client(cache.database)?
+        job_setup_tables(mut setup, rows)
+    }
+}
+
+priv fn job_setup_tables(mut setup: Client, rows: u64) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let made_jobs = setup.ask("CREATE TABLE jobs (id int PRIMARY KEY, done_by int)")
+    if made_jobs != "CREATE TABLE | idle" {
+        return "setup: CREATE TABLE jobs answered $made_jobs, expected CREATE TABLE | idle"
+    }
+    let made_done = setup.ask("CREATE TABLE done (attempt int PRIMARY KEY, job int, worker int)")
+    if made_done != "CREATE TABLE | idle" {
+        return "setup: CREATE TABLE done answered $made_done, expected CREATE TABLE | idle"
+    }
+    if rows == 0 { return "" }
+    job_insert_jobs(mut setup, rows)
+}
+
+priv fn job_insert_jobs(mut setup: Client, rows: u64) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let values = ""
+    for at in 0..rows {
+        if at > 0 { values.push(", ") }
+        let id = (at + 1).to_i64()
+        values.push("($id, NULL)")
+    }
+    let inserted = setup.ask("INSERT INTO jobs VALUES $values")
+    if inserted != "INSERT 0 $rows | idle" {
+        return "setup: INSERT INTO jobs answered $inserted, expected INSERT 0 $rows | idle"
+    }
+    ""
+}
+
+priv fn job_clients(database: u32, count: u64) -> Vec<Client> fails { wire.Report } {
+    let clients: Vec<Client> = []
+    for _ in 0..count { clients.push(select_client(database)?) }
+    clients
+}
+
+priv fn job_states(workers: u64) -> Vec<JobState> {
+    let states: Vec<JobState> = []
+    for at in 0..workers {
+        let worker = at + 1
+        states.push(JobState {
+            worker: worker.to_i64(),
+            attempt: 0,
+            job: .None,
+            stage: .Idle,
+            is_open: false,
+            saw_no_job: false,
+        })
+    }
+    states
+}
+
+priv fn job_is_error(answer: str) -> bool {
+    answer.starts_with("ERROR ") || answer.starts_with("FATAL ")
+}
+
+priv fn job_answer_ok(answer: str) -> bool {
+    if answer == "broken" { return false }
+    if !job_is_error(answer) { return true }
+    answer.starts_with("ERROR 40001 ") || answer.starts_with("FATAL 40001 ")
+}
+
+priv fn job_shown_values(values: Vec<i64>) -> str {
+    let parts: Vec<str> = []
+    for value in values { parts.push("$value") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn job_row_values(answer: str) -> Vec<i64> {
+    let values: Vec<i64> = []
+    let parts = answer.split(" | ")
+    if parts.len() < 3 { return values }
+    for at in 1..parts.len() - 2 {
+        let row = parts[at]
+        if row.len() < 2 || !row.starts_with("[") || !row.ends_with("]") { continue }
+        let inner = row[1..row.len() - 1].clone()
+        if inner.is_empty() { continue }
+        for piece in inner.split(",") {
+            let value = std.num.parse_i64(piece) ?? 0
+            values.push(value)
+        }
+    }
+    values
+}
+
+priv fn job_zero_problem(answer: str, what: str) -> str {
+    if job_is_error(answer) {
+        return "$what: answered $answer, expected SELECT 0 | idle"
+    }
+    if answer.ends_with("SELECT 0 | idle") { return "" }
+    "$what: ${job_shown_values(job_row_values(answer))}"
+}
+
+priv fn job_step_answer(said: str, statement: str, mut s: JobState, mut tally: JobTally) -> str {
+    if !job_answer_ok(said) {
+        return "worker ${s.worker}: $statement answered $said, expected no error or 40001"
+    }
+    if !job_is_error(said) { return "" }
+    if said.starts_with("ERROR 40001 ") {
+        tally.refusal_seen = true
+        tally.refusal_text = "$statement answered $said"
+    }
+    if !s.is_open {
+        return "worker ${s.worker}: $statement answered $said with no open block, expected a failed block"
+    }
+    if !said.ends_with(" | failed") {
+        return "worker ${s.worker}: $statement answered $said, expected a failed block"
+    }
+    s.stage = .Failed
+    ""
+}
+
+priv fn job_advance(
+    mut c: Client,
+    mut s: JobState,
+    mut checker: Client,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    mut tally: JobTally,
+    mut next_attempt: u64,
+    select_sql: str,
+) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    match s.stage {
+        .Idle => {
+            s.attempt = next_attempt.to_i64()
+            next_attempt += 1
+            let said = c.ask("BEGIN")
+            let problem = job_step_answer(said, "BEGIN", mut s, mut tally)
+            if !problem.is_empty() { return problem }
+            if said != "BEGIN | open" {
+                return "worker ${s.worker}: BEGIN answered $said, expected BEGIN | open"
+            }
+            s.stage = .Begun
+            s.is_open = true
+            s.job = .None
+            s.saw_no_job = false
+            ""
+        },
+        .Begun => {
+            let said = c.ask(select_sql)
+            let problem = job_step_answer(said, select_sql, mut s, mut tally)
+            if !problem.is_empty() { return problem }
+            if job_is_error(said) { return "" }
+            if !said.ends_with(" | open") {
+                return "worker ${s.worker}: $select_sql answered $said, expected an open block"
+            }
+            let values = job_row_values(said)
+            if values.len() == 0 {
+                s.job = .None
+                s.saw_no_job = true
+                s.stage = .Empty
+            } else if values.len() == 1 && values[0] > 0 {
+                s.job = .Some(values[0])
+                s.stage = .Selected
+            } else {
+                return "worker ${s.worker}: $select_sql answered $said, expected no job or one job id"
+            }
+            ""
+        },
+        .Selected => {
+            let .Some(job) = s.job else {
+                return "worker ${s.worker}: UPDATE has no selected job, expected one"
+            }
+            let statement = "UPDATE jobs SET done_by = ${s.worker} WHERE id = $job"
+            let said = c.ask(statement)
+            let problem = job_step_answer(said, statement, mut s, mut tally)
+            if !problem.is_empty() { return problem }
+            if job_is_error(said) { return "" }
+            if said != "UPDATE 1 | open" {
+                return "worker ${s.worker}: $statement answered $said, expected UPDATE 1 | open"
+            }
+            s.stage = .Updated
+            ""
+        },
+        .Updated => {
+            let .Some(job) = s.job else {
+                return "worker ${s.worker}: INSERT has no selected job, expected one"
+            }
+            let statement = "INSERT INTO done VALUES (${s.attempt}, $job, ${s.worker})"
+            let said = c.ask(statement)
+            let problem = job_step_answer(said, statement, mut s, mut tally)
+            if !problem.is_empty() { return problem }
+            if job_is_error(said) { return "" }
+            if said != "INSERT 0 1 | open" {
+                return "worker ${s.worker}: $statement answered $said, expected INSERT 0 1 | open"
+            }
+            s.stage = .Inserted
+            ""
+        },
+        .Inserted | .Empty => {
+            let before = world.with_mutex { mut w => w.counts() }
+            let said = c.ask("COMMIT")
+            let succeeded = said == "COMMIT | idle"
+            let refused = said.starts_with("ERROR 40001 ") && said.ends_with(" | idle")
+            if !succeeded && !refused {
+                return "worker ${s.worker}: COMMIT answered $said, expected COMMIT | idle or ERROR 40001 | idle"
+            }
+            if refused {
+                tally.refusal_seen = true
+                tally.refusal_text = "COMMIT answered $said"
+            }
+            let after = world.with_mutex { mut w => w.counts() }
+            let landed_unknown = after.unknown_but_done > before.unknown_but_done
+            let lost_unknown = after.unknown_and_lost > before.unknown_and_lost
+            if s.job is .Some(job) {
+                let checked = checker.ask("SELECT job, worker FROM done WHERE attempt = ${s.attempt}")
+                if job_is_error(checked) || !checked.ends_with(" | idle") {
+                    return "worker ${s.worker}: checking attempt ${s.attempt} answered $checked, expected a row query ending | idle"
+                }
+                let values = job_row_values(checked)
+                if succeeded {
+                    if values.len() != 2 || values[0] != job || values[1] != s.worker {
+                        return "worker ${s.worker}: COMMIT answered COMMIT, but done holds ${job_shown_values(values)} for attempt ${s.attempt}, expected [$job,${s.worker}]"
+                    }
+                    tally.committed_jobs += 1
+                    if !tally.committed_workers.contains(s.worker) { tally.committed_workers.push(s.worker) }
+                    if landed_unknown { tally.unknown_landed = true }
+                } else {
+                    if values.len() != 0 {
+                        return "worker ${s.worker}: COMMIT answered $said, but done holds ${job_shown_values(values)} for attempt ${s.attempt}, expected no row"
+                    }
+                    if lost_unknown { tally.unknown_lost = true }
+                }
+            }
+            let duplicates = checker.ask("SELECT job FROM done GROUP BY job HAVING count(*) > 1")
+            let duplicate_problem = job_zero_problem(duplicates, "a job was done twice")
+            if !duplicate_problem.is_empty() {
+                return "worker ${s.worker}: after COMMIT, $duplicate_problem"
+            }
+            s.stage = .Idle
+            s.is_open = false
+            s.job = .None
+            ""
+        },
+        .Failed => {
+            let said = c.ask("ROLLBACK")
+            let problem = job_step_answer(said, "ROLLBACK", mut s, mut tally)
+            if !problem.is_empty() { return problem }
+            if said != "ROLLBACK | idle" {
+                return "worker ${s.worker}: ROLLBACK answered $said, expected ROLLBACK | idle"
+            }
+            s.stage = .Idle
+            s.is_open = false
+            s.job = .None
+            s.saw_no_job = false
+            ""
+        },
+    }
+}
+
+priv fn job_reach(states: Vec<JobState>, tally: JobTally, mut reached: verify.ReachTracker) {
+    let held_same = false
+    for a in 0..states.len() {
+        if !states[a].is_open { continue }
+        let .Some(job) = states[a].job else { continue }
+        for b in a + 1..states.len() {
+            if !states[b].is_open { continue }
+            if states[b].job is .Some(other) && other == job { held_same = true }
+        }
+    }
+    let _ = reached.sometimes("two workers held the same job", held_same)
+    let _ = reached.sometimes("a worker got 40001", tally.refusal_seen)
+    let _ = reached.sometimes("an unknown commit had landed", tally.unknown_landed)
+    let _ = reached.sometimes("an unknown commit was lost", tally.unknown_lost)
+}
+
+priv fn job_all_waiting(states: Vec<JobState>) -> bool {
+    for s in states {
+        if !(s.stage is .Idle) || !s.saw_no_job { return false }
+    }
+    true
+}
+
+priv fn job_invariants_hold(mut checker: Client, jobs: u64) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let duplicates = checker.ask("SELECT job FROM done GROUP BY job HAVING count(*) > 1")
+    let problem = job_zero_problem(duplicates, "a job was done twice")
+    if !problem.is_empty() { return problem }
+    let missing = checker.ask("SELECT j.id FROM jobs j LEFT JOIN done d ON d.job = j.id WHERE d.job IS NULL")
+    problem = job_zero_problem(missing, "jobs without a row in done")
+    if !problem.is_empty() { return problem }
+    let stray = checker.ask("SELECT d.job FROM done d LEFT JOIN jobs j ON j.id = d.job WHERE j.id IS NULL")
+    problem = job_zero_problem(stray, "rows in done without a job")
+    if !problem.is_empty() { return problem }
+    let mismatch = checker.ask(
+        "SELECT j.id FROM jobs j JOIN done d ON d.job = j.id WHERE j.done_by IS NULL OR j.done_by <> d.worker"
+    )
+    problem = job_zero_problem(mismatch, "jobs whose done_by is not the worker of their row in done")
+    if !problem.is_empty() { return problem }
+    let counted = checker.ask("SELECT count(*) FROM done")
+    if job_is_error(counted) {
+        return "counting done answered $counted, expected a number"
+    }
+    let numbers = job_row_values(counted)
+    if numbers.len() != 1 || numbers[0] != jobs.to_i64() {
+        return "done holds ${job_shown_values(numbers)} rows, expected [$jobs]"
+    }
+    ""
+}
+
+priv fn job_sim_faults(mut t: std.Tape) -> Vec<storage.SimFault> {
+    let planned: Vec<storage.SimFault> = []
+    let count = 2 + t.pick(4)
+    for _ in 0..count {
+        let commit = t.pick(12)
+        let how: storage.SimCommitFault = match t.pick(3) {
+            0 => .Refused(1020),
+            1 => .UnknownButDone,
+            _ => .UnknownAndLost,
+        }
+        planned.push(.FailedCommit { server: 1, commit, how })
+    }
+    planned
+}
+
+priv fn job_sim_world_holds(
+    mut t: std.Tape,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    mut reached: verify.ReachTracker,
+    prepared: PreparedDatabase,
+    workers: u64,
+    jobs: u64,
+    moves: u64,
+) -> str
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    let cache = prepared.trial_catalog()?
+    defer catalog.CatalogCache.release(move cache)
+    provide { GivenCatalog(cache, prepared.shared_facts()) } {
+        let setup = select_client(cache.database)?
+        let setup_problem = job_insert_jobs(mut setup, jobs)
+        if !setup_problem.is_empty() { return setup_problem }
+        let checker = select_client(cache.database)?
+        provide { storage.SimKvStore(world, 1) } {
+            let clients = job_clients(cache.database, workers)?
+            for at in 0..clients.len() {
+                let said = clients[at].ask(JOB_SETTING_SQL)
+                if said != "SET | idle" {
+                    return "worker ${at + 1}: $JOB_SETTING_SQL answered $said, expected SET | idle"
+                }
+            }
+            let states = job_states(workers)
+            let tally = JobTally {}
+            let next_attempt: u64 = 1
+            for _ in 0..moves {
+                let at = t.pick(workers)
+                let problem = job_advance(
+                    mut clients[at],
+                    mut states[at],
+                    mut checker,
+                    world,
+                    mut tally,
+                    mut next_attempt,
+                    JOB_SELECT_SQL
+                )
+                if !problem.is_empty() { return problem }
+                job_reach(states, tally, mut reached)
+            }
+            let drained: u64 = 0
+            while !job_all_waiting(states) {
+                for at in 0..workers {
+                    if (states[at].stage is .Idle) && states[at].saw_no_job { continue }
+                    if drained >= JOB_DRAIN_LIMIT {
+                        return "draining reached $JOB_DRAIN_LIMIT moves with workers still busy, expected every worker to find no job"
+                    }
+                    drained += 1
+                    let problem = job_advance(
+                        mut clients[at],
+                        mut states[at],
+                        mut checker,
+                        world,
+                        mut tally,
+                        mut next_attempt,
+                        JOB_SELECT_SQL
+                    )
+                    if !problem.is_empty() { return problem }
+                    job_reach(states, tally, mut reached)
+                }
+            }
+            let invariant_problem = job_invariants_hold(mut checker, jobs)
+            if !invariant_problem.is_empty() { return invariant_problem }
+            let _ = reached.sometimes("all jobs were done by more than one worker", tally.committed_workers.len() > 1)
+            ""
+        }
+    }
+}
+
+priv fn job_sim_run(mut t: std.Tape, mut reached: verify.ReachTracker, prepared: PreparedDatabase) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let workers = 2 + t.pick(3)
+    let jobs = 5 + t.pick(6)
+    let moves = 16 + t.pick(17)
+    let faults = job_sim_faults(mut t)
+    let world = prepared.trial_world(storage.SimPlan { faults })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        job_sim_world_holds(mut t, world, mut reached, prepared, workers, jobs, moves) ?? "the job database could not be opened"
+    }
+}
+
+priv fn job_fixed_query(worker: i64) -> str {
+    "SELECT id FROM jobs WHERE id = $worker FOR UPDATE SKIP LOCKED"
+}
+
+priv fn job_different_world_holds(
+    mut t: std.Tape,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    prepared: PreparedDatabase,
+) -> str
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    let cache = prepared.trial_catalog()?
+    defer catalog.CatalogCache.release(move cache)
+    provide { GivenCatalog(cache, prepared.shared_facts()) } {
+        let checker = select_client(cache.database)?
+        provide { storage.SimKvStore(world, 1) } {
+            let clients = job_clients(cache.database, 2)?
+            for at in 0..clients.len() {
+                let said = clients[at].ask(JOB_SETTING_SQL)
+                if said != "SET | idle" {
+                    return "worker ${at + 1}: $JOB_SETTING_SQL answered $said, expected SET | idle"
+                }
+            }
+            let states = job_states(2)
+            let tally = JobTally {}
+            let next_attempt: u64 = 1
+            let left: Vec<u64> = [5, 5]
+            let first = t.pick(2)
+            let opening: Vec<u64> = [first, 1 - first]
+            for who in opening {
+                let query = job_fixed_query(states[who].worker)
+                let problem = job_advance(
+                    mut clients[who],
+                    mut states[who],
+                    mut checker,
+                    world,
+                    mut tally,
+                    mut next_attempt,
+                    query
+                )
+                if !problem.is_empty() { return problem }
+                left[who] -= 1
+            }
+            for _ in 0..8 {
+                let picked = t.pick(2)
+                let who = if left[picked] > 0 { picked } else { 1 - picked }
+                let query = job_fixed_query(states[who].worker)
+                let problem = job_advance(
+                    mut clients[who],
+                    mut states[who],
+                    mut checker,
+                    world,
+                    mut tally,
+                    mut next_attempt,
+                    query
+                )
+                if !problem.is_empty() { return problem }
+                left[who] -= 1
+                if tally.refusal_seen {
+                    return "worker ${states[who].worker}: ${tally.refusal_text}, expected COMMIT | idle"
+                }
+            }
+            if tally.committed_jobs != 2 {
+                return "workers ${job_shown_values(tally.committed_workers)} made ${tally.committed_jobs} successful job COMMITs, expected 2"
+            }
+            if tally.committed_workers.len() != 2 {
+                return "jobs were committed by workers ${job_shown_values(tally.committed_workers)}, expected [1,2]"
+            }
+            job_invariants_hold(mut checker, 2)
+        }
+    }
+}
+
+priv fn job_different_run(mut t: std.Tape, prepared: PreparedDatabase) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        job_different_world_holds(mut t, world, prepared) ?? "the job database could not be opened"
+    }
+}
+
+test "workers taking jobs with SKIP LOCKED under commit faults never do a job twice and finish every job" {
+    let reached = verify.ReachTracker.new()
+    for goal in JOB_SIM_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(2) } {
+            let setup_problem = job_prepare_database(prepared, 0)?
+            std.test.assert_eq_str("job setup", setup_problem, "")
+        }
+        verify.property(name: "job queue under faults", seed: 1231, trials: 80) { mut t =>
+            let problem = job_sim_run(mut t, mut reached, prepared)
+            if !problem.is_empty() { t.show("problem", problem.clone()) }
+            problem.is_empty()
+        }
+    }
+    reached.assert_all()
+}
+
+test "two workers locking different jobs both commit in any order" {
+    provide { std.sys.Clock.Test, ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(2) } {
+            let setup_problem = job_prepare_database(prepared, 2)?
+            std.test.assert_eq_str("job setup", setup_problem, "")
+        }
+        verify.property(name: "job queue different jobs", seed: 1232, trials: 80) { mut t =>
+            let problem = job_different_run(mut t, prepared)
+            if !problem.is_empty() { t.show("problem", problem.clone()) }
+            problem.is_empty()
+        }
+    }
+}

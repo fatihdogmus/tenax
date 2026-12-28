@@ -14,11 +14,6 @@ priv struct OpenedUpdate {
     references: Vec<plan.ReferencingKey>
 }
 
-priv struct RowMove {
-    key: Vec<u8>
-    read: u64
-}
-
 priv struct UpdateIndex {
     old: IndexEntryBytes
     new: IndexEntryBytes
@@ -32,9 +27,8 @@ priv struct PreparedUpdate {
 
 priv struct RowUpdate {
     row: u64
-    moved: Option<RowMove>
+    moved_to: Option<Vec<u8>>
     indexes: Vec<UpdateIndex>
-    reads: Vec<Option<u64>>
 }
 
 priv fn open_update(update: plan.UpdateRows, mut run: Run, mut context: builtins.Context) -> OpenedUpdate
@@ -96,7 +90,8 @@ priv fn step_update(
 {
     let .Some(batch) = next_batch(opened.below, mut run, mut t, mut context, most)? else { return .None }
     let updates: Vec<RowUpdate> = []
-    defer stop_moves(mut t, updates)
+    let checks = KeyChecks { reader: txn.QueueReader.new(read_queue(run.command, run.sizes)) }
+    defer stop_key_checks(checks, mut t)
     let refused: Option<wire.Report> = .None
     let seen: Set<Vec<u8>> = Set.new()
     for row in 0..batch.count() {
@@ -112,30 +107,26 @@ priv fn step_update(
         if t.is_changed_unseen(run.command, old_key) { continue }
         if opened.may_meet_a_row_twice && !seen.insert(old_key.to_vec()) { continue }
         let PreparedUpdate { new_key, indexes } = move made
-        let moved: Option<RowMove> = .None
+        let moved_to: Option<Vec<u8>> = .None
         match move new_key {
             .Some(key) => {
                 if key.view_of() != old_key {
-                    let read = start_key(mut t, key)?
-                    moved = .Some(RowMove { read, key })
+                    check_key(mut checks, mut t, key)?
+                    moved_to = .Some(key)
                 }
             },
             .None => (),
         }
-        let reads: Vec<Option<u64>> = []
-        for at in 0..indexes.len() {
-            let read: Option<u64> = if indexes[at].needs_check {
-                .Some(start_key(mut t, indexes[at].new.key)?)
-            } else {
-                .None
-            }
-            reads.push(read)
+        for index in indexes {
+            if index.needs_check { check_key(mut checks, mut t, index.new.key)? }
         }
-        updates.push(RowUpdate { row, moved, indexes, reads })
+        updates.push(RowUpdate { row, moved_to, indexes })
     }
     let written: Vec<u64> = []
     for update in updates {
-        let refusal = write_update(opened, batch, update, run.command, run.sizes.row_limits, mut t, context)?
+        let refusal = write_update(
+            opened, batch, update, mut checks, run.command, run.sizes.row_limits, mut t, context,
+        )?
         if refusal is .Some(_) {
             refused = refusal
             break
@@ -145,7 +136,7 @@ priv fn step_update(
                 record_updated_foreign_keys(
                     mut run.foreign_keys, opened.foreign_keys, opened.references,
                     opened.old, batch, update.row, opened.into, batch, update.row,
-                    update.moved is .Some(_), run.sizes.row_limits, mut context,
+                    update.moved_to is .Some(_), run.sizes.row_limits, mut context,
                 )?
                 .Ok(())
             } catch { report => .Err(report) }
@@ -159,15 +150,6 @@ priv fn step_update(
     if written.len() < batch.count() { batch.keep(written) }
     if move refused is .Some(report) { batch.stop(report) }
     .Some(batch)
-}
-
-priv fn stop_moves(mut t: txn.ActiveTxn, updates: Vec<RowUpdate>) needs { storage.KvStore } {
-    for update in updates {
-        if update.moved is .Some(moved) { stop_key(mut t, moved.read) }
-        for read in update.reads {
-            if read is .Some(open) { stop_key(mut t, open) }
-        }
-    }
 }
 
 priv fn stored_key(opened: OpenedUpdate, batch: plan.Batch, row: u64) -> [u8] from batch {
@@ -217,6 +199,7 @@ priv fn write_update(
     opened: OpenedUpdate,
     batch: plan.Batch,
     update: RowUpdate,
+    mut checks: KeyChecks,
     command: u32,
     limits: storage.FormatLimits,
     mut t: txn.ActiveTxn,
@@ -228,12 +211,10 @@ priv fn write_update(
     let old_key = stored_key(opened, batch, update.row)
     let old_pieces: u16 = if batch.value(update.row, opened.pieces) is .Int4(pieces) { pieces.to_u16() } else { 0 }
     let bytes = bytes_of_row(opened.into, batch, update.row)
-    if update.moved is .Some(moved) {
-        if take_key(mut t, moved.read)? is .Some(_) {
-            return .Some(duplicate_key(opened.into, batch, update.row, context))
-        }
+    if update.moved_to is .Some(new_key) {
+        if !is_key_free(mut checks, mut t)? { return .Some(duplicate_key(opened.into, batch, update.row, context)) }
         t.delete_row(command, old_key, old_pieces)?
-        t.write_row(command, moved.key, 0, bytes, limits) catch {
+        t.write_row(command, new_key, 0, bytes, limits) catch {
             storage.TooLarge { size, limit, .. } => return .Some(row_too_big(size, limit)),
             _ => ?,
         }
@@ -248,8 +229,7 @@ priv fn write_update(
         let index = opened.indexes[at].clone()
         let same_key = std.bytes.eq(change.old.key, change.new.key)
         if !same_key { clear_index_entry(mut t, command, change.old.key)? }
-        let read = update.reads[at]
-        if read is .Some(open) && take_key(mut t, open)? is .Some(_) {
+        if change.needs_check && !is_key_free(mut checks, mut t)? {
             return .Some(index_duplicate(opened.into, index, batch, update.row, context))
         }
         if same_key {

@@ -187,8 +187,9 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 5. **Running.** It is with a statement task.
 6. **Sleeping.** `pg_sleep` keeps its place in the limit of running statements, but no task.
 7. **Sending.** The statement task sends what the socket takes at once. The rest stays in memory, and the watching task sends it when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
+8. **Paused.** The answer has reached `tenax.result_buffer`, and the statement has more rows. It has no place and no task, and its transaction [rests](#the-transaction-of-a-session). When the client has taken half of the buffer, the statement goes on like one inside an open transaction. Everything that ends a sleeping statement ends a paused one, and its `statement_timeout` goes on.
 
-While a connection waits, also for its database, runs or sleeps, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
+While a connection waits, also for its database, runs, sleeps or is paused, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 
 ## The transaction of a session
 
@@ -224,7 +225,7 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
 | `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
-| `tenax.result_buffer` | 16 MiB | The server stops making the answer until the client has taken enough of it. |
+| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. A single row, the rows of `RETURNING` or a `COPY TO` that is larger fails with `53200`. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |
@@ -275,7 +276,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | Parsing a text | An upper bound, reserved before the parser sees the text. It follows the number of words and signs, not the length: a list like `a,a,a,...` counts about 400 times its text, a long constant only a few times. |
 | The statement while it runs, and as long as it is prepared | The same amount. |
 | A portal | Half of that, its parameters, and the rows that it has read and not sent |
-| A running statement | The rows it has made, and all that its [operators](execution.md#executor) hold, such as a sort |
+| A running or paused statement | The rows it has made, and all that its [operators](execution.md#executor) hold, such as a sort, and the answers in its [read queue](execution.md#the-read-queue), also those that are still on their way |
 | An open transaction, also while its client is idle | What it has written, which keys it has read, and the older versions that an open portal can still see or a savepoint can bring back |
 | A savepoint | 256 bytes |
 | A statement that sleeps in `pg_sleep` | All it had reserved |
@@ -284,7 +285,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 * **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts.
 * **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
-* **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the pages that a scan has asked for ahead, the values of settings, also those that a savepoint can bring back, and the catalog.
+* **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the values of settings, also those that a savepoint can bring back, and the catalog.
 * `work_mem` and PostgreSQL's other settings for memory can be set and shown, but limit nothing.
 
 ## Cancel requests

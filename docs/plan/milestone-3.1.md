@@ -23,9 +23,9 @@ For the batch of rows, look at the [fast loops](https://github.com/pauldix/blood
 
 ## Exit criteria
 
-* [ ] Through `psql` and the five drivers, a table is created, filled, changed, read and dropped, in text and binary form. After a restart of the server, and through a second server, the same rows come back.
+* [x] Through `psql` and the five drivers, a table is created, filled, changed, read and dropped, in text and binary form. After a restart of the server, and through a second server, the same rows come back.
 * [ ] After `DROP TABLE`, `TRUNCATE` and `DROP DATABASE`, FoundationDB holds no key of the rows any more.
-* [ ] A statement that reads many rows waits in one task only, `LIMIT 1` starts only a few reads, and answers in any order give the same result ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
+* [x] A statement that reads many rows waits in one task only, `LIMIT 1` starts only a few reads, and answers in any order give the same result ([ADR-0057](../decisions/0057-one-read-queue-per-statement.md)).
 * [ ] Generated statements on one table give the same rows, command tag, error and SQLSTATE as PostgreSQL 18, for the types of this part.
-* [ ] A statement that needs more memory than its budget fails with `53200`, also while it is parsed, and other clients notice nothing. In the simulation, [the Nth reservation is refused](../testing.md#simulation-generated-input-and-model-checking), and nothing is left over.
+* [x] A statement that needs more memory than its budget fails with `53200`, also while it is parsed, and other clients notice nothing. In the simulation, [the Nth reservation is refused](../testing.md#simulation-generated-input-and-model-checking), and nothing is left over.
 * [ ] The statements of a block commit together or not at all. After an error, `ROLLBACK`, a lost client, a cancel or a shutdown, nothing of the block is in FoundationDB and no transaction is left open.

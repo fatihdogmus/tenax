@@ -35,7 +35,7 @@ The executor is a pull-based Volcano executor: each operator asks the one below 
 * **A filter may read ahead of what it is asked for,** or `LIMIT 1` would fetch the table row by row. It asks the scan below for as many rows as it has just dropped in a row, so it reads at most about twice the rows it needs. Those rows are part of what the transaction has read: a change to one of them is a conflict. A filter that can fail or is volatile, or that has no scan directly below it, never reads ahead.
 * **An operator that keeps rows says how many bytes they take,** in `Execution.held_bytes`. After each batch the server [reserves](server.md#the-memory-of-statements) that much. So such an operator must hand on a batch, even an empty one, for each batch that it takes in.
 
-A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. Rows that were read ahead and never sent [cause no conflict](transactions.md#row-locks).
+A statement can pause between two batches and go on later, in another task, for example when its [client reads slowly](foundationdb.md#slow-clients). While it is paused it exists only as data. What was read for a portal or cursor counts as read by its transaction, also rows that its client never fetches: at most about `tenax.result_buffer` more than it asked for.
 
 * **A `NestedLoop` reads its inner side once** and keeps those rows like a sort, counted in the memory of the statement. It reads no inner row when the outer side has none, holds at most one batch of the outer side, walks the inner rows for every outer batch, and gives batches no larger than asked for.
 * **A `LateralJoin` runs its inner side for each outer row,** with the outer columns replaced by that row's values, and keeps the inner rows like a subquery when it can. With `LEFT`, an outer row without a match gets one row of NULLs.
@@ -57,14 +57,18 @@ Records: [ADR-0020](decisions/0020-write-buffer.md), [ADR-0062](decisions/0062-c
 
 Record: [ADR-0057](decisions/0057-one-read-queue-per-statement.md)
 
-* An operator **offers** a read (one key, or a range with a row and byte limit) with a tag that says where the answer belongs. Offering never waits. The queue says "accepted" or "full".
-* An operator **takes** the next answer. This is the only place where a statement waits, and it waits in one task ([thread rule](foundationdb.md#the-client)).
-* Answers come in the order of the requests if the operator asks for that, otherwise as they arrive.
-* The number of reads under way starts small, or at the `LIMIT` if no filter lies between, and doubles when the statement had to wait.
-* The queue has a budget in bytes. It estimates the size of an answer from earlier ones. The oldest read may always run, even over budget.
-* Equal keys are read once. Closing an operator cancels its reads.
+* An operator **offers** a read (one key, or a range with a row limit) and gets a number that says where the answer belongs. Offering never waits for an answer. The queue says "accepted" or "full".
+* An operator **takes** the next answer. This is the only place where a statement waits for answers, and it waits in one task ([thread rule](foundationdb.md#the-client)).
+* Answers come in the order of the requests if the operator asks for that, otherwise as they arrive. Then it first learns which request was answered.
+* **The queue belongs to the statement.** All its operators share it, also the inner side of a `LateralJoin`. The reads of another open portal do not count.
+* The number of reads under way of a scan starts small, or at the `LIMIT` if no filter lies between, and doubles when the statement had to wait. The checks of keys are limited by the batch and the budget only.
+* **The queue has a budget in bytes** (`Sizes.read_bytes`). A read under way counts with the size that the operator's earlier answers suggest, and an answer with its real size until it is handed over. An answer that is larger than expected and does not fit is dropped and read again later.
+* **An operator without an open read may always start one,** even over budget. So a row larger than the budget is still read, and the queue never holds more than the budget and one read for each operator. A page that is read ahead needs room. Without it the scan goes on and asks for the page when it needs it.
+* The reads that go out [with the view of the data](transactions.md#isolation-and-the-view-of-the-data) share the same budget.
+* Closing an operator cancels its reads. Equal keys are not merged: that comes with the index lookups of [Milestone 5](plan/README.md).
+* The single reads of sequences and of the catalog do not go through the queue.
 * Uncommitted writes of the transaction are merged when an answer is taken, not when the read is sent. **Unique checks are the exception:** they look into the write buffer when the row is written, before its own entry is added. Only if the buffer says nothing does the answer from FoundationDB decide. Otherwise a row would find its own entry, or that of a later row ([ADR-0062](decisions/0062-checks-see-the-latest-write.md)).
-* All unique and foreign key checks of a statement send their reads together. The view of the data is fixed, so sending early changes no answer.
+* The unique checks of a batch, and the foreign key checks behind the last row, send as many reads together as the queue accepts, take the oldest answer and send the next. The view of the data is fixed, so sending early changes no answer.
 * **The error is the one that PostgreSQL would report first.** For expressions inside a query that is only possible within the [rules of the planner](#expressions-that-can-fail). Every error has a position: the command, the row, and the step within the row (expressions, `NOT NULL`, `CHECK` by name, `ON CONFLICT`, unique indexes with the primary key first). Foreign keys come after all rows. An error is reported only when no earlier position can still fail. An error in a row that was computed ahead of need is kept with the row, and raised only if the row is needed.
 
 ## Planner

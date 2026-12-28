@@ -85,7 +85,7 @@ Row-locking clauses conflict instead of waiting.
 * A transaction that only locked rows with `FOR UPDATE` or `FOR NO KEY UPDATE` counts as a writing one, although it changed nothing: FoundationDB checks it for conflicts, and it writes its [marker](#unknown-commits). One that only used `FOR SHARE` or `FOR KEY SHARE` counts as reading, because it promises nothing after it ends.
 * `NOWAIT` and `SKIP LOCKED` raise `0A000`, because silently ignoring them would break job queues.
 * **`SKIP LOCKED` has an opt-in:** `SET tenax.skip_locked = for_update` treats the clause like plain `FOR UPDATE`. It does **not** skip: workers that ask for the next job at the same time get the same one, and all but one fail with `40001` at `COMMIT`. The data stays right, but more workers do not make a queue faster, and work outside the database may be done twice. The user documentation must say so. `NOWAIT` has no opt-in.
-* Rows that were only read ahead, and not returned or passed over by `OFFSET`, never cause a conflict.
+* Rows that a scan only read ahead, and that were not returned or passed over by `OFFSET`, never cause a conflict. The rows kept for a [portal](execution.md#executor) do.
 * **`LOCK TABLE` does not wait either.** If a transaction does something that another one's lock on the table forbids, the one that commits later fails with `40001`.
 
 ## Advisory locks

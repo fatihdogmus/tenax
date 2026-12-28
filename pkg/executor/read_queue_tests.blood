@@ -1,0 +1,343 @@
+namespace executor
+
+priv const QUEUED_SCAN_SEED: u64 = 7_010
+priv const QUEUED_SCAN_TRIALS: u64 = 600
+priv const FIRST_QUEUED_READ: u64 = 3
+priv const LARGE_ROW_CELLS: u64 = 200
+priv const ROWS_ASKED_AT_ONCE: u64 = 1_000
+priv const FEWER_READS: str = "the queue was full, and fewer reads were under way than with a large budget"
+priv const OVER_BUDGET: str = "a read ran over budget because it was the only one of its operator"
+priv const OVERTAKEN: str = "an answer overtook an older one"
+priv const LARGE_ROWS: str = "a large row was read"
+
+priv struct QueuedScan {
+    drawn: DrawnCase
+    delays: Vec<storage.SimFault>
+}
+
+priv fn large_row(id: i32) -> TableRow {
+    TableRow { id, cells: Vec.filled<Option<i32>>(LARGE_ROW_CELLS, .Some(id)) }
+}
+
+priv fn draw_queued_row(mut t: std.Tape, id: i32) -> TableRow {
+    if t.pick(4) == 1 { return large_row(id) }
+    let cells: Vec<Option<i32>> = []
+    for _ in 0..t.pick(4) { cells.push(.Some(draw_small(mut t))) }
+    TableRow { id, cells, is_own: t.pick(6) == 1 }
+}
+
+priv fn draw_queued_ranges(mut t: std.Tape, rows: u64) -> Vec<storage.Span> {
+    let ranges: Vec<storage.Span> = []
+    for _ in 0..1 + t.pick(12) {
+        let from = t.pick(rows + 1)
+        let to = from + t.pick(std.num.min(rows + 1 - from, 4))
+        ranges.push(storage.Span { begin: table_key(id_at(from)), end: table_key(id_at(to)) })
+    }
+    ranges
+}
+
+priv fn draw_queued_sizes(mut t: std.Tape) -> Sizes {
+    let usual = Sizes {}
+    Sizes {
+        batch_rows: if t.bool() { usual.batch_rows } else { 1 + t.pick(6) },
+        batch_bytes: if t.bool() { usual.batch_bytes } else { 1 + t.pick(400) },
+        reads_at_once: if t.pick(3) == 1 { 1 + t.pick(4) } else { usual.reads_at_once },
+        read_bytes: match t.pick(4) {
+            0 => usual.read_bytes,
+            1 => 0,
+            2 => 1 + t.pick(400),
+            _ => 1 + t.pick(4_000),
+        },
+    }
+}
+
+priv fn draw_queued_scan(mut t: std.Tape) -> QueuedScan {
+    let table: Vec<TableRow> = []
+    for place in 0..t.pick(20) { table.push(draw_queued_row(mut t, id_at(place))) }
+    let columns: Vec<plan.TableColumn> = [
+        plan.TableColumn { number: 1, column: 1, type: INT4_TYPE },
+        plan.TableColumn { number: 2, column: 3, type: INT4_TYPE },
+    ]
+    let forwards = scan_over(draw_queued_ranges(mut t, table.len()), columns)
+    let operator = if t.pick(3) == 1 { backward_scan(forwards) } else { forwards }
+    let delays: Vec<storage.SimFault> = []
+    for _ in 0..t.pick(5) {
+        let operation = FIRST_QUEUED_READ + t.pick(20)
+        delays.push(.SlowAnswer { server: 0, operation, by_ns: 100_000 * (1 + t.pick(9)) })
+    }
+    let drawn = DrawnCase {
+        operator,
+        table,
+        sizes: draw_queued_sizes(mut t),
+        page_bytes: match t.pick(3) {
+            0 => 80_000,
+            1 => 1,
+            _ => 400,
+        },
+        value_bytes: if t.pick(3) == 1 { 100 + t.pick(200) } else { 90_000 },
+        splits: draw_splits(mut t),
+    }
+    QueuedScan { drawn, delays }
+}
+
+test "whatever fits into the queue and whichever answer comes first, a scan gives the rows of a plain reference" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let reached = verify.ReachTracker.new()
+    for goal in [FEWER_READS, OVER_BUDGET, OVERTAKEN, LARGE_ROWS] { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        verify.property(name: "queued scan", seed: QUEUED_SCAN_SEED, trials: QUEUED_SCAN_TRIALS) { mut t =>
+            let c = draw_queued_scan(mut t)
+            let seen = travel_among(c.drawn, .Whole, c.delays)
+            let sizes = Sizes { read_bytes: Sizes {}.read_bytes, ..c.drawn.sizes }
+            let roomy = travel_among(DrawnCase { sizes, ..c.drawn.clone() }, .Whole, c.delays)
+            let has_large = c.drawn.table.any({ row => row.cells.len() == LARGE_ROW_CELLS })
+            let _ = reached.sometimes(FEWER_READS, seen.used.most_open < roomy.used.most_open)
+            let _ = reached.sometimes(OVER_BUDGET, seen.was_over_budget)
+            let _ = reached.sometimes(OVERTAKEN, seen.used.was_overtaken)
+            let _ = reached.sometimes(LARGE_ROWS, has_large && !seen.end.rows.is_empty())
+            fits_reference(mut t, c.drawn, seen) && fits_reference(mut t, c.drawn, roomy)
+        }
+    }
+    reached.assert_all()
+}
+
+test "ten thousand rows by key keep one task waiting, and only as many reads under way as are allowed at once" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let ids: Vec<i32> = [at for at: i32 in 0..10_000]
+        let seen = travel(DrawnCase { operator: scan_of_ranges(ids), table: rows_up_to(10_000) }, .Whole)
+        std.test.assert_eq_str("complaints", std.text.join(seen.complaints, " "), "")
+        std.test.assert_eq("rows", seen.end.rows.len(), 10_000)
+        for at in 0..seen.end.rows.len() { assert seen.end.rows[at][0] == .Number(at.to_i64()) }
+        std.test.assert_eq("reads", seen.used.reads, 10_000)
+        std.test.assert_eq("tasks waiting", seen.used.most_tasks_waiting, 1)
+        std.test.assert_eq("reads under way", seen.used.most_open, Sizes {}.reads_at_once)
+    }
+}
+
+test "rows larger than the whole budget are read one after the other, in both directions" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let table: Vec<TableRow> = [large_row(id) for id: i32 in 0..6]
+        let by_key = scan_of_ranges([at for at: i32 in 0..6])
+        let page_sizes: Vec<u32> = [1, 80_000]
+        for operator in [scan_of_ids(), backward_scan(scan_of_ids()), by_key.clone(), backward_scan(by_key)] {
+            for value_bytes in [90_000u64, 200] {
+                for page_bytes in page_sizes {
+                    let sizes = Sizes { read_bytes: 1 }
+                    let given = DrawnCase { operator: operator.clone(), table: table.clone(), sizes, value_bytes, page_bytes }
+                    let seen = travel(given, .Whole)
+                    std.test.assert_eq_str("complaints", std.text.join(seen.complaints, " "), "")
+                    assert seen.end == plain_run(given.operator, given.table)
+                    std.test.assert_eq("reads under way", seen.used.most_open, 1)
+                }
+            }
+        }
+    }
+}
+
+priv fn ids_as(number: u32) -> plan.Operator {
+    scan_over([whole_table()], [plan.TableColumn { number, column: 1, type: INT4_TYPE }])
+}
+
+test "two scans of a statement and a lateral join hold the budget and one read per scan, and give the same rows" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        let table = rows_up_to(10)
+        let is_same = call_of(EQUALS, [column_of(2), lateral_outer(1)], BOOL_TYPE)
+        let lateral = plan.Operator.LateralJoin(plan.LateralJoin {
+            outer: ids_as(1),
+            inner: filtered(ids_as(2), is_same),
+            kind: .Inner,
+            condition: .None,
+        })
+        let pairs: Vec<str> = []
+        for one: i32 in 0..10 {
+            for other: i32 in 0..10 { pairs.push("$one,$other") }
+        }
+        let same = std.text.join(["$id,$id" for id: i32 in 0..10], " ")
+        let cases: Vec<(str, plan.Operator, str)> = [
+            ("two scans", nested(ids_as(1), ids_as(2)), std.text.join(pairs, " ")),
+            ("a lateral join", lateral, same),
+        ]
+        let page_sizes: Vec<u32> = [1, 100, 80_000]
+        for (label, operator, wanted) in cases {
+            for read_bytes in [0u64, 50, 300, 8_388_608] {
+                for page_bytes in page_sizes {
+                    let sizes = Sizes { read_bytes }
+                    let given = DrawnCase { operator: operator.clone(), table: table.clone(), sizes, page_bytes, splits: [1] }
+                    std.test.assert_eq_str("$label, $read_bytes, $page_bytes", shown_end(travel(given, .Whole)), wanted)
+                }
+            }
+        }
+    }
+}
+
+priv layer CountedEarlyReads(early: std.sync.Shared<std.sync.Mutex<u64>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let reads = options.early.len()
+        early.with_mutex { mut count => count += reads }
+        storage.KvStore.begin(options)?
+    }
+    ..
+}
+
+test "the reads that go out with the view fit into the budget, and one always goes" {
+    let cases: Vec<(u64, u64)> = [(Sizes {}.read_bytes, 64), (240_000, 3), (1, 1)]
+    for (read_bytes, wanted) in cases {
+        let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let early = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex<u64>(move early)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), CountedEarlyReads(early) } {
+            let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings { page_bytes: 80_000, ..txn.TxnSettings {} })
+            errdefer txn.ActiveTxn.roll_back(move t)
+            expect_reads(scan_of_ranges([at for at: i32 in 0..200]), Sizes { read_bytes }, mut t)
+            let _ = t.open_view()?
+            t.expect_no_more()
+            t.roll_back()
+        }
+        std.test.assert_eq("early reads for $read_bytes bytes", early.with_mutex { mut count => count }, wanted)
+    }
+}
+
+priv struct LongInsert {
+    label: str
+    replaced: Vec<(u64, i32)>
+    passed: u64
+    report: str
+}
+
+priv fn long_insert_ids(replaced: Vec<(u64, i32)>) -> Vec<i32> {
+    let ids: Vec<i32> = [at for at: i32 in 1..2_001]
+    for (at, id) in replaced { ids[at] = id }
+    ids
+}
+
+test "an INSERT of thousands of rows passes the same rows and meets the same first error with any budget" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        put_rows(inserting(int_table(), given_rows([1, 2, 3], [int_row(5_000)])), renewals)?
+        let cases: Vec<LongInsert> = [
+            LongInsert { label: "nothing twice", replaced: [], passed: 2_000, report: "" },
+            LongInsert { label: "a stored row", replaced: [(1_300, 5_000)], passed: 1_300, report: duplicate_report("(a)=(5000)") },
+            LongInsert { label: "a row of the same batch", replaced: [(700, 10)], passed: 700, report: duplicate_report("(a)=(10)") },
+            LongInsert { label: "a row of an earlier batch", replaced: [(1_900, 5)], passed: 1_900, report: duplicate_report("(a)=(5)") },
+            LongInsert { label: "its own, then a stored one", replaced: [(1_200, 5_000), (1_100, 4)], passed: 1_100, report: duplicate_report("(a)=(4)") },
+            LongInsert { label: "a stored one, then its own", replaced: [(1_200, 4), (1_100, 5_000)], passed: 1_100, report: duplicate_report("(a)=(5000)") },
+        ]
+        for c in cases {
+            for read_bytes in [0u64, 3_000, 8_388_608] {
+                let label = "${c.label}, $read_bytes bytes"
+                let uses = std.sync.Shared.new_mutex<StoreUse>(StoreUse {})
+                defer std.sync.Shared.release_mutex<StoreUse>(move uses)
+                let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+                errdefer txn.ActiveTxn.roll_back(move t)
+                let rows: Vec<Vec<plan.Expression>> = [int_row(id) for id in long_insert_ids(c.replaced)]
+                let given = provide { CountedStore(uses) } {
+                    run_statement(inserting(int_table(), given_rows([1, 2, 3], rows)), Sizes { read_bytes }, mut t)?
+                }
+                std.test.assert_eq_str("$label: report", report_of(given), c.report)
+                std.test.assert_eq("$label: rows", given.rows.len(), c.passed)
+                let kept: u64 = if c.report.is_empty() { 2_001 } else { 1 }
+                std.test.assert_eq("$label: table", entries_seen(mut t)?.len(), kept)
+                let used = uses.with_mutex { mut found => found.clone() }
+                std.test.assert_eq("$label: left open", used.open, 0)
+                std.test.assert_eq("$label: tasks waiting", used.most_tasks_waiting, 1)
+                let usual = Sizes {}
+                if read_bytes == usual.read_bytes {
+                    std.test.assert_eq("$label: a batch goes out at once", used.most_open, ROWS_ASKED_AT_ONCE)
+                }
+                t.roll_back()
+            }
+        }
+    }
+}
+
+test "the key of a row is checked before its unique index, and rows in their order, with any budget" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let table = idxt_table([idxt_unique(), idxt_ordinary()])
+        put_rows(inserting(table, given_rows([1, 2, 3], [idxt_row(500, .Some("stored"), .Some(1))])), renewals)?
+        let cases: Vec<(u64, i32, str, str)> = [
+            (60, 500, "stored", "t_pkey"),
+            (60, 61, "stored", "t_b_key"),
+            (60, 61, "b7", "t_b_key"),
+            (60, 7, "b7", "t_pkey"),
+        ]
+        for (at, id, text, constraint) in cases {
+            for read_bytes in [0u64, 1_500, 8_388_608] {
+                let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+                errdefer txn.ActiveTxn.roll_back(move t)
+                let rows: Vec<Vec<plan.Expression>> = [idxt_row(row, .Some("b$row"), .Some(row)) for row: i32 in 1..101]
+                rows[at] = idxt_row(id, .Some(text.clone()), .Some(1))
+                rows[at + 1] = idxt_row(500, .Some("stored"), .Some(1))
+                let given = run_statement(inserting(table, given_rows([1, 2, 3], rows)), Sizes { read_bytes }, mut t)?
+                std.test.assert_msg(report_of(given).ends_with("CONSTRAINT $constraint"), report_of(given))
+                std.test.assert_eq("rows with $read_bytes bytes", given.rows.len(), at)
+                t.roll_back()
+            }
+        }
+    }
+}
+
+priv fn queued_parents() -> plan.InsertRows {
+    fk_test_table(FK_PARENT_OID, "p", fk_test_int_layout(1, .Int4), fk_test_simple_parent_columns(), [], [])
+}
+
+priv fn queued_children() -> plan.InsertRows {
+    fk_test_table(
+        FK_CHILD_OID, "c", fk_test_int_layout(1, .Int4), fk_test_simple_child_columns(), [fk_test_simple_check()], [],
+    )
+}
+
+test "foreign keys of many rows give the same report with any budget, also when every parent moves to the key before it" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let parents: Vec<Vec<plan.Expression>> = [[number_of(id), number_of(0)] for id: i32 in 1..151]
+        put_rows(inserting(queued_parents(), given_rows([1, 2], parents)), renewals)?
+        let moved_down = fk_test_update_op(
+            fk_test_place(FK_PARENT_OID), fk_test_int_layout(1, .Int4), "p", fk_test_simple_parent_columns(),
+            [
+                plan.Computed { number: 1, value: call_of(SUBTRACT, [column_of(50), number_of(1)], INT4_TYPE) },
+                plan.Computed { number: 2, value: column_of(51) },
+            ],
+            true, [], [fk_test_simple_reference(.NoAction, .NoAction)],
+        )
+        for read_bytes in [0u64, 1_500, 8_388_608] {
+            let sizes = Sizes { read_bytes }
+            let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+            errdefer txn.ActiveTxn.roll_back(move t)
+            let children: Vec<Vec<plan.Expression>> = [[number_of(id), number_of(id)] for id: i32 in 1..150]
+            let fitting = run_statement(inserting(queued_children(), given_rows([1, 2], children.clone())), sizes, mut t)?
+            std.test.assert_eq_str("every parent is there", report_of(fitting), "")
+            let orphans: Vec<Vec<plan.Expression>> = [[number_of(id), number_of(id - 200)] for id: i32 in 201..350]
+            orphans[90] = [number_of(400), number_of(901)]
+            orphans[70] = [number_of(401), number_of(900)]
+            let refused = run_statement(inserting(queued_children(), given_rows([1, 2], orphans)), sizes, mut t)?
+            std.test.assert_msg(report_of(refused).contains("Key (a)=(900) is not present"), report_of(refused))
+            let moved = run_statement(moved_down.clone(), sizes, mut t)?
+            std.test.assert_eq_str("every child still has a parent", report_of(moved), "")
+            let last = run_statement(inserting(queued_children(), given_rows([1, 2], [[number_of(500), number_of(0)]])), sizes, mut t)?
+            std.test.assert_eq_str("the first parent is 0 now", report_of(last), "")
+            let again = run_statement(moved_down.clone(), sizes, mut t)?
+            std.test.assert_msg(report_of(again).contains("Key (a)=(149) is still referenced"), report_of(again))
+            t.roll_back()
+        }
+    }
+}
