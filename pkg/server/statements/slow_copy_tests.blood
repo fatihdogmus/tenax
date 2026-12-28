@@ -1,0 +1,471 @@
+namespace server
+
+priv const COPIED_TABLE: str = "COPY t (id, n, x) TO STDOUT"
+priv const COPIED_SERIES: str = "COPY (SELECT g, repeat('x', 5000) FROM generate_series(1, 60) AS s(g)) TO STDOUT"
+priv const COPIED_WHOLE: str = "H | c | COPY 60 | ready I"
+priv const LATE_ERROR: str = "ERROR 22012 division by zero"
+priv const COPY_PIECES_SEED: u64 = 6_602
+priv const COPY_PIECES_TRIALS: u64 = 120
+priv const COPY_BUFFERS: [u64; 5] = [1, 300, 2_000, 9_000, 50_000]
+priv const PLENTY_OF_BUFFER: u64 = 16_777_216
+priv const SMALL_BUFFER: u64 = 5_000
+priv const ROOM_FOR_THE_SORT: u64 = 400_000
+
+priv const COPY_PIECES_GOALS: [str; 8] = [
+    "one piece",
+    "more than two pauses",
+    "an empty table in binary",
+    "a header and a pause",
+    "a binary export that pauses",
+    "the extended protocol pauses",
+    "a pause inside a block",
+    "a query pauses",
+]
+
+priv fn copied_bytes(heard: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for frame in frames_in(heard, 0) {
+        if frame.kind == 'd' { bytes.push_bytes(frame.body) }
+    }
+    bytes
+}
+
+priv fn copied_frames(heard: [u8]) -> u64 { frames_in(heard, 0).count({ frame => frame.kind == 'd' }) }
+
+priv fn heard_beside_copied(heard: [u8]) -> str {
+    let told: Vec<str> = []
+    for frame in frames_in(heard, 0) {
+        if frame.kind != 'd' { told.push(shown_frame(frame)) }
+    }
+    std.text.join(told, " | ")
+}
+
+priv fn stored_line(id: u64, n: u64) -> str { "$id\t$n\t${std.text.repeat("x", PAUSED_VALUE)}\n" }
+
+priv fn stored_lines(count: u64) -> Vec<u8> {
+    let text = ""
+    for at in 0..count { text.push(stored_line(at + 1, 0)) }
+    std.bytes.of_str(text)
+}
+
+test "an export larger than the buffer comes in pieces, whole and with one tag, for every protocol and source" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let _ = paused_writer(cache)?
+            let caller = slow_caller(PAUSED_BUFFER)
+            let query = "COPY (SELECT id, n, x FROM t) TO STDOUT"
+            let cases: Vec<(str, Vec<u8>, str)> = [
+                ("a table", query_bytes(COPIED_TABLE), COPIED_WHOLE.clone()),
+                ("a query", query_bytes(query), COPIED_WHOLE.clone()),
+                ("an extended table", prepared_and_run(COPIED_TABLE), "1 | 2 | $COPIED_WHOLE"),
+                ("an extended query", prepared_and_run(query), "1 | 2 | $COPIED_WHOLE"),
+            ]
+            for (name, bytes, wanted) in cases {
+                let read = read_in_pieces(mut caller, bytes)
+                std.test.assert_eq_str(name, heard_beside_copied(caller.heard), wanted)
+                std.test.assert_msg(copied_bytes(caller.heard) == stored_lines(PAUSED_ROWS), "$name gives other bytes")
+                std.test.assert_msg(read.pauses >= 5, "$name pauses only ${read.pauses} times")
+                std.test.assert_msg(read.most <= 2 * PAUSED_BUFFER, "one piece of $name has ${read.most} bytes")
+                std.test.assert_eq("transactions after $name", sessions_holding(), 0)
+            }
+            let no_table = read_in_pieces(mut caller, query_bytes(COPIED_SERIES))
+            std.test.assert_eq_str("no table", heard_beside_copied(caller.heard), COPIED_WHOLE)
+            std.test.assert_eq("lines without a table", copied_frames(caller.heard), PAUSED_ROWS)
+            std.test.assert_msg(no_table.pauses >= 5, "the series pauses only ${no_table.pauses} times")
+            caller.connection.lose_client()
+        }
+    }
+}
+
+priv struct CopyStory {
+    rows: u64
+    command: str
+    is_binary: bool
+    has_header: bool
+    is_query: bool
+    is_extended: bool
+    in_block: bool
+    buffer: u64
+}
+
+priv fn drawn_copy_story(mut t: std.Tape) -> CopyStory {
+    let format = t.pick(3)
+    let has_header = format == 1 && t.bool()
+    let is_query = t.bool()
+    let source = if is_query {
+        ["(SELECT a, b FROM k)", "(SELECT b, a + 1 AS more FROM k)", "(SELECT b FROM k WHERE a >= 0)"][t.pick(3)].clone()
+    } else {
+        ["k", "k (b, a)", "k (b)"][t.pick(3)].clone()
+    }
+    let options = match format {
+        0 => "",
+        1 => if has_header { " WITH (FORMAT csv, HEADER true)" } else { " WITH (FORMAT csv)" },
+        _ => " WITH (FORMAT binary)",
+    }
+    CopyStory {
+        rows: if t.pick(6) == 5 { 0 } else { 1 + t.pick(30) },
+        command: "COPY $source TO STDOUT$options",
+        is_binary: format == 2,
+        has_header,
+        is_query,
+        is_extended: t.bool(),
+        in_block: t.bool(),
+        buffer: COPY_BUFFERS[t.pick(COPY_BUFFERS.len)],
+    }
+}
+
+priv fn CopyStory.request(story: CopyStory) -> Vec<u8> {
+    if story.is_extended { prepared_and_run(story.command) } else { query_bytes(story.command) }
+}
+
+priv fn drawn_copy_rows(mut t: std.Tape, count: u64) -> str {
+    let texts: [str; 5] = ["NULL", "''", "repeat('x', 700)", "E'a\\tb\\nc'", "'q\"u,o'"]
+    let rows: Vec<str> = []
+    for at in 0..count { rows.push("($at, ${texts[t.pick(5)]})") }
+    std.text.join(rows, ", ")
+}
+
+priv fn copy_pieces_problem(mut t: std.Tape, mut writer: Client, mut reached: verify.ReachTracker) -> str
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let story = drawn_copy_story(mut t)
+    if writer.ask("DELETE FROM k").contains("ERROR") { return "the table is not emptied" }
+    if story.rows > 0 {
+        let filled = writer.ask("INSERT INTO k (a, b) VALUES ${drawn_copy_rows(mut t, story.rows)}")
+        if filled != "INSERT 0 ${story.rows} | idle" { return "the table is not filled: $filled" }
+    }
+    let quick = slow_caller(PLENTY_OF_BUFFER)
+    let slow = slow_caller(std.num.max(story.buffer, 2_000))
+    slow.connection.give_room(story.buffer)
+    let problem = copy_story_problem(story, mut quick, mut slow, mut reached)
+    quick.connection.lose_client()
+    slow.connection.lose_client()
+    if !problem.is_empty() { return problem }
+    if sessions_holding() != 0 { "a transaction is left open" } else { "" }
+}
+
+priv fn copy_story_problem(
+    story: CopyStory,
+    mut quick: Caller,
+    mut slow: Caller,
+    mut reached: verify.ReachTracker,
+) -> str
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if story.in_block {
+        let _ = quick.say(query_bytes("BEGIN"))
+        let _ = slow.say(query_bytes("BEGIN"))
+    }
+    let whole = read_in_pieces(mut quick, story.request())
+    if whole.pauses != 0 { return "the large buffer pauses ${whole.pauses} times" }
+    let read = read_in_pieces(mut slow, story.request())
+    let expected = heard_beside_copied(quick.heard)
+    let status = if story.in_block { "T" } else { "I" }
+    if !expected.ends_with("H | c | COPY ${story.rows} | ready $status") { return "the large buffer answers $expected" }
+    let told = heard_beside_copied(slow.heard)
+    if told != expected { return "it answers $told instead of $expected" }
+    if copied_bytes(slow.heard) != copied_bytes(quick.heard) { return "the bytes differ after ${read.pauses} pauses" }
+    let paused = read.pauses > 0
+    let _ = reached.sometimes(COPY_PIECES_GOALS[0], !paused && story.rows > 1)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[1], read.pauses > 2)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[2], story.is_binary && story.rows == 0)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[3], paused && story.has_header)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[4], paused && story.is_binary)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[5], paused && story.is_extended)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[6], paused && story.in_block)
+    let _ = reached.sometimes(COPY_PIECES_GOALS[7], paused && story.is_query)
+    if story.in_block {
+        let _ = quick.say(query_bytes("COMMIT"))
+        let ended = slow.say(query_bytes("COMMIT"))
+        if ended != "COMMIT | ready I" { return "COMMIT answers $ended" }
+    }
+    let next = slow.say(query_bytes("SELECT 1"))
+    if next != ONE_ROW { "the next statement answers $next" } else { "" }
+}
+
+test "whatever is exported and however small the buffer is, the bytes are those of a large buffer" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let reached = verify.ReachTracker.new()
+    for goal in COPY_PIECES_GOALS { reached.expect(.Sometimes, goal) }
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let writer = select_client(cache.database)?
+            verify.property(name: "exports in pieces", trials: COPY_PIECES_TRIALS, seed: COPY_PIECES_SEED) { mut t =>
+                let problem = copy_pieces_problem(mut t, mut writer, mut reached)
+                if !problem.is_empty() { t.show("problem", problem) }
+                problem.is_empty()
+            }
+        }
+    }
+    reached.assert_all()
+}
+
+test "the statements behind a paused export run after its end, and not at all if it fails" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let writer = paused_writer(cache)?
+            let caller = slow_caller(PAUSED_BUFFER)
+            let copied = "H | c | COPY 60"
+            let cases: Vec<(str, str, u64)> = [
+                ("$COPIED_TABLE; INSERT INTO k VALUES (1, 'a')", "$copied | INSERT 0 1 | ready I", 1),
+                (
+                    "INSERT INTO k VALUES (2, 'b'); $COPIED_TABLE; INSERT INTO k VALUES (3, 'c')",
+                    "INSERT 0 1 | $copied | INSERT 0 1 | ready I", 3,
+                ),
+                ("INSERT INTO k VALUES (4, 'd'); $COPIED_TABLE", "INSERT 0 1 | $copied | ready I", 4),
+            ]
+            for (query, wanted, stored) in cases {
+                let read = read_in_pieces(mut caller, query_bytes(query))
+                std.test.assert_eq_str(query, heard_beside_copied(caller.heard), wanted)
+                std.test.assert_msg(copied_bytes(caller.heard) == stored_lines(PAUSED_ROWS), "$query gives other bytes")
+                std.test.assert_msg(read.pauses >= 5, "$query pauses only ${read.pauses} times")
+                let counted = writer.ask("SELECT a FROM k")
+                std.test.assert_msg(counted.ends_with("SELECT $stored | idle"), "$query: $counted")
+            }
+            let cut = "INSERT INTO k VALUES (5, 'e'); $COPIED_TABLE; INSERT INTO k VALUES (6, 'f')"
+            assert pauses_after(mut caller, query_bytes(cut))
+            caller.connection.cancel()
+            assert !runs_until_pause(mut caller)
+            std.test.assert_eq_str("canceled", heard_beside_copied(caller.heard), "INSERT 0 1 | H | $CANCELED | ready I")
+            let kept = writer.ask("SELECT a FROM k")
+            std.test.assert_msg(kept.ends_with("SELECT 4 | idle"), "after the cancel: $kept")
+            caller.connection.lose_client()
+        }
+    }
+}
+
+test "a paused export gives its place away, and its client gets the rest when it reads" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), Stage.Memory, ServerLog.Staged } {
+            let _ = paused_writer(cache)?
+            let limits = Limits { running_statements: 1, result_buffer: PAUSED_BUFFER, ..Limits {} }
+            let server = staged_server(limits, Sizes { largest_answer: PAUSED_BUFFER, ..Sizes {} })
+            let slow = enter_stage(mut server)
+            let other = enter_stage(mut server)
+            Stage.make_room(slow.socket, 0)
+            send_query(slow, COPIED_TABLE)
+            let _ = play_on_stage(mut server)
+            let counts = server.counts()
+            assert counts.places == 0 && counts.running == 0 && counts.waiting == 0
+            std.test.assert_msg(counts.unsent_bytes > 0, "nothing waits for the client")
+            std.test.assert_msg(counts.unsent_bytes <= 2 * PAUSED_BUFFER, "${counts.unsent_bytes} bytes wait for the client")
+            std.test.assert_eq("a paused export keeps its view", sessions_holding(), 1)
+            send_query(other, "SELECT 1")
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("another statement meanwhile", heard_by(other), ONE_ROW)
+            let heard: Vec<u8> = []
+            for _ in 0..40 {
+                Stage.make_room(slow.socket, 10_000)
+                let _ = play_on_stage(mut server)
+                heard.push_bytes(Stage.take_heard(slow.socket))
+            }
+            std.test.assert_eq_str("the end", heard_beside_copied(heard), COPIED_WHOLE)
+            std.test.assert_msg(copied_bytes(heard) == stored_lines(PAUSED_ROWS), "the slow client gets other bytes")
+            assert server.counts() == Counts { clients: 2, sessions: 2, ..Counts {} }
+        }
+    }
+}
+
+test "an export that pauses holds its memory while it is paused, and leaves no memory, read or command behind" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally) } {
+            let writer = paused_writer(cache)?
+            writer.backend.end_memory()
+            let sorted = "COPY (SELECT id, x FROM t ORDER BY x, id) TO STDOUT"
+            let ways: Vec<(str, Vec<u8>)> = [("simple", query_bytes(sorted)), ("extended", prepared_and_run(sorted))]
+            for (way, bytes) in ways {
+                let caller = slow_caller(ROOM_FOR_THE_SORT)
+                caller.connection.give_room(PAUSED_BUFFER)
+                let _ = caller.say(query_bytes("BEGIN; SELECT 1 FROM t WHERE id = 1"))
+                let before = seen_tally(tally).held
+                let is_paused = pauses_after(mut caller, bytes)
+                std.test.assert_msg(is_paused, "$way: it does not pause")
+                let held = seen_tally(tally).held
+                let sort_bytes = PAUSED_ROWS * PAUSED_VALUE / 2
+                std.test.assert_msg(held >= before + sort_bytes, "$way: a paused sort of $sort_bytes bytes counts ${held - before}")
+                while is_paused {
+                    run_next_piece(mut caller)
+                    is_paused = runs_until_pause(mut caller)
+                }
+                std.test.assert_msg(heard_beside_copied(caller.heard).ends_with("COPY 60 | ready T"), "$way does not end well")
+                std.test.assert_eq_str("$way: memory", memory_problem(caller, seen_tally(tally).held), "")
+                std.test.assert_eq_str("$way: reads", left_open_by(mut caller), "0 reads and 0 commands")
+                assert caller.say(query_bytes("COMMIT")) == "COMMIT | ready I"
+                caller.connection.lose_client()
+                let _ = caller.answer()
+                std.test.assert_eq("$way: reserved bytes", seen_tally(tally).held, 0)
+            }
+        }
+    }
+}
+
+test "whatever ends a paused export ends it without CopyDone and without a tag, and leaves nothing behind" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let counts = std.sync.Shared.new_mutex<TxnCounts>(TxnCounts { begun: 0, ended: 0 })
+    defer std.sync.Shared.release_mutex(move counts)
+    let tally = std.sync.Shared.new_mutex<MemoryTally>(MemoryTally {})
+    defer std.sync.Shared.release_mutex(move tally)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?), TalliedMemory(tally), CountedTxns(counts) } {
+            let writer = paused_writer(cache)?
+            writer.backend.end_memory()
+            let causes: Vec<(str, str)> = [
+                ("cancel", CANCELED.clone()),
+                ("statement_timeout", TIMED_OUT.clone()),
+                ("queue", QUEUE_IS_FULL.clone()),
+                ("transaction_timeout", "$TRANSACTION_OVER | closed"),
+                ("shutdown", "$SHUT_DOWN | closed"),
+                ("lost client", "closed"),
+            ]
+            let ways: Vec<(str, Vec<u8>)> = [
+                ("simple", query_bytes(COPIED_TABLE)),
+                ("extended", prepared_and_run(COPIED_TABLE)),
+                ("no table", query_bytes(COPIED_SERIES)),
+            ]
+            for (cause, told) in causes {
+                for (way, bytes) in ways {
+                    for in_block in [false, true] {
+                        let name = "$cause, $way, in a block: $in_block"
+                        let caller = slow_caller(PAUSED_BUFFER)
+                        if cause.ends_with("_timeout") { let _ = caller.say(query_bytes("SET $cause = 200")) }
+                        if in_block { let _ = caller.say(query_bytes("BEGIN; SAVEPOINT s")) }
+                        std.test.assert_msg(pauses_after(mut caller, bytes), "$name: it does not pause")
+                        run_next_piece(mut caller)
+                        std.test.assert_msg(runs_until_pause(mut caller), "$name: it does not pause again")
+                        std.test.assert_eq("$name: store transactions while it is paused", store_open(counts), 0)
+                        end_paused_by(mut caller, cause)
+                        let goes_on = !told.ends_with("closed")
+                        let status = if in_block { "E" } else { "I" }
+                        let wanted = if goes_on { "$told | ready $status" } else { "$told" }
+                        std.test.assert_eq_str(name, caller.answer(), wanted)
+                        if goes_on {
+                            std.test.assert_eq_str(name, left_by_paused(mut caller, way, tally, in_block), "")
+                            caller.connection.lose_client()
+                            let _ = caller.answer()
+                        }
+                        std.test.assert_eq("$name: reserved bytes", seen_tally(tally).held, 0)
+                        std.test.assert_eq("$name: transactions", sessions_holding(), 0)
+                        std.test.assert_eq("$name: store transactions", store_open(counts), 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "a paused export is whole if nobody changed what it read, and says 40001 with a hint if somebody did" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let writer = paused_writer(cache)?
+            let whole = stored_lines(PAUSED_ROWS)
+            let ways: Vec<(str, Vec<u8>, str)> = [
+                ("simple", query_bytes(COPIED_TABLE), ""),
+                ("extended", prepared_and_run(COPIED_TABLE), "1 | 2 | "),
+            ]
+            for (way, bytes, before) in ways {
+                for in_block in [false, true] {
+                    for is_changed in [false, true] {
+                        let name = "$way, in a block: $in_block, changed: $is_changed"
+                        let caller = slow_caller(PAUSED_BUFFER)
+                        if in_block { let _ = caller.say(query_bytes("BEGIN")) }
+                        let is_paused = pauses_after(mut caller, bytes)
+                        std.test.assert_msg(is_paused, "$name: it does not pause")
+                        if is_changed { assert writer.ask("UPDATE t SET n = 1 WHERE id = 1") == "UPDATE 1 | idle" }
+                        for _ in 0..2 {
+                            pass_seconds(7)
+                            if is_paused {
+                                run_next_piece(mut caller)
+                                is_paused = runs_until_pause(mut caller)
+                            }
+                        }
+                        while is_paused {
+                            run_next_piece(mut caller)
+                            is_paused = runs_until_pause(mut caller)
+                        }
+                        let copied = copied_bytes(caller.heard)
+                        let shown = heard_beside_copied(caller.heard)
+                        if is_changed {
+                            let status = if in_block { "E" } else { "I" }
+                            std.test.assert_eq_str(name, shown, "${before}H | $REFUSED_COMMIT $TOO_SLOW | ready $status")
+                            std.test.assert_msg(!copied.is_empty() && copied.len() < whole.len(), "$name: ${copied.len()} bytes were sent")
+                            std.test.assert_msg(copied == whole[..copied.len()].to_vec(), "$name: other bytes before the error")
+                            assert writer.ask("UPDATE t SET n = 0 WHERE id = 1") == "UPDATE 1 | idle"
+                        } else {
+                            let status = if in_block { "T" } else { "I" }
+                            std.test.assert_eq_str(name, shown, "${before}H | c | COPY 60 | ready $status")
+                            std.test.assert_msg(copied == whole, "$name gives other bytes")
+                        }
+                        if in_block { let _ = caller.say(query_bytes("ROLLBACK")) }
+                        std.test.assert_eq_str(name, caller.say(query_bytes("SELECT 1")), ONE_ROW)
+                        std.test.assert_eq("$name: transactions at the end", sessions_holding(), 0)
+                        caller.connection.lose_client()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "an error in a late row comes behind the rows before it, without CopyDone, paused or not" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        assert make_written_tables(cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let query = "COPY (SELECT 100 / (3000 - g) FROM generate_series(1, 4000) AS s(g)) TO STDOUT"
+            let lines = ""
+            for g in 1..3_000u64 { lines.push("${100 / (3_000 - g)}\n") }
+            let ways: Vec<(Vec<u8>, str)> = [(query_bytes(query), ""), (prepared_and_run(query), "1 | 2 | ")]
+            for (buffer, least) in [(PLENTY_OF_BUFFER, 0u64), (SMALL_BUFFER, 1)] {
+                for (bytes, before) in ways {
+                    let caller = slow_caller(buffer)
+                    let read = read_in_pieces(mut caller, bytes)
+                    let name = "a buffer of $buffer behind '$before'"
+                    std.test.assert_eq_str(name, heard_beside_copied(caller.heard), "${before}H | $LATE_ERROR | ready I")
+                    std.test.assert_eq_str("the lines with $name", std.text.from_utf8_lossy(copied_bytes(caller.heard)), lines)
+                    std.test.assert_msg(read.pauses >= least, "$name: ${read.pauses} pauses")
+                    std.test.assert_eq_str("behind the error with $name", caller.say(query_bytes("SELECT 1")), ONE_ROW)
+                    caller.connection.lose_client()
+                }
+            }
+        }
+    }
+}

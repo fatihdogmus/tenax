@@ -644,11 +644,13 @@ testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and two or three more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
 
-Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins.
+Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change.
 
 PostgreSQL gets the same tables, and each committed transaction runs as a whole in that order, including savepoints and statements that failed. Every answer, command tag and SQLSTATE must equal Tenax's, with rows as a multiset unless ordered by the whole key, and the tables at the end must agree. Transactions that ended in `40001` or were rolled back are left out of the commits, but their statements are still checked where their first statement took their view. A `40001` is a finding unless another session committed a writing transaction after the failed transaction's first statement and before its end.
 
 Each failed case prints one line: the seed and number that repeat it, all statements with their sessions, and both answers. It succeeds only if every case agrees and `tenax` ended cleanly. It creates the database `tenax_replay` and drops it at the end, and each case's own tables are dropped on both servers.
+
+The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows. A run of fewer than 1,000 drawn cases only prints the count. All adapted isolation tests with `--causes` are held to the same file.
 
 `--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case.
 
@@ -1280,6 +1282,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.
+- `conflicts.toml` and `conflicts.blood`: the `40001` conflicts that the replay, the orders and the adapted isolation tests may see, and what to do when a count changes.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.
 - `drivers/`: the programs that use real drivers, and the image for them.
 - `foundationdb.sha256`: the checksums of `fdbserver` and `fdbcli`, which are the version of the client in `pkg/fdb-ffi/`.

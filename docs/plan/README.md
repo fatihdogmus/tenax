@@ -32,7 +32,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | Done |
 | [**3**](milestone-3.md) | **Core SQL** | |
 | [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | Done |
-| [3.2](milestone-3.2.md) | Transactions through SQL | In progress |
+| [3.2](milestone-3.2.md) | Transactions through SQL | Done |
 | [3.3](milestone-3.3.md) | All types and functions of Phase 1, and the measurements | Done |
 | [3.4](milestone-3.4.md) | `COPY`, temporary tables, `ALTER TABLE`, `test_setup` | Done |
 | [**4**](milestone-4.md) | **Proof under failures** | |

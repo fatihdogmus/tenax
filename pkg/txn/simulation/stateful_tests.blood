@@ -4,6 +4,7 @@ priv const STATEFUL_WRITES_SEED: u64 = 710_000
 priv const STATEFUL_TIMES_SEED: u64 = 720_000
 priv const STATEFUL_ALL_SEED: u64 = 730_000
 priv const STATEFUL_MISTAKE_SEED: u64 = 740_000
+priv const STATEFUL_KEPT_SEED: u64 = 750_000
 priv const STATEFUL_TRIALS: u64 = 1_000
 priv const STATEFUL_MISTAKE_TRIALS: u64 = 300
 priv const STATEFUL_SHRINKS: u64 = 60
@@ -34,6 +35,10 @@ priv enum StatefulAct {
     Pass(u64)
     Rest
     Finish { commits: bool }
+    OpenKept { low: u64, high: u64, is_reverse: bool }
+    CountKept(u64)
+    CountWhole
+    ForgetKept
 }
 
 @derive(Copy, Eq, Show)
@@ -58,7 +63,12 @@ priv enum StatefulScene {
     Expiry
     Locks
     LockLetGo
+    KeptScan
+    KeptRenewed
+    KeptBack
 }
+
+priv const STATEFUL_KEPT: [StatefulScene; 3] = [.KeptScan, .KeptRenewed, .KeptBack]
 
 priv const STATEFUL_WRITES: [StatefulScene; 8] = [
     .RolledBackRead, .OwnWrite, .BackAgain, .Nested, .EmptyRange, .FixedSight, .OwnRows, .Cleared,
@@ -99,6 +109,15 @@ priv const STATEFUL_AFTER_CLEAR_SCAN: str = "a row written after a range clear w
 priv const STATEFUL_ROLLBACK_RANGE: str = "a rollback brought back rows that a range clear had hidden"
 priv const STATEFUL_ASSUMED_SCAN: str = "a scan that was open when its range clear was rolled back went on"
 priv const STATEFUL_COMMITTED_RANGE: str = "a transaction committed a range clear and a later write inside it"
+priv const STATEFUL_KEPT_SPARED: str = "a transaction committed although a row changed that it only kept"
+priv const STATEFUL_FORGOTTEN_SPARED: str = "a transaction committed although a row changed that it had forgotten"
+priv const STATEFUL_COUNTED_FELL: str = "a commit was refused because a kept row had counted"
+priv const STATEFUL_KEPT_REFUSED: str = "a renewal was refused only because a kept row had changed"
+priv const STATEFUL_KEPT_MOVED: str = "a renewal moved while rows were kept"
+
+priv const STATEFUL_KEPT_GOALS: [str; 5] = [
+    STATEFUL_KEPT_SPARED, STATEFUL_FORGOTTEN_SPARED, STATEFUL_COUNTED_FELL, STATEFUL_KEPT_REFUSED, STATEFUL_KEPT_MOVED,
+]
 
 priv const STATEFUL_WRITE_GOALS: [str; 16] = [
     STATEFUL_BACK_AGAIN, STATEFUL_ROLLED_BACK_READ, STATEFUL_CHAIN, STATEFUL_CHECK_SEES_MORE, STATEFUL_NESTED,
@@ -273,7 +292,34 @@ priv fn stateful_scene_acts(mut tape: std.Tape, scene: StatefulScene) -> Vec<Sta
             }
             [finish, .Savepoint, .Lock { key, strength: .Update }, back, write_other, look, next]
         },
+        .KeptScan | .KeptRenewed | .KeptBack => stateful_kept_acts(mut tape, scene, key, other),
     }
+}
+
+priv fn stateful_kept_acts(mut tape: std.Tape, scene: StatefulScene, key: u64, other: u64) -> Vec<StatefulAct> {
+    let finish: StatefulAct = .Finish { commits: true }
+    let write: StatefulAct = .Write { key: other, is_clear: tape.pick(4) == 3, is_outer: false }
+    let change: StatefulAct = .Other { key: tape.pick(STATEFUL_KEYS), is_clear: tape.pick(4) == 3 }
+    let next: StatefulAct = .Advance { back: 0, most: 1 + tape.pick(STATEFUL_KEYS) }
+    let count: StatefulAct = .CountKept(tape.pick(STATEFUL_KEYS))
+    let settle: StatefulAct = match tape.pick(4) {
+        0 => count,
+        1 => .CountWhole,
+        2 => .ForgetKept,
+        _ => .Rest,
+    }
+    let low = tape.pick(2)
+    let open: StatefulAct = .OpenKept { low, high: STATEFUL_KEYS - tape.pick(2), is_reverse: tape.bool() }
+    let acts: Vec<StatefulAct> = [finish, .Other { key, is_clear: false }, .Other { key: other, is_clear: false }]
+    let more: Vec<StatefulAct> = match scene {
+        .KeptBack => [.Savepoint, open, next, count, .RollbackTo(0), settle, write, change, finish],
+        .KeptRenewed => [
+            write, open, next, settle, change, .Pass(STATEFUL_DUE_UNITS), .Renew, next, count, change, finish,
+        ],
+        _ => [open, next, count, write, next, settle, change, finish],
+    }
+    acts.append_move(more)
+    acts
 }
 
 priv fn stateful_own_rows_acts(mut tape: std.Tape, is_reverse: bool) -> Vec<StatefulAct> {
@@ -564,6 +610,15 @@ priv fn stateful_do_next(mut t: ActiveTxn, mut c: StatefulCase, who: u64, at: u6
     needs { storage.KvStore, std.sys.Clock }
 {
     let read = c.txns[who].reads[at]
+    if read.kept_by is .Some(kept) {
+        return match (try t.next_rows_keeping(read.tag, most, kept)) {
+            .Ok(portion) => {
+                stateful_check_portion(mut c, who, at, portion, stateful_kept_cover(t, kept, read), most)
+                "fine"
+            },
+            .Err(error) => error.sqlstate(),
+        }
+    }
     let is_plain = read.tag % 2 == 0 && !stateful_hides_rows(c.txns[who], read)
     let noted: Vec<storage.Span> = []
     let given = if is_plain {
@@ -583,6 +638,17 @@ priv fn stateful_do_next(mut t: ActiveTxn, mut c: StatefulCase, who: u64, at: u6
         },
         .Err(error) => error.sqlstate(),
     }
+}
+
+priv fn stateful_kept_cover(t: ActiveTxn, kept: u64, read: StatefulRead) -> Vec<bool> {
+    let spans: Vec<storage.Span> = t.cell.with_mutex { mut cell =>
+        if kept_place(cell, kept) is .Some(at) { cell.kept[at].spans.spans() } else { [] }
+    }
+    let covered = stateful_noted_cover(spans)
+    for key in 0..STATEFUL_KEYS {
+        if key < read.low || key >= read.high { covered[key] = false }
+    }
+    covered
 }
 
 priv fn stateful_expected_cover(read: StatefulRead, portion: Portion) -> Vec<bool> {
@@ -672,7 +738,11 @@ priv fn stateful_check_portion(
         stateful_reach(mut c, goal, is_given && !is_hidden)
     }
     let is_empty = seen.is_empty() && from < to
-    if !(is_empty && c.mistake is .EmptyRangeForgotten) { stateful_record(mut c.txns[who], from, to) }
+    if read.kept_by is .Some(kept) {
+        stateful_keep(mut c.txns[who], kept, from, to)
+    } else if !(is_empty && c.mistake is .EmptyRangeForgotten) {
+        stateful_record(mut c.txns[who], from, to)
+    }
     let has_moved = read.portions > 0 && read.renewals != c.txns[who].renewals
     stateful_reach(mut c, STATEFUL_EMPTY_RANGE, is_empty)
     stateful_reach(mut c, STATEFUL_BACKWARDS, read.is_reverse && seen.len() > 1)
@@ -711,9 +781,18 @@ priv fn stateful_do_renew(renewals: Renewals, mut c: StatefulCase, settings: Txn
     let wanted: u64 = 0
     for who in 0..c.txns.len() {
         let was_lost = c.txns[who].is_lost
-        if stateful_renew(mut c.txns[who], c.world, now) { wanted += 1 }
+        let was_stuck = c.txns[who].is_stuck
+        let kept = stateful_kept_keys(c.txns[who])
+        let only_kept_changed = stateful_changed_since(c.world, c.txns[who].version, kept)
+            && !stateful_changed_since(c.world, c.txns[who].version, c.txns[who].recorded)
+            && !stateful_is_expired(c.txns[who], now)
+        let has_moved = stateful_renew(mut c.txns[who], c.world, now)
+        if has_moved { wanted += 1 }
         let is_lost = c.txns[who].is_lost
+        let is_stuck = c.txns[who].is_stuck
         stateful_reach(mut c, STATEFUL_LOST, !was_lost && is_lost)
+        stateful_reach(mut c, STATEFUL_KEPT_REFUSED, only_kept_changed && is_stuck && !was_stuck)
+        stateful_reach(mut c, STATEFUL_KEPT_MOVED, has_moved && kept.contains(true))
     }
     let moved = renewals.renew_due(settings)
     if moved != wanted { stateful_blame(mut c, "${moved} snapshots moved, not ${wanted}") }
@@ -763,9 +842,16 @@ priv fn stateful_do_finish(move t: ActiveTxn, mut c: StatefulCase, who: u64, com
         let was_lost = c.txns[who].is_lost
         let falls = stateful_falls_by_rolled_back_reads(c.txns[who], c.world, now)
         let falls_by_lock = stateful_falls_by_locks_let_go(c.txns[who], c.world, now)
+        let version = c.txns[who].version
+        let kept_changed = stateful_changed_since(c.world, version, stateful_kept_keys(c.txns[who]))
+        let forgotten_changed = stateful_changed_since(c.world, version, c.txns[who].forgotten)
+        let counted_changed = stateful_changed_since(c.world, version, c.txns[who].counted)
         let wanted = stateful_commit(c.txns[who], mut c.world, now)
         let end = live_end(move t)
         if end != wanted { stateful_blame(mut c, "a commit ended with ${end}, not ${wanted}") }
+        stateful_reach(mut c, STATEFUL_KEPT_SPARED, kept_changed && end == "committed")
+        stateful_reach(mut c, STATEFUL_FORGOTTEN_SPARED, forgotten_changed && end == "committed")
+        stateful_reach(mut c, STATEFUL_COUNTED_FELL, counted_changed && !was_lost && end == "40001")
         stateful_reach(mut c, STATEFUL_ROLLED_BACK_READ, falls && end == "40001")
         stateful_reach(mut c, STATEFUL_LOCK_LET_GO, falls_by_lock && end == "40001")
         stateful_reach(mut c, STATEFUL_REFUSED, !was_lost && end == "40001")
@@ -831,7 +917,44 @@ priv fn stateful_do(mut t: ActiveTxn, mut c: StatefulCase, who: u64, act: Statef
         .Lock { key, strength } => stateful_do_lock(mut t, mut c, who, key, strength),
         .Other { key, is_clear } => stateful_do_other(mut c, key, is_clear),
         .Pass(units) => live_sleep((units * STATEFUL_UNIT_MS).to_i64()),
-        .Renew | .Finish { .. } | .Rest => (),
+        .OpenKept { low, high, is_reverse } => {
+            let opened = c.txns[who].reads.len()
+            stateful_do_open(mut t, mut c, who, low, high, false, is_reverse, true)
+            if c.txns[who].reads.len() > opened {
+                let kept = t.keep_reads(is_reverse)
+                c.txns[who].reads[opened].kept_by = .Some(kept)
+                c.txns[who].kept.push(StatefulKept { number: kept, is_reverse, keys: stateful_no_keys() })
+            }
+        },
+        .Renew | .Finish { .. } | .Rest | .CountKept(_) | .CountWhole | .ForgetKept => (),
+    }
+}
+
+priv fn stateful_settle_kept(mut resting: RestingTxn, mut c: StatefulCase, who: u64, act: StatefulAct) {
+    let count = c.txns[who].kept.len()
+    if count == 0 { return }
+    let at = count - 1
+    let number = c.txns[who].kept[at].number
+    let is_reverse = c.txns[who].kept[at].is_reverse
+    match act {
+        .CountKept(key) => {
+            resting.count_kept_to(number, stateful_key(key))
+            let from = if is_reverse { key } else { 0 }
+            let to = if is_reverse { STATEFUL_KEYS } else { key + 1 }
+            stateful_count_kept(mut c.txns[who], at, from, to)
+        },
+        .CountWhole => {
+            resting.count_kept(number)
+            stateful_count_kept(mut c.txns[who], at, 0, STATEFUL_KEYS)
+        },
+        .ForgetKept => {
+            resting.forget_kept(number)
+            for place in 0..c.txns[who].reads.len() {
+                if c.txns[who].reads[place].kept_by == .Some(number) { c.txns[who].reads[place].kept_by = .None }
+            }
+            stateful_forget_kept(mut c.txns[who], at)
+        },
+        _ => (),
     }
 }
 
@@ -857,9 +980,10 @@ priv fn stateful_play(
     for step in steps {
         match step.act {
             .Renew => stateful_do_renew(renewals, mut c, settings),
-            .Rest => {
+            .Rest | .CountKept(_) | .CountWhole | .ForgetKept => {
                 let old = std.mem.replace<ActiveTxn>(mut txns[step.who], ActiveTxn.begin(renewals, settings))
                 let resting = old.rest()
+                stateful_settle_kept(mut resting, mut c, step.who, step.act)
                 let awake = resting.wake()
                 let spare = std.mem.replace<ActiveTxn>(mut txns[step.who], move awake)
                 spare.roll_back()
@@ -950,6 +1074,33 @@ test "with renewals, expired snapshots and locks a transaction does what a copy 
         ) { mut tape => stateful_agrees(mut tape, STATEFUL_TIMES, STATEFUL_TIME_GOALS, mut counts) }
     }
     check_goals(STATEFUL_TIME_GOALS, counts, STATEFUL_SHOWS_COUNTS)
+}
+
+@tag("simulation")
+test "with rows that are kept, counted and forgotten a transaction does what a copy of all data says" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let counts: Vec<u64> = Vec.filled(STATEFUL_KEPT_GOALS.len(), 0)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        verify.property(
+            name: "stateful kept rows",
+            seed: STATEFUL_KEPT_SEED,
+            trials: STATEFUL_TRIALS,
+            shrink_replays: STATEFUL_SHRINKS,
+        ) { mut tape => stateful_agrees(mut tape, STATEFUL_KEPT, STATEFUL_KEPT_GOALS, mut counts) }
+    }
+    check_goals(STATEFUL_KEPT_GOALS, counts, STATEFUL_SHOWS_COUNTS)
+}
+
+@tag("simulation")
+test "the comparison finds kept rows that count at once, that never count, and that a renewal misses" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, storage.SimKvStore(world, 0) } {
+        check_mistake_is_found(.KeptCountsAtOnce, STATEFUL_KEPT)
+        check_mistake_is_found(.KeptNeverCounts, STATEFUL_KEPT)
+        check_mistake_is_found(.RenewalMissesKept, STATEFUL_KEPT)
+    }
 }
 
 @tag("simulation")

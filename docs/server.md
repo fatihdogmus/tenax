@@ -226,7 +226,7 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
 | `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
-| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. A single row, the rows of `RETURNING` or a `COPY TO` that is larger fails with `53200`. |
+| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. `COPY TO STDOUT` pauses too. A single row or the rows of `RETURNING` that are larger fail with `53200`. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |

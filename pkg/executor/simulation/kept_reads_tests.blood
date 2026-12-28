@@ -1,0 +1,290 @@
+namespace executor
+
+priv const KEPT_READS_SEED: u64 = 7_010
+priv const KEPT_READS_TRIALS: u64 = 600
+priv const KEPT_READS_PROBES: u64 = 3
+
+priv const KEPT_SPARED: str = "a change behind the last sent row spared the commit"
+priv const KEPT_SPARED_BACKWARDS: str = "a change behind the last row sent backwards spared the commit"
+priv const KEPT_FELL: str = "a change to a sent row refused the commit"
+priv const KEPT_DROPPED_FELL: str = "a change to a row that the filter dropped before a sent row refused the commit"
+priv const KEPT_GAP_FELL: str = "a new row in a gap before a sent row refused the commit"
+priv const KEPT_PIECES: str = "the last sent row has several pieces"
+priv const KEPT_WHOLE: str = "after the end every range counted"
+
+priv struct KeptProbe {
+    key: Vec<u8>
+    id: i32
+    is_stored: bool
+}
+
+@derive(Copy)
+priv struct KeptQuestion {
+    sent: u64
+    is_whole: bool
+    last_id: Option<i32>
+}
+
+priv fn draw_apart_ranges(mut t: std.Tape, rows: u64) -> Vec<storage.Span> {
+    if t.pick(3) == 0 { return [whole_table()] }
+    let ranges: Vec<storage.Span> = []
+    let at: u64 = 0
+    while at < rows {
+        let from = at + t.pick(2)
+        let to = from + 1 + t.pick(4)
+        ranges.push(storage.Span { begin: table_key(id_at(from)), end: table_key(id_at(to)) })
+        at = to
+    }
+    ranges
+}
+
+priv fn draw_kept_case(mut t: std.Tape) -> DrawnCase {
+    let table = draw_table(mut t)
+    let columns: Vec<plan.TableColumn> = [
+        plan.TableColumn { number: number.to_u32(), column: number.to_u16(), type: INT4_TYPE } for number in 1..4
+    ]
+    let scan = scan_over(draw_apart_ranges(mut t, table.len()), columns)
+    let read = if t.pick(3) == 1 { backward_scan(scan) } else { scan }
+    let below = if t.pick(3) == 0 { read } else { filtered(read, draw_truth(mut t, [1, 2, 3], 1)) }
+    let shown = match t.pick(3) {
+        0 => below,
+        1 => plan.Operator.Project(plan.Project {
+            below,
+            columns: [plan.Computed { number: 4, value: column_of(1) }, plan.Computed { number: 5, value: column_of(3) }],
+        }),
+        _ => plan.Operator.Project(plan.Project {
+            below,
+            columns: [
+                plan.Computed { number: 4, value: column_of(1) },
+                plan.Computed { number: 5, value: draw_number(mut t, [1, 2, 3], 1) },
+            ],
+        }),
+    }
+    let operator = if t.pick(4) == 1 { limited_from(shown, t.pick(3).to_i64(), 1 + t.pick(4).to_i64()) } else { shown }
+    with_drawn_sizes(mut t, DrawnCase { operator, table })
+}
+
+priv fn is_read(scan: plan.Scan, id: i32) -> bool {
+    let key = table_key(id)
+    scan.ranges.any({ range => !(key < range.begin) && key < range.end })
+}
+
+priv fn kept_probes(c: DrawnCase) -> Vec<KeptProbe> {
+    let probes: Vec<KeptProbe> = []
+    for id: i32 in FIRST_ID - 1..FIRST_ID + c.table.len().to_i32() + 2 {
+        let entries: Vec<storage.Entry> = []
+        for row in c.table {
+            if row.id != id { continue }
+            entries = row_entries(row, c.value_bytes) catch { storage.TooLarge { .. } => [] }
+        }
+        if entries.is_empty() { probes.push(KeptProbe { key: table_key(id), id, is_stored: false }) }
+        for entry in entries { probes.push(KeptProbe { key: entry.key.clone(), id, is_stored: true }) }
+    }
+    probes
+}
+
+priv fn kept_places(mut t: txn.ActiveTxn, c: DrawnCase, enough: u64) -> (Option<u64>, Vec<Vec<u8>>)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let context = fresh_context_with(c.memory_limit)?
+    let execution = Execution.open(c.operator, plan.ValueList.new(), c.sizes, mut t, mut context)?
+    let kept = execution.keep_reads(c.operator, mut t)
+    let places: Vec<Vec<u8>> = []
+    for call in 0..MOST_CALLS {
+        if places.len() >= enough { break }
+        let given = execution.next(mut t, mut context, c.splits[call % c.splits.len()])?
+        let .Some(batch) = given else { break }
+        for row in 0..batch.count() { places.push(batch.place(row).to_vec()) }
+        if batch.has_trouble() { break }
+    }
+    execution.close(mut t)
+    (kept, places)
+}
+
+priv fn touch_key(key: [u8]) -> bool needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let after = key.to_vec()
+    after.push(0)
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.add_conflict(tx, .Write, key, after)
+    storage.KvStore.commit(move tx)? is .Some(_)
+}
+
+priv fn end_after_touch(c: DrawnCase, renewals: txn.Renewals, question: KeptQuestion, key: [u8]) -> str
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error, storage.TooLarge }
+{
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings { page_bytes: c.page_bytes, ..txn.TxnSettings {} })
+    errdefer txn.ActiveTxn.roll_back(move t)
+    write_own_rows(mut t, c)?
+    let enough = if question.is_whole { std.u64.MAX } else { question.sent + 2 }
+    let (kept, places) = kept_places(mut t, c, enough)?
+    let command = t.begin_command()
+    t.write(command, b"elsewhere", .Set([1]))?
+    t.end_command(command)
+    let resting = t.rest()
+    if kept is .Some(number) {
+        if question.is_whole {
+            resting.count_kept(number)
+        } else if question.sent > 0 && question.sent <= places.len() {
+            resting.count_kept_to(number, places[question.sent - 1])
+        }
+    }
+    let touched: Option<bool> = try touch_key(key)
+    let is_touched = touched == .Some(true)
+    let end = commit_word(resting.wake())
+    if kept is .None { return "the plan keeps no reads" }
+    if question.sent > places.len() { return "only ${places.len()} rows" }
+    if is_touched { end } else { "the key was not touched" }
+}
+
+priv fn draw_question(mut t: std.Tape, c: DrawnCase) -> KeptQuestion {
+    let end = plain_run(c.operator, c.table)
+    let is_whole = t.pick(4) == 0 && end.trouble is .None && !(c.operator is .Limit(_))
+    if is_whole { return KeptQuestion { sent: end.rows.len(), is_whole, last_id: .None } }
+    let sent = t.pick(std.num.min(end.rows.len(), 5) + 1)
+    let last_id: Option<i32> = if sent > 0 && end.rows[sent - 1][0] is .Number(number) { .Some(number.to_i32()) } else { .None }
+    KeptQuestion { sent, is_whole, last_id }
+}
+
+priv fn counts(scan: plan.Scan, question: KeptQuestion, id: i32) -> bool {
+    if !is_read(scan, id) { return false }
+    if question.is_whole { return true }
+    let .Some(last) = question.last_id else { return false }
+    if scan.is_reverse { id >= last } else { id <= last }
+}
+
+priv fn is_shown(c: DrawnCase, id: i32) -> bool {
+    plain_run(c.operator, c.table).rows.any({ row => row[0] == Plain.Number(id.to_i64()) })
+}
+
+priv fn kept_reads_case(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock }
+    fails { wire.Report, txn.Error, storage.TooLarge, storage.KvError, storage.CommitError }
+{
+    let c = draw_kept_case(mut t)
+    let .Some(scan) = scan_in(c.operator) else { return false }
+    let probes = kept_probes(c)
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        store_table(c)?
+        for _ in 0..KEPT_READS_PROBES {
+            let question = draw_question(mut t, c)
+            let probe = probes[t.pick(probes.len())].clone()
+            let must_fall = counts(scan, question, probe.id)
+            let wanted = if must_fall { "40001" } else { "committed" }
+            let end = end_after_touch(c, renewals, question, probe.key)?
+            if end != wanted {
+                t.show("a probe", "row ${probe.id} after ${question.sent} rows: $end, not $wanted")
+                return false
+            }
+            let is_behind = !must_fall && question.last_id is .Some(_) && is_read(scan, probe.id)
+            let is_dropped = must_fall && !question.is_whole && probe.is_stored && !(c.operator is .Limit(_))
+                && !is_shown(c, probe.id)
+            let _ = reached.sometimes(KEPT_SPARED, is_behind && !scan.is_reverse)
+            let _ = reached.sometimes(KEPT_SPARED_BACKWARDS, is_behind && scan.is_reverse)
+            let _ = reached.sometimes(KEPT_FELL, must_fall && question.last_id == .Some(probe.id))
+            let _ = reached.sometimes(KEPT_DROPPED_FELL, is_dropped)
+            let _ = reached.sometimes(KEPT_GAP_FELL, must_fall && !question.is_whole && !probe.is_stored)
+            let _ = reached.sometimes(KEPT_WHOLE, must_fall && question.is_whole)
+            let is_in_pieces = probes.count({ other => other.id == probe.id }) > 1
+            let _ = reached.sometimes(KEPT_PIECES, is_in_pieces && question.last_id == .Some(probe.id))
+        }
+        true
+    }
+}
+
+@tag("simulation")
+test "after some rows were sent, exactly what lies up to the last of them counts for the commit" {
+    let reached = verify.ReachTracker.new()
+    for goal in [
+        KEPT_SPARED, KEPT_SPARED_BACKWARDS, KEPT_FELL, KEPT_DROPPED_FELL, KEPT_GAP_FELL, KEPT_PIECES, KEPT_WHOLE,
+    ] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { std.sys.Clock.Test } {
+        verify.property(name: "executor kept reads", seed: KEPT_READS_SEED, trials: KEPT_READS_TRIALS) { mut t =>
+            let ran: Option<bool> = try kept_reads_case(mut t, mut reached)
+            if ran is .None { t.show("problem", "the case ends with an error") }
+            ran == .Some(true)
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn set_config_call() -> plan.Expression {
+    let text = plan.ColumnType { oid: 25 }
+    let function = plan.Function { oid: 2078, is_strict: false, volatility: .Volatile, is_leakproof: false }
+    let arguments: Vec<plan.Expression> = [
+        constant_of(.Text(b"application_name"), text), constant_of(.Text(b"one"), text), truth_of(false),
+    ]
+    plan.Expression.Call(plan.Call { function, arguments, type: text })
+}
+
+test "only a scan with filters, projections and limits above it keeps its reads" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let by_id: Vec<plan.OrderKey> = [plan.OrderKey { number: 1, is_descending: false, puts_nulls_first: false }]
+    let sorted = plan.Operator.Sort(plan.Sort { below: scan_of_ids(), keys: by_id, most: .None })
+    let is_set = call_of(IS_NOT_ZERO, [column_of(1)], BOOL_TYPE)
+    let cases: Vec<(str, plan.Operator, bool)> = [
+        ("a scan", scan_of_ids(), true),
+        ("a scan backwards", backward_scan(scan_of_ids()), true),
+        ("all three above a scan", limited(next_number(filtered(scan_of_ids(), is_set.clone())), 5), true),
+        ("a filter above a limit", filtered(limited(scan_of_ids(), 5), is_set), true),
+        ("a volatile projection", one_column(scan_of_ids(), 2, sleep_of_a_second()), true),
+        ("a sort", sorted.clone(), false),
+        ("a limit above a sort", limited(sorted, 1), false),
+        ("ranges in another order", scan_of_ranges([5, 3]), false),
+        ("ranges that overlap", scan_of_ranges([3, 3]), false),
+        ("a projection that changes a setting", one_column(scan_of_ids(), 2, set_config_call()), false),
+        ("no scan", rows_of([1, 2]), false),
+    ]
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        for (label, operator, is_exact) in cases {
+            let context = fresh_context()?
+            let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+            let opened = provide { types.NeverStopped } {
+                try Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context)
+            }
+            let kept: Option<bool> = match move opened {
+                .Ok(execution) => {
+                    let has_kept = execution.keep_reads(operator, mut t) is .Some(_)
+                    execution.close(mut t)
+                    .Some(has_kept)
+                },
+                .Err(_) => .None,
+            }
+            t.roll_back()
+            std.test.assert_msg(kept == .Some(is_exact), label)
+        }
+    }
+}
+
+test "an execution that keeps no reads notes no places" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let c = DrawnCase { operator: scan_of_ids(), table: rows_up_to(3) }
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        store_table(c)?
+        for keeps in [false, true] {
+            let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+            errdefer txn.ActiveTxn.roll_back(move t)
+            let context = fresh_context()?
+            let execution = Execution.open(c.operator, plan.ValueList.new(), c.sizes, mut t, mut context)?
+            if keeps { let _ = execution.keep_reads(c.operator, mut t) }
+            let given = execution.next(mut t, mut context, 10)?
+            let has_places = given is .Some(batch) && batch.has_places()
+            execution.close(mut t)
+            t.roll_back()
+            assert has_places == keeps
+        }
+    }
+}

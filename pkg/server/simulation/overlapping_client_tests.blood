@@ -31,8 +31,19 @@ priv struct OverlapDesk {
     is_checked: bool = false
 }
 
-@derive(Copy)
+priv struct OverlapCursor {
+    ahead: txn.SimulatedAhead
+    sent: u64 = 0
+    opened: u64
+}
+
+priv struct OverlapHalf {
+    opened: u64
+    unsent: Vec<str>
+}
+
 priv struct OverlapDone {
+    half: Option<OverlapHalf>
     seat: u64
     is_block: bool
     is_long_idle: bool
@@ -78,6 +89,7 @@ priv struct OverlapClient {
     savepoints: u32 = 0
     has_gone_back: bool = false
     has_gone_back_from_conflict: bool = false
+    cursor: Option<OverlapCursor> = .None
 }
 
 priv layer OverlapDatabases(
@@ -218,6 +230,71 @@ priv fn overlap_touch(
     }
 }
 
+priv fn overlap_open_cursor(mut client: OverlapClient, is_reverse: bool) -> Option<wire.Report>
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+{
+    let .Some(served) = std.mem.take(mut client.connection.served) else { return .None }
+    let lent = served.backend.borrow_transaction() catch {
+        report => {
+            client.connection.served = .Some(served)
+            return .Some(report.clone())
+        },
+    }
+    let seen = try {
+        let ahead = txn.simulated_read_ahead(mut lent.t, is_reverse)?
+        (ahead, lent.t.open_view()?)
+    }
+    served.backend.return_transaction(move lent)
+    client.connection.served = .Some(served)
+    match seen {
+        .Ok((ahead, version)) => {
+            client.version = .Some(version)
+            client.cursor = .Some(OverlapCursor { ahead: ahead.clone(), opened: std.sys.Clock.now() })
+            .None
+        },
+        .Err(error) => .Some(overlap_failure(error.clone())),
+    }
+}
+
+priv fn overlap_fetch(setup: OverlapSetup, mut client: OverlapClient, rows: u64) needs { Databases } {
+    let .Some(cursor) = std.mem.take(mut client.cursor) else { return }
+    let .Some(served) = std.mem.take(mut client.connection.served) else { return }
+    let kept = cursor.ahead.kept
+    let all = cursor.ahead.rows.len()
+    let sent = cursor.sent + rows
+    if setup.mistake is .DropsSent {
+        served.backend.forget_reads(kept)
+    } else if sent > all {
+        served.backend.count_reads(kept)
+    } else {
+        served.backend.count_reads_to(kept, std.bytes.of_str(cursor.ahead.rows[sent - 1].key))
+    }
+    if setup.mistake is .DropsKept { served.backend.forget_reads(kept) }
+    client.connection.served = .Some(served)
+    client.memory.steps.push(cursor.ahead.seen(sent))
+    cursor.sent = std.num.min(sent, all)
+    client.cursor = .Some(cursor)
+}
+
+priv fn overlap_close_cursor(mut client: OverlapClient) needs { Databases } {
+    let .Some(cursor) = std.mem.take(mut client.cursor) else { return }
+    let .Some(served) = std.mem.take(mut client.connection.served) else { return }
+    served.backend.forget_reads(cursor.ahead.kept)
+    client.connection.served = .Some(served)
+}
+
+priv fn overlap_all_read(client: OverlapClient) -> Option<history.Step> {
+    let .Some(cursor) = client.cursor else { return .None }
+    .Some(cursor.ahead.seen(cursor.ahead.rows.len() + 1))
+}
+
+priv fn overlap_half(client: OverlapClient) -> Option<OverlapHalf> {
+    let .Some(cursor) = client.cursor else { return .None }
+    let unsent: Vec<str> = []
+    for at in cursor.sent..cursor.ahead.rows.len() { unsent.push(cursor.ahead.rows[at].key.clone()) }
+    .Some(OverlapHalf { opened: cursor.opened, unsent })
+}
+
 priv fn overlap_touch_alone(
     run: OverlapRun,
     seat: u64,
@@ -250,6 +327,19 @@ priv fn overlap_do(
         .Read(key) => .Read(key),
         .Write(key) => .Write(key),
         .Fail | .Savepoint | .RollbackTo => return .None,
+        .OpenCursor { rows, is_reverse } => {
+            let failed = overlap_open_cursor(mut client, is_reverse)
+            overlap_fetch(setup, mut client, rows)
+            return failed
+        },
+        .Fetch(rows) => {
+            overlap_fetch(setup, mut client, rows)
+            return .None
+        },
+        .CloseCursor => {
+            overlap_close_cursor(mut client)
+            return .None
+        },
     }
     if setup.mistake is .NewPerStatement {
         overlap_touch_alone(run, seat, mut client, done, value)
@@ -384,6 +474,7 @@ priv fn overlap_start_unit(mut client: OverlapClient) {
     client.savepoints = 0
     client.has_gone_back = false
     client.has_gone_back_from_conflict = false
+    client.cursor = .None
 }
 
 priv fn overlap_note_savepoint(mut client: OverlapClient, deed: OverlapDeed, heard_before: u64) {
@@ -498,6 +589,7 @@ priv fn overlap_unit(run: OverlapRun, setup: OverlapSetup, seat: u64, number: u6
     let has_reached_commit = !own.is_empty() || (client.is_ending_run && !unit.is_rolled_back)
     let told = overlap_told(unit, client.heard, met, has_reached_commit)
     overlap_reach_savepoint_goals(run, client, told)
+    if told is .Conflict && overlap_all_read(client) is .Some(step) { client.memory.steps.push(step.clone()) }
     if met.contains(.CommitInDoubt) && told is .Committed { overlap_reach(run, OVERLAP_UNKNOWN_COMMITTED) }
     if met.contains(.CommitInDoubt) && told is .NotCommitted { overlap_reach(run, OVERLAP_UNKNOWN_NOT_COMMITTED) }
     let implicit_commit: Option<u64> = if !is_block && client.struck_at_commit && !sent.is_empty() {
@@ -506,6 +598,7 @@ priv fn overlap_unit(run: OverlapRun, setup: OverlapSetup, seat: u64, number: u6
         .None
     }
     let done = OverlapDone {
+        half: overlap_half(client),
         seat,
         is_block,
         is_long_idle,
@@ -533,7 +626,7 @@ priv fn overlap_unit(run: OverlapRun, setup: OverlapSetup, seat: u64, number: u6
         if client.is_excused { held.excused.push(who) }
         if !is_asked && !own.is_empty() { held.leaks.push("session ${seat} committed without being asked to") }
         held.transactions.push(transaction.clone())
-        held.units.push(done)
+        held.units.push(done.clone())
     }
 }
 
