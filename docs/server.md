@@ -205,7 +205,8 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 ## The statement queue
 
 * A connection has a *place* from the moment its statement starts until the answer is complete, the client has to send something, or the client is too slow to take the answer. At most `tenax.max_running_statements` places exist.
-* At most `tenax.max_waiting_statements` wait for a place, each at most `tenax.queue_timeout`. When the queue is full or the time is over, the statement fails at once with SQLSTATE `53000`.
+* At most `tenax.max_waiting_statements` wait for a place, each at most `tenax.queue_timeout`. When the queue is full or the time is over, the statement fails at once with SQLSTATE `53000`. The default time is longer than FoundationDB's usual recovery.
+* A statement that is repeated after a conflict goes into the queue again, with a new `tenax.queue_timeout`. Waits for FoundationDB begin after the queue and have limits of their own. Only `statement_timeout` limits all of it together, except the commit.
 * A statement inside an open transaction goes before every new one, because others may wait for what its transaction holds. If the queue is full, it takes the position of the newest waiting statement that is not in a transaction, and that one fails.
 * `COMMIT` and `ROLLBACK` need no place. They never wait in the queue and are never refused.
 * A place that is given back goes straight to the first one that waits, so a free place means that nobody waits.
@@ -220,7 +221,7 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `authentication_timeout` | 60 s | The connection is closed. |
 | `tenax.max_running_statements` | 64 | Statements wait. |
 | `tenax.max_waiting_statements` | 1000 | `53000` |
-| `tenax.queue_timeout` | 1 s | `53000` |
+| `tenax.queue_timeout` | 10 s | `53000` |
 | `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it, like the next three. |
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |

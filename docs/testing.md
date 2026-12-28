@@ -139,6 +139,8 @@ The simulations above each hold one part of a server. The files in `pkg/server/w
 
 * **It has no model and no judge of its own.** The [history checker](#the-history-checker), the rules of the [catalog](#the-tests-of-the-catalog) and the rules of the cluster judge the same run. A few rules join them, such as: after the format is raised, no write of an old server lands.
 * **Each scene has its own goals,** and one more scene draws any faults, pauses and crashes. A scene is short, because a whole server uses much of the [interpreter's memory](#simulation-generated-input-and-model-checking).
+* **One scene has all faults at once,** while three to five servers do the errands of `history/errand.blood`: transfers, appends and claims, beside schema changes. One server loses one direction, one loses both, one crashes, one has a wrong clock, FoundationDB stands still for a moment, and commits stay unknown. The [real cluster](../testkit/README.md#faults-on-a-real-cluster) runs the same errands with the same judges.
+* **That scene shrinks.** Each errand and each fault is drawn as one number, and 0 leaves it out. So a failure becomes a short story with few servers, errands and faults. A plain `blood test` prints the token as it was drawn, and `--seeds` also makes it small.
 * **Some tests plant a mistake** through a capability or a setting, and require it to be found.
 * **What it cannot see:** the wire protocol, `Server.turn` and SQL. The [simulated server](#the-simulated-server) covers the first two.
 
@@ -277,6 +279,14 @@ Checkers such as Elle have to work out the order of transactions from what clien
 `Campaign` adds up many runs. It fails if a run had a problem, if a goal was never reached, if a run names a goal that the campaign does not have, or if there was no run at all.
 
 Numbers from sequences are left out of the comparison, because they do [not follow the order of transactions](transactions.md#sequences).
+
+#### Records without versionstamps
+
+An SQL client does not learn the versionstamp of its commit. For its record `check_traces` works out the order as Elle does, from the values alone. This needs a workload in which every written value is unique and every transaction reads a key before it writes it, as the errands do.
+
+* Whoever read a value comes after its writer, and before the writer of the next value. If one transaction ended before another began, it comes first. If these rules form a circle, no strict order fits, and the circle is shown.
+* An acknowledged write must be read by a later one or be there at the end. A value that nobody wrote, or that a failed transaction wrote, is a problem.
+* A transaction whose end is unknown counts as landed exactly if somebody saw one of its values.
 
 **SQL that the reference database cannot run** is judged by PostgreSQL. Several sessions send generated SQL to native Tenax nodes on a real FoundationDB. A wrapper around `KvStore` notes the versionstamp of every commit and the read version of every transaction, and can cause faults. The server has no switch for this. Afterwards PostgreSQL 18 runs the transactions one at a time:
 

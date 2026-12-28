@@ -1,6 +1,7 @@
 namespace testkit
 
 const FAULT_SCHEDULE_LIMIT_NS: u64 = 1_200_000_000_000
+const FAULT_LEAST_IN_DOUBT: u64 = 1
 
 pub fn show_pauses(mut table: LoadTable, pauses: Vec<FaultPauseFound>) {
     let kills = [pause.clone() for pause in pauses if pause.kind == .Kill && pause.target != .Writer]
@@ -16,10 +17,34 @@ pub fn show_pauses(mut table: LoadTable, pauses: Vec<FaultPauseFound>) {
     }
     if lengths.is_empty() { return }
     let patience_ns = (txn.TxnSettings {}).patience_ms * NS_PER_MS
-    table.check_at_most_ms("the usual pause, against the time a transaction repeats", load_spread(lengths).median, patience_ns)
+    let spread = load_spread(lengths)
+    let queue_ns = (server.Limits {}).queue_timeout
+    table.check_at_most_ms("the usual pause, against the time a transaction repeats", spread.median, patience_ns)
+    table.check_at_most_ms("the longest pause, against the time a statement waits in the queue", spread.worst, queue_ns)
 }
 
-priv fn play_one(stack: FaultStack, orders: FaultOrders, draws: Vec<FaultDraw>, mut pauses: Vec<FaultPauseFound>) -> (LoadTable, bool)
+pub fn judge_doubt(mut table: LoadTable, in_doubt: u64) {
+    table.check_at_least("commits whose end a client never learned", in_doubt, FAULT_LEAST_IN_DOUBT, "transactions")
+}
+
+priv struct FaultTotals {
+    pauses: Vec<FaultPauseFound> = []
+    in_doubt: u64 = 0
+    failed: Vec<str> = []
+    has_ended: bool = true
+}
+
+priv fn FaultTotals.take(mut totals: FaultTotals, table: LoadTable)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    say(table.text())?
+    for row in table.rows {
+        if !row.is_passed { totals.failed.push(row.label.clone()) }
+    }
+}
+
+priv fn play_one(stack: FaultStack, orders: FaultOrders, draws: Vec<FaultDraw>, mut totals: FaultTotals) -> LoadTable
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
     let table = LoadTable { name: "schedule ${orders.schedule} of seed ${orders.seed}" }
@@ -30,7 +55,9 @@ priv fn play_one(stack: FaultStack, orders: FaultOrders, draws: Vec<FaultDraw>, 
         let is_idle = orders.mistake == .Idle
         let run = FaultRun { stack: stack.clone(), crew, table: table.clone(), schedule: orders.schedule, is_idle }
         let why: Option<str> = try {
-            pauses.append_move(run.play_schedule(orders, draws)?)
+            let FaultPlayed { pauses, in_doubt } = run.play_schedule(orders, draws)?
+            totals.pauses.append_move(pauses)
+            totals.in_doubt += in_doubt
             .None
         } catch {
             LoadFailed { reason } => .Some(reason),
@@ -45,11 +72,14 @@ priv fn play_one(stack: FaultStack, orders: FaultOrders, draws: Vec<FaultDraw>, 
         std.sys.IoError { kind, path } => .Some("$path: $kind"),
     }
     table.note("time", show_ms(std.sys.Clock.now() - started_at))
-    if stopped is .Some(reason) { table.check("stopped early", reason.clone(), "the schedule runs to its end", false) }
-    (table, stopped is .None)
+    if stopped is .Some(reason) {
+        table.check("stopped early", reason.clone(), "the schedule runs to its end", false)
+        totals.has_ended = false
+    }
+    table
 }
 
-priv fn play_faults(stack: FaultStack, options: FaultsOptions) -> bool
+priv fn play_schedules(stack: FaultStack, options: FaultsOptions, mut totals: FaultTotals)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
     }
@@ -57,30 +87,48 @@ priv fn play_faults(stack: FaultStack, options: FaultsOptions) -> bool
 {
     let tape = std.tape.fresh(options.seed)
     let schedules = draw_fault_schedules(mut tape, options.rounds)
-    let is_passed = true
-    let pauses: Vec<FaultPauseFound> = []
     for at in 0..schedules.len() {
         let number = at + 1
         if options.only != 0 && options.only != number { continue }
         say("Running schedule $number of ${schedules.len()}")?
         let orders = FaultOrders { schedule: number, seed: options.seed, mistake: options.mistake }
-        let (table, ran_to_its_end) = play_one(stack, orders, schedules[at], mut pauses)
-        say(table.text())?
-        is_passed = is_passed && table.is_passed()
-        if !ran_to_its_end {
-            say("The cluster may not be healthy any more, so no further schedule runs")?
-            return false
+        totals.take(play_one(stack, orders, schedules[at], mut totals))?
+        if !totals.has_ended {
+            say("The cluster may not be healthy any more, so nothing else runs")?
+            return
         }
     }
     let table = LoadTable { name: "how long clients are stuck when a process is killed" }
-    show_pauses(mut table, pauses)
-    say(table.text())?
-    is_passed && table.is_passed()
+    show_pauses(mut table, totals.pauses)
+    if options.only == 0 { judge_doubt(mut table, totals.in_doubt) }
+    totals.take(table)?
+}
+
+priv fn play_faults(stack: FaultStack, options: FaultsOptions) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError }
+{
+    let (run_schedules, run_flood) = fault_runs_part(options.part, options.only)
+    let totals = FaultTotals {}
+    if run_schedules { play_schedules(stack, options, mut totals)? }
+    if run_flood && totals.has_ended {
+        say("Running the flood")?
+        totals.take(play_flood(stack, options.mistake == .Idle))?
+    }
+    if options.mistake == .None { return totals.failed.is_empty() }
+    let is_found = is_fault_found(options.mistake, totals.failed)
+    let name = fault_mistake_name(options.mistake)
+    say(if is_found { "\nThe judges found the mistake \"$name\"" } else { "\nNo judge that must find the mistake \"$name\" did" })?
+    is_found
 }
 
 pub fn run_faults(options: FaultsOptions) -> u8
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        std.tasks.Tasks,
     }
     fails { std.sys.IoError, NotReady }
 {
@@ -92,7 +140,7 @@ pub fn run_faults(options: FaultsOptions) -> u8
     sweep_stacks(FAULT_STACK_PREFIX, { project => lower_faults(project) })?
     let project = fault_project(std.sys.Process.pid())
     say("Starting 14 processes of FoundationDB, $STACK_SERVERS servers, HAProxy and $FAULT_WRITERS writers as $project")?
-    let is_passed: bool = try { play_faults(raise_faults(project)?, options)? } catch {
+    let is_passed: bool = try { play_faults(raise_mistaken_faults(project, options.mistake)?, options)? } catch {
         NotReady { reason } => {
             std.sys.Stdio.eprintln(reason)
             false

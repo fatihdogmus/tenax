@@ -1,0 +1,704 @@
+namespace testkit
+
+const FLOOD_SLICE_NS: u64 = 5_000_000
+const FLOOD_SQL_TIMEOUT_MS: u64 = 30_000
+const FLOOD_READ_PORTION: u64 = 10_000
+const FLOOD_CONNECT_TRIES: u64 = 30
+const FLOOD_CONNECT_PAUSE_MS: i64 = 500
+const FLOOD_CONTROL_SETTLE_NS: u64 = 200_000_000
+const FLOOD_DRAIN_MIN_NS: u64 = 20_000_000_000
+const FLOOD_DRAIN_MARGIN_NS: u64 = 15_000_000_000
+const FLOOD_POOL_EXTRA_NS: u64 = 120_000_000_000
+const FLOOD_CONSISTENCY_RUN: u64 = 0
+
+@derive(Copy, Eq)
+priv enum FloodSocketRole {
+    Storm(u64)
+    Commit(u64)
+    Control(u64)
+    Cancel
+}
+
+@derive(Copy, Eq)
+priv struct FloodTimer {
+    at: u64
+    storm_index: u64
+    generation: u64
+}
+
+priv struct FloodDriver {
+    pool: LoadPool
+    startup: Vec<u8>
+    sleep_suffix: str
+    roles: Map<u64, FloodSocketRole> = Map.new()
+    storm: Vec<FloodClient> = []
+    storm_sockets: Vec<u64> = []
+    commits: Vec<FloodCommitClient> = []
+    commit_sockets: Vec<u64> = []
+    controls: Vec<FloodControlClient> = []
+    control_sockets: Vec<u64> = []
+    retry_due: Vec<FloodTimer> = []
+    next_id: u64 = 1
+    is_running: bool = true
+    is_measuring_before: bool = false
+    before_durations: Vec<u64> = []
+    finished_at: Vec<u64> = []
+    flood_fates: Map<u64, FloodRowFate> = Map.new()
+    refused_53000: u64 = 0
+    other_errors: u64 = 0
+    lost_connections: u64 = 0
+}
+
+priv fn flood_health_trouble(stack: FaultStack) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    let answer = run_docker(fault_status_command(stack.project))
+    if answer.problem is .Some(why) { return .Some(why.clone()) }
+    let status = try { read_fault_status(answer.out)? } catch {
+        BadSuite { reason } => return .Some(reason),
+    }
+    if status.trouble is .Some(why) { return .Some(why.clone()) }
+    if status.data_trouble is .Some(why) { return .Some(why.clone()) }
+    let sample = try { take_sample(stack.statistics_port)? } catch {
+        BadSuite { reason } => return .Some(reason),
+        std.sys.IoError { kind, path } => return .Some("$path: $kind"),
+    }
+    if sample.is_calm(STACK_SERVERS) { .None } else { .Some("HAProxy sees ${sample.text()}") }
+}
+
+priv fn flood_wait_until_healthy(stack: FaultStack)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { LoadFailed }
+{
+    let since = std.sys.Clock.now()
+    while true {
+        let .Some(why) = flood_health_trouble(stack) else { return }
+        if std.sys.Clock.now() >= since + FAULT_HEALTHY_NS {
+            fail LoadFailed { reason: "the cluster was not healthy before the flood after ${show_ms(FAULT_HEALTHY_NS)}: $why" }
+        }
+        std.sys.Clock.sleep(std.time.millis((FAULT_LOOK_AGAIN_NS / NS_PER_MS).to_i64()))
+    }
+}
+
+priv fn flood_connect(port: u64) -> ReplayClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let target = WireTarget { host: "127.0.0.1", port, timeout: FLOOD_SQL_TIMEOUT_MS / 1000 }
+    provide { WireNet.Tcp(move target) } {
+        replay_connect("postgres", "postgres", FLOOD_SQL_TIMEOUT_MS)?
+    }
+}
+
+priv fn flood_connect_with_retries(port: u64) -> ReplayClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let last_reason = "could not connect"
+    for attempt in 0..FLOOD_CONNECT_TRIES {
+        try { return flood_connect(port)? } catch {
+            BadSuite { reason } => { last_reason = reason },
+        }
+        if attempt + 1 < FLOOD_CONNECT_TRIES {
+            std.sys.Clock.sleep(std.time.millis(FLOOD_CONNECT_PAUSE_MS))
+        }
+    }
+    fail BadSuite { reason: last_reason }
+}
+
+priv fn flood_query(mut client: ReplayClient, sql: str) -> ReplayAnswer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    provide { WireNet.Tcp(WireTarget {}) } { replay_query(mut client, sql)? }
+}
+
+priv fn flood_close_client(client: ReplayClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { WireNet.Tcp(WireTarget {}) } { replay_close(client) }
+}
+
+priv fn flood_exec_sql(mut client: ReplayClient, sql: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let answer = flood_query(mut client, sql)?
+    if !answer.code.is_empty() { fail BadSuite { reason: "$sql: ${answer.code} ${answer.message}" } }
+}
+
+priv fn flood_setup_tables(port: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let client = flood_connect_with_retries(port)?
+    defer flood_close_client(client)
+    flood_exec_sql(mut client, "DROP TABLE IF EXISTS flood")?
+    flood_exec_sql(mut client, "DROP TABLE IF EXISTS flood_commits")?
+    flood_exec_sql(mut client, "CREATE TABLE flood (id bigint PRIMARY KEY)")?
+    flood_exec_sql(mut client, "CREATE TABLE flood_commits (id bigint PRIMARY KEY)")?
+}
+
+priv fn flood_parse_single_u64(answer: ReplayAnswer, what: str) -> u64 fails { BadSuite } {
+    if !answer.code.is_empty() { fail BadSuite { reason: "$what failed: ${answer.code} ${answer.message}" } }
+    if answer.rows.len() != 1 || answer.rows[0].len() != 1 {
+        fail BadSuite { reason: "$what returned ${answer.rows.len()} rows" }
+    }
+    let .Some(text) = answer.rows[0][0].clone() else {
+        fail BadSuite { reason: "$what returned NULL" }
+    }
+    std.num.parse_u64(text) ?? fail BadSuite { reason: "$what returned \"$text\"" }
+}
+
+priv fn flood_read_table(port: u64, name: str) -> (Vec<u64>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let client = flood_connect_with_retries(port)?
+    defer flood_close_client(client)
+    let count_answer = flood_query(mut client, "SELECT count(*) FROM $name")?
+    let total_count = flood_parse_single_u64(count_answer, "SELECT count(*) FROM $name")?
+    let rows: Vec<u64> = []
+    let has_last = false
+    let last_id: u64 = 0
+    while true {
+        let sql = if has_last {
+            "SELECT id FROM $name WHERE id > $last_id ORDER BY id LIMIT $FLOOD_READ_PORTION"
+        } else {
+            "SELECT id FROM $name ORDER BY id LIMIT $FLOOD_READ_PORTION"
+        }
+        let answer = flood_query(mut client, sql)?
+        if !answer.code.is_empty() {
+            fail BadSuite { reason: "$sql failed: ${answer.code} ${answer.message}" }
+        }
+        for row in answer.rows {
+            if row.len() != 1 { fail BadSuite { reason: "$sql returned a row with ${row.len()} columns" } }
+            let .Some(text) = row[0].clone() else { fail BadSuite { reason: "$sql returned NULL id" } }
+            let id = std.num.parse_u64(text) ?? fail BadSuite { reason: "$sql returned id \"$text\"" }
+            rows.push(id)
+            last_id = id
+            has_last = true
+        }
+        if answer.rows.len() < FLOOD_READ_PORTION { break }
+    }
+    (rows, total_count)
+}
+
+priv fn flood_store_pids(project: str) -> Vec<(str, u64)>
+    needs { std.sys.Process }
+    fails { LoadFailed, BadSuite }
+{
+    let nodes = fault_store_nodes()
+    let args: Vec<str> = ["inspect", "--format", "{{.State.Pid}}"]
+    for node in nodes { args.push(fault_container(project, node)) }
+    let answer = run_docker(docker_command(args))
+    if answer.problem is .Some(problem) { fail LoadFailed { reason: problem.clone() } }
+    let lines = answer.out.trim().lines()
+    if lines.len() != nodes.len() {
+        fail BadSuite { reason: "docker listed ${lines.len()} FoundationDB processes, not ${nodes.len()}" }
+    }
+    let pids: Vec<(str, u64)> = []
+    for at in 0..nodes.len() {
+        let pid = std.num.parse_u64(lines[at].trim()) ?? fail BadSuite {
+            reason: "docker says the process of ${nodes[at]} is \"${lines[at].trim()}\"",
+        }
+        if pid == 0 { fail LoadFailed { reason: "${nodes[at]} is not running (pid 0)" } }
+        pids.push((nodes[at].clone(), pid))
+    }
+    pids
+}
+
+priv fn flood_wait_all_ok(mut pool: LoadPool, sockets: Vec<u64>, step: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed }
+{
+    let waiting: Set<u64> = Set.new()
+    for socket in sockets { let _ = waiting.insert(socket) }
+    while waiting.len() > 0 {
+        for news in pool.turn(pool.deadline)? {
+            if !waiting.remove(news.client) {
+                fail LoadFailed { reason: "unexpected event during $step: ${news.signal}" }
+            }
+            if news.signal != .Heard(.Answered("")) {
+                fail LoadFailed { reason: "$step failed: ${news.signal}" }
+            }
+        }
+    }
+}
+
+priv fn flood_event_of(pool: LoadPool, news: LoadNews) -> (FloodClientEvent, bool) {
+    match news.signal {
+        .Heard(.LoggedIn) => (.LoggedIn, false),
+        .Heard(.Answered(sqlstate)) => (.Answered(sqlstate.clone()), false),
+        .Heard(.Refused(sqlstate)) => (.Refused(sqlstate.clone()), true),
+        .Heard(.Broken(why)) => (.Broken(why.clone()), true),
+        .Closed => (.Closed(pool.sqlstate(news.client)), true),
+    }
+}
+
+priv fn FloodDriver.send_storm_query(mut driver: FloodDriver, index: u64, id: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    let socket = driver.storm_sockets[index]
+    let question = load_query("INSERT INTO flood VALUES ($id); ${driver.sleep_suffix}")?
+    driver.pool.ask(socket, question)?
+}
+
+priv fn FloodDriver.open_storm_socket(mut driver: FloodDriver, index: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let opened: Result<u64, std.sys.IoError> = try driver.pool.open(.Talks, driver.startup)
+    match opened {
+        .Ok(socket) => {
+            driver.storm_sockets[index] = socket
+            driver.roles.insert(socket, .Storm(index))
+        },
+        .Err(_) => {
+            let step = flood_client_step(mut driver.storm[index], mut driver.next_id, .Closed(""), driver.is_running)
+            if step.action is .Wait { delay_ns, generation } {
+                driver.retry_due.push(FloodTimer { at: now + delay_ns, storm_index: index, generation })
+            }
+        },
+    }
+}
+
+priv fn FloodDriver.apply_storm_step(
+    mut driver: FloodDriver, index: u64, step: FloodClientStep, now: u64, after: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    if step.note is .Some(note) { driver.flood_fates.insert(note.id, note.fate) }
+    if step.is_finished {
+        driver.finished_at.push(now)
+        if driver.is_measuring_before { driver.before_durations.push(after) }
+    }
+    if step.is_53000 { driver.refused_53000 += 1 }
+    if step.is_other_error { driver.other_errors += 1 }
+    if step.is_lost { driver.lost_connections += 1 }
+    match step.action {
+        .Nothing => (),
+        .Ask(id) => driver.send_storm_query(index, id)?,
+        .Wait { delay_ns, generation } => {
+            driver.retry_due.push(FloodTimer { at: now + delay_ns, storm_index: index, generation })
+        },
+        .Reconnect => driver.open_storm_socket(index, now),
+    }
+}
+
+priv fn FloodDriver.handle_news(mut driver: FloodDriver, news: LoadNews, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    let .Some(role) = driver.roles.lookup(news.client) else { return }
+    let (event, is_dead) = flood_event_of(driver.pool, news)
+    if is_dead {
+        driver.pool.forget(news.client)
+        let _ = driver.roles.remove(news.client)
+    }
+    match role {
+        .Cancel => (),
+        .Storm(index) => {
+            let step = flood_client_step(mut driver.storm[index], mut driver.next_id, event, driver.is_running)
+            driver.apply_storm_step(index, step, now, news.after)?
+        },
+        .Commit(index) => flood_commit_step(mut driver.commits[index], event),
+        .Control(index) => flood_control_note(mut driver.controls[index], event, now),
+    }
+}
+
+priv fn FloodDriver.turn(mut driver: FloodDriver, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let wake = until
+    for timer in driver.retry_due { wake = std.num.min(wake, timer.at) }
+    let ready = driver.pool.turn(wake)?
+    let now = std.sys.Clock.now()
+    for news in ready { driver.handle_news(news, now)? }
+    let after = std.sys.Clock.now()
+    for timer in std.mem.take(mut driver.retry_due) {
+        if timer.at > after {
+            driver.retry_due.push(timer)
+            continue
+        }
+        let step = flood_client_step(
+            mut driver.storm[timer.storm_index], mut driver.next_id, .TimerFired(timer.generation), driver.is_running,
+        )
+        driver.apply_storm_step(timer.storm_index, step, after, 0)?
+    }
+}
+
+priv fn FloodDriver.run_until(mut driver: FloodDriver, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    while std.sys.Clock.now() < until { driver.turn(until)? }
+}
+
+priv fn flood_run_deed(command: std.sys.Command, is_done: std.sync.Atomic<bool>) -> Deed
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let began_at = std.sys.Clock.now()
+    let answer = run_docker(command)
+    let ended_at = std.sys.Clock.now()
+    is_done.store(true, std.sync.Ordering.Release)
+    Deed { began_at, ended_at, answer }
+}
+
+priv fn FloodDriver.beside(mut driver: FloodDriver, move command: std.sys.Command) -> Deed
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { LoadFailed }
+{
+    let is_done = std.sync.Atomic.new<bool>(false)
+    let (stopped, deed): (Option<str>, Deed) = scope {
+        let worker = fork { flood_run_deed(command, is_done) }
+        let stopped: Option<str> = try {
+            while !is_done.load(std.sync.Ordering.Acquire) {
+                driver.turn(std.sys.Clock.now() + FLOOD_SLICE_NS)?
+            }
+            .None
+        } catch {
+            LoadFailed { reason } => .Some(reason),
+            BadSuite { reason } => .Some(reason),
+            std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        }
+        (stopped, std.tasks.Task.join_ok(move worker))
+    }
+    if stopped is .Some(reason) { fail LoadFailed { reason: reason.clone() } }
+    if deed.answer.problem is .Some(problem) { fail LoadFailed { reason: problem.clone() } }
+    deed
+}
+
+priv fn FloodDriver.send_cancel_wave(mut driver: FloodDriver, packets: Vec<Vec<u8>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    for packet in packets {
+        let socket = driver.pool.open(.Mute, packet)?
+        driver.roles.insert(socket, .Cancel)
+    }
+}
+
+priv fn FloodDriver.stop_and_drain(mut driver: FloodDriver, drain_timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    driver.is_running = false
+    driver.retry_due.clear()
+    for i in 0..driver.storm.len() {
+        if driver.storm[i].stage == .LoggingIn {
+            let socket = driver.storm_sockets[i]
+            driver.pool.forget(socket)
+            let _ = driver.roles.remove(socket)
+        }
+        flood_client_stop(mut driver.storm[i])
+    }
+    for socket in driver.control_sockets {
+        driver.pool.forget(socket)
+        let _ = driver.roles.remove(socket)
+    }
+    let end = std.sys.Clock.now() + drain_timeout_ns
+    while std.sys.Clock.now() < end {
+        let storm_done = driver.storm.all({ client => client.stage == .Idle })
+        let commits_done = driver.commits.all({ client => client.stage == .Done })
+        if storm_done && commits_done { return }
+        driver.turn(end)?
+    }
+    let pending_storm = driver.storm.count({ client => client.stage != .Idle })
+    let pending_commits = driver.commits.count({ client => client.stage != .Done })
+    if pending_storm > 0 || pending_commits > 0 {
+        fail LoadFailed {
+            reason: "after ${show_ms(drain_timeout_ns)} drain, $pending_storm storm queries and $pending_commits commits had no answer",
+        }
+    }
+}
+
+priv fn flood_check_consistency(project: str, mut table: LoadTable)
+    needs { std.sys.Clock, std.sys.Process }
+    fails { LoadFailed }
+{
+    let began = run_docker(consistency_begin_command(project, FLOOD_CONSISTENCY_RUN))
+    if began.problem is .Some(problem) { fail LoadFailed { reason: problem.clone() } }
+    let end = std.sys.Clock.now() + FAULT_CONSISTENT_NS
+    let state: ConsistencyState = .Running
+    while state is .Running && std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis((FAULT_LOOKS_APART_NS / NS_PER_MS).to_i64()))
+        let log = run_docker(consistency_log_command(project, FLOOD_CONSISTENCY_RUN))
+        if log.problem is .None { state = read_consistency(log.out) }
+    }
+    let ended = run_docker(consistency_end_command(project, FLOOD_CONSISTENCY_RUN))
+    if ended.problem is .Some(problem) { fail LoadFailed { reason: problem.clone() } }
+    let shown = match state {
+        .Running => "did not come to its end",
+        .Clean { shards } => "$shards shards are the same everywhere",
+        .Found(problems) => std.text.join(problems, "; "),
+    }
+    table.check("FoundationDB's consistency check", shown, "runs to its end and finds nothing", state is .Clean { .. })
+}
+
+priv fn flood_build_driver(
+    port: u64, deadline: u64,
+) -> (FloodDriver, Vec<Vec<u8>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let startup = load_startup("postgres")?
+    let pool = LoadPool.to_port(port, deadline)?
+    let total = FLOOD_CLIENTS + FLOOD_COMMIT_CLIENTS + FLOOD_CONTROL_CLIENTS
+    let all = try { log_in_clients(mut pool, total, startup)? } catch {
+        LoadFailed { reason } => {
+            pool.close_all()
+            fail LoadFailed { reason }
+        },
+        std.sys.IoError { kind, path } => {
+            pool.close_all()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let storm_sockets = all.slice(0, FLOOD_CLIENTS)
+    let commit_sockets = all.slice(FLOOD_CLIENTS, FLOOD_CLIENTS + FLOOD_COMMIT_CLIENTS)
+    let control_sockets = all.slice(FLOOD_CLIENTS + FLOOD_COMMIT_CLIENTS, total)
+    let cancel_packets: Vec<Vec<u8>> = []
+    let prep: Option<str> = try {
+        for socket in commit_sockets {
+            let (process, secret) = pool.key(socket)
+            cancel_packets.push(load_cancel(process, secret)?)
+        }
+        for socket in control_sockets {
+            let (process, secret) = pool.key(socket)
+            cancel_packets.push(load_cancel(process, secret)?)
+        }
+        let begin_query = load_query("BEGIN")?
+        for socket in commit_sockets { pool.ask(socket, begin_query)? }
+        flood_wait_all_ok(mut pool, commit_sockets, "commit BEGIN")?
+        for i in 0..commit_sockets.len() {
+            pool.ask(commit_sockets[i], load_query("INSERT INTO flood_commits VALUES (${i + 1})")?)?
+        }
+        flood_wait_all_ok(mut pool, commit_sockets, "commit INSERT")?
+        let control_query = load_query(wire.sleep_query(FLOOD_CONTROL_SLEEP_SECONDS))?
+        for socket in control_sockets { pool.ask(socket, control_query)? }
+        let settle_end = std.sys.Clock.now() + FLOOD_CONTROL_SETTLE_NS
+        while std.sys.Clock.now() < settle_end {
+            for news in pool.turn(settle_end)? {
+                fail LoadFailed { reason: "a client answered or closed before the flood began: ${news.signal}" }
+            }
+        }
+        .None
+    } catch {
+        LoadFailed { reason } => .Some(reason),
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+    }
+    if prep is .Some(reason) {
+        pool.close_all()
+        fail LoadFailed { reason: reason.clone() }
+    }
+    let roles: Map<u64, FloodSocketRole> = Map.new()
+    let storm: Vec<FloodClient> = []
+    for i in 0..storm_sockets.len() {
+        roles.insert(storm_sockets[i], .Storm(i))
+        storm.push(FloodClient {})
+    }
+    let commits: Vec<FloodCommitClient> = []
+    for i in 0..commit_sockets.len() {
+        roles.insert(commit_sockets[i], .Commit(i))
+        commits.push(FloodCommitClient { id: i + 1 })
+    }
+    let controls: Vec<FloodControlClient> = []
+    for i in 0..control_sockets.len() {
+        roles.insert(control_sockets[i], .Control(i))
+        controls.push(FloodControlClient {})
+    }
+    let driver = FloodDriver {
+        pool,
+        startup,
+        sleep_suffix: wire.sleep_query(FLOOD_SLEEP_SECONDS),
+        roles,
+        storm,
+        storm_sockets,
+        commits,
+        commit_sockets,
+        controls,
+        control_sockets,
+    }
+    (driver, cancel_packets)
+}
+
+priv fn flood_take_looks(pids: Vec<(str, u64)>) -> Vec<FaultLook> needs { std.sys.Fs, std.sys.Clock } {
+    let looks: Vec<FaultLook> = []
+    for entry in pids { looks.push(look_at_process(entry.1)) }
+    looks
+}
+
+priv fn flood_pair_looks(pids: Vec<(str, u64)>, first: Vec<FaultLook>, second: Vec<FaultLook>) -> Vec<FloodProcessLook> {
+    let looks: Vec<FloodProcessLook> = []
+    for i in 0..pids.len() {
+        looks.push(FloodProcessLook { node: pids[i].0.clone(), during: [first[i], second[i]] })
+    }
+    looks
+}
+
+priv fn flood_run_storm(
+    stack: FaultStack,
+    is_idle: bool,
+    mut driver: FloodDriver,
+    cancel_packets: Vec<Vec<u8>>,
+    pids: Vec<(str, u64)>,
+    drain_timeout_ns: u64,
+) -> FloodRecord
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    for i in 0..driver.storm.len() {
+        let id = flood_client_start(mut driver.storm[i], mut driver.next_id)
+        driver.send_storm_query(i, id)?
+    }
+
+    driver.run_until(std.sys.Clock.now() + FLOOD_WARM_UP_NS)?
+
+    let before_start = std.sys.Clock.now()
+    driver.is_measuring_before = true
+    driver.run_until(before_start + FLOOD_BEFORE_NS)?
+    let before_end = std.sys.Clock.now()
+    driver.is_measuring_before = false
+    let rate_before = per_second(driver.before_durations.len(), before_end - before_start)
+    let median_before_ns = load_spread(driver.before_durations).median
+
+    let plan = FaultPlan {
+        kind: .Freeze,
+        target: .Coordinator,
+        nodes: fault_store_nodes(),
+        peers: [],
+        length_ms: FLOOD_FREEZE_MS,
+    }
+    let pause_commands = fault_begin_commands(stack.project, plan, stack.nodes)?
+    let unpause_commands = fault_end_commands(stack.project, plan, stack.nodes)?
+    let freeze_started = if !is_idle {
+        driver.beside(pause_commands[0].clone())?.ended_at
+    } else {
+        std.sys.Clock.now()
+    }
+
+    driver.run_until(freeze_started + FAULT_TAKES_EFFECT_NS)?
+    let looks_first = flood_take_looks(pids)
+
+    driver.run_until(freeze_started + FLOOD_COMMIT_DELAY_NS)?
+    let commit_bytes = load_query("COMMIT")?
+    for i in 0..driver.commits.len() {
+        if flood_commit_send(mut driver.commits[i]) {
+            driver.pool.ask(driver.commit_sockets[i], commit_bytes)?
+        }
+    }
+
+    driver.run_until(freeze_started + FAULT_TAKES_EFFECT_NS + FAULT_LOOKS_APART_NS)?
+    let looks_second = flood_take_looks(pids)
+    let process_looks = flood_pair_looks(pids, looks_first, looks_second)
+
+    let first_cancel_at = freeze_started + FLOOD_COMMIT_DELAY_NS + FLOOD_CANCEL_AFTER_COMMIT_NS
+    driver.run_until(first_cancel_at)?
+    let commits_unanswered_at_cancel = driver.commits.count({ client => client.stage == .CommitSent })
+    for wave in 0..FLOOD_CANCEL_WAVES {
+        if wave > 0 { driver.run_until(first_cancel_at + wave * FLOOD_CANCEL_APART_NS)? }
+        driver.send_cancel_wave(cancel_packets)?
+    }
+
+    driver.run_until(freeze_started + FLOOD_FREEZE_NS)?
+    let freeze_end_from = std.sys.Clock.now()
+    let control_cancelled_in_freeze = flood_control_cancelled_before(driver.controls, freeze_end_from)
+    let freeze_end_until = if !is_idle {
+        driver.beside(unpause_commands[0].clone())?.ended_at
+    } else {
+        std.sys.Clock.now()
+    }
+
+    let seconds_after = FLOOD_RECOVERY_LIMIT_S + FLOOD_RECOVERY_WINDOW_S
+    driver.run_until(freeze_end_until + seconds_after * NS_PER_SECOND)?
+    let rates_after = flood_rates_by_second(driver.finished_at, freeze_end_until, seconds_after)
+
+    driver.stop_and_drain(drain_timeout_ns)?
+
+    let commits_fates: Map<u64, FloodRowFate> = Map.new()
+    let commits_57014: u64 = 0
+    for client in driver.commits {
+        commits_fates.insert(client.id, client.fate)
+        if client.got_57014 { commits_57014 += 1 }
+    }
+    FloodRecord {
+        rate_before,
+        median_before_ns,
+        refused_53000: driver.refused_53000,
+        other_errors: driver.other_errors,
+        lost_connections: driver.lost_connections,
+        freeze_ns: freeze_end_from.saturating_sub(freeze_started),
+        finished_in_freeze_silence: flood_count_in_silence(driver.finished_at, freeze_started, freeze_end_from),
+        rates_after,
+        process_looks,
+        commits_unanswered_at_cancel,
+        commits_57014,
+        commit_answers: flood_answers_text(driver.commits),
+        control_cancelled_in_freeze,
+        flood_table: FloodTableData { fates: std.mem.replace(mut driver.flood_fates, Map.new()) },
+        commits_table: FloodTableData { fates: commits_fates },
+    }
+}
+
+priv fn run_flood_scenario(stack: FaultStack, is_idle: bool, mut table: LoadTable)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let limits = server.Limits {}
+    table.note("server queue timeout", show_ms(limits.queue_timeout))
+    let drain_timeout_ns = std.num.max(FLOOD_DRAIN_MIN_NS, limits.queue_timeout + FLOOD_DRAIN_MARGIN_NS)
+    let recovery_max_ns = (FLOOD_RECOVERY_LIMIT_S + FLOOD_RECOVERY_WINDOW_S) * NS_PER_SECOND
+    let pool_limit_ns = FLOOD_WARM_UP_NS + FLOOD_BEFORE_NS + FLOOD_FREEZE_NS + recovery_max_ns
+        + drain_timeout_ns + FLOOD_POOL_EXTRA_NS
+
+    flood_wait_until_healthy(stack)?
+    flood_setup_tables(stack.port)?
+    let pids = flood_store_pids(stack.project)?
+    let (driver, cancel_packets) = flood_build_driver(stack.port, std.sys.Clock.now() + pool_limit_ns)?
+    let record = FloodRecord {}
+    let stopped: Option<str> = try {
+        record = flood_run_storm(stack, is_idle, mut driver, cancel_packets, pids, drain_timeout_ns)?
+        .None
+    } catch {
+        LoadFailed { reason } => .Some(reason),
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+    }
+    driver.pool.close_all()
+    if stopped is .Some(reason) { fail LoadFailed { reason: reason.clone() } }
+    let (flood_rows, flood_total) = flood_read_table(stack.port, "flood")?
+    let (commit_rows, commit_total) = flood_read_table(stack.port, "flood_commits")?
+    record.flood_table.rows = flood_rows
+    record.flood_table.total_count = .Some(flood_total)
+    record.commits_table.rows = commit_rows
+    record.commits_table.total_count = .Some(commit_total)
+
+    judge_flood_record(mut table, record)
+    flood_check_consistency(stack.project, mut table)?
+    let memory = run_docker(memory_command())
+    if memory.problem is .None {
+        table.note("memory of all containers", "${memory_of_project(stack.project, memory.out)} MiB")
+    }
+}
+
+pub fn play_flood(stack: FaultStack, is_idle: bool) -> LoadTable
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let table = LoadTable { name: "the flood" }
+    let started_at = std.sys.Clock.now()
+    let stopped: Option<str> = try {
+        run_flood_scenario(stack, is_idle, mut table)?
+        .None
+    } catch {
+        LoadFailed { reason } => .Some(reason),
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+    }
+    table.note("time", show_ms(std.sys.Clock.now() - started_at))
+    if stopped is .Some(reason) {
+        table.check("stopped early", reason.clone(), "the flood runs to its end", false)
+    }
+    table
+}

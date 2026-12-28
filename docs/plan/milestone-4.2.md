@@ -14,9 +14,9 @@ The same promises are tested twice: in simulation, which finds rare orders and r
 
 ## Exit criteria
 
-* [ ] Multi-node Blood DST partition gate passes across the fixed CI seed suite (plus an extended nightly randomized seed budget) with zero strict-serializability violations.
-* [ ] Real-cluster Jepsen-style partition and fault schedule holds all invariants across minority/majority splits, asymmetric blackholes, and process kills.
-* [ ] The harness finds a lost write and a write applied twice when each is built in on purpose.
-* [ ] After each fault run, FoundationDB's own consistency check (the `consistencycheck` role of `fdbserver`) runs to the end and finds nothing. So a wrong result can be blamed on the right program.
-* [ ] For every kind of FoundationDB process that is killed, the test records how long clients are stuck, from the last commit before to the first one after. The defaults for waiting in the queue and for repeating are longer than the usual pause. One user [measured about five seconds](https://forums.foundationdb.org/t/5077), although the recovery itself took less than half a second.
-* [ ] FoundationDB is frozen for a short time while more work arrives than the servers can do. Afterwards the rate of finished statements returns to what it was, without help. A commit that was cancelled after it was sent never gets `57014` ([ADR-0053](../decisions/0053-bounded-statement-queue.md)).
+* [x] Multi-node Blood DST partition gate passes across the fixed CI seed suite (plus an extended nightly randomized seed budget) with zero strict-serializability violations.
+* [x] Real-cluster Jepsen-style partition and fault schedule holds all invariants across minority/majority splits, asymmetric blackholes, and process kills.
+* [x] The harness finds a lost write and a write applied twice when each is built in on purpose.
+* [x] After each fault run, FoundationDB's own consistency check (the `consistencycheck` role of `fdbserver`) runs to the end and finds nothing. So a wrong result can be blamed on the right program.
+* [x] For every kind of FoundationDB process that is killed, the test records how long clients are stuck, from the last commit before to the first one after. The defaults for waiting in the queue and for repeating are longer than the usual pause. One user [measured about five seconds](https://forums.foundationdb.org/t/5077), although the recovery itself took less than half a second.
+* [x] FoundationDB is frozen for a short time while more work arrives than the servers can do. Afterwards the rate of finished statements returns to what it was, without help. A commit that was cancelled after it was sent never gets `57014` ([ADR-0053](../decisions/0053-bounded-statement-queue.md)).

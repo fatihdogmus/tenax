@@ -1,0 +1,202 @@
+namespace testkit
+
+pub const SQL_SESSIONS: u64 = 8
+pub const SQL_SIGNER: u64 = 9
+const SQL_ANSWER_MS: u64 = 60_000
+const SQL_PAUSE_MS: i64 = 200
+const SQL_TRIES: u64 = 3
+const SQL_SIGN_TRIES: u64 = 50
+const SQL_SLEEP_LEAST_MS: u64 = 50
+const SQL_SLEEP_MOST_MS: u64 = 250
+const SQL_RECONNECT_ONE_IN: u64 = 10
+const SQL_TAPE_STEP: u64 = 16
+const SQL_USER: str = "postgres"
+
+@derive(Copy)
+priv struct SqlOut {
+    errands: u64 = 0
+    changes: u64 = 0
+    rows: u64 = 0
+    names: u64 = 0
+    slots: u64 = 0
+}
+
+pub fn run_fault_sql(options: FaultSqlOptions) -> u8
+    needs { WireNet, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let schedule = options.schedule
+    let seed = options.seed
+    let tables = sql_tables(schedule)
+    if !sql_set_up(tables) {
+        std.sys.Stdio.eprintln("fault SQL clients: the tables could not be made")
+        return 1
+    }
+    let out = std.sync.Shared.new_mutex<SqlOut>(SqlOut {})
+    defer std.sync.Shared.release_mutex(move out)
+    sql_emit(out, .Began)?
+    let actors = SQL_SESSIONS + 1
+    let parts = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> Result<(), std.sys.IoError> {
+        try sql_actor(seed, schedule, tables, out, actor)
+    })
+    for part in move parts {
+        match move part {
+            .Ok(_) => (),
+            .Err(error) => fail error,
+        }
+    }
+    sql_final_read(tables, out)?
+}
+
+priv fn sql_emit(out: std.sync.Shared<std.sync.Mutex<SqlOut>>, line: SqlLine)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    out.with_mutex { mut held =>
+        match line {
+            .Errand(_) => { held.errands += 1 },
+            .Change(_) => { held.changes += 1 },
+            .Row(_) => { held.rows += 1 },
+            .NameFound { .. } => { held.names += 1 },
+            .SlotFound { .. } => { held.slots += 1 },
+            _ => (),
+        }
+        std.sys.Stdio.write_out("${std.json.encode(line)}\n")?
+    }
+}
+
+priv fn sql_calm_path(schedule: u64) -> str { "/data/calm/$schedule" }
+
+priv fn sql_tape_seed(seed: u64, schedule: u64, actor: u64) -> u64 {
+    order_seed(seed, schedule.wrapping_mul(SQL_TAPE_STEP).wrapping_add(actor))
+}
+
+priv fn sql_pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(SQL_PAUSE_MS)) }
+
+priv fn sql_dial() -> Option<ReplayClient> needs { WireNet, std.sys.Clock } {
+    try { .Some(replay_connect(SQL_USER, SQL_USER, SQL_ANSWER_MS)?) } catch { BadSuite { .. } => .None }
+}
+
+priv fn sql_link(mut link: Option<ReplayClient>) -> Option<ReplayClient> needs { WireNet, std.sys.Clock } {
+    let held = std.mem.replace(mut link, .None)
+    if held is .None { return sql_dial() }
+    held
+}
+
+priv fn sql_hang_up(mut link: Option<ReplayClient>) needs { WireNet } {
+    if link is .Some(client) { replay_close(client) }
+    link = .None
+}
+
+priv fn sql_ask(mut client: ReplayClient, statement: str) -> ReplayReply needs { WireNet, std.sys.Clock } {
+    try { replay_ask(mut client, statement)? } catch {
+        BadSuite { reason } => ReplayReply { answer: ReplayAnswer {}, lost: .Some(reason) },
+    }
+}
+
+priv fn sql_actor(seed: u64, schedule: u64, tables: SqlTables, out: std.sync.Shared<std.sync.Mutex<SqlOut>>, actor: u64)
+    needs { WireNet, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if actor == SQL_SESSIONS {
+        sql_changer(seed, schedule, tables, out)?
+    } else {
+        sql_session(seed, schedule, tables, out, actor)?
+    }
+}
+
+priv fn sql_session(seed: u64, schedule: u64, tables: SqlTables, out: std.sync.Shared<std.sync.Mutex<SqlOut>>, session: u64)
+    needs { WireNet, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let tape = std.tape.fresh(sql_tape_seed(seed, schedule, session))
+    let calm = sql_calm_path(schedule)
+    let link: Option<ReplayClient> = .None
+    let turn: u64 = 0
+    let number: u64 = 0
+    while !(std.sys.Fs.exists(calm)?) {
+        let errand = history.draw_errand(mut tape, turn)
+        turn += 1
+        let is_short = (errand is .Append { .. } | .Claim { .. }) && tape.pick(2) == 1
+        let pause = tape.uint_span(SQL_SLEEP_LEAST_MS, SQL_SLEEP_MOST_MS).to_i64()
+        for _ in 0..SQL_TRIES {
+            let job = history.Job { errand, name: "q$session-$number" }
+            number += 1
+            let told = sql_errand(mut link, tables, out, session, job, is_short)?
+            if told is .None { pause = SQL_PAUSE_MS }
+            if told != .Some(history.Told.Conflict) { break }
+        }
+        if tape.pick(SQL_RECONNECT_ONE_IN) == 0 { sql_hang_up(mut link) }
+        std.sys.Clock.sleep(std.time.millis(pause))
+    }
+    let signing = history.Errand.Sign { writer: SQL_SIGNER, session }
+    for attempt in 0..SQL_SIGN_TRIES {
+        let job = history.Job { errand: signing, name: "q$session-$number" }
+        number += 1
+        let told = sql_errand(mut link, tables, out, session, job, false)?
+        if told == .Some(history.Told.Committed) { break }
+        if attempt + 1 < SQL_SIGN_TRIES { sql_pause() }
+    }
+    sql_hang_up(mut link)
+}
+
+priv fn sql_errand(
+    mut link: Option<ReplayClient>, tables: SqlTables, out: std.sync.Shared<std.sync.Mutex<SqlOut>>, session: u64,
+    job: history.Job, is_short: bool,
+) -> Option<history.Told>
+    needs { WireNet, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let .Some(client) = sql_link(mut link) else { return .None }
+    let began = std.sys.Clock.now()
+    let end = if is_short { sql_short(mut client, tables, job) } else { sql_block(mut client, tables, job) }
+    let told = end.told
+    let errand = sql_errand_of(job, session, began, std.sys.Clock.now(), is_short, end)
+    if end.is_usable { link = .Some(move client) } else { replay_close(client) }
+    sql_emit(out, .Errand(errand))?
+    .Some(told)
+}
+
+priv fn sql_short(mut client: ReplayClient, tables: SqlTables, job: history.Job) -> SqlEnded
+    needs { WireNet, std.sys.Clock }
+{
+    match job.errand {
+        .Append { list } => sql_appended(sql_ask(mut client, sql_short_append(tables, list, job.name)), list, job.name),
+        .Claim { slot } => sql_claimed(sql_ask(mut client, sql_claim(tables, job.name, slot)), slot, job.name),
+        _ => sql_block(mut client, tables, job),
+    }
+}
+
+priv fn sql_block(mut client: ReplayClient, tables: SqlTables, job: history.Job) -> SqlEnded
+    needs { WireNet, std.sys.Clock }
+{
+    let steps: Vec<history.Step> = []
+    let begun = sql_ask(mut client, "BEGIN")
+    if begun.lost is .Some(_) || begun.answer.tag != "BEGIN" { return sql_cut_short(mut client, "BEGIN", begun, steps) }
+    loop {
+        let .Some(act) = history.next_act(job, steps) else { break }
+        let statement = sql_statement(tables, act)
+        let reply = sql_ask(mut client, statement)
+        let is_answered = reply.lost is .None && reply.answer.code.is_empty()
+        let step: Option<history.Step> = if is_answered { sql_step(act, reply.answer) } else { .None }
+        match step {
+            .Some(found) => steps.push(found.clone()),
+            .None => return sql_cut_short(mut client, statement, reply, steps),
+        }
+    }
+    let committed = sql_ask(mut client, "COMMIT")
+    let told = sql_told(committed, "COMMIT", true)
+    let is_odd = committed.lost is .None && committed.answer.code.is_empty() && told is .Failed
+    let complaint: Option<str> = if is_odd { .Some(sql_complaint("COMMIT", committed)) } else { .None }
+    SqlEnded { told, steps, code: committed.answer.code.clone(), complaint, is_usable: committed.lost is .None }
+}
+
+priv fn sql_cut_short(mut client: ReplayClient, statement: str, reply: ReplayReply, steps: Vec<history.Step>) -> SqlEnded
+    needs { WireNet, std.sys.Clock }
+{
+    let is_usable = reply.lost is .None && sql_ask(mut client, "ROLLBACK").lost is .None
+    let code = reply.answer.code.clone()
+    if !code.is_empty() { return SqlEnded { told: sql_code_told(code), steps: steps.clone(), code, is_usable } }
+    if reply.lost is .Some(_) { return SqlEnded { told: .Failed, steps: steps.clone(), is_usable } }
+    SqlEnded { told: .RolledBack, steps: steps.clone(), complaint: .Some(sql_complaint(statement, reply)), is_usable }
+}

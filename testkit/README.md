@@ -668,6 +668,8 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--mistake needless-conflict` | Every third commit of user rows fails with a conflict that nothing caused |
 | `--mistake lost-range` | FoundationDB never hears which rows and index entries of user tables were read |
 | `--mistake wide-range` | A read of one row conflicts with every write to its table, and a read of an index entry with every write to its index |
+| `--mistake lost-write` | Now and then a commit is acknowledged without one row that it wrote to a user table |
+| `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
 
 A line of the file has the `read_version` of the failed transaction, `is_renewal` if it only wanted to renew its snapshot, and `ranges`: each range that
 conflicted, with its place in words and the `commits_of_this_server` that wrote into it later. `explained` is `false` if there is no such commit.
@@ -848,7 +850,7 @@ HAProxy's logs, without the servers' lines about single statements.
 ## Faults on a real cluster
 
 `faults` starts the containers of `compose.faults.yaml`: a FoundationDB of 14 processes that keeps two copies of everything, three servers behind
-HAProxy, and three writers. It then disturbs them while the writers and SQL clients work, and judges the record afterwards.
+HAProxy, three writers and a container of SQL clients. It then disturbs them while all of these work, and judges the records afterwards.
 
 ```
 blood build testkit.main -o testkit/out/testkit
@@ -856,13 +858,16 @@ blood build server.main -o testkit/out/tenax
 testkit/out/testkit faults
 testkit/out/testkit faults --seed 7 --only 3
 testkit/out/testkit faults --rounds 5
+testkit/out/testkit faults --part flood
 ```
 
 It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`. Its containers are removed at the
 end, and the next run removes what a killed one left. It opens many files, so raise the limit first if it is lower (`ulimit -n 4096`).
+Do not run more than two at a time: every container keeps an ARP entry for each other one, and the kernel limits those of the whole computer
+(`net.ipv4.neigh.default.gc_thresh3`).
 
 A round has 24 faults in 6 schedules, in an order that `--seed` draws. Each schedule has data of its own and is judged alone. `--only` runs one schedule of the
-round, and `--rounds` makes the run longer.
+round, and `--rounds` makes the run longer. The [flood](#the-flood) comes last. `--part schedules` and `--part flood` run only one of the two.
 
 | Fault | What it does | Who is hit |
 |---|---|---|
@@ -874,22 +879,47 @@ round, and `--rounds` makes the run longer.
 | `deafen` | What is sent to the node vanishes. The others still hear it | A server and a writer |
 | `refuse` | Sending fails at once with an error, in both directions | A storage server or the cluster controller |
 
-The writers use `tenax-txn` directly. They move money between accounts and append to lists. The SQL clients only ask for values.
+The writers use `tenax-txn` directly, and the SQL clients write through HAProxy. Both do the errands of `history/errand.blood`, as the
+[simulation of whole servers](../docs/testing.md#the-simulation-of-whole-servers) does: they move money between accounts, append to lists and claim slots that
+only one can have. Meanwhile one SQL client adds and drops a column, a unique index and a table. More SQL clients, the visitors, only ask for values.
 
 | What is checked | What must hold |
 |---|---|
 | Each fault | It took effect, in the chosen direction only, and was over afterwards. A fault without effect fails the run |
-| The record | The [history checker](../docs/testing.md#the-history-checker) finds nothing, with the place of each commit in FoundationDB's order |
+| The writers' record | The [history checker](../docs/testing.md#the-history-checker) finds nothing, with the place of each commit in FoundationDB's order |
+| The SQL clients' record | Its transactions have [one strict order](../docs/testing.md#records-without-versionstamps), worked out from the values that they read |
 | The money | The sum never changes, neither at the end nor in any audit |
 | The lists | Every acknowledged append is there, once, and nothing is there that nobody sent |
+| The slots | Each has one owner, who was told so or may have landed. Whoever was refused was refused by an owner |
+| The schema | Every object is there or not as the changes say, and each index names exactly what the rows hold |
 | A minority | Its writer commits nothing while it is cut off, and the others go on |
-| The SQL clients | Nobody gets a wrong answer, and nobody is troubled while there is no fault |
+| The visitors | Nobody gets a wrong answer, and nobody is troubled while there is no fault |
 | FoundationDB | Its own `consistencycheck` comes to its end after each schedule and finds nothing |
 
-At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated.
+At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated,
+if any pause is longer than the default of `tenax.queue_timeout`, or if no commit of the whole run was left in doubt.
 
-`--mistake` builds in a mistake, and the run must fail: `lost` drops one acknowledged write, `twice` applies one transaction a second time, and `idle` leaves
-out every fault.
+### The flood
+
+Many more clients than the servers can serve at once write and sleep, and then every process of FoundationDB stands still for some seconds. Nobody helps
+afterwards.
+
+| What is checked | What must hold |
+|---|---|
+| The load | Statements wait before the freeze, and none finishes during it |
+| The rate | It soon returns to most of what it was, and is still there at the end |
+| Cancelled commits | Commits are sent while nothing answers, and then cancelled. None is told `57014`, which would mean that nothing happened. Sleeping statements cancelled at the same moment are told so, which shows that the requests arrive |
+| The rows | Every acknowledged row is there once, and no refused one |
+
+### Mistakes on purpose
+
+`--mistake` builds in a mistake, and the run succeeds only if a judge that must find it does:
+
+| Mistake | What it does |
+|---|---|
+| `lost`, `twice` | A writer drops one acknowledged write, or applies one transaction a second time |
+| `server-lost`, `server-twice` | The three servers run [`testkit serve`](#a-server-for-tests) with `lost-write` or `done-twice` |
+| `idle` | Every fault is left out, also the freeze of the flood |
 
 ## The simulated store against FoundationDB
 
@@ -1148,7 +1178,10 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
   which it reports much later.
 - A writer writes down what it is about to commit before it does. So the record still says what a killed writer had sent, and the checker takes such a
   transaction for one whose outcome nobody knows.
-- Each commit also writes a key with its versionstamp. That is how the checker knows the order of the commits, and whether a transaction landed twice.
+- Each commit of a writer also writes a key with its versionstamp. That is how the checker knows the order of the commits, and whether a transaction landed
+  twice. SQL has no such stamp, so every value that an SQL client writes names its errand, and the order follows from who read whose value.
+- The commits of the flood are cancelled a few seconds after they were sent. A commit may first wait for a helper that renews its snapshot, and a cancel in
+  that time rightly gets `57014`.
 - The data is in memory. FoundationDB stops itself if a disk is slow, and the run would show that instead of the faults.
 
 **The simulated store against FoundationDB** (`store_*.blood`)
