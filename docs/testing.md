@@ -162,7 +162,7 @@ A test that passes takes one path through the code. With other internal settings
 
 * In simulation and property tests the values are drawn from the `std.Tape`, and 0 means the production value. A failure so shrinks to the one setting that matters.
 * `testkit` runs the milestone's regression files again under each of these: the smallest sizes, and every autocommit statement forced to retry once. Each statement must give the same result as in the normal run. Only sequence numbers may differ, because a retry leaves gaps.
-* These settings are given by the tests. The released server has no switch for them.
+* These settings are given by the tests. The released server has no switch for them, only [`testkit serve`](../testkit/README.md#a-server-for-tests) has.
 
 ## Regression tiers
 
@@ -192,10 +192,10 @@ Milestone 5 also builds [what real applications need](plan/milestone-5.5.md), su
 
 Records: [ADR-0052](decisions/0052-isolation-suites.md), [ADR-0050](decisions/0050-serial-order.md), [ADR-0060](decisions/0060-judge-tenax-by-commit-order.md)
 
-Two more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, and 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md). PostgreSQL's own `isolationtester` runs both. They have their own scoreboards and count in no tier. The [plan](plan/README.md) says from which milestone Tenax must pass which of them.
+Three more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md), and copies of the specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders), adapted in `testkit/isolation/` so that the order of the commits can judge them. PostgreSQL's own `isolationtester` runs all of them. They have their own scoreboards and count in no tier. The [plan](plan/README.md) says from which milestone Tenax must pass which of them.
 
 * **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
-* **Serial orders:** For Hermitage, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
+* **Serial orders:** For Hermitage and the adapted specs, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
 * **Stricter for Tenax, from Milestone 3:** The order must be the one in which the transactions committed. One that only read takes its place at its first statement, or at its last [renewal](transactions.md#renewing-the-snapshot). And every `40001` must have a reason: after the failed transaction began, another session committed a transaction that wrote. So a stale read that changes a result fails, and so does a conflict that nothing can explain. A conflict with an unrelated write still passes here, so the next two rules cover it.
 * **FoundationDB names the cause, from Milestone 3:** In tests, the [wrapper around `KvStore`](#the-history-checker) switches on `report_conflicting_keys`. For each conflict FoundationDB then says which of the recorded ranges were hit. The test names the table or index, and finds the commit that wrote there. If there is none, that is a bug. The report can leave out some ranges, but those it names were really hit. A transaction that is too old gets no report.
 * **Needless conflicts, from Milestone 3:** For every kind of plan, two transactions touch rows that have nothing to do with each other, at the same time. Both must commit. A second test changes a row that the first one depends on, also one that was filtered out, and exactly one must commit. The nightly run counts `40001` errors per workload, and a rise is reported like a loss of speed.

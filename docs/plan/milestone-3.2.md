@@ -18,11 +18,11 @@
 
 ## Exit criteria
 
-* [ ] Generated SQL of several sessions, with savepoints and failing statements, agrees with its replay on PostgreSQL. The replay fails when a conflict range is left out on purpose.
+* [x] Generated SQL of several sessions, with savepoints and failing statements, agrees with its replay on PostgreSQL. The replay fails when a conflict range is left out on purpose.
 * [x] [Every order of two small transactions](../testing.md#simulation-generated-input-and-model-checking) runs again as SQL statements, and each result fits the order of the commits.
-* [ ] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
-* [ ] Transactions that touch unrelated rows never conflict, for every kind of plan that exists by now.
-* [ ] In tests, every `40001` from a conflict names the table or index that was hit, and the commit that wrote there ([isolation tests](../testing.md#isolation-tests)). The check fails when a statement records a range it did not need.
+* [x] Two transactions that `SELECT ... FOR UPDATE` the same row never both commit.
+* [x] Transactions that touch unrelated rows never conflict, for every kind of plan that exists by now.
+* [x] In tests, every `40001` from a conflict names the table or index that was hit, and the commit that wrote there ([isolation tests](../testing.md#isolation-tests)). The check fails when a statement records a range it did not need.
 * [x] On a real cluster, a transaction that stays open for 30 seconds commits when nobody changed what it read, and gets `40001` when somebody did. The simulation finds a wrong result when a transaction continues at the helper's own version, and when a row read during the helper is kept without a check.
 * [x] After the renewal of a writing transaction has failed, every statement that touches data fails with `40001`, and so does `COMMIT`, also after `ROLLBACK TO SAVEPOINT`. PostgreSQL 18 answers the same in the [scenario of ADR-0071](../decisions/0071-a-lost-snapshot-stays-lost.md).
 * [x] A result that fits into the buffer reaches a client that reads for longer than five seconds. A larger one arrives completely or ends with an error, also when it is fetched in portions.

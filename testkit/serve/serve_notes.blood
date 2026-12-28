@@ -1,0 +1,205 @@
+namespace testkit
+
+const SERVE_CONFLICT: i32 = 1020
+const SERVE_KEPT_VERSIONS: i64 = 10_000_000
+const SERVE_STALE_NS: u64 = 1_000_000_000
+const SERVE_NEEDLESS_EVERY: u64 = 3
+const SERVE_STAMP_OFFSET_BYTES: u64 = 4
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum ServeMistake { None, StaleRead, NeedlessConflict, LostRange, WideRange }
+
+pub struct ServeOpen {
+    priv id: u64
+    priv version: i64 = 0
+    pub asks_for_conflicts: bool = false
+    priv reads: Vec<storage.Span> = []
+    priv writes: Vec<storage.Span> = []
+    priv stamped: Vec<Vec<u8>> = []
+}
+
+pub struct ServeSent {
+    priv number: u64
+    pub is_refused: bool
+    pub open: ServeOpen
+}
+
+priv struct ServeFailure {
+    read_version: i64
+    is_renewal: bool
+    ranges: Vec<storage.Span>
+    waits_for: Vec<u64>
+}
+
+@derive(Copy)
+priv struct ServeStale {
+    version: i64
+    landed_at: u64
+}
+
+pub struct ServeNotes {
+    priv mistake: ServeMistake
+    priv open: Vec<ServeOpen> = []
+    priv in_flight: Vec<u64> = []
+    priv next_number: u64 = 0
+    priv commits: Vec<ServeCommit> = []
+    priv newest: i64 = 0
+    priv failures: Vec<ServeFailure> = []
+    priv stale: Option<ServeStale> = .None
+    priv user_commits: u64 = 0
+}
+
+pub fn serve_notes(mistake: ServeMistake) -> std.sync.Shared<std.sync.Mutex<ServeNotes>> {
+    std.sync.Shared.new_mutex<ServeNotes>(ServeNotes { mistake })
+}
+
+priv fn serve_writes_user_rows(spans: Vec<storage.Span>) -> bool {
+    spans.any({ span => serve_is_user_key(span.begin) })
+}
+
+priv fn serve_is_data(key: [u8]) -> bool {
+    match serve_place(key) {
+        .Table { .. } | .Index { .. } | .ReferenceKey { .. } | .ChildrenKey { .. } | .CommitMarker | .RenewalKey => true,
+        _ => false,
+    }
+}
+
+priv fn serve_is_renewal(spans: Vec<storage.Span>) -> bool {
+    spans.len() == 1 && serve_place(spans[0].begin) is .RenewalKey
+}
+
+priv fn serve_stamped_key(template: [u8], stamp: [u8]) -> Vec<u8> {
+    let end = template.len() - SERVE_STAMP_OFFSET_BYTES
+    let at = std.bytes.load_u32_le(template, end).to_u64()
+    let key = template[0..at].to_vec()
+    key.push_bytes(stamp)
+    key.push_bytes(template[at + storage.STAMP_BYTES..end])
+    key
+}
+
+priv fn serve_widened(span: storage.Span) -> storage.Span {
+    let whole = serve_whole(span.begin)
+    if store_is_less(whole.end, span.end) { whole.end = span.end.clone() }
+    whole
+}
+
+priv fn ServeNotes.place_of(notes: ServeNotes, id: u64) -> Option<u64> {
+    notes.open.find_index({ open => open.id == id })
+}
+
+pub fn ServeNotes.begins(mut notes: ServeNotes, id: u64, version: i64, asks_for_conflicts: bool) {
+    notes.open.push(ServeOpen { id, version, asks_for_conflicts })
+}
+
+pub fn ServeNotes.writes(mut notes: ServeNotes, id: u64, begin: [u8], end: [u8]) {
+    if !store_is_less(begin, end) { return }
+    if notes.place_of(id) is .Some(at) {
+        notes.open[at].writes.push(storage.Span { begin: begin.to_vec(), end: end.to_vec() })
+    }
+}
+
+pub fn ServeNotes.mutates(mut notes: ServeNotes, id: u64, atomic: storage.Atomic, key: [u8]) {
+    if !(atomic is .SetVersionstampedKey) { return notes.writes(id, key, store_after(key)) }
+    if notes.place_of(id) is .Some(at) { notes.open[at].stamped.push(key.to_vec()) }
+}
+
+pub fn ServeNotes.claims_read(mut notes: ServeNotes, id: u64, begin: [u8], end: [u8]) -> Option<storage.Span> {
+    let span = storage.Span { begin: begin.to_vec(), end: end.to_vec() }
+    if store_is_less(begin, end) && notes.place_of(id) is .Some(at) { notes.open[at].reads.push(span.clone()) }
+    if !serve_is_user_key(begin) { return .Some(span) }
+    match notes.mistake {
+        .LostRange => .None,
+        .WideRange => .Some(serve_widened(span)),
+        .None | .StaleRead | .NeedlessConflict => .Some(span),
+    }
+}
+
+pub fn ServeNotes.forgets(mut notes: ServeNotes, id: u64) { notes.open.retain({ open => open.id != id }) }
+
+pub fn ServeNotes.sends(mut notes: ServeNotes, id: u64) -> ServeSent {
+    let number = notes.next_number
+    notes.next_number += 1
+    notes.in_flight.push(number)
+    let open = notes.take(id) ?? ServeOpen { id }
+    let is_refused = notes.refuses(open)
+    ServeSent { number, is_refused, open }
+}
+
+priv fn ServeNotes.take(mut notes: ServeNotes, id: u64) -> Option<ServeOpen> {
+    let at = notes.place_of(id) ?? return .None
+    notes.open.try_remove(at)
+}
+
+priv fn ServeNotes.refuses(mut notes: ServeNotes, open: ServeOpen) -> bool {
+    if notes.mistake != .NeedlessConflict || !serve_writes_user_rows(open.writes) { return false }
+    notes.user_commits += 1
+    if notes.user_commits % SERVE_NEEDLESS_EVERY != 0 { return false }
+    for range in open.reads {
+        if !serve_writers(notes.commits, open.version, range).is_empty() { return false }
+    }
+    true
+}
+
+pub fn ServeNotes.hears(
+    mut notes: ServeNotes,
+    sent: ServeSent,
+    result: Result<Option<storage.Commit>, storage.CommitError>,
+    now: u64,
+) -> Vec<ServeFinding> {
+    let number = sent.number
+    notes.in_flight.retain({ other => other != number })
+    match result {
+        .Ok(landed) => if landed is .Some(commit) { notes.lands(sent.open, commit, now) },
+        .Err(failed) => if failed.error.code == SERVE_CONFLICT {
+            notes.failures.push(ServeFailure {
+                read_version: sent.open.version,
+                is_renewal: serve_is_renewal(sent.open.writes),
+                ranges: failed.conflicts.clone(),
+                waits_for: notes.in_flight.clone(),
+            })
+        } else {
+            notes.stale = .None
+        },
+    }
+    for failure in mut notes.failures { failure.waits_for.retain({ other => other != number }) }
+    notes.settles()
+}
+
+priv fn ServeNotes.lands(mut notes: ServeNotes, open: ServeOpen, commit: storage.Commit, now: u64) {
+    let spans = open.writes.clone()
+    for template in open.stamped { spans.push(store_point(serve_stamped_key(template, commit.stamp))) }
+    notes.newest = std.num.max(notes.newest, commit.version)
+    let is_newest = commit.version == notes.newest
+    if notes.mistake == .StaleRead && is_newest && serve_writes_user_rows(spans) {
+        notes.stale = .Some(ServeStale { version: commit.version - 1, landed_at: now })
+    }
+    notes.commits.push(ServeCommit { version: commit.version, spans })
+    let oldest = notes.newest - SERVE_KEPT_VERSIONS
+    notes.commits.retain({ kept => kept.version >= oldest })
+}
+
+priv fn ServeNotes.settles(mut notes: ServeNotes) -> Vec<ServeFinding> {
+    let findings: Vec<ServeFinding> = []
+    for failure in notes.failures {
+        if !failure.waits_for.is_empty() { continue }
+        let ranges: Vec<ServeExplained> = []
+        for range in failure.ranges {
+            let writers = serve_writers(notes.commits, failure.read_version, range)
+            ranges.push(ServeExplained { range: range.clone(), writers })
+        }
+        findings.push(ServeFinding { read_version: failure.read_version, is_renewal: failure.is_renewal, ranges })
+    }
+    notes.failures.retain({ failure => !failure.waits_for.is_empty() })
+    findings
+}
+
+pub fn ServeNotes.take_stale_version(mut notes: ServeNotes, now: u64) -> Option<i64> {
+    let .Some(stale) = notes.stale else { return .None }
+    notes.stale = .None
+    if now > stale.landed_at + SERVE_STALE_NS { return .None }
+    for commit in notes.commits {
+        if commit.version <= stale.version { continue }
+        if !commit.spans.all({ span => serve_is_data(span.begin) }) { return .None }
+    }
+    .Some(stale.version)
+}

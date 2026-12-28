@@ -3,11 +3,13 @@ namespace testkit
 const REGRESS: str = "third_party/postgres-regress"
 const ISOLATION: str = "third_party/postgres-isolation"
 const HERMITAGE: str = "testkit/hermitage"
+const ADAPTED: str = "testkit/isolation"
+const BORROWED: str = "third_party/borrowed"
 const COCKROACH_WIRE: str = "third_party/cockroach-wire"
 const WIRE: str = "testkit/wire"
 const WIRE_SELF_TEST: str = "testkit/selftest/wire"
 const CATALOG_DIRECTORY: str = "third_party/postgres-catalog"
-const VENDORED: [str; 4] = [REGRESS, ISOLATION, COCKROACH_WIRE, CATALOG_DIRECTORY]
+const VENDORED: [str; 5] = [REGRESS, ISOLATION, BORROWED, COCKROACH_WIRE, CATALOG_DIRECTORY]
 const TIERS: str = "testkit/tiers.toml"
 const LEDGER: str = "testkit/ledger.toml"
 const AUDIT: str = "docs/audit/regression-features.md"
@@ -40,6 +42,8 @@ pub enum Command {
     Load(LoadOptions)
     /// Measure tenax and PostgreSQL 18.6 with the same statements, and save the results in docs/benchmarks.
     Bench(BenchOptions)
+    /// Serve clients as tenax does, for tests: name the cause of every conflict, and make a mistake on purpose.
+    Serve(ServeOptions)
     /// Check that two tenax servers on one FoundationDB cluster share rows, cancel requests and long transactions.
     Cluster(ClusterOptions)
     /// Check that clients are served at one address while servers stop, vanish and join. Needs Docker.
@@ -85,11 +89,18 @@ pub enum Command {
 }
 
 @derive(Copy, Eq, cli.Value)
-pub enum SuiteName { Regress, Isolation, Hermitage }
+pub enum SuiteName { Regress, Isolation, Hermitage, Adapted, Borrowed }
+
+pub fn tool_of(suite: SuiteName) -> Tool {
+    match suite {
+        .Regress | .Borrowed => .Psql,
+        .Isolation | .Hermitage | .Adapted => .Isolationtester,
+    }
+}
 
 @derive(cli.Command)
 pub struct RunOptions {
-    @cli.Command(help: "PostgreSQL's regression tests, its isolation tests, or the Hermitage scenarios")
+    @cli.Command(help: "PostgreSQL's regression tests, its isolation tests, the Hermitage scenarios, the isolation tests adapted for Tenax, or the scenarios borrowed from other databases")
     suite: SuiteName = .Regress,
     @cli.Command(help: "Run the tests of a group at the same time, as PostgreSQL's schedule allows")
     parallel: bool = false,
@@ -107,7 +118,7 @@ pub struct RunOptions {
     user: str = "postgres",
     @cli.Command(help: "Seconds one test may take")
     timeout: u64 = 300,
-    @cli.Command(help: "Start this tenax program and run PostgreSQL's regression tests against it, one at a time")
+    @cli.Command(help: "Start this tenax program and run the tests against it, one at a time")
     tenax: str = "",
     @cli.Command(help: "Use the FoundationDB cluster of this file, and start none. Only with --tenax")
     cluster_file: str = "",
@@ -115,6 +126,16 @@ pub struct RunOptions {
     record: bool = false,
     @cli.Command(help: "Show the rate of this scoreboard.json of testkit queries beside the others. Only with --tenax")
     queries: str = "",
+    @cli.Command(help: "Run only the tests of Tier A, and those whose tables they need. Only with --tenax")
+    tier_a: bool = false,
+    @cli.Command(help: "Check that a commit explains every conflict. Only with --tenax testkit/out/testkit, like the next three")
+    causes: bool = false,
+    @cli.Command(help: "Run with the smallest internal sizes")
+    smallest_sizes: bool = false,
+    @cli.Command(help: "Force every statement that may be repeated to repeat once")
+    retry_once: bool = false,
+    @cli.Command(help: "Build a mistake in on purpose, and succeed only if the judge of the serial orders finds it")
+    mistake: ServeMistake = .None,
     @cli.Command(positional: true, help: "Run only these tests. Most need others to run before them")
     tests: Vec<str>,
 }
@@ -409,6 +430,8 @@ pub struct ReplayOptions {
     orders: bool = false,
     @cli.Command(help: "Run only the case of this number. Only with --orders")
     case: u64 = 0,
+    @cli.Command(help: "Build a mistake in on purpose, and succeed only if it is found. Only with --tenax testkit/out/testkit")
+    mistake: ServeMistake = .None,
 }
 
 @derive(cli.Command)
@@ -511,6 +534,25 @@ pub fn main() -> u8
                 provide { std.tasks.PoolTasks } {
                     with_own_fdb(BENCH_FDB_ROOM, { cluster => run_bench(options, cluster)? })?
                 }
+            },
+            .Serve(options) => try {
+                provide {
+                    std.tasks.PoolTasks, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, parser_ffi.OsCalls.Real, parser_ffi.OsLib,
+                    fdb_ffi.Fdb,
+                } {
+                    let zones = server.OpenZones.new(server.zone_files(server.ZONE_FOLDER)?)
+                    defer server.OpenZones.release(move zones)
+                    provide { server.ZonesOnDisk(server.ZONE_FOLDER, zones) } {
+                        let server.ReadyToStart { program, cluster } = server.prepare(options.released)?
+                        provide { fdb_ffi.FdbStore(options.released.fdb_library, cluster, program.store_sizes()) } {
+                            run_serve(options, move program)?
+                        }
+                    }
+                }
+            } catch {
+                server.BadStart { message } => report(message),
+                storage.KvError { code } => report(store_opening_problem(code, options.released.fdb_library)),
+                _ => ?,
             },
             .Cluster(options) => try {
                 let sizes = fdb_ffi.FdbSizes { open_transactions: CLUSTER_OPEN_TRANSACTIONS }
@@ -692,11 +734,14 @@ priv fn run(options: RunOptions) -> u8
     fails { std.sys.IoError, BadSuite, NotReady }
 {
     if check_all_vendored()? != 0 { return 1 }
-    let (dir, tool, title, counted) = match options.suite {
-        .Regress => (REGRESS, Tool.Psql, "PostgreSQL regression", "Statements"),
-        .Isolation => (ISOLATION, Tool.Isolationtester, "PostgreSQL isolation", "Permutations"),
-        .Hermitage => (HERMITAGE, Tool.Isolationtester, "Hermitage", "Permutations"),
+    let (dir, title, counted) = match options.suite {
+        .Regress => (REGRESS, "PostgreSQL regression", "Statements"),
+        .Isolation => (ISOLATION, "PostgreSQL isolation", "Permutations"),
+        .Hermitage => (HERMITAGE, "Hermitage", "Permutations"),
+        .Adapted => (ADAPTED, "Adapted isolation tests", "Permutations"),
+        .Borrowed => (BORROWED, "Borrowed scenarios", "Statements"),
     }
+    let tool = tool_of(options.suite)
     let suite = load_suite(dir, tool)?
     let tiers: Map<str, str> = if options.suite == .Regress { load_tiers(TIERS, suite)? } else { Map.new() }
     let ledger_entries: u64 = if options.suite == .Regress { count_ledger(LEDGER, suite)? } else { 0 }
@@ -735,9 +780,9 @@ priv fn run(options: RunOptions) -> u8
     let board = Scoreboard { title, counted, versions, mode, ledger_entries, files, core: core_scores(judged, core), findings, unseen }
     std.sys.Fs.write("$out/regression.diffs", diffs.into_vec())?
     let summary = write_board(board, out)?
-    if !options.tenax.is_empty() { return judge_against_lists(options, suite, judged)? }
+    if !options.tenax.is_empty() && options.suite == .Regress { return judge_against_lists(options, suite, judged)? }
     let surprises: Vec<str> = []
-    if options.suite == .Hermitage {
+    if options.suite == .Hermitage || options.suite == .Adapted {
         let findings = check_against_oracle(Target { container: options.container.clone() }, suite, all, "$out/serial")?
         let table = findings_to_markdown(findings)
         std.sys.write_text("$out/scoreboard.md", "$summary\n$table")?

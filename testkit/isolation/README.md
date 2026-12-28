@@ -1,0 +1,22 @@
+# Adapted PostgreSQL isolation specs
+
+These are adapted copies of isolation test specs from PostgreSQL 18.6. They live under the PostgreSQL License; see COPYRIGHT.
+
+## What was changed
+
+- Each spec keeps its name and the comments that tell its story; setup and teardown SQL stays, each on one line.
+- A session setup BEGIN becomes a named step: b1, b2, b3 or b4, or b_foo for a named session; plain BEGIN becomes BEGIN ISOLATION LEVEL READ COMMITTED.
+- BEGIN ... READ ONLY DEFERRABLE becomes BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE, and BEGIN TRANSACTION forms become BEGIN ISOLATION LEVEL.
+- Where the original has its own BEGIN steps, they keep their names and places and none are added.
+- Steps keep their names and SQL on one line; ABORT becomes ROLLBACK, and SELECT * steps that can return several rows get an ORDER BY.
+- multiple-row-versions uses 1000 rows, replaces row numbers 1000000 and 500000 by 1000 and 500, and its final reads non-null txt ordered by id.
+- insert-conflict-do-nothing-2 uses the simple ints table and moves show after COMMIT to final.
+- insert-conflict-do-update-3 simplifies insert1; serializable-parallel puts SET debug_parallel_query in step s3set behind b3.
+- update-conflict-out writes each permutation on one line with its comments above.
+- A session final shows all rows of all tables, ordered completely; several tables use one SELECT with a constant table column, UNION ALL, text casts, and ORDER BY column number.
+- Permutations are written out explicitly with BEGIN steps first and final last.
+
+## Files
+
+- `specs/`: the adapted specs.
+- `expected/`: what PostgreSQL 18.6 prints for each adapted spec, recorded from the oracle.

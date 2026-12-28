@@ -60,7 +60,11 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit run test_setup boolean` | Runs only these. Most tests need `test_setup` first |
 | `testkit/out/testkit run --suite isolation` | Runs PostgreSQL's isolation tests instead |
 | `testkit/out/testkit run --suite hermitage` | Runs the Hermitage scenarios, and the [serial-order check](#the-serial-order-check) |
-| `testkit/out/testkit run --tenax PROGRAM` | Runs the regression tests [against Tenax](#the-regression-tests-against-tenax) |
+| `testkit/out/testkit run --suite adapted` | The same for PostgreSQL's isolation tests that were adapted for Tenax, in `isolation/` |
+| `testkit/out/testkit run --suite borrowed` | Runs the [scenarios borrowed from other databases](../docs/testing.md#borrowed-scenarios) |
+| `testkit/out/testkit run --tenax PROGRAM` | Runs the regression tests [against Tenax](#the-regression-tests-against-tenax), or with `--suite borrowed` those scenarios |
+| `testkit/out/testkit run --suite hermitage --tenax PROGRAM` | Runs an isolation suite [against Tenax](#the-stricter-rule-for-tenax): `isolation`, `hermitage` or `adapted` |
+| `testkit/out/testkit run --tenax testkit/out/testkit --smallest-sizes` | Runs the tests again [under other settings](#the-same-tests-under-other-settings): the smallest sizes, or `--retry-once` |
 | `testkit/out/testkit self-test` | Shows that the runner fails when it must |
 | `testkit/out/testkit check-vendored` | Checks that no vendored test was changed, added or deleted |
 | `testkit/out/testkit check-history` | Checks that [no passed statement was taken off its list](#no-statement-goes-backwards) |
@@ -76,6 +80,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit bench --tenax PROGRAM` | Measures Tenax and PostgreSQL 18.6 with [the same statements](../docs/benchmarks/README.md#run-the-benchmarks), and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
+| `testkit/out/testkit serve` | Serves clients as `tenax serve` does, [names the cause of every conflict](#a-server-for-tests) and can make mistakes on purpose |
 | `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
@@ -136,12 +141,29 @@ this computer's network, so that two such runs do not disturb each other. The or
 starts with `--login trust`, the databases `regression`, `postgres` and `template1`, the superuser `postgres`, the version of PostgreSQL 18.6 and the
 settings that `pg_regress` gives its database. The runner does not drop or create the database, because Tenax cannot.
 
-Only the regression suite runs this way, one test at a time, because Tenax does not wait for locks but reports `40001`, so the results of tests at the
-same time would depend on timing. So `--parallel`, `--host`, `--port`, `--user` and the other suites are refused.
+The tests run one at a time, because Tenax does not wait for locks but reports `40001`, so the results of tests at the
+same time would depend on timing. So `--parallel`, `--host`, `--port` and `--user` are refused. The isolation suites have
+[a rule of their own](#the-stricter-rule-for-tenax).
 
 The command does not ask that every test passes. It fails if a [statement goes backwards](#no-statement-goes-backwards), or if the program does not end
 with exit code 0 after `SIGTERM`. A run of a few tests is good for a quick look, but it can name statements that fail only because the tests before
 them did not run.
+
+### The same tests under other settings
+
+[The answers must stay the same](../docs/testing.md#the-same-tests-under-other-settings) when Tenax takes another path to them. Only [`testkit serve`](#a-server-for-tests) has these settings:
+
+```
+testkit/out/testkit run --tenax testkit/out/testkit --tier-a --smallest-sizes --out testkit/out/tenax-smallest
+testkit/out/testkit run --tenax testkit/out/testkit --tier-a --retry-once --out testkit/out/tenax-retry
+```
+
+`--tier-a` runs only the tests of Tier A, and those whose tables they need. A statement goes backwards here by the same lists as in the usual run, so
+`--record` is refused. Without `--tier-a`:
+
+- With the smallest sizes, `subselect` and `join` need `--timeout 3000`, and more than half an hour. On a computer that has too much to do, a statement can
+  fail with `transaction_timed_out`, because a [wait ends after ten seconds](../docs/transactions.md#renewing-the-snapshot).
+- With `--retry-once`, statements that show numbers from a sequence are reported, because a retry leaves gaps. The scripts `sequence` and `constraints` have some.
 
 ### What to fix next
 
@@ -188,8 +210,8 @@ question that fits such a server too: **could the transactions have run one afte
 3. If in one of these orders every read and the final rows are the same as before, the answer is `serial`. If not, it is `anomaly`.
 
 A transaction may fail with a conflict, but if none commits, the answer is `nothing committed`, which is never a success. Anything else, such as
-another error or a step that did not run, is a `problem`. `serial_orders.toml` says which answers are not `serial`; `run` fails if an answer
-differs from it.
+another error or a step that did not run, is a `problem`. `serial_orders.toml` says which answers are not `serial`, for a whole level or as a list with
+one answer for each of its permutations; `run` fails if an answer differs from it.
 
 The list describes PostgreSQL. Tenax must get `serial` at every level, because all its levels are strictly serializable.
 
@@ -199,6 +221,41 @@ What the check cannot see:
 - A needless conflict, as long as one transaction commits.
 - How many rows a statement changed, because `isolationtester` does not print it. Add `RETURNING` to a step where it matters.
 - The SQLSTATE, which `isolationtester` does not print. It goes by the message, `could not serialize access`.
+
+### The stricter rule for Tenax
+
+```
+testkit/out/testkit run --suite hermitage --tenax testkit/out/tenax --out testkit/out/tenax-hermitage
+testkit/out/testkit run --suite adapted --tenax testkit/out/tenax --out testkit/out/tenax-adapted
+testkit/out/testkit run --suite isolation --tenax testkit/out/tenax --out testkit/out/tenax-isolation
+```
+
+For Tenax only one order counts, [that of the commits](../docs/decisions/0060-judge-tenax-by-commit-order.md). In `hermitage` and `adapted` every permutation must be
+`serial` by this rule, and PostgreSQL's text does not matter:
+
+1. A transaction that wrote stands at its `COMMIT`. One that only read, rolled back or failed with another error than a conflict stands at its first
+   statement. `SET`, `SHOW` and `SAVEPOINT` do not count as one, because they do not begin the [view of the data](../docs/transactions.md#isolation-and-the-view-of-the-data). A single statement stands at its own step.
+2. The oracle runs exactly this order. Every read, every error and the final rows must be the same.
+3. PostgreSQL says who wrote: before each `COMMIT` it is asked for `pg_current_xact_id_if_assigned()`. Where both places are possible, both orders
+   run, and only one that agrees with PostgreSQL's own answer counts.
+4. Every conflict needs a reason: after the first statement of the failed transaction and before the failure, another session has committed a write.
+   Otherwise the answer is `needless conflict`.
+
+`isolation` is different: the specs in `tenax_isolation.toml` must print PostgreSQL's text byte for byte. The list also says what the others wait for.
+
+What this rule cannot see:
+
+- A conflict with a write that has nothing to do with the failed transaction.
+- A transaction that lives for seconds and [renews its snapshot](../docs/transactions.md#renewing-the-snapshot). If it only reads, a right answer can look like an anomaly.
+- PostgreSQL also counts some locks as a write, Tenax does not: `FOR SHARE`, `FOR KEY SHARE`, and `ON CONFLICT DO UPDATE ... WHERE` without a match. So a transaction
+  with one of these may stand at either place, also if it wrote. A stale read passes there if the other place explains it.
+- Writes inside a function that a `SELECT` calls. Such a transaction counts as one that only read.
+
+With `--tenax testkit/out/testkit`, which is [a server for tests](#a-server-for-tests), these suites can check more:
+
+- `--causes`: FoundationDB names what each conflict hit. The run fails if clients saw more conflicts than were named, if no commit explains one, or if there
+  was no conflict at all.
+- `--mistake stale-read`, `needless-conflict` or `lost-range`: the server makes this mistake on purpose, and the run succeeds only if the rule finds it.
 
 ## No statement goes backwards
 
@@ -588,6 +645,31 @@ PostgreSQL gets the same tables, and each committed transaction runs as a whole 
 Each failed case prints one line: the seed and number that repeat it, all statements with their sessions, and both answers. It succeeds only if every case agrees and `tenax` ended cleanly. It creates the database `tenax_replay` and drops it at the end, and each case's own tables are dropped on both servers.
 
 `--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case.
+
+With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once.
+
+## A server for tests
+
+`testkit serve` is the real server of `tenax serve`, with the same options and a few more. So the commands here that take `--tenax PROGRAM` also
+take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user` too. The released program has none of these options:
+
+| Option | What it does |
+|---|---|
+| `--smallest-sizes` | Gives every internal size, such as rows per batch or numbers per sequence block, its smallest value |
+| `--causes FILE` | Empties this file and writes one line of JSON into it for each commit that failed with a conflict |
+| `--retry-once` | Refuses the first commit of every statement that may be repeated, so that the server must repeat it |
+| `--mistake stale-read` | After a commit of user rows, one new transaction does not see it |
+| `--mistake needless-conflict` | Every third commit of user rows fails with a conflict that nothing caused |
+| `--mistake lost-range` | FoundationDB never hears which rows and index entries of user tables were read |
+| `--mistake wide-range` | A read of one row conflicts with every write to its table, and a read of an index entry with every write to its index |
+
+A line of the file has the `read_version` of the failed transaction, `is_renewal` if it only wanted to renew its snapshot, and `ranges`: each range that
+conflicted, with its place in words and the `commits_of_this_server` that wrote into it later. `explained` is `false` if there is no such commit.
+
+- Only commits of this server are known, so run one server on the cluster.
+- A commit whose outcome is unknown is not known either.
+- Commits are kept for about ten seconds, twice as long as a transaction can live.
+- A name is read as the failed transaction saw it, so a table that was dropped in the meantime still has one. A number stands where no name was found.
 
 ## Timeouts
 
@@ -1148,13 +1230,14 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `queries/`, `replay/`, `cluster/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
-- `hermitage/`: the Hermitage scenarios.
+- `hermitage/`: the Hermitage scenarios. `isolation/`: PostgreSQL's isolation tests, adapted for Tenax.
+- `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.

@@ -55,7 +55,7 @@ The question is the one `testkit` already asks for Hermitage: [could the committ
 | **Needs Phase 3** | `read-write-unique-3`, `ri-trigger`, `fk-partitioned-2`, `fk-snapshot`, `eval-plan-qual`, `eval-plan-qual-trigger`, `inherit-temp`, `insert-conflict-do-update-4`, `merge-insert-update`, `merge-delete`, `merge-update`, `merge-match-recheck`, `predicate-gin`, `partition-key-update-1`, `-2`, `-3`, `-4` |
 
 - For the eight specs in the first row, a model predicts that Tenax prints PostgreSQL's text in 312 of 435 permutations. It was not run.
-- The check cannot read these specs as they are. They would be rewritten in the form of the Hermitage scenarios, with a last step that reads the final rows, because most of them never show any. The vendored files stay unchanged.
+- The check cannot read these specs as they are. Their copies in `testkit/isolation/` have the form of the Hermitage scenarios, with a last step that reads the final rows, because most of them never show any. The vendored files stay unchanged. `testkit/tenax_isolation.toml` says what the specs without a copy wait for.
 - `multiple-row-versions` inserts 1,000,000 rows in one statement, which is [too large for one transaction](tier-a-dependencies.md#tests-too-large-for-one-transaction). It needs a smaller copy.
 - `eval-plan-qual` and `merge-update` also print plans or physical row addresses. Those permutations would be left out.
 

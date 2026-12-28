@@ -1,0 +1,162 @@
+namespace testkit
+
+priv fn serve_begin_options(notes: std.sync.Shared<std.sync.Mutex<ServeNotes>>, options: storage.Begin) -> storage.Begin
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let at = if options.at is .None { serve_stale_version(notes, options.timeout_ms) } else { options.at }
+    storage.Begin {
+        timeout_ms: options.timeout_ms,
+        at,
+        is_batch: options.is_batch,
+        reports_conflicts: true,
+        early: options.early.clone(),
+    }
+}
+
+priv fn serve_stale_version(notes: std.sync.Shared<std.sync.Mutex<ServeNotes>>, timeout_ms: u32) -> Option<i64>
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let version = notes.with_mutex { mut held => held.take_stale_version(now) }
+    if version is .None { return .None }
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms })) {
+        .Ok(probe) => {
+            storage.KvStore.cancel(move probe)
+            version
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn serve_note_begin(
+    notes: std.sync.Shared<std.sync.Mutex<ServeNotes>>,
+    tx: storage.Transaction,
+    options: storage.Begin,
+) {
+    let id = tx.id
+    let version = tx.version
+    let asks_for_conflicts = options.reports_conflicts
+    notes.with_mutex { mut held => held.begins(id, version, asks_for_conflicts) }
+}
+
+priv fn serve_refuse(move tx: storage.Transaction) -> Result<Option<storage.Commit>, storage.CommitError>
+    needs { storage.KvStore }
+{
+    storage.KvStore.cancel(move tx)
+    .Err(storage.CommitError { error: storage.KvError { code: SERVE_CONFLICT }, conflicts: [] })
+}
+
+priv fn serve_hear(
+    notes: std.sync.Shared<std.sync.Mutex<ServeNotes>>,
+    causes: Option<str>,
+    sent: ServeSent,
+    result: Result<Option<storage.Commit>, storage.CommitError>,
+) -> Option<storage.Commit>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { storage.CommitError }
+{
+    let now = std.sys.Clock.now()
+    let findings = notes.with_mutex { mut held => held.hears(sent, result, now) }
+    if causes is .Some(path) {
+        for finding in findings { serve_write_cause(path, finding) }
+    }
+    match result {
+        .Ok(commit) => commit,
+        .Err(failed) => {
+            let conflicts: Vec<storage.Span> = if sent.open.asks_for_conflicts { failed.conflicts.clone() } else { [] }
+            fail storage.CommitError { error: failed.error, conflicts }
+        },
+    }
+}
+
+priv fn serve_write_cause(path: str, finding: ServeFinding) needs { storage.KvStore, std.sys.Fs, std.sys.Stdio } {
+    let line = std.json.encode(serve_cause(finding, serve_names(finding)))
+    try { serve_append(path, "$line\n")? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("testkit serve: cannot write $path: ${kind.message()}"),
+    }
+}
+
+priv fn serve_append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+pub layer ServeStore(notes: std.sync.Shared<std.sync.Mutex<ServeNotes>>, causes: Option<str>): storage.KvStore
+    needs { storage.KvStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin(serve_begin_options(notes, options))?
+        serve_note_begin(notes, tx, options)
+        return move tx
+    }
+    fn begin_unless(
+        options: storage.Begin,
+        interrupts: storage.Interrupts,
+        key: u64,
+    ) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin_unless(serve_begin_options(notes, options), interrupts, key)?
+        serve_note_begin(notes, tx, options)
+        return move tx
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        let id = tx.id
+        notes.with_mutex { mut held => held.writes(id, key, store_after(key)) }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        let id = tx.id
+        notes.with_mutex { mut held => held.writes(id, key, store_after(key)) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn clear_range(tx: storage.Transaction, begin: [u8], end: [u8]) {
+        let id = tx.id
+        notes.with_mutex { mut held => held.writes(id, begin, end) }
+        storage.KvStore.clear_range(tx, begin, end)
+    }
+    fn mutate(tx: storage.Transaction, atomic: storage.Atomic, key: [u8], operand: [u8]) {
+        let id = tx.id
+        notes.with_mutex { mut held => held.mutates(id, atomic, key) }
+        storage.KvStore.mutate(tx, atomic, key, operand)
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        let id = tx.id
+        if access is .Write {
+            notes.with_mutex { mut held => held.writes(id, begin, end) }
+            storage.KvStore.add_conflict(tx, .Write, begin, end)
+            return
+        }
+        let passed_on = notes.with_mutex { mut held => held.claims_read(id, begin, end) }
+        if passed_on is .Some(span) { storage.KvStore.add_conflict(tx, .Read, span.begin, span.end) }
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let sent = notes.with_mutex { mut held => held.sends(id) }
+        let result: Result<Option<storage.Commit>, storage.CommitError> = if sent.is_refused {
+            serve_refuse(move tx)
+        } else {
+            try storage.KvStore.commit(move tx)
+        }
+        serve_hear(notes, causes, sent, result)?
+    }
+    fn commit_unless(
+        move tx: storage.Transaction,
+        interrupts: storage.Interrupts,
+        key: u64,
+    ) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let sent = notes.with_mutex { mut held => held.sends(id) }
+        let result: Result<Option<storage.Commit>, storage.CommitError> = if sent.is_refused {
+            serve_refuse(move tx)
+        } else {
+            try storage.KvStore.commit_unless(move tx, interrupts, key)
+        }
+        serve_hear(notes, causes, sent, result)?
+    }
+    fn cancel(move tx: storage.Transaction) {
+        let id = tx.id
+        notes.with_mutex { mut held => held.forgets(id) }
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}
