@@ -258,6 +258,7 @@ That of `transaction_timeout`:
 * It starts with the first work of a transaction, also with a `Parse`, and again after `COMMIT` and `ROLLBACK` with `AND CHAIN`. It goes on while statements wait, run or sleep, and while the client is silent or slow to take its answer.
 * It stops when the commit begins, so a commit that was sent is never reported as timed out. It also stops at every error: a failed block has only the idle limit, and `ROLLBACK TO` does not start it again.
 * A `SET` inside the transaction starts it if none runs, and stops it with 0. Any other new value counts from the next transaction on. `ROLLBACK TO` brings the old value back, but neither starts nor stops the clock. A clock that runs out while the value is 0 ends nothing.
+* If `ROLLBACK TO` brings back a 0, the clock even outlives its transaction, until one with a limit begins or an error stops it. If the value is above 0 when it runs out, the session ends, also outside a transaction. `COMMIT` stops the clock if the value is above 0, and `ROLLBACK` if the value before the first savepoint was.
 
 Those of the two idle limits:
 
