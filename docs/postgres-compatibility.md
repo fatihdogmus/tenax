@@ -22,6 +22,8 @@ PostgreSQL's own files describe its types, functions, operators, casts, aggregat
 
 Abbreviations of time zones, such as `CET`, are those of PostgreSQL's set `Default`. `testkit zone-abbreviations` generates them from the oracle into `pkg/types/zone/zone_abbreviations.blood`. The zones themselves come from the [machine of the server](server.md#time-zones).
 
+The types `regclass`, `regnamespace` and their relatives store the OID of an object and show its name. A name is looked up in the [catalog of the transaction](catalog.md#the-catalog-and-its-cache) and with the `search_path` at the moment when it is read or shown, so a row that waits in a cursor shows the name its object has at the `FETCH`. A `DEFAULT` or a `CHECK` keeps the OID, so it survives a rename, and `DROP` treats it as a dependent of the object. As in PostgreSQL, the detail of a duplicate key shows the number, and every other message the name.
+
 Register Blood built-in implementations by PostgreSQL OID. Calling an unimplemented OID must raise a clear `FEATURE_NOT_SUPPORTED` (`0A000`) error naming the OID, never a silent wrong result.
 
 ## Versions
@@ -72,6 +74,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 
 * `pkg/settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand. A setting of Tenax itself goes into the query of that command, in `testkit/tables/settings_table.blood`.
 * A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
+* Storage parameters of tables and indexes are checked as PostgreSQL checks them, kept in `pg_class.reloptions`, and have no effect.
 * The timeouts work as [in PostgreSQL](server.md#time-limits-of-a-session). Only `lock_timeout` is accepted and has no effect yet.
 * Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).
 
@@ -99,6 +102,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A result of `repeat`** may be as large as `tenax.result_buffer`. PostgreSQL allows 1 GB. The error is `53200 out of memory` with a `DETAIL`.
 * **The number that `bttextcmp`, `btnamecmp`, `bpcharcmp`, `byteacmp` and `uuid_cmp` return** has PostgreSQL's sign, but may have another size. PostgreSQL returns what `memcmp` of the C library gives, which differs between calls with the same arguments. Tenax returns the difference of the first bytes that differ.
 * **`cbrt`, `exp`, `ln`, `log10` and `power` on `float8`** may differ in the last digit, so `cbrt(0.5)` ends in `7` and not in `8`. PostgreSQL calls the C library here, and Tenax the functions of Blood. `numeric` is exact. The comparison with PostgreSQL rounds these functions. Whether this stays is decided in [Milestone 6](plan/milestone-6.md#to-decide-with-the-owner).
+* **A syntax error in the name of a type,** such as `'int4 int4'::text::regtype`, has no position when it is found while the statement runs. PostgreSQL then gives the position inside the name, as if it were one in the statement.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 
 Not supported yet, and refused with `0A000`:
@@ -106,7 +110,11 @@ Not supported yet, and refused with `0A000`:
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
 * `VALUES` in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
-* In a `SELECT` from a table: more than one table, views, system columns, whole rows, and columns of the types `regproc`, `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`.
+* In a `SELECT` from a table: more than one table, views, system columns, whole rows, and columns of the types `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`.
+* The row type of a table, or its array, as `regtype`.
+* A user-defined function or type as a value, such as `'mood'::regtype`, in a `DEFAULT` or a `CHECK`.
+* Calls of user-defined functions, except of a function in C whose symbol and types belong to one that Tenax has itself. Even such a function cannot be called in a `DEFAULT`, a `CHECK` or `ALTER COLUMN ... TYPE ... USING`.
+* A name as `regclass` or another `reg*` type in a `FunctionCall` message.
 * `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.

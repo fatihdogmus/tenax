@@ -1,0 +1,289 @@
+namespace server
+
+priv const LARGE_TXN_BYTES: u64 = 100_000
+priv const LARGE_BATCH_ROWS: u64 = 20
+priv const LARGE_BATCHES: u64 = 10
+priv const LARGE_KEY_CHARS: u64 = 500
+
+priv fn large_alter_settings() -> txn.TxnSettings {
+    txn.TxnSettings { limits: txn.TxnLimits { bytes: LARGE_TXN_BYTES } }
+}
+
+priv layer LargeAlterCatalog(cache: catalog.CatalogCache, move facts: std.sync.Shared<catalog.BuiltIns>): Databases {
+    let held: std.sync.Shared<catalog.BuiltIns> = move facts
+    defer release_facts(move held)
+    let own: OpenTransactions = OpenTransactions.new(large_alter_settings())
+    defer OpenTransactions.release(move own)
+    fn named(name: [u8]) -> Option<u32> { .Some(cache.database) }
+    fn catalog(database: u32) -> Option<catalog.CatalogCache> {
+        if database == cache.database { .Some(cache.share()) } else { .None }
+    }
+    fn built_ins() -> std.sync.Shared<catalog.BuiltIns> { held.share() }
+    fn transactions() -> OpenTransactions { own.share() }
+}
+
+priv fn large_key(pad: str, number: u64) -> str { "${pad}${number}" }
+
+priv fn fill_large_table(mut client: Client)
+    needs {
+        parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption,
+        std.test.Asserts,
+    }
+{
+    std.test.assert_eq_str(
+        "large table",
+        client.ask("CREATE TABLE big (k text, b int4, z int4)"),
+        "CREATE TABLE | idle",
+    )
+    let pad = std.text.repeat("k", LARGE_KEY_CHARS)
+    for batch in 0..LARGE_BATCHES {
+        let sql = "INSERT INTO big (k, b) VALUES "
+        for at in 0..LARGE_BATCH_ROWS {
+            let number = batch * LARGE_BATCH_ROWS + at + 1
+            if at > 0 { sql.push(", ") }
+            sql.push("('${large_key(pad, number)}', $number)")
+        }
+        std.test.assert_eq_str("batch $batch", client.ask(sql), "INSERT 0 $LARGE_BATCH_ROWS | idle")
+    }
+}
+
+priv fn large_totals(mut client: Client) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    client.ask("SELECT count(*), sum(b) FROM big")
+}
+
+priv fn assert_too_big(said: str, status: str) needs { std.test.Asserts } {
+    let prefix = "ERROR 54000 the transaction needs "
+    let suffix = " bytes, but it can have at most ${LARGE_TXN_BYTES} | ${status}"
+    std.test.assert_msg(said.starts_with(prefix) && said.ends_with(suffix), said)
+}
+
+priv fn large_keys_in(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, span: storage.Span) -> u64 {
+    world.with_mutex { mut w =>
+        let rows = w.contents()
+        let count: u64 = 0
+        for at in 0..rows.len() {
+            let key = rows.key(at)
+            if !(std.bytes.cmp(key, span.begin) is .Less) && std.bytes.cmp(key, span.end) is .Less { count += 1 }
+        }
+        count
+    }
+}
+
+priv fn large_database_keys(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32) -> u64 {
+    large_keys_in(world, storage.database_span(database))
+}
+
+test "a too large ALTER TABLE that rewrites rows fails with 54000 and changes nothing, also in another session" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { LargeAlterCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            fill_large_table(mut client)
+            let pad = std.text.repeat("k", LARGE_KEY_CHARS)
+            let first_key = large_key(pad, 1)
+            let totals = "(count:20/8,sum:20/8) | [200,20100] | SELECT 1 | idle"
+            std.test.assert_eq_str("rows before", large_totals(mut client), totals)
+            let before = cache_snapshot(cache)
+            assert_too_big(client.ask("ALTER TABLE big ALTER COLUMN b TYPE text"), "idle")
+            std.test.assert_eq_str("old type", shown_table(mut client.backend, "big")?, "k 25/-1, b 23/-1, z 23/-1")
+            std.test.assert_eq_str("rows after", large_totals(mut client), totals)
+            std.test.assert_eq_str(
+                "old value",
+                client.ask("SELECT b FROM big WHERE k = '$first_key'"),
+                "(b:23/4 with a table) | [1] | SELECT 1 | idle",
+            )
+            std.test.assert_eq_str("new row", client.ask("INSERT INTO big (k, b) VALUES ('new-key', 42)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str(
+                "new row read",
+                client.ask("SELECT b FROM big WHERE k = 'new-key'"),
+                "(b:23/4 with a table) | [42] | SELECT 1 | idle",
+            )
+            let other = select_client(cache.database)?
+            std.test.assert_eq_str("other type", shown_table(mut other.backend, "big")?, "k 25/-1, b 23/-1, z 23/-1")
+            std.test.assert_eq_str(
+                "other old value",
+                other.ask("SELECT b FROM big WHERE k = '$first_key'"),
+                "(b:23/4 with a table) | [1] | SELECT 1 | idle",
+            )
+            std.test.assert_eq_str(
+                "other new row",
+                other.ask("SELECT b FROM big WHERE k = 'new-key'"),
+                "(b:23/4 with a table) | [42] | SELECT 1 | idle",
+            )
+            let fresh = catalog.CatalogCache.open(cache.database, catalog.CatalogSettings {})?
+            let fresh_text = cache_snapshot(fresh)
+            catalog.CatalogCache.release(move fresh)
+            let after = cache_snapshot(cache)
+            std.test.assert_eq_str("cache kept", after, before)
+            std.test.assert_eq_str("cache fresh", after, fresh_text)
+        }
+    }
+}
+
+test "a too large ALTER TABLE with several subcommands leaves none of them" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { LargeAlterCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            fill_large_table(mut client)
+            let pad = std.text.repeat("k", LARGE_KEY_CHARS)
+            let first_key = large_key(pad, 1)
+            let totals = "(count:20/8,sum:20/8) | [200,20100] | SELECT 1 | idle"
+            let before_keys = large_database_keys(world, cache.database)
+            assert_too_big(client.ask("ALTER TABLE big ADD COLUMN c int4, ALTER COLUMN b TYPE text"), "idle")
+            std.test.assert_eq_str("no c", shown_table(mut client.backend, "big")?, "k 25/-1, b 23/-1, z 23/-1")
+            assert_too_big(client.ask("ALTER TABLE big DROP COLUMN z, ALTER COLUMN b TYPE text"), "idle")
+            std.test.assert_eq_str("z kept", shown_table(mut client.backend, "big")?, "k 25/-1, b 23/-1, z 23/-1")
+            assert_too_big(client.ask("ALTER TABLE big ADD COLUMN c int4, ADD CONSTRAINT big_c_u UNIQUE (k)"), "idle")
+            std.test.assert_eq_str("no c after unique", shown_table(mut client.backend, "big")?, "k 25/-1, b 23/-1, z 23/-1")
+            std.test.assert_eq_str(
+                "no index",
+                client.ask("SELECT relname FROM pg_class WHERE relname = 'big_c_u'"),
+                "(relname:19/64 with a table) | SELECT 0 | idle",
+            )
+            std.test.assert_eq_str("rows after", large_totals(mut client), totals)
+            std.test.assert_eq_str(
+                "old value",
+                client.ask("SELECT b FROM big WHERE k = '$first_key'"),
+                "(b:23/4 with a table) | [1] | SELECT 1 | idle",
+            )
+            std.test.assert_eq("keys kept", large_database_keys(world, cache.database), before_keys)
+        }
+    }
+}
+
+test "a too large ALTER TABLE aborts a block, and behind a savepoint only its own changes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { LargeAlterCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            fill_large_table(mut client)
+            let pad = std.text.repeat("k", LARGE_KEY_CHARS)
+            let first_key = large_key(pad, 1)
+            let totals = "(count:20/8,sum:20/8) | [200,20100] | SELECT 1 | idle"
+            std.test.assert_eq_str("small table", client.ask("CREATE TABLE small (id int4)"), "CREATE TABLE | idle")
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("INSERT INTO small VALUES (11)", "INSERT 0 1 | open"),
+            ])
+            assert_too_big(client.ask("ALTER TABLE big ALTER COLUMN b TYPE text"), "failed")
+            expect_talk(mut client, [
+                (
+                    "SELECT id FROM small",
+                    "ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block | failed",
+                ),
+                ("ROLLBACK", "ROLLBACK | idle"),
+                ("SELECT id FROM small", "(id:23/4 with a table) | SELECT 0 | idle"),
+                ("SELECT count(*), sum(b) FROM big", totals.clone()),
+                ("SELECT b FROM big WHERE k = '$first_key'", "(b:23/4 with a table) | [1] | SELECT 1 | idle"),
+            ])
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("INSERT INTO small VALUES (12)", "INSERT 0 1 | open"),
+                ("SAVEPOINT s", "SAVEPOINT | open"),
+            ])
+            assert_too_big(client.ask("ALTER TABLE big ALTER COLUMN b TYPE text"), "failed")
+            expect_talk(mut client, [
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("SELECT id FROM small", "(id:23/4 with a table) | [12] | SELECT 1 | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("SELECT id FROM small", "(id:23/4 with a table) | [12] | SELECT 1 | idle"),
+                ("SELECT count(*), sum(b) FROM big", totals),
+                ("SELECT b FROM big WHERE k = '$first_key'", "(b:23/4 with a table) | [1] | SELECT 1 | idle"),
+            ])
+        }
+    }
+}
+
+test "ALTER TABLE commands that rewrite no rows succeed on the large table" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { LargeAlterCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            fill_large_table(mut client)
+            let pad = std.text.repeat("k", LARGE_KEY_CHARS)
+            let first_key = large_key(pad, 1)
+            let totals = "(count:20/8,sum:20/8) | [200,20100] | SELECT 1 | idle"
+            expect_talk(mut client, [
+                ("ALTER TABLE big ADD COLUMN c int4 DEFAULT 7", "ALTER TABLE | idle"),
+            ])
+            std.test.assert_eq_str(
+                "column added",
+                shown_table(mut client.backend, "big")?,
+                "k 25/-1, b 23/-1, z 23/-1, c 23/-1 default 7",
+            )
+            std.test.assert_eq_str(
+                "old row default",
+                client.ask("SELECT b, c FROM big WHERE k = '$first_key'"),
+                "(b:23/4 with a table,c:23/4 with a table) | [1,7] | SELECT 1 | idle",
+            )
+            expect_talk(mut client, [
+                ("ALTER TABLE big DROP COLUMN z", "ALTER TABLE | idle"),
+                ("ALTER TABLE big RENAME COLUMN c TO d", "ALTER TABLE | idle"),
+            ])
+            std.test.assert_eq_str(
+                "dropped and renamed",
+                shown_table(mut client.backend, "big")?,
+                "k 25/-1, b 23/-1, d 23/-1 default 7",
+            )
+            std.test.assert_eq_str(
+                "old row new column",
+                client.ask("SELECT b, d FROM big WHERE k = '$first_key'"),
+                "(b:23/4 with a table,d:23/4 with a table) | [1,7] | SELECT 1 | idle",
+            )
+            std.test.assert_eq_str("rows unchanged", large_totals(mut client), totals)
+        }
+    }
+}
+
+test "SET NOT NULL reads, while UNIQUE and CREATE INDEX on the large table fail with 54000 and leave nothing" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.CatalogCache.release(move cache)
+        provide { LargeAlterCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            fill_large_table(mut client)
+            let totals = "(count:20/8,sum:20/8) | [200,20100] | SELECT 1 | idle"
+            std.test.assert_eq_str("not null", client.ask("ALTER TABLE big ALTER COLUMN b SET NOT NULL"), "ALTER TABLE | idle")
+            std.test.assert_eq_str(
+                "not null shown",
+                shown_table(mut client.backend, "big")?,
+                "k 25/-1, b 23/-1 not null, z 23/-1",
+            )
+            std.test.assert_eq_str("rows", large_totals(mut client), totals)
+            let before_keys = large_database_keys(world, cache.database)
+            assert_too_big(client.ask("ALTER TABLE big ADD CONSTRAINT big_k_unique UNIQUE (k)"), "idle")
+            std.test.assert_eq_str(
+                "no unique",
+                client.ask("SELECT relname FROM pg_class WHERE relname = 'big_k_unique'"),
+                "(relname:19/64 with a table) | SELECT 0 | idle",
+            )
+            std.test.assert_eq("keys after unique", large_database_keys(world, cache.database), before_keys)
+            std.test.assert_eq_str("rows after unique", large_totals(mut client), totals)
+            assert_too_big(client.ask("CREATE INDEX big_k_idx ON big (k)"), "idle")
+            std.test.assert_eq_str(
+                "no index",
+                client.ask("SELECT relname FROM pg_class WHERE relname = 'big_k_idx'"),
+                "(relname:19/64 with a table) | SELECT 0 | idle",
+            )
+            std.test.assert_eq("keys after index", large_database_keys(world, cache.database), before_keys)
+            std.test.assert_eq_str("rows after index", large_totals(mut client), totals)
+        }
+    }
+}

@@ -73,7 +73,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit audit-log FILE` | Lists the features the statements in a PostgreSQL log need |
 | `testkit/out/testkit settings-table` | Writes the settings table of PostgreSQL 18.6 into `pkg/settings/table.blood` |
 | `testkit/out/testkit zone-abbreviations` | Writes PostgreSQL 18.6's abbreviations of time zones into `pkg/types/zone/zone_abbreviations.blood` |
-| `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep](#unicode-tables) |
+| `testkit/out/testkit unicode-tables` | Writes the [tables for SASLprep and Unicode normalization](#unicode-tables) |
 | `testkit/out/testkit types` | Checks that Tenax [reads and writes values](#reading-and-writing-values) as PostgreSQL 18.6 does |
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
@@ -281,6 +281,12 @@ answer or one of these, and any other still fails the run.
 If there are too many right answers to list, the entry says `varies = true` instead. Then the statement is not checked at all: it may pass or fail,
 and `--record` never puts it on a list. So use `other_answers` wherever the answers can be listed.
 
+`testkit/waiting.toml` lists the [core statements](../docs/testing.md#the-core-statements) that do not pass yet. An entry names the milestone in
+`docs/plan/` that brings what the statement needs, or none if it will never pass. `files` at the top names the covered tests. To cover another core
+test, add its name there. `run --tenax` fails if a core statement of a covered test fails without an entry, or if a listed one passes. No entry is
+needed, or allowed, for a statement that only fails because an earlier one outside Tier A did, or that `given_up.toml` names. Only a run of all tests
+checks this, because a statement may depend on a test that did not run.
+
 `check-history` fails if a list has ever held a line, in any commit before the current one or in it, that it does not hold now.
 So a line that was taken off stays visible. It also fails if [counted work](#counted-work) rose without a new reason. It needs Git and the whole
 history, so it fails in a shallow clone.
@@ -319,7 +325,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
@@ -1234,6 +1240,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
+- `waiting.toml`: the covered core files and the core statements that do not pass yet, with their milestone.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
 - `hermitage/`: the Hermitage scenarios. `isolation/`: PostgreSQL's isolation tests, adapted for Tenax.

@@ -13,11 +13,11 @@ The widest part: many types and functions that hardly depend on each other, so s
 
 ## Exit criteria
 
-* [ ] The Tier A tests `boolean`, `int2`, `int4` and `int8` pass in order-aware mode.
-* [ ] **Algebraic type PBT** passes for all Phase 1 types: reflexivity, symmetry, transitivity, and strict hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`, including `1.0::numeric = 1.00::numeric`, `-0.0 = 0.0`, `char(n)` padding).
-* [ ] **Wire text-vs-binary PBT** passes for all Phase 1 types against PostgreSQL 18.
-* [ ] **`std.Tape`-shrunk differential expression fuzzing** against the PostgreSQL 18 oracle passes for the fixed CI seed budget.
-* [ ] Generated expressions that mix untyped literals, numbers and text, in operators, comparisons, `IN` and set operations, give the same type, result or error as PostgreSQL 18. The first cases are examples E1 to E13 of [Ye and others, 2026](https://i.cs.hku.hk/~bruno/papers/toplas26.pdf), such as `'1.1' + 1`, which is an error, and `'1.1' + 1.1`, which is not. Set operations join in Milestone 5.2.
-* [ ] Constant expressions that fail give the same error or result as PostgreSQL 18, also in a branch of `CASE` that is never taken ([ADR-0073](../decisions/0073-the-planner-causes-no-errors.md)).
-* [ ] CI fails on a change that breaks one passing statement while fixing others, and on one that adds needless trips to FoundationDB. Both are shown once with a deliberately bad change.
+* [x] The Tier A tests `boolean`, `int2`, `int4` and `int8` pass in order-aware mode.
+* [x] **Algebraic type PBT** passes for all Phase 1 types: reflexivity, symmetry, transitivity, and strict hash/equality coherence (`a = b ⇒ hash(a) == hash(b)`, including `1.0::numeric = 1.00::numeric`, `-0.0 = 0.0`, `char(n)` padding).
+* [x] **Wire text-vs-binary PBT** passes for all Phase 1 types against PostgreSQL 18.
+* [x] **`std.Tape`-shrunk differential expression fuzzing** against the PostgreSQL 18 oracle passes for the fixed CI seed budget.
+* [x] Generated expressions that mix untyped literals, numbers and text, in operators, comparisons, `IN` and set operations, give the same type, result or error as PostgreSQL 18. The first cases are examples E1 to E13 of [Ye and others, 2026](https://i.cs.hku.hk/~bruno/papers/toplas26.pdf), such as `'1.1' + 1`, which is an error, and `'1.1' + 1.1`, which is not. Set operations join in Milestone 5.2.
+* [x] Constant expressions that fail give the same error or result as PostgreSQL 18, also in a branch of `CASE` that is never taken ([ADR-0073](../decisions/0073-the-planner-causes-no-errors.md)).
+* [x] CI fails on a change that breaks one passing statement while fixing others, and on one that adds needless trips to FoundationDB. Both are shown once with a deliberately bad change.
 * [ ] The scoreboard shows what to fix next, and the nightly rate on newly generated queries.

@@ -1,0 +1,454 @@
+namespace binder
+
+priv const RECORD: plan.ColumnType = plan.ColumnType { oid: builtins.RECORD_TYPE }
+priv const MOST_ROW_FIELDS: u64 = 1_664
+priv const MOST_CHAINED_COLUMNS: u64 = 400
+priv const ROW_MARKER: u16 = std.u16.MAX
+
+priv struct WrittenRow {
+    arguments: Vec<parser.Expression>
+    at: u32
+}
+
+priv fn written_row(expression: parser.Expression) -> Option<WrittenRow> {
+    let .Call { name, arguments, at, .. } = expression else { return .None }
+    if !parser.is_row_call_name(name) { return .None }
+    Option.Some(WrittenRow { arguments: arguments.clone(), at })
+}
+
+priv fn unequal_rows(at: u32) -> wire.Report {
+    binder_error("42601", "unequal number of entries in row expressions", .Some(at))
+}
+
+priv fn rows_of_no_columns(at: u32) -> wire.Report {
+    binder_error("0A000", "cannot compare rows of zero length", .Some(at))
+}
+
+priv fn row_operator_not_boolean(type: str, at: u32) -> wire.Report {
+    binder_error("42804", "row comparison operator must yield type boolean, not type $type", .Some(at))
+}
+
+priv fn row_operator_without_meaning(name: str, at: u32) -> wire.Report {
+    let message = "could not determine interpretation of row comparison operator $name"
+    let report = binder_error("0A000", message, .Some(at))
+    wire.Report { hint: .Some("Row comparison operators must be associated with btree operator families."), ..report }
+}
+
+priv fn too_many_row_fields(at: u32) -> wire.Report {
+    binder_error("54011", "ROW expressions can have at most 1664 entries", .Some(at))
+}
+
+priv fn record_call(function: u32, move arguments: Vec<plan.Expression>, at: u32) -> plan.Expression {
+    let described = plan.Function { oid: function, is_strict: false, volatility: .Immutable, is_leakproof: false }
+    plan.Expression.Call(plan.Call { function: described, arguments, type: RECORD, at: .Some(at) })
+}
+
+priv fn record_field(move record: plan.Expression, place: u64, type: plan.ColumnType, at: u32) -> plan.Expression {
+    let function = plan.Function {
+        oid: builtins.RECORD_FIELD, is_strict: false, volatility: .Immutable, is_leakproof: false,
+    }
+    let arguments: Vec<plan.Expression> = [record, constant(INT4, .Int4(place.to_i32()), .None)]
+    plan.Expression.Call(plan.Call { function, arguments, type, collation: type.collation, at: .Some(at) })
+}
+
+priv fn bind_fields(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    row: WrittenRow,
+) -> Vec<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if b.forbids_subquery is .Some(clause) {
+        if clause == "check constraint" || clause == "DEFAULT expression" { fail unsupported("ROW", .Some(row.at)) }
+    }
+    if row.arguments.len() > MOST_ROW_FIELDS { fail too_many_row_fields(row.at) }
+    let fields: Vec<plan.Expression> = []
+    for field in row.arguments { fields.push(bind_expression(mut b, built_ins, field)?) }
+    fields
+}
+
+@inline(never)
+priv fn bind_row_value(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    row: WrittenRow,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let at = row.at
+    let bound = bind_fields(mut b, built_ins, row)?
+    let fields: Vec<plan.Expression> = []
+    for field in move bound { fields.push(row_field(mut b, built_ins, field)?) }
+    record_call(builtins.ROW_RECORD, fields, at)
+}
+
+priv fn row_field(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move field: plan.Expression,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let given = field.result_type().oid
+    if given == UNKNOWN_TYPE {
+        if field is .Parameter { number, .. } { fail undetermined_parameter(number) }
+        let operand = with_type(mut b, built_ins, field, TEXT_TYPE, Coercion {})?
+        return .Relabel { operand, type: plan.ColumnType { oid: UNKNOWN_TYPE }, is_explicit: false, at: .None }
+    }
+    if !builtins.has_output(given) {
+        fail unsupported("the type ${type_label(built_ins, given)}", start_of(field))
+    }
+    field
+}
+
+priv fn require_comparable_rows(left: u64, right: u64, at: u32) fails { wire.Report } {
+    if left != right { fail unequal_rows(at) }
+    if left == 0 { fail rows_of_no_columns(at) }
+}
+
+priv fn require_plain_fields(fields: Vec<plan.Expression>) fails { wire.Report } {
+    for field in fields {
+        if builtins.has_set_returning_call(field) || builtins.has_sequence_call(field) {
+            fail unsupported("ROW", start_of(field))
+        }
+    }
+}
+
+priv fn row_comparison(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    left: Vec<plan.Expression>,
+    right: Vec<plan.Expression>,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    require_comparable_rows(left.len(), right.len(), at)?
+    require_plain_fields(left)?
+    require_plain_fields(right)?
+    let last = name[name.len() - 1].clone()
+    let pairs: Vec<plan.Call> = []
+    for place in 0..left.len() {
+        pairs.push(row_pair(mut b, built_ins, name, left[place].clone(), right[place].clone(), at)?)
+    }
+    if pairs.len() == 1 { return plan.Expression.Call(pairs[0].clone()) }
+    match last {
+        "=" => .And { parts: called_parts(move pairs), at: .Some(at) },
+        "<>" => .Or { parts: called_parts(move pairs), at: .Some(at) },
+        "<" | "<=" => ordered_rows(mut b, built_ins, move pairs, true, at)?,
+        ">" | ">=" => ordered_rows(mut b, built_ins, move pairs, false, at)?,
+        _ => fail unsupported("ROW", .Some(at)),
+    }
+}
+
+priv fn called_parts(move calls: Vec<plan.Call>) -> Vec<plan.Expression> {
+    let parts: Vec<plan.Expression> = []
+    for call in move calls { parts.push(plan.Expression.Call(call)) }
+    parts
+}
+
+priv fn row_pair(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    move left: plan.Expression,
+    move right: plan.Expression,
+    at: u32,
+) -> plan.Call needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let call = operator_call(mut b, built_ins, name, left, right, at)?
+    if call.type.oid != BOOL.oid { fail row_operator_not_boolean(type_label(built_ins, call.type.oid), at) }
+    let last = name[name.len() - 1].clone()
+    match last {
+        "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+            if builtins.ordering_function(call.function.oid) is .None { fail unsupported("ROW", .Some(at)) }
+        },
+        "~<~" | "~<=~" | "~>=~" | "~>~" => fail unsupported("ROW", .Some(at)),
+        _ => fail row_operator_without_meaning(last, at),
+    }
+    call
+}
+
+priv fn ordered_rows(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move pairs: Vec<plan.Call>,
+    is_less: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if pairs.len() > MOST_CHAINED_COLUMNS { fail unsupported("ROW", .Some(at)) }
+    let .Some(last) = (try pairs.pop()).ok() else { fail unknown_statement() }
+    let rest = plan.Expression.Call(last)
+    while !pairs.is_empty() {
+        let .Some(pair) = (try pairs.pop()).ok() else { fail unknown_statement() }
+        rest = decided_by(mut b, built_ins, move pair, rest, is_less, at)?
+    }
+    rest
+}
+
+priv fn decided_by(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move pair: plan.Call,
+    move rest: plan.Expression,
+    is_less: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .Some(order) = builtins.ordering_function(pair.function.oid) else { fail unsupported("ROW", .Some(at)) }
+    let .Some(facts) = built_ins.function(order) else { fail unsupported("ROW", .Some(at)) }
+    require_body(facts, "ROW", at)?
+    let plan.Call { arguments, .. } = move pair
+    let compared = called(facts, arguments, INT4, .Function, .Some(at))
+    let equal = sign_test(mut b, built_ins, "=", at)?
+    let below = sign_test(mut b, built_ins, "<", at)?
+    let above = sign_test(mut b, built_ins, ">", at)?
+    let branches: Vec<plan.CaseBranch> = [
+        plan.CaseBranch { condition: equal, result: rest },
+        plan.CaseBranch { condition: below, result: constant(BOOL, .Bool(is_less), .None) },
+        plan.CaseBranch { condition: above, result: constant(BOOL, .Bool(!is_less), .None) },
+    ]
+    let unknown = plan.Expression.Constant { stored: .None, type: BOOL, at: .None }
+    plan.Expression.Case { operand: .Some(compared), branches, otherwise: unknown, type: BOOL, at: .Some(at) }
+}
+
+priv fn sign_test(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    name: str,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let tested = plan.Expression.CaseTest { type: INT4, at: .None }
+    let zero = constant(INT4, .Int4(0), .None)
+    plan.Expression.Call(operator_call(mut b, built_ins, [name.clone()], tested, zero, at)?)
+}
+
+@inline(never)
+priv fn bind_row_operator(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    left: WrittenRow,
+    right: WrittenRow,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let first = bind_fields(mut b, built_ins, left)?
+    let second = bind_fields(mut b, built_ins, right)?
+    row_comparison(mut b, built_ins, name, first, second, at)?
+}
+
+priv fn charge_fields(mut b: Binding, fields: Vec<plan.Expression>, clones: u64, at: u32) fails { wire.Report } {
+    for field in fields { charge_clones(mut b, field, clones, at)? }
+}
+
+@inline(never)
+priv fn bind_row_in_list(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    subject: WrittenRow,
+    items: Vec<parser.Expression>,
+    is_negated: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let subject_at = subject.at
+    let fields = bind_fields(mut b, built_ins, subject)?
+    charge_fields(mut b, fields, items.len() - 1, at)?
+    let name = if is_negated { "<>" } else { "=" }
+    let compared: Vec<plan.Expression> = []
+    for item in items {
+        if written_row(item) is .Some(row) {
+            let others = bind_fields(mut b, built_ins, row)?
+            compared.push(row_comparison(mut b, built_ins, [name.clone()], fields, others, at)?)
+            continue
+        }
+        let other = bind_expression(mut b, built_ins, item)?
+        let record = record_call(builtins.ROW_RECORD, fields.clone(), subject_at)
+        let call = operator_call(mut b, built_ins, [name.clone()], record, other, at)?
+        compared.push(plan.Expression.Call(call))
+    }
+    if compared.len() == 1 { return taken(mut compared[0]) }
+    if is_negated { return .And { parts: compared, at: .Some(at) } }
+    plan.Expression.Or { parts: compared, at: .Some(at) }
+}
+
+@inline(never)
+priv fn bind_row_distinct(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    left: WrittenRow,
+    right: WrittenRow,
+    is_negated: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let first = bind_fields(mut b, built_ins, left)?
+    let second = bind_fields(mut b, built_ins, right)?
+    if first.len() != second.len() { fail unequal_rows(at) }
+    if first.is_empty() { return constant(BOOL, .Bool(is_negated), .Some(at)) }
+    require_plain_fields(first)?
+    require_plain_fields(second)?
+    let parts: Vec<plan.Expression> = []
+    for place in 0..first.len() {
+        let call = operator_call(mut b, built_ins, ["="], first[place].clone(), second[place].clone(), at)?
+        parts.push(.IsDistinct(call))
+    }
+    let distinct: plan.Expression = if parts.len() == 1 {
+        taken(mut parts[0])
+    } else {
+        .Or { parts, at: .Some(at) }
+    }
+    if !is_negated { return distinct }
+    plan.Expression.Not { operand: distinct, at: .Some(at) }
+}
+
+@inline(never)
+priv fn bind_row_null_test(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    row: WrittenRow,
+    is_negated: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let fields = bind_fields(mut b, built_ins, row)?
+    require_plain_fields(fields)?
+    let tests: Vec<plan.Expression> = []
+    for field in move fields { tests.push(null_test(mut b, built_ins, field, is_negated, at)?) }
+    if tests.is_empty() { return constant(BOOL, .Bool(true), .Some(at)) }
+    if tests.len() == 1 { return taken(mut tests[0]) }
+    plan.Expression.And { parts: tests, at: .Some(at) }
+}
+
+priv fn null_test(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move bound: plan.Expression,
+    is_negated: bool,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if bound.result_type().oid == UNKNOWN_TYPE {
+        if bound is .Parameter { number, at: place, .. } {
+            b.untyped_uses.push(UntypedUse { number, at: place })
+        } else {
+            bound = with_type(mut b, built_ins, bound, TEXT_TYPE, Coercion {})?
+        }
+    }
+    plan.Expression.IsNull { operand: bound, is_negated, at: .Some(at) }
+}
+
+priv fn whole_row_refused(at: u32) -> wire.Report { unsupported("a whole-row reference", .Some(at)) }
+
+priv fn is_row_source(entry: FromTable) -> bool {
+    entry.found.oid == 0 && !entry.is_join && entry.source_plan is .Some(_)
+}
+
+priv fn whole_row_entry(from: Vec<FromTable>, names: Vec<str>) -> Option<u64> {
+    if names.len() != 1 { return .None }
+    let wanted = names[0].clone()
+    if SYSTEM_COLUMNS.any({ name => name == wanted }) { return .None }
+    if from.any({ entry => entry.cols_visible && entry_has_column(entry, wanted) }) { return .None }
+    for index in 0..from.len() {
+        if from[index].rel_visible && from[index].reference == wanted && is_row_source(from[index]) {
+            return .Some(index)
+        }
+    }
+    Option.None
+}
+
+priv fn refuse_outer_whole_row(parents: Vec<ParentScope>, names: Vec<str>, at: u32) fails { wire.Report } {
+    if names.len() != 1 { return }
+    let wanted = names[0].clone()
+    let is_outer = parents.any({ scope =>
+        scope.from.any({ entry => entry.reference == wanted && is_row_source(entry) })
+    })
+    if is_outer { fail whole_row_refused(at) }
+}
+
+priv fn gives_one_value(entry: FromTable) -> bool {
+    let .Some(.Function(function)) = entry.source_plan.clone() else { return false }
+    let columns = live_columns(entry.found.relation)
+    !function.has_ordinality && columns.len() == 1 && columns[0].type_oid != builtins.RECORD_TYPE
+}
+
+priv fn null_extended(tree: FromTree, source: u32, is_below: bool) -> Option<bool> {
+    match tree {
+        .Leaf(found) => if found == source { .Some(is_below) } else { .None },
+        .Join { kind, left, right, .. } => {
+            let is_full = kind is .Full
+            if null_extended(left, source, is_below || is_full) is .Some(found) { return .Some(found) }
+            null_extended(right, source, is_below || is_full || kind is .Left)
+        },
+    }
+}
+
+priv fn bind_whole_row(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    index: u64,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if b.forbids_set_returning is .Some(clause) && clause == "JOIN conditions" { fail whole_row_refused(at) }
+    let entry = b.from[index].clone()
+    let fields: Vec<plan.Expression> = []
+    for column in live_columns(entry.found.relation) {
+        let named = NamedColumn { column: column.clone(), source: entry.source, table: entry.found.oid }
+        fields.push(column_expression(mut b, built_ins, named, at)?)
+    }
+    if gives_one_value(entry) { return taken(mut fields[0]) }
+    b.whole_rows.push(WholeRowUse { at, name: entry.reference.clone() })
+    for field in fields {
+        let given = field.result_type().oid
+        if !builtins.has_output(given) { fail unsupported("the type ${type_label(built_ins, given)}", .Some(at)) }
+    }
+    let .Some(tree) = b.from_tree.clone() else { return record_call(builtins.WHOLE_ROW_RECORD, fields, at) }
+    if !(null_extended(tree, entry.source, false) is .Some(true)) {
+        return record_call(builtins.WHOLE_ROW_RECORD, fields, at)
+    }
+    if b.from.any({ other => !other.is_join && null_extended(tree, other.source, false) is .None }) {
+        fail whole_row_refused(at)
+    }
+    let marked: Vec<plan.Expression> = [row_marker(mut b, index, at)?]
+    for field in move fields { marked.push(field) }
+    record_call(builtins.MARKED_ROW_RECORD, marked, at)
+}
+
+priv fn row_marker(mut b: Binding, index: u64, at: u32) -> plan.Expression fails { wire.Report } {
+    let source = b.from[index].source
+    for used in b.columns {
+        if used.source == source && used.column == ROW_MARKER {
+            return .Column { number: used.number, type: BOOL, at: .Some(at) }
+        }
+    }
+    let number = next_number(mut b)
+    let .Some(plain) = b.from[index].source_plan.clone() else { fail whole_row_refused(at) }
+    b.from[index].source_plan = .Some(marked_source(plain, number, at)?)
+    b.columns.push(plan.TableColumn { number, column: ROW_MARKER, type: BOOL, source })
+    plan.Expression.Column { number, type: BOOL, at: .Some(at) }
+}
+
+priv fn marked_source(source: plan.Source, number: u32, at: u32) -> plan.Source fails { wire.Report } {
+    let mark = constant(BOOL, .Bool(true), .None)
+    match source {
+        .Values(values) => {
+            let numbers = values.numbers.clone()
+            numbers.push(number)
+            let rows: Vec<Vec<plan.Expression>> = []
+            for row in values.rows {
+                let longer = row.clone()
+                longer.push(mark.clone())
+                rows.push(longer)
+            }
+            plan.Source.Values(plan.ValuesSource { numbers, rows })
+        },
+        .Query(queried) => {
+            if queried.query.work_table is .Some(_) || !queried.query.recursive_union.is_empty() {
+                fail whole_row_refused(at)
+            }
+            let query = queried.query.clone()
+            query.targets.push(plan.Target { number, value: mark })
+            let numbers = queried.numbers.clone()
+            numbers.push(number)
+            plan.Source.Query(plan.QuerySource { numbers, query })
+        },
+        .Table(_) | .Sequence(_) | .Function(_) | .Join(_) | .SetOperation(_) => fail whole_row_refused(at),
+    }
+}
+
+priv fn refuse_record_argument(argument: plan.Expression, at: u32) fails { wire.Report } {
+    if argument.result_type().oid != builtins.RECORD_TYPE { return }
+    let words: str = if argument is .Call(call) && builtins.is_whole_row_record(call.function.oid) {
+        "a whole-row reference"
+    } else {
+        "ROW"
+    }
+    fail unsupported(words, .Some(argument.place() ?? at))
+}

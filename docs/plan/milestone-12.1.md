@@ -3,6 +3,7 @@
 [Back to Milestone 12](milestone-12.md)
 
 * **SQL-language functions** (`CREATE FUNCTION`/`PROCEDURE`, `CALL`), also those that return sets and those with polymorphic arguments. The functions that `test_setup` could only [store](milestone-3.4.md) can be called now.
+* **Functions and types of users in the catalog cache,** each with a key of its own like a table. This ends the [wide conflict](../catalog.md#which-transactions-a-schema-change-aborts) of a lookup by name.
 * **`PL/pgSQL`** parser/compiler/interpreter: variables, control flow, cursors, `RECORD` types, `RETURN NEXT`/`RETURN QUERY`, `DO` blocks, and `EXCEPTION` blocks mapped onto savepoints. A block may catch `40001`, but its transaction [never commits](../decisions/0071-a-lost-snapshot-stays-lost.md).
 * **What a function sees:** a `STABLE` one uses the command number of its caller, a query in a `VOLATILE` one takes [a new one](../transactions.md#writes-and-savepoints).
 * **Transactions inside of procedures** (`COMMIT` in a procedure or `DO` block), where nothing before the `COMMIT` may be repeated by the automatic retry.

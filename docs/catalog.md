@@ -36,6 +36,8 @@ Records: [ADR-0024](decisions/0024-schema-changes-abort-only-users.md), [ADR-005
 A conflict range on the single global key would abort every running write transaction on every DDL anywhere in the cluster, which PostgreSQL's parallel regression schedule would trigger constantly. So every object and every name has a [key of its own](storage.md#key-layout).
 
 * The binder records every object a statement used and every name it looked up, **including names that were not found**. `tenax-txn` adds read-conflict ranges on the matching schema and name keys. It does not need to read those keys. It is told which version the catalog had: if the snapshot was renewed between the lookup and this moment, nothing has checked those keys in between, and the lookup must be repeated.
+* **Names of objects as values,** such as `'t'::regclass`, are looked up while a statement is bound, while it runs and while its rows are written for the client. Each of these lookups is a use too, also when nothing was found and when the statement fails. The uses are declared after each of these steps, before the client is told anything that could be committed. If the snapshot was renewed in between, the same names must still lead to the same objects, or the transaction fails with `40001`. A result that goes on after a [pause](server.md#life-of-a-connection), or a cursor, shows the names of the renewed snapshot for objects that it has not named yet. What `pg_catalog` holds never changes, so it is looked up first and is never a use.
+* **The one exception: functions and types of users,** which the cache does not hold yet. A write transaction that looks one up as a value (`'mood'::regtype`) or calls such a function conflicts with every `CREATE` or `DROP` of a function, or of a type, in the same database, whatever its name is. This ends when the cache holds them ([Milestone 12.1](plan/milestone-12.1.md)).
 * **A schema change also declares every object and name that it changes itself.** Otherwise two transactions could both rename one table.
 * Every DDL transaction writes the schema and name keys of everything it creates, changes or drops, and bumps `\xff/metadataVersion`, all with atomic versionstamp mutations in the same FDB transaction as its catalog mutations. If it commits first, exactly the write transactions that depended on those objects or names abort with `40001`, and none can write stale-schema rows.
 * "Changes" means every object whose cached form is different afterwards, also one that is only affected indirectly. Otherwise [reloading](#the-catalog-and-its-cache) would miss it.
@@ -62,12 +64,13 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 | Give out OIDs | `OidSource.new`, `share`, `release` |
 | Begin and end with a transaction | `TxnCatalog.open`, `close` |
 | Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
+| Look a name up in the middle of other work | `refresh` first, then `oid_named`, `name_of` and `built_in_named` with a `Uses` of your own, and `declare_used` at the end of that work |
 | Change the schema | `create_schema`, `create_table`, `create_view`, `create_index`, `rename_relation`, `rename_column`, `rename_schema`, `move_relation`, `add_column`, `drop_column`, `change_column_type`, `set_column_default`, `set_column_not_null`, `drop`, `drop_relation`, `drop_schema`, each with the number of its command |
 | Empty tables | `truncate`. It changes no catalog row, but counts as a change of each table: who only looked a table up may have written to it. It also declares all their rows as read, so a writer that commits first aborts it |
 | Go back to a savepoint | `TxnCatalog.rollback_to`, which also rolls back the `ActiveTxn`. While the transaction rests: `forget_since` beside `RestingTxn.rollback_to` |
 | Raise the format version | `raise_format_version` |
 
-* **Every lookup is declared as a use by `look_up`.** What it returns holds until the next `look_up` or `refresh`. An object is an unchangeable version that the caller releases.
+* **Every lookup is declared as a use,** by `look_up` itself or by `declare_used`. What it returns holds until the next `look_up` or `refresh`. An object is an unchangeable version that the caller releases.
 * **Limits.** As in PostgreSQL, a table or view has at most 1,600 columns, and an index or primary key at most 32, included ones counted (`54011`).
 * **Errors.** `Error.sqlstate` gives PostgreSQL's code. The binder writes the message from the names in the error.
 * **Settings.** `CatalogSettings` holds every time and size, so tests can change them.

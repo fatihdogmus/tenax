@@ -1,0 +1,578 @@
+namespace planner
+
+priv fn has_derived_source(sources: Vec<plan.Source>) -> bool {
+    sources.any({ source => is_derived_source(source) })
+}
+
+priv fn is_derived_source(source: plan.Source) -> bool {
+    match source {
+        .Query(_) => true,
+        .Values(values) => values.rows.len() == 1,
+        .Join(join) => is_derived_source(join.left) || is_derived_source(join.right),
+        .Table(_) | .Function(_) | .SetOperation(_) | .Sequence(_) => false,
+    }
+}
+
+@inline(never)
+priv fn reduced_query(query: plan.Query) -> plan.Query {
+    let constants = sources_constants(query.sources)
+    let reduced = if constants.is_empty() { query.clone() } else { query_with_constants(query, constants) }
+    let reads = numbers_read_by(reduced)
+    let sources = [source_without_unread(source, reads) for source in reduced.sources]
+    reduced.sources = sources
+    reduced
+}
+
+priv fn sources_constants(sources: Vec<plan.Source>) -> Vec<plan.Computed> {
+    let constants: Vec<plan.Computed> = []
+    for source in sources { constants.append_move(source_constants(source)) }
+    constants
+}
+
+priv fn source_constants(source: plan.Source) -> Vec<plan.Computed> {
+    match source {
+        .Query(nested) => subquery_constants(nested.query),
+        .Values(values) => row_constants(values),
+        .Join(join) => match join.kind {
+            .Inner => {
+                let constants = source_constants(join.left)
+                constants.append_move(source_constants(join.right))
+                constants
+            },
+            .Left => source_constants(join.left),
+            .Full => [],
+        },
+        .Table(_) | .Function(_) | .SetOperation(_) | .Sequence(_) => [],
+    }
+}
+
+priv fn subquery_constants(query: plan.Query) -> Vec<plan.Computed> {
+    if !is_simple_subquery(query) { return [] }
+    let inner = sources_constants(query.sources)
+    let constants: Vec<plan.Computed> = []
+    for target in query.targets {
+        if target.is_hidden { continue }
+        let value = with_constants(target.value, inner)
+        if is_fixed(value) { constants.push(plan.Computed { number: target.number, value }) }
+    }
+    constants
+}
+
+priv fn row_constants(values: plan.ValuesSource) -> Vec<plan.Computed> {
+    if !is_single_plain_row(values) { return [] }
+    let constants: Vec<plan.Computed> = []
+    for at in 0..values.numbers.len() {
+        let value = values.rows[0][at].clone()
+        if is_fixed(value) { constants.push(plan.Computed { number: values.numbers[at], value }) }
+    }
+    constants
+}
+
+priv fn is_simple_subquery(query: plan.Query) -> bool { query.pull_up is .Allowed && has_simple_shape(query) }
+
+priv fn has_simple_shape(query: plan.Query) -> bool {
+    !query.is_distinct && query.distinct_on.is_empty() && query.order.is_empty()
+        && query.limit is .None && query.offset is .None && query.aggregates.is_empty() && query.groups.is_empty()
+        && query.having is .None && query.locking is .None && query.recursive_union.is_empty()
+        && query.work_table is .None && !has_set_operation(query)
+        && !query.targets.any({ target => has_effects(target.value, query.subqueries) })
+}
+
+priv fn has_set_operation(query: plan.Query) -> bool {
+    query.sources.any({ source => source is .SetOperation(_) })
+}
+
+priv fn is_single_plain_row(values: plan.ValuesSource) -> bool {
+    values.rows.len() == 1 && !values.rows[0].any({ value => has_effects(value, []) })
+}
+
+priv fn is_column_free(value: plan.Expression) -> bool {
+    !value.any({ part => part is .Column { .. } | .Outer { .. } | .Subquery { .. } })
+}
+
+priv fn is_fixed(value: plan.Expression) -> bool { is_column_free(value) && !has_effects(value, []) }
+
+priv fn has_effects(value: plan.Expression, subqueries: Vec<plan.Subquery>) -> bool {
+    if value.is_volatile() || builtins.has_set_returning_call(value) { return true }
+    if subqueries.is_empty() { return false }
+    let used = select_subqueries(subqueries, expression_subquery_numbers(value))
+    used.any({ subquery => is_volatile_subquery(subquery) })
+}
+
+priv fn is_volatile_subquery(subquery: plan.Subquery) -> bool {
+    is_volatile_query(subquery.query) || (subquery.comparison is .Some(written) && written.is_volatile())
+}
+
+priv fn is_volatile_query(query: plan.Query) -> bool {
+    level_expressions(query).any({ expression => expression.is_volatile() })
+        || query.sources.any({ source => is_volatile_source(source) })
+        || query.subqueries.any({ subquery => is_volatile_subquery(subquery) })
+        || query.recursive_union.any({ recursive =>
+            is_volatile_query(recursive.first) || is_volatile_query(recursive.recursive)
+        })
+}
+
+priv fn is_volatile_source(source: plan.Source) -> bool {
+    match source {
+        .Query(nested) => is_volatile_query(nested.query),
+        .SetOperation(set) => is_volatile_query(set.left) || is_volatile_query(set.right),
+        .Join(join) => is_volatile_source(join.left) || is_volatile_source(join.right),
+        .Table(_) | .Values(_) | .Function(_) | .Sequence(_) => false,
+    }
+}
+
+priv fn level_expressions(query: plan.Query) -> Vec<plan.Expression> {
+    let found: Vec<plan.Expression> = [target.value.clone() for target in query.targets]
+    for key in query.groups { found.push(key.value.clone()) }
+    for key in query.distinct_on { found.push(key.value.clone()) }
+    for call in query.aggregates {
+        for argument in call.arguments { found.push(argument.clone()) }
+        for key in call.order { found.push(key.value.clone()) }
+        if call.filter is .Some(condition) { found.push(condition.clone()) }
+    }
+    for part in [query.filter.clone(), query.having.clone(), query.limit.clone(), query.offset.clone()] {
+        if part is .Some(expression) { found.push(expression.clone()) }
+    }
+    for source in query.sources { append_source_expressions(mut found, source) }
+    found
+}
+
+priv fn append_source_expressions(mut found: Vec<plan.Expression>, source: plan.Source) {
+    match source {
+        .Values(values) => {
+            for row in values.rows {
+                for value in row { found.push(value.clone()) }
+            }
+        },
+        .Function(function) => {
+            for argument in function.arguments { found.push(argument.clone()) }
+        },
+        .Join(join) => {
+            append_source_expressions(mut found, join.left)
+            append_source_expressions(mut found, join.right)
+            if join.condition is .Some(condition) { found.push(condition.clone()) }
+        },
+        .Table(_) | .Query(_) | .SetOperation(_) | .Sequence(_) => (),
+    }
+}
+
+priv fn note_read_number(part: plan.Expression, mut numbers: Vec<u32>) -> bool {
+    if part is .Column { number, .. } && !numbers.contains(number) { numbers.push(number) }
+    note_outer_number(part, mut numbers)
+}
+
+priv fn numbers_read_by(query: plan.Query) -> Vec<u32> {
+    let numbers: Vec<u32> = []
+    for expression in level_expressions(query) {
+        let _ = expression.any({ part => note_read_number(part, mut numbers) })
+    }
+    for source in query.sources { numbers.append_move(source_outer_numbers(source)) }
+    for subquery in query.subqueries {
+        if subquery.comparison is .Some(comparison) {
+            let _ = comparison.any({ part => note_read_number(part, mut numbers) })
+        }
+        for one in subquery.outer { numbers.push(one.number) }
+        numbers.append_move(query_outer_numbers(subquery.query))
+    }
+    numbers
+}
+
+priv fn with_constants(expression: plan.Expression, constants: Vec<plan.Computed>) -> plan.Expression {
+    match expression {
+        .Column { number, .. } => {
+            let .Some(at) = constants.find_index({ constant => constant.number == number }) else {
+                return expression.clone()
+            }
+            constants[at].value.clone()
+        },
+        .Constant { .. } | .Parameter { .. } | .CaseTest { .. } | .Subquery { .. } | .Outer { .. } => {
+            expression.clone()
+        },
+        .Call(call) => {
+            let arguments = all_with_constants(call.arguments, constants)
+            plan.Expression.Call(plan.Call { arguments, ..call.clone() })
+        },
+        .Relabel { operand, type, is_explicit, at } => plan.Expression.Relabel {
+            operand: with_constants(operand, constants), type, is_explicit, at,
+        },
+        .ViaText { operand, type, is_explicit, at } => plan.Expression.ViaText {
+            operand: with_constants(operand, constants), type, is_explicit, at,
+        },
+        .Collate { operand, type, at } => plan.Expression.Collate {
+            operand: with_constants(operand, constants), type, at,
+        },
+        .And { parts, at } => plan.Expression.And { parts: all_with_constants(parts, constants), at },
+        .Or { parts, at } => plan.Expression.Or { parts: all_with_constants(parts, constants), at },
+        .Not { operand, at } => plan.Expression.Not { operand: with_constants(operand, constants), at },
+        .IsNull { operand, is_negated, at } => plan.Expression.IsNull {
+            operand: with_constants(operand, constants), is_negated, at,
+        },
+        .Case { operand, branches, otherwise, type, at } => {
+            let changed: Vec<plan.CaseBranch> = []
+            for branch in branches {
+                changed.push(plan.CaseBranch {
+                    condition: with_constants(branch.condition, constants),
+                    result: with_constants(branch.result, constants),
+                })
+            }
+            plan.Expression.Case {
+                operand: optional_with_constants(operand, constants),
+                branches: changed,
+                otherwise: with_constants(otherwise, constants),
+                type,
+                at,
+            }
+        },
+        .Coalesce { choices, type, at } => plan.Expression.Coalesce {
+            choices: all_with_constants(choices, constants), type, at,
+        },
+        .Extreme { is_greatest, arguments, function, type, at, collation_indeterminate } => {
+            plan.Expression.Extreme {
+                is_greatest,
+                arguments: all_with_constants(arguments, constants),
+                function,
+                type,
+                at,
+                collation_indeterminate,
+            }
+        },
+        .IsDistinct(call) => {
+            let arguments = all_with_constants(call.arguments, constants)
+            plan.Expression.IsDistinct(plan.Call { arguments, ..call.clone() })
+        },
+        .InList(list) => {
+            let operand = with_constants(list.operand, constants)
+            let items = all_with_constants(list.items, constants)
+            plan.Expression.InList(plan.InList { operand, items, ..list.clone() })
+        },
+    }
+}
+
+priv fn all_with_constants(
+    expressions: Vec<plan.Expression>,
+    constants: Vec<plan.Computed>,
+) -> Vec<plan.Expression> {
+    let changed: Vec<plan.Expression> = []
+    for expression in expressions { changed.push(with_constants(expression, constants)) }
+    changed
+}
+
+priv fn optional_with_constants(
+    expression: Option<plan.Expression>,
+    constants: Vec<plan.Computed>,
+) -> Option<plan.Expression> {
+    let .Some(written) = expression else { return .None }
+    Option.Some(with_constants(written, constants))
+}
+
+priv fn query_with_constants(query: plan.Query, constants: Vec<plan.Computed>) -> plan.Query {
+    let targets: Vec<plan.Target> = []
+    for target in query.targets {
+        let value = if target.value is .Column { .. } {
+            target.value.clone()
+        } else {
+            with_constants(target.value, constants)
+        }
+        targets.push(plan.Target { number: target.number, value, is_hidden: target.is_hidden })
+    }
+    let sources = [join_with_constants(source, constants) for source in query.sources]
+    let groups = keys_with_constants(query.groups, constants)
+    let distinct_on = keys_with_constants(query.distinct_on, constants)
+    let aggregates = [call_with_constants(call, constants) for call in query.aggregates]
+    let subqueries = [compared_with_constants(subquery, constants) for subquery in query.subqueries]
+    plan.Query {
+        targets,
+        sources,
+        filter: optional_with_constants(query.filter, constants),
+        groups,
+        aggregates,
+        having: optional_with_constants(query.having, constants),
+        distinct_on,
+        limit: optional_with_constants(query.limit, constants),
+        offset: optional_with_constants(query.offset, constants),
+        subqueries,
+        ..query.clone()
+    }
+}
+
+priv fn join_with_constants(source: plan.Source, constants: Vec<plan.Computed>) -> plan.Source {
+    let .Join(join) = source else { return source.clone() }
+    plan.Source.Join(plan.JoinSource {
+        kind: join.kind,
+        left: join_with_constants(join.left, constants),
+        right: join_with_constants(join.right, constants),
+        condition: optional_with_constants(join.condition, constants),
+    })
+}
+
+priv fn keys_with_constants(keys: Vec<plan.GroupKey>, constants: Vec<plan.Computed>) -> Vec<plan.GroupKey> {
+    let changed: Vec<plan.GroupKey> = []
+    for key in keys {
+        changed.push(plan.GroupKey { number: key.number, value: with_constants(key.value, constants) })
+    }
+    changed
+}
+
+priv fn call_with_constants(
+    call: plan.AggregateCall,
+    constants: Vec<plan.Computed>,
+) -> plan.AggregateCall {
+    let order: Vec<plan.AggregateOrder> = []
+    for key in call.order {
+        order.push(plan.AggregateOrder {
+            value: with_constants(key.value, constants),
+            is_descending: key.is_descending,
+            puts_nulls_first: key.puts_nulls_first,
+        })
+    }
+    let arguments = all_with_constants(call.arguments, constants)
+    let filter = optional_with_constants(call.filter, constants)
+    plan.AggregateCall { arguments, filter, order, ..call.clone() }
+}
+
+priv fn compared_with_constants(subquery: plan.Subquery, constants: Vec<plan.Computed>) -> plan.Subquery {
+    let comparison = optional_with_constants(subquery.comparison, constants)
+    plan.Subquery { comparison, ..subquery.clone() }
+}
+
+priv fn source_without_unread(source: plan.Source, reads: Vec<u32>) -> plan.Source {
+    match source {
+        .Query(nested) => {
+            if is_computed_whole(nested.query) { return source.clone() }
+            let query = subquery_without_unread(nested.query, reads)
+            plan.Source.Query(plan.QuerySource { query, ..nested.clone() })
+        },
+        .Values(values) => plan.Source.Values(values_without_unread(values, reads)),
+        .Join(join) => plan.Source.Join(plan.JoinSource {
+            kind: join.kind,
+            left: source_without_unread(join.left, reads),
+            right: source_without_unread(join.right, reads),
+            condition: join.condition.clone(),
+        }),
+        .Table(_) | .Function(_) | .SetOperation(_) | .Sequence(_) => source.clone(),
+    }
+}
+
+priv fn is_computed_whole(query: plan.Query) -> bool {
+    match query.pull_up {
+        .Allowed => false,
+        .Refused => has_set_operation(query),
+        .Materialized => true,
+    }
+}
+
+priv fn values_without_unread(values: plan.ValuesSource, reads: Vec<u32>) -> plan.ValuesSource {
+    if !is_single_plain_row(values) { return values.clone() }
+    let row: Vec<plan.Expression> = []
+    for at in 0..values.numbers.len() {
+        let written = values.rows[0][at].clone()
+        let is_kept = reads.contains(values.numbers[at]) || written is .Constant { .. }
+            || written.any({ part => part is .Subquery { .. } })
+        if is_kept {
+            row.push(written)
+            continue
+        }
+        row.push(constant_expression(.Null, written.result_type(), .None))
+    }
+    plan.ValuesSource { numbers: values.numbers.clone(), rows: [row] }
+}
+
+priv fn subquery_without_unread(query: plan.Query, reads: Vec<u32>) -> plan.Query {
+    if query.is_distinct || query.locking is .Some(_) || query.work_table is .Some(_)
+        || !query.recursive_union.is_empty() {
+        return query.clone()
+    }
+    let reduced = query.clone()
+    let targets: Vec<plan.Target> = []
+    for target in query.targets { targets.push(kept_target(target, query, reads)) }
+    reduced.targets = targets
+    let used = expressions_subquery_numbers(level_expressions(reduced))
+    reduced.subqueries = select_subqueries(query.subqueries, used)
+    let still_read = numbers_read_by(reduced)
+    let aggregates = [kept_aggregate(call, query.subqueries, still_read) for call in query.aggregates]
+    reduced.aggregates = aggregates
+    if set_of_wrapper(query) is .Some(set) && is_flattened_union(set) {
+        reduced.sources = [plan.Source.SetOperation(union_without_unread(set, still_read))]
+    }
+    reduced
+}
+
+priv fn kept_target(target: plan.Target, query: plan.Query, reads: Vec<u32>) -> plan.Target {
+    let is_kept = target.is_hidden || reads.contains(target.number) || target.value is .Constant { .. }
+        || query.order.any({ key => key.number == target.number })
+        || query.distinct_on.any({ key => key.number == target.number })
+        || query.groups.any({ key => key.number == target.number })
+        || has_effects(target.value, query.subqueries)
+    if is_kept { return target.clone() }
+    emptied_target(target)
+}
+
+priv fn emptied_target(target: plan.Target) -> plan.Target {
+    if target.value is .Constant { .. } { return target.clone() }
+    let value = constant_expression(.Null, target.value.result_type(), .None)
+    plan.Target { number: target.number, value, is_hidden: target.is_hidden }
+}
+
+priv fn kept_aggregate(
+    call: plan.AggregateCall,
+    subqueries: Vec<plan.Subquery>,
+    reads: Vec<u32>,
+) -> plan.AggregateCall {
+    let is_kept = reads.contains(call.number)
+        || call.arguments.any({ argument => has_effects(argument, subqueries) })
+        || call.order.any({ key => has_effects(key.value, subqueries) })
+        || (call.filter is .Some(condition) && has_effects(condition, subqueries))
+    if is_kept { return call.clone() }
+    let arguments: Vec<plan.Expression> = []
+    for argument in call.arguments {
+        arguments.push(constant_expression(.Null, argument.result_type(), .None))
+    }
+    let order: Vec<plan.AggregateOrder> = []
+    for key in call.order {
+        order.push(plan.AggregateOrder {
+            value: constant_expression(.Null, key.value.result_type(), .None),
+            is_descending: key.is_descending,
+            puts_nulls_first: key.puts_nulls_first,
+        })
+    }
+    let no_row = constant_expression(.Bool(false), BOOL_COLUMN, .None)
+    plan.AggregateCall { arguments, filter: .Some(no_row), order, ..call.clone() }
+}
+
+priv fn set_of_wrapper(query: plan.Query) -> Option<plan.SetSource> {
+    if !(query.pull_up is .Allowed) || query.sources.len() != 1 || !query.order.is_empty()
+        || query.limit is .Some(_) || query.offset is .Some(_) {
+        return .None
+    }
+    let .SetOperation(set) = query.sources[0] else { return .None }
+    Option.Some(set.clone())
+}
+
+priv fn is_flattened_union(set: plan.SetSource) -> bool {
+    set.kind is .Union && set.keeps_duplicates && is_appendable(set.left) && is_appendable(set.right)
+}
+
+priv fn is_appendable(member: plan.Query) -> bool {
+    if member.targets.any({ target => !target.is_hidden && is_implicit_cast(target.value) }) { return false }
+    let .Some(inner) = set_of_wrapper(member) else { return true }
+    is_flattened_union(inner)
+}
+
+priv fn is_implicit_cast(value: plan.Expression) -> bool {
+    match value {
+        .Call(call) => call.written is .ImplicitCast,
+        .Relabel { is_explicit, .. } | .ViaText { is_explicit, .. } => !is_explicit,
+        _ => false,
+    }
+}
+
+priv fn is_pulled_up_member(query: plan.Query) -> bool { is_simple_subquery(query) && reads_one_relation(query) }
+
+priv fn reads_one_relation(query: plan.Query) -> bool {
+    query.filter is .None && query.sources.len() <= 1
+        && !query.sources.any({ source => !is_one_relation(source) })
+}
+
+priv fn is_one_relation(source: plan.Source) -> bool {
+    match source {
+        .Join(_) => false,
+        .Query(nested) => {
+            nested.query.pull_up is .Materialized || !has_simple_shape(nested.query) || reads_one_relation(nested.query)
+        },
+        .Table(_) | .Values(_) | .Function(_) | .SetOperation(_) | .Sequence(_) => true,
+    }
+}
+
+@inline(never)
+priv fn fold_appended_constants(
+    source: plan.Source,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    match source {
+        .Join(join) => {
+            fold_appended_constants(join.left, parameters, mut context)?
+            fold_appended_constants(join.right, parameters, mut context)?
+        },
+        .Query(nested) => {
+            let .Some(set) = set_of_wrapper(nested.query) else { return }
+            if !is_flattened_union(set) { return }
+            fold_member_constants(set.left, parameters, mut context)?
+            fold_member_constants(set.right, parameters, mut context)?
+        },
+        .Table(_) | .Values(_) | .Function(_) | .SetOperation(_) | .Sequence(_) => (),
+    }
+}
+
+priv fn fold_member_constants(
+    member: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if set_of_wrapper(member) is .Some(set) {
+        fold_member_constants(set.left, parameters, mut context)?
+        fold_member_constants(set.right, parameters, mut context)?
+        return
+    }
+    if !is_pulled_up_member(member) { return }
+    let constants = sources_constants(member.sources)
+    for target in member.targets {
+        let _ = simplified(with_constants(target.value, constants), parameters, mut context)?
+    }
+}
+
+priv fn union_without_unread(set: plan.SetSource, reads: Vec<u32>) -> plan.SetSource {
+    plan.SetSource {
+        numbers: set.numbers.clone(),
+        kind: set.kind,
+        keeps_duplicates: set.keeps_duplicates,
+        left: member_without_unread(set.left, set.numbers, reads),
+        right: member_without_unread(set.right, set.numbers, reads),
+    }
+}
+
+priv fn member_without_unread(member: plan.Query, numbers: Vec<u32>, reads: Vec<u32>) -> plan.Query {
+    let read: Vec<u32> = []
+    let at: u64 = 0
+    for target in member.targets {
+        if target.is_hidden { continue }
+        if reads.contains(numbers[at]) { read.push(target.number) }
+        at += 1
+    }
+    subquery_without_unread(member, read)
+}
+
+priv fn existence_query(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Query needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if !asks_only_for_a_row(query, parameters, mut context)? { return query.clone() }
+    let bare = query.clone()
+    let targets: Vec<plan.Target> = []
+    for target in query.targets { targets.push(emptied_target(target)) }
+    bare.targets = targets
+    bare.order = []
+    bare.distinct_on = []
+    bare.groups = []
+    bare.is_distinct = false
+    let used = expressions_subquery_numbers(level_expressions(bare))
+    bare.subqueries = select_subqueries(query.subqueries, used)
+    bare
+}
+
+priv fn asks_only_for_a_row(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> bool needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if !query.aggregates.is_empty() || query.having is .Some(_) || query.offset is .Some(_)
+        || query.locking is .Some(_) || query.work_table is .Some(_) || !query.recursive_union.is_empty()
+        || has_set_operation(query)
+        || query.targets.any({ target => builtins.has_set_returning_call(target.value) }) {
+        return false
+    }
+    let limit = bound_expression(query.limit, parameters, mut context)?
+    let .Some(written) = limit else { return true }
+    known_bound(written) is .Some(count) && count > 0
+}

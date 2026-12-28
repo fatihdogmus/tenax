@@ -64,22 +64,101 @@ priv fn subqueries_of_targets(subqueries: Vec<plan.Subquery>, columns: Vec<plan.
     select_subqueries(subqueries, numbers)
 }
 
-priv fn refuse_subqueries_in_values(sources: Vec<plan.Source>) fails { wire.Report } {
-    for source in sources {
-        match source {
-            .Values(values) => {
-                for row in values.rows {
-                    for value in row {
-                        if value.any({ part => part is .Subquery { .. } }) {
-                            fail planner_unsupported("a subquery in VALUES", value.place())
-                        }
-                    }
-                }
-            },
-            .Join(join) => refuse_subqueries_in_values([join.left.clone(), join.right.clone()])?,
-            _ => (),
+priv fn rows_subquery_numbers(rows: Vec<Vec<plan.Expression>>) -> Vec<u32> {
+    let numbers: Vec<u32> = []
+    for row in rows { numbers.append_move(expressions_subquery_numbers(row)) }
+    numbers
+}
+
+priv fn source_subquery_numbers(source: plan.Source) -> Vec<u32> {
+    match source {
+        .Values(values) => rows_subquery_numbers(values.rows),
+        .Join(join) => {
+            let numbers = source_subquery_numbers(join.left)
+            numbers.append_move(source_subquery_numbers(join.right))
+            numbers
+        },
+        _ => [],
+    }
+}
+
+priv fn values_subquery_numbers(sources: Vec<plan.Source>) -> Vec<u32> {
+    let numbers: Vec<u32> = []
+    for source in sources { numbers.append_move(source_subquery_numbers(source)) }
+    numbers
+}
+
+priv fn united_queries(mut queries: Vec<plan.Query>, from: u64, to: u64) -> plan.Query {
+    if to - from == 1 { return std.mem.replace(mut queries[from], plan.Query {}) }
+    let middle = from + (to - from) / 2
+    let left = united_queries(mut queries, from, middle)
+    let right = united_queries(mut queries, middle, to)
+    let numbers: Vec<u32> = []
+    let targets: Vec<plan.Target> = []
+    for target in left.targets {
+        numbers.push(target.number)
+        let value = plan.Expression.Column { number: target.number, type: target.value.result_type(), at: .None }
+        targets.push(plan.Target { number: target.number, value })
+    }
+    let halves = plan.SetSource { numbers, kind: .Union, keeps_duplicates: true, left, right }
+    plan.Query { sources: [plan.Source.SetOperation(halves)], targets }
+}
+
+priv fn subquery_owners(wanted: Vec<Vec<u32>>, subqueries: Vec<plan.Subquery>) -> std.BTreeMap<u32, u64> {
+    let owners: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for owner in 0..wanted.len() {
+        for number in wanted[owner] { owners.insert(number, owner) }
+    }
+    for back in 1..subqueries.len() + 1 {
+        let at = subqueries.len() - back
+        let .Some(owner) = owners.get_cloned(subqueries[at].number) else { continue }
+        if subqueries[at].comparison is .Some(comparison) {
+            for number in expression_subquery_numbers(comparison) { owners.insert(number, owner) }
         }
     }
+    owners
+}
+
+priv fn values_query(values: plan.ValuesSource, subqueries: Vec<plan.Subquery>) -> plan.Query {
+    let owners = subquery_owners([expressions_subquery_numbers(row) for row in values.rows], subqueries)
+    let own: Vec<Vec<plan.Subquery>> = []
+    for _ in values.rows { own.push([]) }
+    for subquery in subqueries {
+        if owners.get_cloned(subquery.number) is .Some(row) { own[row].push(subquery.clone()) }
+    }
+    let rows: Vec<plan.Query> = []
+    for row in 0..values.rows.len() {
+        let targets: Vec<plan.Target> = []
+        for at in 0..values.numbers.len() {
+            targets.push(plan.Target { number: values.numbers[at], value: values.rows[row][at].clone() })
+        }
+        rows.push(plan.Query { targets, subqueries: std.mem.replace(mut own[row], []) })
+    }
+    let count = rows.len()
+    united_queries(mut rows, 0, count)
+}
+
+priv fn source_with_values_queries(source: plan.Source, subqueries: Vec<plan.Subquery>) -> plan.Source {
+    match source {
+        .Values(values) => {
+            if rows_subquery_numbers(values.rows).is_empty() { return source.clone() }
+            let query = values_query(values, subqueries)
+            plan.Source.Query(plan.QuerySource { numbers: values.numbers.clone(), query })
+        },
+        .Join(join) => plan.Source.Join(plan.JoinSource {
+            left: source_with_values_queries(join.left, subqueries),
+            right: source_with_values_queries(join.right, subqueries),
+            ..join.clone()
+        }),
+        _ => source.clone(),
+    }
+}
+
+priv fn with_values_queries(query: plan.Query, numbers: Vec<u32>) -> plan.Query {
+    let moved = subquery_owners([numbers.clone()], query.subqueries)
+    let kept = [subquery.clone() for subquery in query.subqueries if moved.get_cloned(subquery.number) is .None]
+    let sources = [source_with_values_queries(source, query.subqueries) for source in query.sources]
+    plan.Query { sources, subqueries: kept, ..query.clone() }
 }
 
 priv fn filtered_subqueries(
@@ -131,7 +210,12 @@ priv fn planned_subqueries(
             .Some(written) => .Some(simplified(written, parameters, mut context)?),
             .None => .None,
         }
-        let planned = plan_query(subquery.query, parameters, mut context)?
+        let planned = if subquery.kind is .Exists {
+            let bare = existence_query(subquery.query, parameters, mut context)?
+            plan_query(bare, parameters, mut context)?
+        } else {
+            plan_query(subquery.query, parameters, mut context)?
+        }
         let query = if subquery.outer.is_empty() { planned } else { keep_inner_rows(planned) }
         items.push(plan.SubqueryItem {
             number: subquery.number,
@@ -151,9 +235,8 @@ priv fn split_subqueries(
     calls: Vec<plan.AggregateCall>,
     having: Option<plan.Expression>,
     filtering: Filtering,
-) -> (Vec<plan.Subquery>, Vec<plan.Subquery>) fails { wire.Report } {
+) -> (Vec<plan.Subquery>, Vec<plan.Subquery>) {
     if query.subqueries.is_empty() { return ([], []) }
-    refuse_subqueries_in_values(query.sources)?
     if calls.is_empty() && groups.is_empty() && having is .None {
         return (subqueries_of_targets(query.subqueries, columns, filtering), [])
     }

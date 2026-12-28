@@ -177,6 +177,7 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         b.context.notices.push(already_there("42P07", "relation \"$name\""))
         return
     }
+    let reloptions = create_table_options(wanted.options.clone())?
     let foreign_keys = binder.table_foreign_keys(wanted.clone())
     check_create_table_tablespace(mut lent, wanted.tablespace.clone(), place.is_taken, name.clone())?
     let on_commit = planned_on_commit(wanted.on_commit, place)?
@@ -200,27 +201,32 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
     let still_around = surroundings(b)?
     let schemas = look_up_schemas(mut lent, parser.StatementBody.CreateTable(wanted.clone()), still_around)?
     still_around.schemas = schemas
-    let wants = binder.sequence_wants_in(parser.StatementBody.CreateTable(wanted.clone()))
-    let still_around = with_sequence_lookups(mut lent, wants, still_around)?
-    let with_defaults = facts.with({ known =>
-        try binder.bind_defaults(
-            wanted, plain.columns, plain.conflicting_defaults, plain.own_places, still_around, known,
-        )
-    })
-    let table_columns = if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() }
-    let own_checks = facts.with({ known =>
-        binder.bind_table_checks(
-            wanted.clone(), table_columns.clone(), parent_relations.clone(), still_around, known,
-        )
-    })
-    let bound_checks: Result<Vec<catalog.CheckConstraint>, wire.Report> = match own_checks.refusal.clone() {
-        .Some(report) => .Err(report),
-        .None => facts.with({ known =>
-            try binder.like_checks(
-                name.clone(), table_columns.clone(), own_checks.checks.clone(), sources.clone(), still_around, known,
+    let names_place = binder.name_place(still_around)
+    let (with_defaults, table_columns, own_checks, bound_checks) = provide {
+        NamesInCatalog(lent.held, lent.facts, names_place, lent.asked)
+    } {
+        let with_defaults = facts.with({ known =>
+            try binder.bind_defaults(
+                wanted, plain.columns, plain.conflicting_defaults, plain.own_places, still_around, known,
             )
-        }),
+        })
+        let table_columns = if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() }
+        let own_checks = facts.with({ known =>
+            binder.bind_table_checks(
+                wanted.clone(), table_columns.clone(), parent_relations.clone(), still_around, known,
+            )
+        })
+        let bound_checks: Result<Vec<catalog.CheckConstraint>, wire.Report> = match own_checks.refusal.clone() {
+            .Some(report) => .Err(report),
+            .None => facts.with({ known =>
+                try binder.like_checks(
+                    name.clone(), table_columns.clone(), own_checks.checks.clone(), sources.clone(), still_around, known,
+                )
+            }),
+        }
+        (with_defaults, table_columns, own_checks, bound_checks)
     }
+    let _ = declare_names(mut lent)?
     let key = binder.choose_like_key(name, sources, table_columns, plain.key)?
     let bound_uniques = facts.with({ known =>
         try binder.bind_table_uniques(wanted, table_columns, plain.key, known)
@@ -286,6 +292,7 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         parents: parent_oids,
         checks: if bound_checks is .Ok(checks) { checks.clone() } else { [] },
         not_nulls: bound_not_nulls.not_nulls.clone(),
+        reloptions,
     }
     let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
     if with_defaults is .Err(report) {
@@ -295,7 +302,12 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         fail answer
     }
     for notice in own_checks.notices { b.context.notices.push(notice.clone()) }
-    if bound_checks is .Err(report) { fail report.clone() }
+    if bound_checks is .Err(report) {
+        let answer = stored_function_refusal(
+            mut lent, parser.StatementBody.CreateTable(wanted.clone()), report.clone(), surroundings(b)?,
+        )?
+        fail answer
+    }
     if key is .Some(found) { make_key(mut lent, oids, command, table, oid, found)? }
     make_table_indexes(mut lent, oids, command, oid, indexes)?
     if !foreign_keys.is_empty() {
@@ -358,23 +370,12 @@ priv fn make_table_as(
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
-    let around = surroundings(b)?
-    let tables = look_up_tables(mut lent, parser.StatementBody.CreateTableAs(wanted.clone()), around)?
-    around.schemas = tables.schemas.clone()
-    let wants = binder.sequence_wants_in(wanted.query.clone())
-    let around = with_sequence_lookups(mut lent, wants, around)?
+    let tables = look_up_tables(mut lent, parser.StatementBody.CreateTableAs(wanted.clone()), surroundings(b)?)?
+    let around = binder.Surroundings { schemas: tables.schemas.clone(), ..surroundings(b)? }
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let bound = match facts.with({ known =>
-        try binder.bind(wanted.query.clone(), tables.clone(), around, known, .NotAllowed, [])
-    }) {
-        .Ok(found) => found,
-        .Err(report) => {
-            let answer = stored_function_refusal(mut lent, wanted.query.clone(), report.clone(), around)?
-            fail answer
-        },
-    }
-    let plan.BoundStatement { output: made_output, .. } = move bound
+    let bound = bind_statement_in(mut lent, wanted.query.clone(), tables, around.clone(), .NotAllowed)?
+    let plan.BoundStatement { body: query, output: made_output, .. } = move bound
     let .Some(output) = made_output else { fail server_error("XX001", "the query has no output") }
     let word = if wanted.is_select_into { "SELECT INTO" } else { "CREATE TABLE AS" }
     check_writable(b.context.settings, word)?
@@ -391,6 +392,11 @@ priv fn make_table_as(
         }
         fail server_error("42P07", "relation \"$name\" already exists")
     }
+    if wanted.with_data && query is .Query(selected) {
+        let _ = provide { StopWhenInterrupted } { planner.plan_query(selected, plan.ValueList.new(), mut b.context)? }
+    }
+    let around = binder.Surroundings { schemas: tables.schemas.clone(), ..surroundings(b)? }
+    let reloptions = create_table_options(wanted.options.clone())?
     check_table_as_tablespace(mut lent, wanted.tablespace.clone())?
     let on_commit = planned_on_commit(wanted.on_commit, place)?
     let columns = binder.table_as_columns(wanted.columns.clone(), output)?
@@ -404,19 +410,18 @@ priv fn make_table_as(
         key: [],
         temporary: place.is_temporary,
         on_commit,
+        reloptions,
     }
     let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
     if !wanted.with_data { return "CREATE TABLE AS" }
     let target = created_table(mut lent, oid, schema)?
-    let insert = match facts.with({ known =>
-        try binder.bind_table_as_insert(wanted.clone(), target, tables.clone(), around, known)
-    }) {
-        .Ok(found) => found,
-        .Err(report) => {
-            let answer = stored_function_refusal(mut lent, wanted.query.clone(), report.clone(), around)?
-            fail answer
-        },
+    let insert_bound = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+        facts.with({ known =>
+            try binder.bind_table_as_insert(wanted.clone(), target, tables.clone(), around, known)
+        })
     }
+    let _ = declare_names(mut lent)?
+    let insert = insert_bound?
     let operator = provide { StopWhenInterrupted } {
         planner.plan_insert(insert, plan.ValueList.new(), mut b.context)?
     }

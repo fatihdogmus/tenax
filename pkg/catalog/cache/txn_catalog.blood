@@ -1,6 +1,6 @@
 namespace catalog
 
-pub linear struct TxnCatalog {
+pub struct TxnCatalog {
     priv cache: CatalogCache
     priv base: Catalog
     priv version: i64
@@ -8,6 +8,7 @@ pub linear struct TxnCatalog {
     priv temporary_server: u16
     priv temporary_session: u32
     priv temporary_schema: Option<u32>
+    priv user_rows: Option<UserRows> = .None
 }
 
 priv struct OwnVersion {
@@ -20,6 +21,14 @@ pub struct Sighting {
     priv database: u32
     priv metadata: Option<Vec<u8>>
     priv spans: Vec<storage.Span>
+}
+
+@derive(Eq)
+priv struct SeenUses {
+    names: Vec<Option<u32>>
+    objects: Vec<Option<Stamp>>
+    functions: Vec<UserFunction> = []
+    types: Vec<UserType> = []
 }
 
 pub fn schema_name(name: str) -> ObjectName { ObjectName { schema: 0, kind: SCHEMA_NAME_KIND, name: name.clone() } }
@@ -92,6 +101,18 @@ pub fn TxnCatalog.refresh(mut c: TxnCatalog, mut t: txn.ActiveTxn)
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
+    refresh_base(mut c, mut t)?
+    while has_old_rows(c) {
+        let found = read_user_rows(mut t, c.database())?
+        c.user_rows = .Some(found)
+        refresh_base(mut c, mut t)?
+    }
+}
+
+priv fn refresh_base(mut c: TxnCatalog, mut t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
     loop {
         let version = view_version(mut t)?
         if c.version == version { return }
@@ -136,14 +157,32 @@ pub fn TxnCatalog.look_up_sighting<T>(
         let uses = new_uses()
         let found = find(c, mut uses)
         let spans = spans_of_uses(uses, c.cache.database)
-        if declare_spans(c, mut t, spans)? {
-            let sighting: Option<Sighting> = if c.own.is_empty() {
-                .Some(Sighting { database: c.cache.database, metadata: metadata_of(c.base), spans })
-            } else {
-                .None
-            }
-            return (found, sighting)
-        }
+        if declare_spans(c, mut t, spans)? { return (found, c.sighting_of(uses)) }
+    }
+}
+
+pub fn TxnCatalog.sighting_of(c: TxnCatalog, uses: Uses) -> Option<Sighting> {
+    if !c.own.is_empty() || reads_user_rows(uses) { return .None }
+    let database = c.cache.database
+    .Some(Sighting { database, metadata: metadata_of(c.base), spans: spans_of_uses(uses, database) })
+}
+
+pub fn Sighting.join(mut sighting: Sighting, other: Sighting) -> bool {
+    if sighting.database != other.database || sighting.metadata != other.metadata { return false }
+    sighting.spans.append_move(other.spans.clone())
+    true
+}
+
+pub fn TxnCatalog.declare_used(mut c: TxnCatalog, mut t: txn.ActiveTxn, uses: Uses)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if uses.is_empty() { return }
+    let spans = spans_of_uses(uses, c.cache.database)
+    while !declare_spans(c, mut t, spans)? {
+        let before = seen_uses(c, uses)
+        c.refresh(mut t)?
+        if seen_uses(c, uses) != before { fail Error.Txn(.Serialization) }
     }
 }
 
@@ -168,6 +207,28 @@ pub fn TxnCatalog.named(c: TxnCatalog, name: ObjectName, mut uses: Uses) -> Opti
 pub fn TxnCatalog.object(c: TxnCatalog, oid: u32, mut uses: Uses) -> Option<Shared<ObjectVersion>> {
     use_with_parts(c, oid, mut uses)
     current_object(c, oid)
+}
+
+pub fn TxnCatalog.oid_named(c: TxnCatalog, name: ObjectName, mut uses: Uses) -> Option<u32> {
+    use_name(mut uses, name)
+    current_name(c, name)
+}
+
+pub fn TxnCatalog.name_of(c: TxnCatalog, oid: u32, mut uses: Uses) -> Option<ObjectName> {
+    use_lone_object(mut uses, oid)
+    match move current_object(c, oid) {
+        .Some(version) => {
+            let name = version.with({ held => held.name() })
+            Shared.release<ObjectVersion>(move version)
+            Option.Some(name)
+        },
+        .None => .None,
+    }
+}
+
+pub fn TxnCatalog.built_in_named(c: TxnCatalog, name: ObjectName) -> Option<u32> {
+    let .Some(oid) = c.base.named(name) else { return .None }
+    if oid < FIRST_USER_OID { .Some(oid) } else { .None }
 }
 
 pub fn TxnCatalog.indexes_of(c: TxnCatalog, table: u32, mut uses: Uses) -> Vec<u32> {
@@ -196,6 +257,7 @@ pub fn TxnCatalog.forget_since(mut c: TxnCatalog, savepoint: u32) {
     }
     let empty = std.mem.replace<Vec<OwnVersion>>(mut c.own, move kept)
     for entry in move empty { release_own(move entry) }
+    c.user_rows = .None
 }
 
 pub fn TxnCatalog.describe(c: TxnCatalog) -> str {
@@ -228,6 +290,28 @@ priv fn declare_spans(c: TxnCatalog, mut t: txn.ActiveTxn, spans: Vec<storage.Sp
     fails { Error }
 {
     t.declare_reads_at(spans, c.version) catch { error => fail Error.Txn(move error) }
+}
+
+priv fn seen_uses(c: TxnCatalog, uses: Uses) -> SeenUses {
+    let seen = SeenUses { names: [], objects: [] }
+    for name in uses.names.items_view() { seen.names.push(current_name(c, name)) }
+    for oid in uses.objects.items_view() { seen.objects.push(stamp_of(c, oid)) }
+    for oid in uses.lone_objects.items_view() { seen.objects.push(stamp_of(c, oid)) }
+    let .Some(rows) = c.user_rows else { return seen }
+    if uses.functions { seen.functions = rows.functions.clone() }
+    if uses.types { seen.types = rows.types.clone() }
+    seen
+}
+
+priv fn stamp_of(c: TxnCatalog, oid: u32) -> Option<Stamp> {
+    match move current_object(c, oid) {
+        .Some(version) => {
+            let stamp = version.with({ held => held.stamp })
+            Shared.release<ObjectVersion>(move version)
+            Option.Some(stamp)
+        },
+        .None => .None,
+    }
 }
 
 priv fn use_with_parts(c: TxnCatalog, oid: u32, mut uses: Uses) {
