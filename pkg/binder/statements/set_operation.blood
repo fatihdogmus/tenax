@@ -15,6 +15,7 @@ priv struct SetOutput {
 priv struct BoundSetSide {
     query: plan.Query
     columns: Vec<SetOutput>
+    branches: Vec<Vec<str>> = []
     next_table: u64
 }
 
@@ -26,7 +27,7 @@ priv fn bind_set_operation_query(
     around: Home,
     first_table: u64,
 ) -> (plan.Query, Vec<plan.OutputColumn>, u64) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
-    let (query, columns, next_table) = bind_set_operation(
+    let BoundSetSide { query, columns, next_table, .. } = bind_set_operation(
         mut b, built_ins, operation, tables, around, first_table
     )?
     let output: Vec<plan.OutputColumn> = []
@@ -58,14 +59,16 @@ priv fn bind_set_operation(
     tables: Tables,
     around: Home,
     first_table: u64,
-) -> (plan.Query, Vec<SetOutput>, u64) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+) -> BoundSetSide needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     refuse_set_locking(operation.ending)?
-    let next_table = bind_with_start(
-        mut b, built_ins, operation.with, tables, first_table, around
-    )?
-    if !operation.with.is_empty() {
-        note_shared_withs(mut b, operation.with, shared_with_names(.SetOperation(operation.clone())))
+    let read_again: Vec<ItemReads> = if operation.with.is_empty() {
+        []
+    } else {
+        names_read_again(.SetOperation(operation.clone()))
     }
+    let next_table = bind_with_start(
+        mut b, built_ins, operation.with, tables, first_table, around, read_again
+    )?
     b.next_table = next_table
     let left = bind_set_side(mut b, built_ins, operation.left, tables, around, next_table)?
     b.next_table = left.next_table
@@ -145,19 +148,21 @@ priv fn bind_set_operation(
         left: left.query,
         right: right.query,
     }
+    let branches: Vec<Vec<str>> = left.branches.clone()
+    for side_columns in right.branches { branches.push(side_columns.clone()) }
     let states: Vec<CollationState> = [collation_state_from_type(columns[at].type, .None) for at in 0..columns.len()]
     let targets = BoundTargets { names, values, numbers: target_numbers, states }
-    let ended = bind_set_ending(mut b, built_ins, operation.ending, targets)?
+    let ended = bind_set_ending(mut b, built_ins, operation.ending, targets, branches)?
     let last_table = b.next_table
     let subqueries = take_subqueries(mut b)
     let pull_up: plan.PullUp = if operation.with.is_empty() { .Allowed } else { .Refused }
     let query = plan.Query {
         subqueries,
         pull_up,
+        shared: bind_with_finish(mut b, operation.with),
         ..ended_query([.SetOperation(source)], .None, targets, ended, [], .None)
     }
-    bind_with_finish(mut b, operation.with)
-    (query, columns, last_table)
+    BoundSetSide { query, columns, branches, next_table: last_table }
 }
 
 priv fn bind_set_side(
@@ -170,10 +175,18 @@ priv fn bind_set_side(
 ) -> BoundSetSide needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     match side {
         .Operation(operation) => {
-            let (query, columns, next_table) = bind_set_operation(
+            let is_wrapped = !operation.ending.order.is_empty() || operation.ending.limit is .Some(_)
+                || operation.ending.offset is .Some(_) || !operation.ending.locking.is_empty()
+                || !operation.with.is_empty()
+            let BoundSetSide { query, columns, branches: inner_branches, next_table } = bind_set_operation(
                 mut b, built_ins, operation, tables, around, first_table
             )?
-            BoundSetSide { query, columns, next_table }
+            let branches: Vec<Vec<str>> = if is_wrapped {
+                [[column.name.clone() for column in columns]]
+            } else {
+                inner_branches
+            }
+            BoundSetSide { query, columns, branches, next_table }
         },
         .Select(body) => {
             refuse_body_locking(body)?
@@ -190,11 +203,14 @@ priv fn bind_set_leaf(
     around: Home,
     first_table: u64,
 ) -> BoundSetSide needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let saved_withs_len = b.withs.len()
     let previous_from = std.mem.replace(mut b.from, [])
     let previous_behind = std.mem.replace(mut b.behind, [])
     let previous_tree = std.mem.replace(mut b.from_tree, .None)
     let previous_columns = std.mem.replace(mut b.columns, [])
     let previous_aggregates: Vec<plan.AggregateCall> = std.mem.replace(mut b.aggregates, [])
+    let previous_subquery_ctes: Vec<SubqueryCtes> = std.mem.replace(mut b.subquery_ctes, [])
+    let previous_cte_uses: Vec<CteUse> = std.mem.replace(mut b.cte_uses, [])
     let previous_resolve = b.resolve_unknowns
     b.resolve_unknowns = false
     b.next_table = first_table
@@ -212,13 +228,18 @@ priv fn bind_set_leaf(
             origin: outputs[at].origin,
         })
     }
+    let leaf_cte_uses_raw = std.mem.replace(mut b.cte_uses, previous_cte_uses)
+    let leaf_cte_uses = outer_cte_uses(move leaf_cte_uses_raw, saved_withs_len)
     b.from = previous_from
     b.behind = previous_behind
     b.from_tree = previous_tree
     b.columns = previous_columns
     b.aggregates = previous_aggregates
+    b.subquery_ctes = previous_subquery_ctes
     b.resolve_unknowns = previous_resolve
-    BoundSetSide { query, columns, next_table }
+    merge_cte_uses(mut b.cte_uses, leaf_cte_uses)
+    let leaf_names: Vec<str> = [column.name.clone() for column in columns]
+    BoundSetSide { query, columns, branches: [leaf_names], next_table }
 }
 
 priv fn set_best_at(built_ins: catalog.BuiltIns, left: SetOutput, right: SetOutput) -> Option<u32> {
@@ -272,9 +293,10 @@ priv fn bind_set_ending(
     built_ins: catalog.BuiltIns,
     ending: parser.Ending,
     targets: BoundTargets,
+    branches: Vec<Vec<str>>,
 ) -> BoundEnding needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     if targets.values.len() > MOST_TARGETS { fail too_many_targets() }
-    let keys = bind_set_order(mut b, built_ins, ending.order, targets)?
+    let keys = bind_set_order(mut b, built_ins, ending.order, targets, branches)?
     let offset = bind_row_count(mut b, built_ins, ending.offset, "OFFSET")?
     let limit = bind_row_count(mut b, built_ins, ending.limit, "LIMIT")?
     BoundEnding { order: keys, limit, offset }
@@ -285,10 +307,11 @@ priv fn bind_set_order(
     built_ins: catalog.BuiltIns,
     items: Vec<parser.SortItem>,
     targets: BoundTargets,
+    branches: Vec<Vec<str>>,
 ) -> Vec<plan.OrderKey> fails { wire.Report } {
     let keys: Vec<plan.OrderKey> = []
     for item in items {
-        let (place, at) = set_order_place(b, built_ins, item.value, targets)?
+        let (place, at) = set_order_place(b, built_ins, item.value, targets, branches)?
         let type = targets.values[place].result_type().oid
         let is_descending = sorts_downwards(b, built_ins, item.direction, type, at)?
         if types.SqlType.of(type) is .None {
@@ -311,6 +334,7 @@ priv fn set_order_place(
     built_ins: catalog.BuiltIns,
     value: parser.Expression,
     targets: BoundTargets,
+    branches: Vec<Vec<str>>,
 ) -> (u64, Option<u32>) fails { wire.Report } {
     match value {
         .Integer { value: position, at } => {
@@ -321,7 +345,7 @@ priv fn set_order_place(
         .Text { at, .. } => fail non_integer_position(at),
         .Boolean { at, .. } => fail non_integer_position(at),
         .Null { at } => fail non_integer_position(at),
-        .Column { names, at } => set_order_column(b, names, at, targets)?,
+        .Column { names, at } => set_order_column(b, names, at, targets, branches)?,
         other => fail invalid_set_order(set_expression_start(other)),
     }
 }
@@ -331,8 +355,12 @@ priv fn set_order_column(
     names: Vec<str>,
     at: u32,
     targets: BoundTargets,
+    branches: Vec<Vec<str>>,
 ) -> (u64, Option<u32>) fails { wire.Report } {
-    if names.len() != 1 { fail missing_column(names, b.database, at) }
+    if names.len() != 1 {
+        if has_outer_column(b, names, at)? { fail invalid_set_order(.Some(at)) }
+        fail missing_column(names, b.database, at)
+    }
     let name = names[0].clone()
     let found: Option<u64> = .None
     for place in 0..targets.names.len() {
@@ -340,7 +368,18 @@ priv fn set_order_column(
         if found is .Some(_) { fail ambiguous_order(name, at) }
         found = .Some(place)
     }
-    let .Some(place) = found else { fail missing_column(names, b.database, at) }
+    let .Some(place) = found else {
+        if has_outer_column(b, names, at)? { fail invalid_set_order(.Some(at)) }
+        let matched: Vec<u64> = []
+        for index in 0..branches.len() {
+            let same = branches[index].count({ column => column == name })
+            if same > 1 { fail ambiguous_column(name, at) }
+            if same == 1 { matched.push(index) }
+        }
+        if matched.len() > 1 { fail hidden_columns(name, at) }
+        if matched.len() == 1 { fail hidden_column(name, "*SELECT* ${matched[0] + 1}", at) }
+        fail missing_column(names, b.database, at)
+    }
     (place, .Some(at))
 }
 

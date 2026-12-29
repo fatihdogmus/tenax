@@ -1,0 +1,228 @@
+namespace planner
+
+priv struct AskedSubquery {
+    subquery: plan.Subquery
+    kind: plan.JoinKind
+}
+
+priv struct SemiJoin {
+    inner: plan.Operator
+    parts: Vec<plan.Expression>
+}
+
+priv struct PairParts {
+    inner: Vec<plan.Expression> = []
+    harmless: Vec<plan.Expression> = []
+    late: Vec<plan.Expression> = []
+}
+
+priv struct SelectedValues {
+    given: Vec<plan.Target> = []
+    replaced: Vec<plan.Computed> = []
+}
+
+priv fn asked_subquery(part: plan.Expression, subqueries: Vec<plan.Subquery>) -> Option<AskedSubquery> {
+    let (number, is_negated) = match part {
+        .Subquery { number, .. } => (number, false),
+        .Not { operand: .Subquery { number, .. }, .. } => (number, true),
+        _ => return .None,
+    }
+    let place = subqueries.find_index({ subquery => subquery.number == number && subquery.more.is_empty() })
+    let .Some(at) = place else { return .None }
+    let kind: plan.JoinKind = match subqueries[at].kind {
+        .Exists => if is_negated { .Anti } else { .Semi },
+        .Any => {
+            if is_negated { return .None }
+            .Semi
+        },
+        .All | .Scalar => return .None,
+    }
+    Option.Some(AskedSubquery { subquery: subqueries[at].clone(), kind })
+}
+
+priv fn semi_join_of(
+    asked: AskedSubquery,
+    outer: Vec<u32>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<SemiJoin> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let subquery = asked.subquery
+    if is_volatile_subquery(subquery) { return .None }
+    let held = context.held
+    let found = if is_joined_directly(subquery, parameters, mut context)? {
+        joined_with_its_tables(subquery, outer, parameters, mut context)?
+    } else {
+        joined_with_its_rows(subquery, outer, parameters, mut context)?
+    }
+    if found is .None { context.held = held }
+    found
+}
+
+priv fn is_joined_directly(
+    subquery: plan.Subquery,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> bool needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let query = subquery.query
+    if !asks_only_for_a_row(query, parameters, mut context)? { return false }
+    subquery.kind is .Exists || (!chooses_rows(query) && query.groups.is_empty())
+}
+
+priv fn joined_with_its_rows(
+    subquery: plan.Subquery,
+    outer: Vec<u32>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<SemiJoin> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if !(subquery.kind is .Any) || uses_any_of(subquery.query, outer) { return .None }
+    let inner = [target.number for target in subquery.query.targets if !target.is_hidden]
+    let compared = comparison_parts(subquery, parameters, mut context)?
+    let parts = harmless_first(compared)
+    if has_subquery_part(parts) || !gives_join_key(parts, outer, inner) { return .None }
+    let has_late_part = parts.any({ part => !runs_anywhere(part) })
+    let keeps_order = context.plan_rules.keeps_order || chooses_rows(subquery.query) || has_late_part
+    joined_if_harmless(subquery.query, keeps_order, parts, parameters, mut context)?
+}
+
+priv fn joined_with_its_tables(
+    subquery: plan.Subquery,
+    outer: Vec<u32>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<SemiJoin> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let own: Vec<plan.Computed> = []
+    for one in subquery.outer {
+        if outer.contains(one.number) { own.push(kept_column(one.number, one.type)) }
+    }
+    let written = if subquery.kind is .Exists {
+        existence_query(subquery.query, parameters, mut context)?
+    } else {
+        subquery.query.clone()
+    }
+    let query = if has_derived_source(written.sources) { reduced_query(written) } else { written }
+    let filtering = where_filtering(query.filter, never_null_numbers(query.sources), parameters, mut context)?
+    if filtering is .KeepsNone { return .None }
+    let .Some(pairs) = pair_parts(filtering, own) else { return .None }
+    let PairParts { inner, harmless, late } = move pairs
+    let selected = selected_values(computed_targets(query.targets, parameters, mut context)?, query.targets, own)
+    if subquery.kind is .Any {
+        for part in comparison_parts(subquery, parameters, mut context)? {
+            let compared = with_constants(part, selected.replaced)
+            if runs_anywhere(compared) { harmless.push(compared) } else { late.push(compared) }
+        }
+    }
+    let keeps_order = context.plan_rules.keeps_order || !late.is_empty()
+    let parts = harmless
+    parts.append_move(late)
+    if has_subquery_part(parts) { return .None }
+    let targets = read_targets(parts, selected.given, outer)
+    if !gives_join_key(parts, outer, [target.number for target in targets]) { return .None }
+    let used = expressions_subquery_numbers(inner)
+    let read = plan.Query {
+        sources: query.sources.clone(),
+        filter: parts_condition(inner),
+        targets,
+        subqueries: select_subqueries(query.subqueries, used),
+        has_lateral: query.has_lateral,
+        pull_up: query.pull_up,
+    }
+    if uses_any_of(read, outer) || !values_subquery_numbers(read.sources).is_empty() { return .None }
+    joined_if_harmless(read, keeps_order, parts, parameters, mut context)?
+}
+
+priv fn joined_if_harmless(
+    query: plan.Query,
+    keeps_order: bool,
+    move parts: Vec<plan.Expression>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<SemiJoin> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let rules = plan.Rules { keeps_order, may_fail_above: true, must_never_fail: true, ..context.plan_rules }
+    let inner = planned_by(query, rules, parameters, mut context)?
+    if !never_fails(inner) { return .None }
+    Option.Some(SemiJoin { inner, parts })
+}
+
+priv fn pair_parts(filtering: Filtering, own: Vec<plan.Computed>) -> Option<PairParts> {
+    let found = PairParts {}
+    let .Checks(condition) = filtering else { return .Some(found) }
+    for part in top_parts(condition) {
+        let uses_outer = uses_own_outer(part, own)
+        let has_subquery = !expression_subquery_numbers(part).is_empty()
+        if !uses_outer && (has_subquery || runs_anywhere(part)) {
+            found.inner.push(part.clone())
+            continue
+        }
+        if has_subquery { return .None }
+        let joined = with_constants(part, own)
+        if runs_anywhere(joined) { found.harmless.push(joined) } else { found.late.push(joined) }
+    }
+    Option.Some(found)
+}
+
+priv fn selected_values(
+    computed: Vec<plan.Computed>,
+    targets: Vec<plan.Target>,
+    own: Vec<plan.Computed>,
+) -> SelectedValues {
+    let found = SelectedValues {}
+    for at in 0..computed.len() {
+        if targets[at].is_hidden { continue }
+        let value = computed[at].value.clone()
+        let number = computed[at].number
+        if fails_or_varies(value) || uses_own_outer(value, own) {
+            found.replaced.push(plan.Computed { number, value: with_constants(value, own) })
+        } else {
+            found.given.push(plan.Target { number, value })
+        }
+    }
+    found
+}
+
+priv fn read_targets(
+    parts: Vec<plan.Expression>,
+    given: Vec<plan.Target>,
+    outer: Vec<u32>,
+) -> Vec<plan.Target> {
+    let read: Vec<plan.Computed> = []
+    for part in parts { let _ = part.any({ inner => pass_on_column(inner, mut read) }) }
+    let targets: Vec<plan.Target> = []
+    for column in read {
+        if outer.contains(column.number) { continue }
+        if given.find_index({ target => target.number == column.number }) is .Some(at) {
+            targets.push(given[at].clone())
+        } else {
+            targets.push(plan.Target { number: column.number, value: column.value.clone() })
+        }
+    }
+    targets
+}
+
+priv fn comparison_parts(
+    subquery: plan.Subquery,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Vec<plan.Expression> needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let .Some(written) = subquery.comparison else { return [] }
+    top_parts(simplified(written, parameters, mut context)?)
+}
+
+priv fn harmless_first(parts: Vec<plan.Expression>) -> Vec<plan.Expression> {
+    let ordered = [part.clone() for part in parts if runs_anywhere(part)]
+    for part in parts {
+        if !runs_anywhere(part) { ordered.push(part.clone()) }
+    }
+    ordered
+}
+
+priv fn has_subquery_part(parts: Vec<plan.Expression>) -> bool {
+    !expressions_subquery_numbers(parts).is_empty()
+}
+
+priv fn uses_own_outer(part: plan.Expression, own: Vec<plan.Computed>) -> bool {
+    expression_outer_numbers(part).any({ number => own.any({ column => column.number == number }) })
+}
+
+priv fn uses_any_of(query: plan.Query, outer: Vec<u32>) -> bool {
+    query_outer_numbers(query).any({ number => outer.contains(number) })
+}

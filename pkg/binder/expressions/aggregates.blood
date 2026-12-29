@@ -25,6 +25,14 @@ priv fn nested_aggregates(at: Option<u32>) -> wire.Report {
     binder_error("42803", "aggregate function calls cannot be nested", at)
 }
 
+priv fn outer_aggregate_nested_cte(name: str, at: u32) -> wire.Report {
+    let detail = "CTE \"$name\" is below the aggregate's semantic level."
+    wire.Report {
+        detail: .Some(detail),
+        ..binder_error("42803", "outer-level aggregate cannot use a nested CTE", .Some(at))
+    }
+}
+
 priv fn ungrouped_column(table: str, column: str, at: Option<u32>) -> wire.Report {
     let message = "column \"$table.$column\" must appear in the GROUP BY clause or be used in an aggregate function"
     binder_error("42803", message, at)
@@ -80,7 +88,6 @@ priv fn star_call(
     let stored = stored_functions(b, built_ins, name)
     if !searchable && stored.is_empty() { fail missing_function(written, [], at) }
     let last = name[name.len() - 1].clone()
-    let aggregates_before = b.aggregates.len()
     match choose_function(built_ins, stored, last, [], searchable, false) {
         .Function(.One(chosen)) => {
             let .Some(facts) = facts_of(built_ins, stored, chosen.oid) else { fail unsupported(refused, .Some(at)) }
@@ -88,7 +95,7 @@ priv fn star_call(
             if !facts.argument_types.is_empty() { fail missing_function(written, [], at) }
             bind_aggregate_call(
                 mut b, built_ins, facts, facts.argument_types, [], false, [], filter,
-                refused, aggregates_before, at,
+                refused, at,
             )?
         },
         .Function(.Several) => fail ambiguous_function(written, [], at),
@@ -158,12 +165,15 @@ priv fn aggregate_filter_of(
 priv fn aggregate_order_in_arguments(
     order: Vec<plan.AggregateOrder>,
     arguments: Vec<plan.Expression>,
-) fails { wire.Report } {
+) -> Vec<u64> fails { wire.Report } {
+    let places: Vec<u64> = Vec.with_capacity(order.len())
     for key in order {
-        if !arguments.any({ argument => argument.is_same_value(key.value) }) {
+        let .Some(place) = arguments.find_index({ argument => argument.is_same_value(key.value) }) else {
             fail aggregate_order_expression(start_of(key.value))
         }
+        places.push(place)
     }
+    places
 }
 
 @inline(never)
@@ -177,9 +187,9 @@ priv fn bind_aggregate_call(
     order_items: Vec<parser.SortItem>,
     filter_written: Option<parser.Expression>,
     refused: str,
-    aggregates_before: u64,
     at: u32,
 ) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let raw_arguments: Vec<plan.Expression> = if is_distinct { arguments.clone() } else { [] }
     let converted: Vec<plan.Expression> = []
     for argument in move arguments {
         let wanted = takes[converted.len()]
@@ -195,26 +205,40 @@ priv fn bind_aggregate_call(
             converted.push(with_type(mut b, built_ins, argument, wanted, Coercion {})?)
         }
     }
-    if !b.allow_aggregates { fail aggregate_not_allowed(b.aggregate_clause, at) }
-    let allowed_subquery = b.forbids_subquery.clone()
-    b.forbids_subquery = .Some("aggregate ORDER BY")
     let order = aggregate_order_of(mut b, built_ins, order_items)?
-    b.forbids_subquery = .Some("aggregate FILTER")
     let filter = aggregate_filter_of(mut b, built_ins, filter_written)?
-    b.forbids_subquery = allowed_subquery
-    refuse_outer_aggregate(b, converted, filter, order, at)?
+    let current_level = b.parents.len()
+    let target_level = aggregate_target_level(b, converted, order, filter)
+    if target_level < current_level {
+        check_outer_aggregate_ctes(b, converted, order, filter, target_level, current_level, at)?
+    }
+    check_nested_aggregates(b, converted, order, filter, target_level)?
+    let (is_allowed, clause) = if target_level == current_level {
+        (b.allow_aggregates, b.aggregate_clause.clone())
+    } else {
+        (b.parents[target_level].allow_aggregates, b.parents[target_level].aggregate_clause.clone())
+    }
+    if !is_allowed { fail aggregate_not_allowed(clause, at) }
     if is_distinct && converted.any({ argument => argument.any({ part => part is .Subquery { .. } }) }) {
         fail unsupported("a subquery in an aggregate with DISTINCT", .Some(at))
     }
-    if b.aggregates.len() > aggregates_before {
-        fail nested_aggregates(b.aggregates[aggregates_before].at)
-    }
     if builtins.aggregate_of(facts.oid) is .None { fail unsupported(refused, .Some(at)) }
+    let matched_order_places: Vec<u64> = []
     if is_distinct {
-        for argument in converted.clone() {
+        let match_arguments: Vec<plan.Expression> = Vec.with_capacity(raw_arguments.len())
+        for raw in move raw_arguments {
+            let prepared = if raw.result_type().oid == UNKNOWN_TYPE {
+                with_type(mut b, built_ins, raw, TEXT_TYPE, Coercion {})?
+            } else {
+                raw
+            }
+            let assigned = assign_collations(built_ins, move prepared)?
+            match_arguments.push(assigned.value)
+        }
+        for argument in converted {
             grouping_require_equality(built_ins, argument.result_type(), start_of(argument))?
         }
-        aggregate_order_in_arguments(order, converted)?
+        matched_order_places = aggregate_order_in_arguments(order, match_arguments)?
     }
     let result_oid = aggregate_result_oid(facts.result, takes, converted, refused, at)?
     let assigned_values: Vec<plan.Expression> = Vec.with_capacity(converted.len())
@@ -225,11 +249,16 @@ priv fn bind_aggregate_call(
         merged_state = merge_collation_state(merged_state, assigned.state, built_ins)?
         assigned_values.push(assigned.value)
     }
+    if is_distinct {
+        for at_order in 0..matched_order_places.len() {
+            order[at_order].value = assigned_values[matched_order_places[at_order]].clone()
+        }
+    }
     let state = node_collation_state(built_ins, result_oid, merged_state, .Some(at))
     let collation = state_collation(merged_state)
     let result = plan.ColumnType { collation: state_collation(state), ..own_type(built_ins, result_oid) }
     let number = next_number(mut b)
-    b.aggregates.push(plan.AggregateCall {
+    let call = plan.AggregateCall {
         number,
         oid: facts.oid,
         arguments: assigned_values,
@@ -239,8 +268,12 @@ priv fn bind_aggregate_call(
         is_distinct,
         filter,
         order,
-    })
-    plan.Expression.Column { number, type: result, at: .Some(at) }
+    }
+    if target_level == current_level {
+        b.aggregates.push(call)
+        return plan.Expression.Column { number, type: result, at: .Some(at) }
+    }
+    place_outer_aggregate(mut b, target_level, move call, result, at)
 }
 
 priv fn take_aggregates(mut b: Binding) -> Vec<plan.AggregateCall> {

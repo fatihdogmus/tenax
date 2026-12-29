@@ -12,10 +12,13 @@ priv enum OpenedConflictAction {
 }
 
 priv struct OpenedConflictUpdate {
+    filter_pre: Option<builtins.Ready>
     filter: builtins.Ready
     values: Vec<builtins.Ready>
     old_columns: Vec<plan.TableColumn>
     old_kinds: Vec<types.Kind>
+    filter_group: Option<OpenedSubqueryGroup>
+    assigned_group: Option<OpenedSubqueryGroup>
 }
 
 priv enum RowOutcome {
@@ -34,6 +37,7 @@ priv fn true_expression() -> plan.Expression {
 priv fn open_conflict(
     conflict: plan.OnConflict,
     output: Vec<u32>,
+    returning_old: Vec<plan.TableColumn>,
     mut run: Run,
     mut context: builtins.Context,
 ) -> OpenedConflict needs { types.StopSign } fails { wire.Report } {
@@ -41,25 +45,62 @@ priv fn open_conflict(
         .DoNothing => OpenedConflictAction.DoNothing,
         .DoUpdate(update) => {
             let input = output.clone()
-            for column in update.old_columns.clone() { input.push(column.number) }
+            for column in update.old_columns { input.push(column.number) }
+            let filter_group: Option<OpenedSubqueryGroup> = if update.filter_subqueries.is_empty() {
+                .None
+            } else {
+                .Some(open_conflict_subqueries(update.filter_subqueries, input, mut run, mut context)?)
+            }
+            let filter_numbers = if filter_group is .Some(group) {
+                group.below_numbers.clone()
+            } else {
+                input.clone()
+            }
+            let assigned_group: Option<OpenedSubqueryGroup> = if update.assigned_subqueries.is_empty() {
+                .None
+            } else {
+                .Some(open_conflict_subqueries(update.assigned_subqueries, input, mut run, mut context)?)
+            }
+            let assigned_numbers = if assigned_group is .Some(group) {
+                group.below_numbers.clone()
+            } else {
+                input.clone()
+            }
+            let filter_pre: Option<builtins.Ready> = match update.filter_pre {
+                .Some(expression) => .Some(open_expression(expression, input, mut run, mut context)?),
+                .None => .None,
+            }
             let filter_expression = match update.filter {
                 .Some(expression) => expression.clone(),
                 .None => true_expression(),
             }
-            let filter = open_expression(filter_expression, input.clone(), mut run, mut context)?
+            let filter = open_expression(filter_expression, filter_numbers, mut run, mut context)?
             let values: Vec<builtins.Ready> = []
-            for number in output.clone() {
-                let .Some(at) = update.assigned.find_index({ column => column.number == number }) else {
-                    fail executor_error("XX000", "an ON CONFLICT update has no value for a column")
+            for number in output {
+                if returning_old.find_index({ spec => spec.number == number }) is .Some(spec_at) {
+                    let spec_column = returning_old[spec_at].column
+                    let spec_type = returning_old[spec_at].type
+                    let .Some(old_at) = update.old_columns.find_index({ column => column.column == spec_column }) else {
+                        fail executor_error("XX000", "an ON CONFLICT update has no old value for a column")
+                    }
+                    let old_number = update.old_columns[old_at].number
+                    let expression = plan.Expression.Column { number: old_number, type: spec_type, at: .None }
+                    values.push(open_expression(expression, assigned_numbers, mut run, mut context)?)
+                } else {
+                    let .Some(at) = update.assigned.find_index({ column => column.number == number }) else {
+                        fail executor_error("XX000", "an ON CONFLICT update has no value for a column")
+                    }
+                    values.push(open_expression(update.assigned[at].value, assigned_numbers, mut run, mut context)?)
                 }
-                let target = update.assigned[at].clone()
-                values.push(open_expression(target.value, input.clone(), mut run, mut context)?)
             }
             OpenedConflictAction.DoUpdate(OpenedConflictUpdate {
+                filter_pre,
                 filter,
                 values,
                 old_columns: update.old_columns.clone(),
                 old_kinds: [plan.stored_kind(column.type) for column in update.old_columns],
+                filter_group,
+                assigned_group,
             })
         },
     }
@@ -242,12 +283,40 @@ priv fn conflict_update(
         storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
     }
     combined.end_row()
-    let passes = update.filter.is_true(run.parameters, combined, 0, mut context) catch {
-        report => return .Refused(report),
+    if update.filter_pre is .Some(pre) {
+        let passes = pre.is_true(run.parameters, combined, 0, mut context) catch {
+            report => return .Refused(report),
+        }
+        if !passes { return .Skipped }
+    }
+    let filter_batch: Option<plan.Batch> = .None
+    if update.filter_group is .Some(group) {
+        match run_conflict_subqueries(group, mut run, mut t, mut context, combined)? {
+            .Done(answered) => filter_batch = .Some(answered),
+            .Failed(report) => return .Refused(report),
+        }
+    }
+    let passes = match filter_batch {
+        .Some(answered) => update.filter.is_true(run.parameters, answered, 0, mut context) catch {
+            report => return .Refused(report),
+        },
+        .None => update.filter.is_true(run.parameters, combined, 0, mut context) catch {
+            report => return .Refused(report),
+        },
     }
     if !passes { return .Skipped }
+    let assigned_batch: Option<plan.Batch> = .None
+    if update.assigned_group is .Some(group) {
+        match run_conflict_subqueries(group, mut run, mut t, mut context, combined)? {
+            .Done(answered) => assigned_batch = .Some(answered),
+            .Failed(report) => return .Refused(report),
+        }
+    }
     let new_batch = plan.Batch.new(below_width)
-    compute_row(update.values, run.parameters, combined, 0, mut new_batch, mut context)
+    match assigned_batch {
+        .Some(answered) => compute_row(update.values, run.parameters, answered, 0, mut new_batch, mut context),
+        .None => compute_row(update.values, run.parameters, combined, 0, mut new_batch, mut context),
+    }
     if new_batch.has_trouble() {
         let report = new_batch.take_trouble() ?? damaged_data("an ON CONFLICT update failed")
         return .Refused(report)
@@ -258,6 +327,8 @@ priv fn conflict_update(
     check_all_checks(opened.checks, opened.into, new_batch, 0, run.parameters, mut context) catch {
         report => return .Refused(report),
     }
+    let changed_by_a_subquery = t.latest_command(existing_key) is .Some(last) && last == run.command
+    if changed_by_a_subquery { return .Skipped }
     let old_batch = plan.Batch.new(below_width)
     for place in 0..below_width {
         match opened.into.places.find_index({ known => known == place }) {

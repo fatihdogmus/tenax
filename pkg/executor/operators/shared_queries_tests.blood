@@ -1,0 +1,193 @@
+namespace executor
+
+priv const SHARED_ITEM: u32 = 5
+
+priv fn shared_reader(first: u32, second: u32) -> plan.Operator {
+    .SharedRows(plan.SharedRows { number: SHARED_ITEM, columns: [first, second] })
+}
+
+priv fn sharing(move query: plan.Operator, move below: plan.Operator) -> plan.Operator {
+    .SharedQueries(plan.SharedQueries { items: [plan.SharedItem { number: SHARED_ITEM, query }], below })
+}
+
+priv fn shared_pairs(count: i32) -> plan.Operator {
+    given_rows([1, 2], [[number_of(id), number_of(id * 10)] for id in 1..count + 1])
+}
+
+priv fn joined_readers() -> plan.Operator {
+    let pairs = plan.Operator.NestedLoop(plan.NestedLoop { outer: shared_reader(11, 12), inner: shared_reader(13, 14) })
+    .Project(plan.Project {
+        below: pairs,
+        columns: [
+            plan.Computed { number: 21, value: column_of(11) },
+            plan.Computed { number: 22, value: column_of(14) },
+        ],
+    })
+}
+
+test "a WITH query that is read gives rows only as far as its reader asks" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, std.tasks.PoolTasks, ExecutorRandom, types.Zones.Drawn, types.NeverStopped,
+        storage.SimKvStore(world, 0)
+    } {
+        let rows: Vec<Vec<plan.Expression>> = [
+            [number_of(1), number_of(10)], [number_of(2), number_of(20)], [failing_number(), number_of(30)],
+        ]
+        let failing = given_rows([1, 2], rows)
+        let cut = ru_executed(sharing(failing.clone(), limited(shared_reader(11, 12), 2)), Sizes {}, 100, 8_000_000)?
+        assert cut.trouble is .None
+        assert cut.rows == [RuRow { node: 1, depth: 10 }, RuRow { node: 2, depth: 20 }]
+        let whole = ru_executed(sharing(failing, shared_reader(11, 12)), Sizes {}, 100, 8_000_000)?
+        assert whole.trouble is .Some(report) && report.starts_with("22012")
+        assert whole.held == 0
+    }
+}
+
+test "two readers of a WITH query see every row, however far one is ahead of the other" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, std.tasks.PoolTasks, ExecutorRandom, types.Zones.Drawn, types.NeverStopped,
+        storage.SimKvStore(world, 0)
+    } {
+        let wanted: Vec<RuRow> = []
+        for left in 1..5i64 {
+            for right in 1..5i64 { wanted.push(RuRow { node: left, depth: right * 10 }) }
+        }
+        for batch_rows in [1u64, 2, 3, 100] {
+            for each in [1u64, 3, 100] {
+                let operator = sharing(shared_pairs(4), joined_readers())
+                let found = ru_executed(operator, Sizes { batch_rows }, each, 8_000_000)?
+                assert found.trouble is .None
+                std.test.assert_msg(found.rows == wanted, "batch_rows = $batch_rows, each = $each")
+                std.test.assert_eq("held", found.held, 0)
+            }
+        }
+    }
+}
+
+test "a WITH query that grows beyond the memory of a statement ends with 53200 and holds nothing" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, std.tasks.PoolTasks, ExecutorRandom, types.Zones.Drawn, types.NeverStopped,
+        storage.SimKvStore(world, 0)
+    } {
+        let operator = sharing(shared_pairs(400), limited(shared_reader(11, 12), 400))
+        let found = ru_executed(operator, Sizes { batch_rows: 8 }, 8, 1_500)?
+        assert found.trouble is .Some(report) && report.starts_with("53200")
+        std.test.assert_eq("held", found.held, 0)
+    }
+}
+
+test "a WITH query inside a recursive term is computed again in each round, from the rows of that round" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, std.tasks.PoolTasks, ExecutorRandom, types.Zones.Drawn, types.NeverStopped,
+        storage.SimKvStore(world, 0)
+    } {
+        let work = plan.Operator.WorkTable(plan.WorkTable { number: 7, columns: [3, 4] })
+        let is_last = call_of(EQUALS, [column_of(3), number_of(4)], BOOL_TYPE)
+        let below = plan.Operator.Filter(plan.Filter {
+            below: work,
+            condition: plan.Expression.Not { operand: is_last, at: .None },
+        })
+        let next = plan.Operator.Project(plan.Project {
+            below,
+            columns: [
+                plan.Computed { number: 1, value: call_of(ADD, [column_of(3), number_of(1)], INT4_TYPE) },
+                plan.Computed { number: 2, value: column_of(4) },
+            ],
+        })
+        for batch_rows in [1u64, 100] {
+            let operator = plan.Operator.RecursiveUnion(plan.RecursiveUnion {
+                first: given_rows([31, 32], [[number_of(1), number_of(0)]]),
+                recursive: sharing(next.clone(), joined_readers()),
+                work_table: 7,
+                keeps_duplicates: true,
+            })
+            let found = ru_executed(operator, Sizes { batch_rows }, 100, 8_000_000)?
+            assert found.trouble is .None
+            assert found.rows == [RuRow { node, depth: 0 } for node in 1..5i64]
+            std.test.assert_eq("held", found.held, 0)
+        }
+    }
+}
+
+test "a writing WITH query runs once for readers in child runs, and to its end if nobody reads the rest" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let writing = inserting(int_table(), int_rows([[.Some(1), .Some(1), .None], [.Some(2), .Some(1), .None], [.Some(3), .Some(1), .None]]))
+        let reader = plan.Operator.SharedRows(plan.SharedRows { number: SHARED_ITEM, columns: [11, 12, 13] })
+        let same = call_of(EQUALS, [column_of(11), .Outer { number: 21, type: INT4_TYPE, at: .None }], BOOL_TYPE)
+        let matching = plan.Operator.Project(plan.Project {
+            below: .Filter(plan.Filter { below: reader.clone(), condition: same }),
+            columns: [plan.Computed { number: 31, value: column_of(11) }],
+        })
+        let lateral = plan.Operator.LateralJoin(plan.LateralJoin {
+            outer: given_rows([21], [[number_of(3)], [number_of(4)], [number_of(1)]]),
+            inner: matching,
+            kind: .Inner,
+            condition: .None,
+        })
+        let cases: Vec<(str, plan.Operator, str)> = [
+            ("a lateral reader", lateral, "3,3 1,1"),
+            ("a limited reader", limited(reader, 1), "1,1,null"),
+            ("no reader", given_rows([41], [[number_of(9)]]), "9"),
+        ]
+        for (name, below, wanted) in cases {
+            for batch_rows in [1u64, 100] {
+                let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+                defer txn.ActiveTxn.roll_back(move t)
+                let found = run_statement(sharing(writing.clone(), below.clone()), Sizes { batch_rows }, mut t)?
+                std.test.assert_eq_str("the report of $name", report_of(found), "")
+                std.test.assert_eq_str(name, rows_of_statement(found), wanted)
+                std.test.assert_eq_str("the table of $name", table_now(int_table(), mut t)?, "1,1,null 2,1,null 3,1,null")
+            }
+        }
+    }
+}
+
+test "an error in a writing WITH query undoes the rows that it wrote, whether it is read or not" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let twice = inserting(int_table(), int_rows([[.Some(1), .Some(1), .None], [.Some(1), .Some(2), .None]]))
+        let reader = plan.Operator.SharedRows(plan.SharedRows { number: SHARED_ITEM, columns: [11, 12, 13] })
+        for below in [reader, given_rows([41], [[number_of(9)]])] {
+            let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+            defer txn.ActiveTxn.roll_back(move t)
+            let found = run_statement(sharing(twice.clone(), below.clone()), Sizes { batch_rows: 1 }, mut t)?
+            std.test.assert_msg(report_of(found).starts_with("ERROR 23505"), report_of(found))
+            std.test.assert_eq_str("the table", table_now(int_table(), mut t)?, "")
+        }
+    }
+}
+
+test "the foreign keys of a writing WITH query are checked at the end of the statement" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let child = fk_test_table(
+            FK_CHILD_OID, "c", fk_test_int_layout(1, .Int4), fk_test_simple_child_columns(),
+            [fk_test_simple_check()], [],
+        )
+        let orphan = inserting(child, given_rows([1, 2], [[number_of(3), number_of(99)]]))
+        for below in [shared_reader(11, 12), given_rows([41], [[number_of(9)]])] {
+            let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+            defer txn.ActiveTxn.roll_back(move t)
+            let found = run_statement(sharing(orphan.clone(), below.clone()), Sizes {}, mut t)?
+            std.test.assert_msg(report_of(found).starts_with("ERROR 23503"), report_of(found))
+        }
+    }
+}

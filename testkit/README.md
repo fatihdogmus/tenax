@@ -160,7 +160,7 @@ testkit/out/testkit run --tenax testkit/out/testkit --tier-a --retry-once --out 
 ```
 
 `--tier-a` runs only the tests of Tier A, and those whose tables they need. A statement goes backwards here by the same lists as in the usual run, so
-`--record` is refused. Without `--tier-a`:
+`--record` is refused. `--plans nested-loop` or `--plans plain` runs every statement under that plan rule, as [a server for tests](#a-server-for-tests) says. Without `--tier-a`:
 
 - With the smallest sizes, `subselect` and `join` need `--timeout 3000`, and more than half an hour. On a computer that has too much to do, a statement can
   fail with `transaction_timed_out`, because a [wait ends after ten seconds](../docs/transactions.md#renewing-the-snapshot).
@@ -583,6 +583,7 @@ testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
+testkit/out/testkit queries --tenax testkit/out/tenax --plain-tenax testkit/out/testkit
 ```
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
@@ -592,12 +593,14 @@ For each kind the command prints the script, what Tenax said, and the command th
 
 | File in `testkit/out/queries/` (or `--out`) | Contents |
 |---|---|
-| `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece |
+| `scoreboard.md`, `scoreboard.json` | The share of cases that agree, in all and for each piece, and the cases set aside |
 | `failures/<n>.wire` | The small script of each kind, with PostgreSQL's replies |
+
+A step of a case can be marked as one that may skip an error, as in the piece `failing conditions`, whose conditions can fail (`CAST(t AS int4)`, `10 / n`). Its failing parts also run alone on both servers before such queries. When only one server fails a marked step with a class 22 SQLSTATE and the other gives rows, or both fail with the same SQLSTATE on another row, the case is set aside. If only Tenax fails, the command asks a second Tenax with `--plans plain`, on its own database `tenax_queries_plain` (`--plain-tenax`, default `testkit/out/testkit`), and sets the case aside only when its plain plan fails with the same SQLSTATE. Otherwise the failure is `the planner caused an error: <code>`. A case that is set aside counts as agreed and as set aside, and both the board and the printed summary show the number for each piece and in all.
 
 With `--piece` the same cases are drawn, but only those of one piece are asked and counted. Use it to test one topic in depth.
 
-It succeeds only if every case agrees, every piece was drawn and `tenax` ended cleanly. With `--replay` it runs one case and writes no files.
+It succeeds only if every case agrees, every piece was drawn and both `tenax` servers ended cleanly. With `--replay` it runs one case and writes no files.
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
 The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
@@ -665,6 +668,8 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | Option | What it does |
 |---|---|
 | `--smallest-sizes` | Gives every internal size, such as rows per batch or numbers per sequence block, its smallest value |
+| `--plans nested-loop` | Starts every session with `enable_hashjoin` and `enable_mergejoin` off, so that every join is a nested loop |
+| `--plans plain` | Runs the plain plan of every query: joins in the written order, then `WHERE`, then the rest |
 | `--causes FILE` | Empties this file and writes one line of JSON into it for each commit that failed with a conflict |
 | `--retry-once` | Refuses the first commit of every statement that may be repeated, so that the server must repeat it |
 | `--mistake stale-read` | After a commit of user rows, one new transaction does not see it |

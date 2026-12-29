@@ -1,0 +1,568 @@
+namespace planner
+
+priv const PLAIN: plan.Rules = plan.Rules { is_plain: true }
+priv const CHOSEN: plan.Rules = plan.Rules {}
+priv const ONLY_LOOPS: plan.Choices = plan.Choices { hash_joins: false, merge_joins: false }
+priv const ONLY_HASH: plan.Choices = plan.Choices { nested_loops: false, merge_joins: false }
+priv const ONLY_MERGE: plan.Choices = plan.Choices { nested_loops: false, hash_joins: false }
+
+priv fn scan_shape(scan: plan.Scan) -> str {
+    let table = match scan.place {
+        .Table { table, .. } | .Catalog { table, .. } | .Cluster { table } | .Temporary { table, .. } => table,
+    }
+    let is_whole = scan.ranges.len() == 1 && scan.ranges[0] == whole_table_range(scan.place)
+    if is_whole { "t$table" } else { "t$table by key" }
+}
+
+priv fn kind_shape(kind: plan.JoinKind) -> str {
+    match kind {
+        .Inner => "",
+        .Left => " left",
+        .Full => " full",
+        .Semi => " semi",
+        .Anti => " anti",
+    }
+}
+
+priv fn join_shape(
+    word: str,
+    kind: plan.JoinKind,
+    keys: Vec<plan.JoinKey>,
+    condition: Option<plan.Expression>,
+    outer: plan.Operator,
+    inner: plan.Operator,
+) -> str {
+    let compared: Vec<str> = []
+    for key in keys { compared.push("${key.outer}=${key.inner}") }
+    let by = if compared.is_empty() { "" } else { " [${std.text.join(compared, ", ")}]" }
+    let checked = if condition is .Some(written) { " if ${written.describe()}" } else { "" }
+    "$word${kind_shape(kind)}$by$checked(${plan_shape(outer)}, ${plan_shape(inner)})"
+}
+
+priv fn plan_shape(operator: plan.Operator) -> str {
+    match operator {
+        .Scan(scan) => scan_shape(scan),
+        .Filter(filter) => "filter[${filter.condition.describe()}](${plan_shape(filter.below)})",
+        .Project(project) => plan_shape(project.below),
+        .Limit(limit) => plan_shape(limit.below),
+        .Sort(sort) => plan_shape(sort.below),
+        .Aggregate(aggregate) => plan_shape(aggregate.below),
+        .KeptRows(rows) => plan_shape(rows.below),
+        .DeleteRows(delete) => plan_shape(delete.below),
+        .UpdateRows(update) => plan_shape(update.below),
+        .NestedLoop(nested) => {
+            join_shape("loop", nested.kind, [], nested.condition, nested.outer, nested.inner)
+        },
+        .HashJoin(hash) => join_shape("hash", hash.kind, hash.keys, hash.condition, hash.outer, hash.inner),
+        .MergeJoin(merge) => join_shape("merge", merge.kind, merge.keys, merge.condition, merge.outer, merge.inner),
+        .LateralJoin(lateral) => {
+            join_shape("lateral", lateral.kind, [], lateral.condition, lateral.outer, lateral.inner)
+        },
+        .Subqueries(subqueries) => {
+            let items: Vec<str> = []
+            for item in subqueries.items { items.push(plan_shape(item.query)) }
+            "subqueries{${std.text.join(items, "; ")}}(${plan_shape(subqueries.below)})"
+        },
+        .Rows(_) => "rows",
+        .FunctionRows(_) => "function",
+        _ => "other",
+    }
+}
+
+priv fn shape_by(query: plan.Query, rules: plan.Rules) -> str fails { wire.Report } {
+    shape_with(query, rules, plan.Choices {})?
+}
+
+priv fn shape_with(query: plan.Query, rules: plan.Rules, choices: plan.Choices) -> str fails { wire.Report } {
+    let context = planning_context()?
+    context.plan_rules = rules
+    context.choices = choices
+    match try planned_now(query, plan.ValueList.new(), mut context) {
+        .Ok(found) => plan_shape(found),
+        .Err(report) => report_text(report),
+    }
+}
+
+priv fn greater(left: u32, right: u32) -> plan.Expression {
+    safe_call(147, [column_of(left, TEST_INT4), column_of(right, TEST_INT4)], TEST_BOOL)
+}
+
+priv fn divides_by(number: u32) -> plan.Expression {
+    not_zero(quotient_of(number_of(1), column_of(number, TEST_INT4)))
+}
+
+priv fn flag_of(number: u32) -> plan.Expression { column_of(number, TEST_BOOL) }
+
+priv fn tables_joined(count: u64, move parts: Vec<plan.Expression>) -> plan.Query {
+    let sources: Vec<plan.Source> = []
+    for at in 0..count { sources.push(plan.Source.Table(keyed_table((7 + at).to_u32(), (1 + 3 * at).to_u32()))) }
+    let filter: Option<plan.Expression> = if parts.is_empty() { .None } else { .Some(all_of(parts)) }
+    plan.Query { sources, filter, targets: [target_of(100, number_of(1))] }
+}
+
+priv fn check_shapes(cases: Vec<(str, plan.Query, str)>) needs { std.test.Asserts } fails { wire.Report } {
+    for (label, query, wanted) in cases { std.test.assert_eq_str(label, shape_by(query, CHOSEN)?, wanted) }
+}
+
+test "a condition that cannot fail is checked once, at the lowest join that has its columns" {
+    let above = greater(1, 4).describe()
+    let failing = divides_by(2).describe()
+    check_shapes([
+        ("an equality is a key", tables_joined(2, [same_numbers(2, 5)]), "hash [2=5](t7, t8)"),
+        ("another condition", tables_joined(2, [greater(1, 4)]), "loop if $above(t7, t8)"),
+        ("both", tables_joined(2, [greater(1, 4), same_numbers(2, 5)]), "hash [2=5] if $above(t7, t8)"),
+        (
+            "the lower of two joins",
+            tables_joined(3, [same_numbers(2, 5), same_numbers(5, 8), greater(1, 4)]),
+            "hash [5=8](hash [2=5] if $above(t7, t8), t9)",
+        ),
+        (
+            "one that can fail stays above",
+            tables_joined(2, [divides_by(2), same_numbers(2, 5)]),
+            "filter[$failing](hash [2=5](t7, t8))",
+        ),
+    ])?
+}
+
+test "a condition over several tables that can fail or is volatile stays above the join" {
+    let quotient = quotient_of(column_of(2, TEST_INT4), column_of(5, TEST_INT4))
+    let failing = not_zero(quotient)
+    let waking = plan.Function { oid: 2626, is_strict: true, volatility: .Volatile, is_leakproof: true }
+    let varying = null_test(
+        plan.Expression.Call(plan.Call { function: waking, arguments: [column_of(2, TEST_INT4), column_of(5, TEST_INT4)], type: TEST_VOID }),
+        false,
+    )
+    for part in [failing, varying] {
+        let wanted = "filter[${part.describe()}](loop(t7, t8))"
+        std.test.assert_eq_str("above", shape_by(tables_joined(2, [part.clone()]), CHOSEN)?, wanted)
+    }
+}
+
+test "a comparison without a clear collation is not moved, because it reports that as soon as it runs" {
+    let own = unclear_collation_call(67, [column_of(1, TEST_TEXT), column_of(2, TEST_TEXT)])
+    let of_right = unclear_collation_call(67, [column_of(4, TEST_TEXT), column_of(5, TEST_TEXT)])
+    let left = joined(.Left, table_source(7, 1), table_source(8, 4), all_of([same_numbers(2, 5), of_right.clone()]))
+    check_shapes([
+        (
+            "WHERE",
+            tables_joined(2, [own.clone(), same_numbers(2, 5)]),
+            "filter[${own.describe()}](hash [2=5](t7, t8))",
+        ),
+        (
+            "the condition of a LEFT join",
+            plan.Query { sources: [left], targets: [target_of(100, number_of(1))] },
+            "hash left [2=5] if ${of_right.describe()}(t7, t8)",
+        ),
+    ])?
+}
+
+priv fn table_source(table: u32, first: u32) -> plan.Source { plan.Source.Table(keyed_table(table, first)) }
+
+priv fn over_tree(tree: plan.Source, move parts: Vec<plan.Expression>) -> plan.Query {
+    plan.Query { sources: [tree.clone()], filter: .Some(all_of(parts)), targets: [target_of(100, number_of(1))] }
+}
+
+test "WHERE goes into a tree of joins, but never below a join that can make its columns NULL" {
+    let left = joined(.Left, table_source(7, 1), table_source(8, 4), same_numbers(2, 5))
+    let tree = joined(.Inner, left, table_source(9, 7), same_numbers(1, 7))
+    let missing = null_test(column_of(5, TEST_INT4), false)
+    let crossing = greater(2, 8).describe()
+    std.test.assert_eq_str(
+        "an inner join over a LEFT join",
+        shape_by(over_tree(tree, [flag_of(3), missing.clone(), greater(2, 8)]), CHOSEN)?,
+        "merge [1=7] if $crossing(filter[${missing.describe()}](hash left [2=5](filter[#3](t7), t8)), t9)",
+    )
+    let full = joined(.Full, table_source(7, 1), table_source(8, 4), same_numbers(2, 5))
+    let either = any_of([flag_of(3), null_test(column_of(2, TEST_INT4), false)])
+    std.test.assert_eq_str(
+        "a FULL join",
+        shape_by(over_tree(full, [either.clone()]), CHOSEN)?,
+        "filter[${either.describe()}](hash full [2=5](t7, t8))",
+    )
+}
+
+test "a condition of a LEFT join on its left side stays at the join, one on its right side goes below" {
+    let on = all_of([same_numbers(2, 5), flag_of(3), flag_of(6), divides_by(2)])
+    let tree = joined(.Left, table_source(7, 1), table_source(8, 4), on)
+    let kept = all_of([flag_of(3), divides_by(2)]).describe()
+    let query = plan.Query { sources: [tree], targets: [target_of(100, number_of(1))] }
+    std.test.assert_eq_str("LEFT", shape_by(query, CHOSEN)?, "hash left [2=5] if $kept(t7, filter[#6](t8))")
+}
+
+test "the plain plan joins in the written order and checks everything above" {
+    let parts: Vec<plan.Expression> = [flag_of(6), same_numbers(2, 5), greater(1, 4)]
+    std.test.assert_eq_str(
+        "FROM a, b",
+        shape_by(tables_joined(2, parts.clone()), PLAIN)?,
+        "filter[${all_of(parts).describe()}](loop(t7, t8))",
+    )
+    let on = all_of([same_numbers(2, 5), flag_of(6)])
+    let left = plan.Query {
+        sources: [joined(.Left, table_source(7, 1), table_source(8, 4), on.clone())],
+        targets: [target_of(100, number_of(1))],
+    }
+    std.test.assert_eq_str("LEFT JOIN", shape_by(left, PLAIN)?, "loop left if ${on.describe()}(t7, t8)")
+}
+
+test "a rule for the operator changes neither the order nor where a condition is checked" {
+    let query = tables_joined(3, [same_numbers(1, 4), same_numbers(5, 8), flag_of(9)])
+    let first = same_numbers(1, 4).describe()
+    let second = same_numbers(5, 8).describe()
+    std.test.assert_eq_str("chosen", shape_by(query, CHOSEN)?, "hash [4=1](hash [8=5](filter[#9](t9), t8), t7)")
+    let hashed = shape_with(query, CHOSEN, ONLY_HASH)?
+    std.test.assert_eq_str("hash", hashed, "hash [4=1](hash [8=5](filter[#9](t9), t8), t7)")
+    let looped = shape_with(query, CHOSEN, ONLY_LOOPS)?
+    std.test.assert_eq_str("nested loop", looped, "loop if $first(loop if $second(filter[#9](t9), t8), t7)")
+}
+
+test "a join that is switched off is taken only if no other can do it" {
+    let one: Vec<(u16, bool)> = [(1, false)]
+    let sorted = pair_of(numbers_by(7, 1, one), numbers_by(8, 4, one), [same_numbers(1, 4)])
+    let unsorted = pair_of(numbers_by(7, 1, one), numbers_by(8, 4, one), [same_numbers(2, 5)])
+    let keyless = pair_of(numbers_by(7, 1, one), numbers_by(8, 4, one), [greater(2, 5)])
+    let sorted_key = same_numbers(1, 4).describe()
+    let other_key = same_numbers(2, 5).describe()
+    let bigger = greater(2, 5).describe()
+    let no_loops = plan.Choices { nested_loops: false }
+    let no_hash = plan.Choices { hash_joins: false }
+    let none = plan.Choices { nested_loops: false, hash_joins: false, merge_joins: false }
+    let cases: Vec<(str, plan.Query, plan.Choices, str)> = [
+        ("sorted, no hash", sorted.clone(), no_hash, "merge [1=4](t7, t8)"),
+        ("sorted, only hash", sorted.clone(), ONLY_HASH, "hash [1=4](t7, t8)"),
+        ("sorted, only loops", sorted.clone(), ONLY_LOOPS, "loop if $sorted_key(t7, t8)"),
+        ("sorted, only merge", sorted.clone(), ONLY_MERGE, "merge [1=4](t7, t8)"),
+        ("sorted, nothing", sorted, none, "hash [1=4](t7, t8)"),
+        ("unsorted, no hash", unsorted.clone(), no_hash, "loop if $other_key(t7, t8)"),
+        ("unsorted, only merge", unsorted, ONLY_MERGE, "hash [2=5](t7, t8)"),
+        ("no key, no loops", keyless.clone(), no_loops, "loop if $bigger(t7, t8)"),
+        ("no key, nothing", keyless, none, "loop if $bigger(t7, t8)"),
+    ]
+    for (label, query, choices, wanted) in cases {
+        std.test.assert_eq_str(label, shape_with(query, CHOSEN, choices)?, wanted)
+    }
+}
+
+test "a table with a key to the joined ones comes before one without, the most restricted first" {
+    let at_least = safe_call(147, [column_of(4, TEST_INT4), number_of(10)], TEST_BOOL)
+    let exactly = safe_call(65, [column_of(7, TEST_INT4), number_of(5)], TEST_BOOL)
+    check_shapes([
+        ("nothing to go by", tables_joined(3, []), "loop(loop(t7, t8), t9)"),
+        ("a key", tables_joined(3, [same_numbers(2, 8)]), "loop(hash [2=8](t7, t9), t8)"),
+        ("a filter", tables_joined(2, [same_numbers(2, 5), flag_of(6)]), "hash [5=2](filter[#6](t8), t7)"),
+        (
+            "one row, then a range, then a filter",
+            tables_joined(3, [flag_of(3), at_least, exactly, same_numbers(2, 5), same_numbers(5, 8)]),
+            "hash [5=2](hash [8=5](t9 by key, t8 by key), filter[#3](t7))",
+        ),
+        (
+            "a range before a filter",
+            tables_joined(2, [flag_of(3), safe_call(147, [column_of(4, TEST_INT4), number_of(10)], TEST_BOOL)]),
+            "loop(t8 by key, filter[#3](t7))",
+        ),
+    ])?
+}
+
+priv fn derived_after_table(move value: plan.Expression) -> plan.Query {
+    let inner = plan.Query { sources: [table_source(9, 10)], targets: [target_of(20, value)] }
+    let own = safe_call(147, [column_of(20, TEST_INT4), number_of(0)], TEST_BOOL)
+    plan.Query {
+        sources: [table_source(7, 1), plan.Source.Query(plan.QuerySource { numbers: [20], query: inner })],
+        filter: .Some(own),
+        targets: [target_of(100, number_of(1))],
+    }
+}
+
+test "a source that can fail is never read before the sources written before it" {
+    let own = safe_call(147, [column_of(20, TEST_INT4), number_of(0)], TEST_BOOL).describe()
+    check_shapes([
+        ("harmless", derived_after_table(column_of(11, TEST_INT4)), "loop(filter[$own](t9), t7)"),
+        (
+            "failing",
+            derived_after_table(quotient_of(number_of(1), column_of(11, TEST_INT4))),
+            "loop(t7, filter[$own](t9))",
+        ),
+    ])?
+}
+
+test "the written order stays when the query can stop early and something in it can fail" {
+    let parts: Vec<plan.Expression> = [same_numbers(2, 5), flag_of(6)]
+    let written = "hash [2=5](t7, filter[#6](t8))"
+    let chosen = "hash [5=2](filter[#6](t8), t7)"
+    let harmless = tables_joined(2, parts.clone())
+    let failing = plan.Query {
+        targets: [target_of(100, quotient_of(number_of(1), column_of(1, TEST_INT4)))], ..harmless.clone()
+    }
+    let one = plan.Query { limit: .Some(long_of(1)), ..failing.clone() }
+    let key = plan.GroupKey { number: 1, value: column_of(1, TEST_INT4) }
+    let sum = plan.AggregateCall { number: 90, oid: 2111, arguments: [column_of(1, TEST_FLOAT8)], type: TEST_FLOAT8 }
+    let count = plan.AggregateCall { number: 90, oid: 2803, type: TEST_INT8 }
+    check_shapes([
+        ("no limit", failing.clone(), chosen.clone()),
+        ("LIMIT, nothing fails", plan.Query { limit: .Some(long_of(1)), ..harmless.clone() }, chosen.clone()),
+        ("LIMIT, a target fails", one.clone(), written.clone()),
+        ("OFFSET, a target fails", plan.Query { offset: .Some(long_of(1)), ..failing.clone() }, written.clone()),
+        ("ORDER BY and LIMIT", plan.Query { order: [plan.OrderKey { number: 100 }], ..one.clone() }, chosen.clone()),
+        ("groups and LIMIT", plan.Query { groups: [key], ..one.clone() }, written.clone()),
+        (
+            "a sum of floats, which can overflow in one order and not in another",
+            plan.Query { targets: [target_of(100, column_of(90, TEST_FLOAT8))], aggregates: [sum], ..harmless.clone() },
+            written.clone(),
+        ),
+        (
+            "a count",
+            plan.Query { targets: [target_of(100, column_of(90, TEST_INT8))], aggregates: [count], ..harmless },
+            chosen,
+        ),
+    ])?
+}
+
+test "the written order stays when the query can stop early and reads a shared query, which can fail" {
+    let two = tables_joined(2, [same_numbers(2, 5), flag_of(6)])
+    let rows = plan.Query { shared_rows: .Some(plan.SharedRowsSource { number: 1, columns: [20] }) }
+    let sources = two.sources.clone()
+    sources.push(plan.Source.Query(plan.QuerySource { numbers: [20], query: rows }))
+    let whole = plan.Query { sources, ..two }
+    check_shapes([
+        ("read to its end", whole.clone(), "loop(hash [5=2](filter[#6](t8), t7), other)"),
+        ("LIMIT", plan.Query { limit: .Some(long_of(1)), ..whole }, "loop(hash [2=5](t7, filter[#6](t8)), other)"),
+    ])?
+}
+
+test "a FULL join keeps its sides when the written order has to stay" {
+    let full = joined(.Full, table_source(7, 1), table_source(8, 4), same_numbers(2, 5))
+    let query = over_tree(full, [flag_of(6)])
+    std.test.assert_eq_str("free", shape_by(query, CHOSEN)?, "hash left [5=2](filter[#6](t8), t7)")
+    let one = plan.Query {
+        targets: [target_of(100, quotient_of(number_of(1), column_of(4, TEST_INT4)))],
+        limit: .Some(long_of(1)),
+        ..query
+    }
+    std.test.assert_eq_str("LIMIT", shape_by(one, CHOSEN)?, "filter[#6](hash full [2=5](t7, t8))")
+    let fixed = plan.ColumnType { oid: 1042 }
+    let padded = safe_call(
+        1048, [relabel_of(column_of(2, TEST_TEXT), fixed), relabel_of(column_of(5, TEST_TEXT), fixed)], TEST_BOOL
+    )
+    let unhashed = joined(.Full, table_source(7, 1), table_source(8, 4), padded.clone())
+    std.test.assert_eq_str(
+        "an equality that is no key",
+        shape_by(plan.Query { sources: [unhashed], ..one.clone() }, CHOSEN)?,
+        "filter[#6](loop full if ${padded.describe()}(t7, t8))",
+    )
+    let loose = joined(.Full, table_source(7, 1), table_source(8, 4), greater(2, 5))
+    let other = plan.Query { sources: [loose], ..one }
+    std.test.assert_eq_str(
+        "a FULL join that is only possible as a LEFT join",
+        shape_by(other, CHOSEN)?,
+        "loop left if ${greater(2, 5).describe()}(filter[#6](t8), t7)",
+    )
+}
+
+test "a FULL join is not merged when the written order has to stay, because a merge gives unmatched rows in between" {
+    let full = joined(.Full, table_source(7, 1), table_source(8, 4), same_numbers(1, 4))
+    let whole = plan.Query {
+        sources: [full], targets: [target_of(100, quotient_of(number_of(1), column_of(2, TEST_INT4)))],
+    }
+    check_shapes([
+        ("read to its end", whole.clone(), "merge full [1=4](t7, t8)"),
+        ("LIMIT", plan.Query { limit: .Some(long_of(1)), ..whole }, "hash full [1=4](t7, t8)"),
+    ])?
+}
+
+priv fn limited_and_read_by(move value: plan.Expression) -> plan.Query {
+    let inner = plan.Query {
+        targets: [target_of(20, column_of(1, TEST_INT4))],
+        limit: .Some(long_of(1)),
+        ..tables_joined(2, [same_numbers(2, 5), flag_of(6)])
+    }
+    plan.Query {
+        sources: [plan.Source.Query(plan.QuerySource { numbers: [20], query: inner })],
+        targets: [target_of(100, value)],
+    }
+}
+
+test "a derived table with a LIMIT keeps the written order if something above it can fail" {
+    check_shapes([
+        ("read as it is", limited_and_read_by(column_of(20, TEST_INT4)), "hash [5=2](filter[#6](t8), t7)"),
+        (
+            "divided by",
+            limited_and_read_by(quotient_of(number_of(1), column_of(20, TEST_INT4))),
+            "hash [2=5](t7, filter[#6](t8))",
+        ),
+    ])?
+}
+
+priv fn with_one_value_of(move inner: plan.Query) -> plan.Query {
+    plan.Query {
+        sources: [table_source(7, 1)],
+        targets: [target_of(100, sv_result(30))],
+        subqueries: [plan.Subquery { number: 30, kind: .Scalar, query: inner }],
+    }
+}
+
+test "the query of a subquery expression keeps the written order if something in it can fail" {
+    let harmless = plan.Query {
+        targets: [target_of(40, column_of(10, TEST_INT4))],
+        sources: [table_source(9, 10), table_source(10, 20)],
+        filter: .Some(all_of([same_numbers(11, 21), flag_of(22)])),
+    }
+    let failing = plan.Query {
+        targets: [target_of(40, quotient_of(number_of(1), column_of(10, TEST_INT4)))], ..harmless.clone()
+    }
+    check_shapes([
+        ("harmless", with_one_value_of(harmless), "subqueries{hash [21=11](filter[#22](t10), t9)}(t7)"),
+        ("failing", with_one_value_of(failing), "subqueries{hash [11=21](t9, filter[#22](t10))}(t7)"),
+    ])?
+}
+
+test "UPDATE FROM keeps the written order, DELETE USING only if RETURNING can fail" {
+    let from: Vec<plan.Source> = [table_source(8, 4)]
+    let filter = all_of([same_numbers(2, 5), flag_of(6)])
+    let update = plan.Update {
+        table: keyed_table(7, 1),
+        stored_as: STORED_AS,
+        columns: [],
+        schema: "public",
+        name: "t",
+        key_name: "t_pkey",
+        assigned: [target_of(42, column_of(4, TEST_INT4))],
+        moves_rows: false,
+        width: 3,
+        from: from.clone(),
+        filter: .Some(filter.clone()),
+        foreign_keys: [],
+        references: [],
+    }
+    let context = planning_context()?
+    let updated = provide { types.Zones.Drawn, types.NeverStopped } { plan_update(update, plan.ValueList.new(), mut context)? }
+    std.test.assert_eq_str("UPDATE", plan_shape(updated), "hash [2=5](t7, filter[#6](t8))")
+    let cases: Vec<(str, plan.Expression, str)> = [
+        ("RETURNING a column", column_of(4, TEST_INT4), "hash [5=2](filter[#6](t8), t7)"),
+        ("RETURNING a quotient", quotient_of(number_of(1), column_of(4, TEST_INT4)), "hash [2=5](t7, filter[#6](t8))"),
+    ]
+    for (label, returned, wanted) in cases {
+        let delete = plan.Delete {
+            table: keyed_table(7, 1),
+            stored_as: STORED_AS,
+            filter: .Some(filter.clone()),
+            returning: [target_of(41, returned.clone())],
+            from: from.clone(),
+            foreign_keys: [],
+            references: [],
+        }
+        let context = planning_context()?
+        let deleted = provide { types.Zones.Drawn, types.NeverStopped } { plan_delete(delete, plan.ValueList.new(), mut context)? }
+        std.test.assert_eq_str(label, plan_shape(deleted), wanted)
+    }
+}
+
+priv fn table_by(table: u32, first: u32, key: Vec<(u16, bool)>, type: plan.ColumnType, kind: types.Kind) -> plan.Source {
+    let parts: Vec<storage.KeyPart> = []
+    for (column, descending) in key {
+        parts.push(storage.KeyPart { source: .Column(column), kind, order: storage.KeyOrder { descending } })
+    }
+    let made = keyed_table(table, first)
+    let columns: Vec<plan.TableColumn> = []
+    for column in made.columns { columns.push(plan.TableColumn { type, ..column.clone() }) }
+    plan.Source.Table(plan.TableSource { layout: storage.RowLayout { parts }, columns, ..made })
+}
+
+priv fn numbers_by(table: u32, first: u32, key: Vec<(u16, bool)>) -> plan.Source {
+    table_by(table, first, key, TEST_INT4, .Int4)
+}
+
+priv fn pair_of(move left: plan.Source, move right: plan.Source, move parts: Vec<plan.Expression>) -> plan.Query {
+    plan.Query { sources: [left, right], filter: .Some(all_of(parts)), targets: [target_of(100, number_of(1))] }
+}
+
+test "two inputs that are sorted by the join key are merged, all others are hashed" {
+    let one: Vec<(u16, bool)> = [(1, false)]
+    let two: Vec<(u16, bool)> = [(1, false), (2, false)]
+    let down: Vec<(u16, bool)> = [(1, true)]
+    let wide = safe_call(852, [column_of(1, TEST_INT4), column_of(4, TEST_INT8)], TEST_BOOL)
+    let renaming = plan.Query { sources: [table_source(8, 4)], targets: [target_of(20, column_of(4, TEST_INT4))] }
+    let renamed = plan.Source.Query(plan.QuerySource { numbers: [20], query: renaming })
+    let other = same_numbers(2, 5).describe()
+    let first = numbers_by(7, 1, one)
+    let second = numbers_by(8, 4, one)
+    let first_by_two = numbers_by(7, 1, two)
+    let second_by_two = numbers_by(8, 4, two)
+    check_shapes([
+        ("both by their key", pair_of(first.clone(), second.clone(), [same_numbers(1, 4)]), "merge [1=4](t7, t8)"),
+        ("one by another column", pair_of(first.clone(), second.clone(), [same_numbers(1, 5)]), "hash [1=5](t7, t8)"),
+        ("backwards", pair_of(first.clone(), numbers_by(8, 4, down), [same_numbers(1, 4)]), "hash [1=4](t7, t8)"),
+        (
+            "int4 and int8",
+            pair_of(first.clone(), table_by(8, 4, one, TEST_INT8, .Int8), [wide]),
+            "hash [1=4](t7, t8)",
+        ),
+        (
+            "two key columns, written the other way round",
+            pair_of(first_by_two.clone(), second_by_two.clone(), [same_numbers(2, 5), same_numbers(1, 4)]),
+            "merge [1=4, 2=5](t7, t8)",
+        ),
+        (
+            "the first of two key columns, and nothing else",
+            pair_of(first_by_two.clone(), second_by_two.clone(), [same_numbers(1, 4)]),
+            "merge [1=4](t7, t8)",
+        ),
+        (
+            "the first of two key columns, and another column",
+            pair_of(first_by_two, second_by_two, [same_numbers(1, 4), same_numbers(3, 6)]),
+            "hash [1=4, 3=6](t7, t8)",
+        ),
+        (
+            "a whole key and another column",
+            pair_of(first.clone(), second, [same_numbers(1, 4), same_numbers(2, 5)]),
+            "merge [1=4] if $other(t7, t8)",
+        ),
+        ("a renamed key", pair_of(first, renamed, [same_numbers(1, 20)]), "merge [1=20](t7, t8)"),
+    ])?
+}
+
+test "keys of every other type are merged too, but only if both sides have exactly the same type" {
+    let up: Vec<(u16, bool)> = [(1, false)]
+    let down: Vec<(u16, bool)> = [(1, true)]
+    let cases: Vec<(str, u32, types.Kind, u32)> = [
+        ("text", 25, .Text, 67),
+        ("char(n)", 1042, .Char { length: .Some(3) }, 1048),
+        ("numeric", 1700, .Numeric { scale: .Some(2) }, 1718),
+        ("float4", 700, .Float4, 287),
+        ("float8", 701, .Float8, 293),
+        ("bytea", 17, .Bytea, 1948),
+        ("time", 1083, .Time, 1145),
+        ("timetz", 1266, .TimeTz, 1352),
+        ("interval", 1186, .Interval, 1162),
+    ]
+    for (label, oid, kind, equality) in cases {
+        let type = plan.ColumnType { oid }
+        let condition = safe_call(equality, [column_of(1, type), column_of(4, type)], TEST_BOOL)
+        let left = table_by(7, 1, up, type, kind)
+        let sorted = pair_of(left.clone(), table_by(8, 4, up, type, kind), [condition.clone()])
+        std.test.assert_eq_str(label, shape_by(sorted, CHOSEN)?, "merge [1=4](t7, t8)")
+        let backwards = pair_of(left.clone(), table_by(8, 4, down, type, kind), [condition.clone()])
+        std.test.assert_eq_str("$label, backwards", shape_by(backwards, CHOSEN)?, "hash [1=4](t7, t8)")
+        let limited = plan.ColumnType { oid, modifier: 6 }
+        let other = pair_of(left, table_by(8, 4, up, limited, kind), [condition])
+        std.test.assert_eq_str("$label, another modifier", shape_by(other, CHOSEN)?, "hash [1=4](t7, t8)")
+    }
+}
+
+test "a join passes on the order of its outer side, but not that it has one row for each key" {
+    let chain = tables_joined(3, [same_numbers(1, 4), same_numbers(1, 7)])
+    std.test.assert_eq_str("a chain", shape_by(chain, CHOSEN)?, "merge [1=7](merge [1=4](t7, t8), t9)")
+    let full = joined(.Full, table_source(7, 1), table_source(8, 4), same_numbers(1, 4))
+    let above = joined(.Left, full, table_source(9, 7), same_numbers(1, 7))
+    let query = plan.Query { sources: [above], targets: [target_of(100, number_of(1))] }
+    std.test.assert_eq_str("over FULL", shape_by(query, CHOSEN)?, "hash left [1=7](merge full [1=4](t7, t8), t9)")
+}
+
+test "the comparison of a lateral item with its neighbour is checked where the item is joined" {
+    let inner = plan.Query { targets: [target_of(20, sv_outer(1))] }
+    let query = plan.Query {
+        sources: [table_source(7, 1), plan.Source.Query(plan.QuerySource { numbers: [20], query: inner })],
+        filter: .Some(same_numbers(2, 20)),
+        targets: [target_of(100, number_of(1))],
+        has_lateral: true,
+    }
+    std.test.assert_eq_str("lateral", shape_by(query, CHOSEN)?, "lateral if ${same_numbers(2, 20).describe()}(t7, rows)")
+}

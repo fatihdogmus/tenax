@@ -1,58 +1,19 @@
 namespace executor
 
-priv const ROW_WORK: u64 = 1_024
-priv const KEY_MAP_ENTRY_BYTES: u64 = 32
-priv const KEY_ROW_BYTES: u64 = 8
-
-@derive(Copy)
-priv struct JoinPlace {
-    outer: u64
-    inner: u64
-}
-
 priv struct OpenedNestedLoop {
     outer: Opened
     inner: Opened
-    outer_width: u64
-    inner_width: u64
-    width: u64
+    shape: JoinShape
     state: u64
-    keys: Vec<JoinPlace>
-    kind: plan.JoinKind
-    has_condition: bool
-    condition: builtins.Ready
 }
 
 priv struct NestedLoopRun {
-    kept: plan.Batch
-    outer_batch: Option<plan.Batch> = .None
-    outer_row: u64 = 0
+    join: LoadedJoin
     inner_row: u64 = 0
-    is_loaded: bool = false
-    is_done: bool = false
-    effort: types.Effort
-    key_map: std.SecureMap<Vec<u8>, Vec<u64>>
-    key_map_bytes: u64 = 0
-    keys_are_salted: bool = false
-    match_entry: Option<u64> = .None
-    match_count: u64 = 0
-    matched: Vec<u8> = []
-    outer_has_match: bool = false
-    outer_is_done: bool = false
-    unmatched_row: u64 = 0
-}
-
-priv fn empty_key_map() -> std.SecureMap<Vec<u8>, Vec<u64>> {
-    let map: std.SecureMap<Vec<u8>, Vec<u64>> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
-    map
 }
 
 priv fn empty_nested_loop_state(inner_width: u64) -> NestedLoopRun {
-    NestedLoopRun {
-        kept: plan.Batch.new(inner_width),
-        effort: types.Effort.new(),
-        key_map: empty_key_map(),
-    }
+    NestedLoopRun { join: empty_loaded_join(inner_width) }
 }
 
 priv fn open_nested_loop(
@@ -62,37 +23,11 @@ priv fn open_nested_loop(
 ) -> OpenedNestedLoop needs { types.StopSign } fails { wire.Report } {
     let outer = open_operator(nested.outer, .None, mut run, mut context)?
     let inner = open_operator(nested.inner, .None, mut run, mut context)?
-    let outer_numbers = nested.outer.output()
-    let inner_numbers = nested.inner.output()
-    let outer_width = outer_numbers.len()
-    let inner_width = inner_numbers.len()
-    let keys: Vec<JoinPlace> = []
-    for key in nested.keys {
-        let .Some(outer_place) = outer_numbers.find_index({ number => number == key.outer }) else { continue }
-        let .Some(inner_place) = inner_numbers.find_index({ number => number == key.inner }) else { continue }
-        keys.push(JoinPlace { outer: outer_place, inner: inner_place })
-    }
-    let input_numbers = outer_numbers.clone()
-    input_numbers.append_move(inner_numbers.clone())
-    let has_condition = nested.condition is .Some(_)
-    let condition_expression: plan.Expression = match nested.condition.clone() {
-        .Some(written) => written,
-        .None => plan.Expression.Constant { stored: .Some([1]), type: plan.ColumnType { oid: 16 }, at: .None },
-    }
-    let condition = open_expression(condition_expression, input_numbers, mut run, mut context)?
-    run.nested_loops.push(empty_nested_loop_state(inner_width))
-    OpenedNestedLoop {
-        outer,
-        inner,
-        outer_width,
-        inner_width,
-        width: outer_width + inner_width,
-        state: run.nested_loops.len() - 1,
-        keys,
-        kind: nested.kind,
-        has_condition,
-        condition,
-    }
+    let shape = join_shape(
+        nested.outer.output(), nested.inner.output(), nested.kind, nested.condition, mut run, mut context
+    )?
+    run.nested_loops.push(empty_nested_loop_state(shape.inner_width))
+    OpenedNestedLoop { outer, inner, shape, state: run.nested_loops.len() - 1 }
 }
 
 priv fn step_nested_loop(
@@ -105,10 +40,16 @@ priv fn step_nested_loop(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    if run.nested_loops[opened.state].is_done { return .None }
-    let state = std.mem.replace(mut run.nested_loops[opened.state], empty_nested_loop_state(opened.inner_width))
+    if run.nested_loops[opened.state].join.is_done { return .None }
+    let state = std.mem.replace(
+        mut run.nested_loops[opened.state], empty_nested_loop_state(opened.shape.inner_width)
+    )
     let answer = step_nested_loop_run(opened, mut state, mut run, mut t, mut context, most)?
-    run.nested_loops[opened.state] = state
+    if state.join.is_done {
+        run.nested_loops[opened.state].join.is_done = true
+    } else {
+        run.nested_loops[opened.state] = state
+    }
     answer
 }
 
@@ -123,198 +64,84 @@ priv fn step_nested_loop_run(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
+    let feed = feed_join(opened.shape, opened.outer, opened.inner, mut state.join, mut run, mut t, mut context)?
+    match move feed {
+        .Answer(answer) => return answer,
+        .Inner(input) => return .Some(keep_inner_batch(opened.shape, mut state.join, input, mut context)),
+        .Pairs => (),
+    }
     let sizes = run.sizes
-    if !state.outer_is_done && state.outer_batch is .None {
-        let pulled = next_batch(opened.outer, mut run, mut t, mut context, sizes.batch_rows)?
-        match move pulled {
-            .None => {
-                state.outer_is_done = true
-                if !(opened.kind is .Full) {
-                    drop_nested_loop(opened, mut state)
-                    return .None
-                }
-            },
-            .Some(input) => {
-                let trouble = input.take_trouble()
-                if move trouble is .Some(report) {
-                    return .Some(refuse_nested_loop(opened, mut state, move report))
-                }
-                if input.count() == 0 { return .Some(plan.Batch.new(opened.width)) }
-                state.outer_batch = .Some(input)
-                state.outer_row = 0
-                state.inner_row = 0
-                state.match_entry = .None
-                state.match_count = 0
-                state.outer_has_match = false
-            },
-        }
-    }
-    if !state.is_loaded {
-        let pulled = next_batch(opened.inner, mut run, mut t, mut context, sizes.batch_rows)?
-        match move pulled {
-            .None => {
-                state.is_loaded = true
-                if opened.kind is .Inner && state.kept.count() == 0 {
-                    drop_nested_loop(opened, mut state)
-                    return .None
-                }
-            },
-            .Some(input) => {
-                let answer = accept_inner_batch(opened, mut state, mut input, mut context)
-                return .Some(answer)
-            },
-        }
-    }
-    if state.outer_is_done {
-        let batch = fill_unmatched_inner(opened, mut state, most, sizes)
-        if state.unmatched_row >= state.kept.count() {
-            drop_nested_loop(opened, mut state)
-            if batch.count() == 0 && !batch.has_trouble() { return .None }
-        }
-        return .Some(batch)
-    }
-    let batch = if opened.keys.is_empty() {
-        fill_pairs(opened, mut state, most, sizes, run.parameters, mut context)
-    } else {
-        fill_pairs_with_keys(opened, mut state, most, sizes, run.parameters, mut context)
-    }
+    if state.join.outer_is_done { return give_unmatched_inner(opened.shape, mut state.join, most, sizes) }
+    let batch = fill_pairs(opened.shape, mut state, most, sizes, run.parameters, mut context)
     if batch.has_trouble() { return .Some(batch) }
-    if state.outer_row >= outer_rows(state) {
-        state.outer_batch = .None
-        state.outer_row = 0
+    if state.join.outer_row >= outer_rows(state.join) {
+        state.join.outer_batch = .None
+        state.join.outer_row = 0
         state.inner_row = 0
-        state.match_entry = .None
-        state.match_count = 0
-        state.outer_has_match = false
+        state.join.outer_has_match = false
     }
     .Some(batch)
 }
 
-priv fn outer_rows(state: NestedLoopRun) -> u64 {
-    if state.outer_batch is .Some(outer) { outer.count() } else { 0 }
-}
-
-priv fn accept_inner_batch(
-    opened: OpenedNestedLoop,
-    mut state: NestedLoopRun,
-    mut input: plan.Batch,
+priv fn keep_inner_batch(
+    shape: JoinShape,
+    mut state: LoadedJoin,
+    input: plan.Batch,
     mut context: builtins.Context,
-) -> plan.Batch needs { types.StopSign, std.sys.Random } {
-    let trouble = input.take_trouble()
-    if move trouble is .Some(report) { return refuse_nested_loop(opened, mut state, move report) }
-    if !opened.keys.is_empty() && !state.keys_are_salted {
-        let chosen: Option<std.crypto.SipKey> = try {
-            Option.Some(std.crypto.SipKey.random()?)
-        } catch {
-            std.os.Errno { .. } => Option.None,
-        }
-        let .Some(sip_key) = chosen else {
-            return refuse_nested_loop(opened, mut state, executor_error("XX000", "could not draw a random key"))
-        }
-        state.key_map = std.SecureMap.with_key(sip_key)
-        state.keys_are_salted = true
-    }
+) -> plan.Batch needs { types.StopSign } {
     for row in 0..input.count() {
-        let stopped = look_for_stop(mut state, ROW_WORK)
-        if move stopped is .Some(report) { return refuse_nested_loop(opened, mut state, move report) }
-        let kept_row = state.kept.count()
-        let key: Option<Vec<u8>> = if opened.keys.is_empty() {
-            Option.None
-        } else {
-            keys_of(opened.keys, input, row, true)
+        let stopped = join_stop(mut state.effort)
+        if move stopped is .Some(report) {
+            state.is_done = true
+            return refused_batch(shape.width, move report)
         }
         append_row(mut state.kept, input, row)
-        if opened.kind is .Full { state.matched.push(0) }
-        if move key is .Some(found) {
-            state.key_map_bytes += remember_inner_key(mut state.key_map, move found, kept_row)
-        }
+        if shape.kind is .Full { state.matched.push(0) }
     }
-    context.expect_room(kept_by_nested_loop(state)) catch {
-        report => return refuse_nested_loop(opened, mut state, move report),
+    context.expect_room(kept_by_loaded_join(state)) catch {
+        report => {
+            state.is_done = true
+            return refused_batch(shape.width, move report)
+        },
     }
-    plan.Batch.new(opened.width)
-}
-
-priv fn condition_matches(
-    opened: OpenedNestedLoop,
-    outer: plan.Batch,
-    outer_row: u64,
-    inner: plan.Batch,
-    inner_row: u64,
-    parameters: plan.ValueList,
-    mut context: builtins.Context,
-) -> bool needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
-    if !opened.has_condition { return true }
-    let pair = plan.Batch.new(opened.width)
-    let outer_start = outer.row_place(outer_row) * outer.width()
-    for column in 0..opened.outer_width { pair.values.push_from(outer.values, outer_start + column) }
-    let inner_start = inner.row_place(inner_row) * inner.width()
-    for column in 0..opened.inner_width { pair.values.push_from(inner.values, inner_start + column) }
-    pair.end_row()
-    if opened.condition.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
-    opened.condition.is_true(parameters, pair, 0, mut context)?
-}
-
-priv fn append_null_inner(
-    mut out: plan.Batch,
-    outer: plan.Batch,
-    outer_row: u64,
-    outer_width: u64,
-    inner_width: u64,
-) {
-    let outer_start = outer.row_place(outer_row) * outer.width()
-    for column in 0..outer_width { out.values.push_from(outer.values, outer_start + column) }
-    for _ in 0..inner_width { out.values.push(.Null) }
-    out.end_row()
-}
-
-priv fn append_unmatched_inner(
-    mut out: plan.Batch,
-    outer_width: u64,
-    inner: plan.Batch,
-    inner_row: u64,
-    inner_width: u64,
-) {
-    for _ in 0..outer_width { out.values.push(.Null) }
-    let inner_start = inner.row_place(inner_row) * inner.width()
-    for column in 0..inner_width { out.values.push_from(inner.values, inner_start + column) }
-    out.end_row()
+    plan.Batch.new(shape.width)
 }
 
 priv fn fill_pairs(
-    opened: OpenedNestedLoop,
+    shape: JoinShape,
     mut state: NestedLoopRun,
     most: u64,
     sizes: Sizes,
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> plan.Batch needs { types.Zones, types.StopSign, std.sys.Clock } {
-    let batch = plan.Batch.new(opened.width)
-    let outer_count = outer_rows(state)
-    while state.outer_row < outer_count && takes_more(batch, most, sizes) {
-        if state.inner_row >= state.kept.count() {
-            if !state.outer_has_match && (opened.kind is .Left || opened.kind is .Full) {
-                if state.outer_batch is .Some(outer) {
-                    append_null_inner(mut batch, outer, state.outer_row, opened.outer_width, opened.inner_width)
+    let batch = plan.Batch.new(shape.width)
+    let pair = plan.Batch.new(shape.pair_width)
+    let outer_count = outer_rows(state.join)
+    while state.join.outer_row < outer_count && takes_more(batch, most, sizes) {
+        if state.inner_row >= state.join.kept.count() {
+            if !state.join.outer_has_match && keeps_unmatched_outer(shape.kind) {
+                if state.join.outer_batch is .Some(outer) {
+                    append_outer_alone(mut batch, shape, outer, state.join.outer_row)
                 }
-                let stopped = look_for_stop(mut state, ROW_WORK)
+                let stopped = join_stop(mut state.join.effort)
                 if move stopped is .Some(report) {
-                    drop_nested_loop(opened, mut state)
+                    state.join.is_done = true
                     batch.stop(report)
                     return batch
                 }
             }
-            state.outer_row += 1
+            state.join.outer_row += 1
             state.inner_row = 0
-            state.outer_has_match = false
+            state.join.outer_has_match = false
             continue
         }
         let matched_now = false
         let failure: Option<wire.Report> = .None
         let this_inner = state.inner_row
-        if state.outer_batch is .Some(outer) {
-            let is_match = condition_matches(
-                opened, outer, state.outer_row, state.kept, this_inner, parameters, mut context
+        if state.join.outer_batch is .Some(outer) {
+            let is_match = pair_matches(
+                shape, outer, state.join.outer_row, state.join.kept, this_inner, mut pair, parameters, mut context
             ) catch {
                 report => {
                     failure = .Some(report)
@@ -322,127 +149,28 @@ priv fn fill_pairs(
                 },
             }
             if is_match {
-                append_pair(
-                    mut batch,
-                    outer,
-                    state.outer_row,
-                    state.kept,
-                    this_inner,
-                    opened.outer_width,
-                    opened.inner_width
-                )
                 matched_now = true
+                if shape.kind.gives_inner() {
+                    append_joined(mut batch, shape, outer, state.join.outer_row, state.join.kept, this_inner)
+                } else if shape.kind is .Semi {
+                    append_outer_alone(mut batch, shape, outer, state.join.outer_row)
+                }
             }
         }
         if move failure is .Some(report) {
-            drop_nested_loop(opened, mut state)
+            state.join.is_done = true
             batch.stop(report)
             return batch
-        }
-        if matched_now {
-            state.outer_has_match = true
-            if opened.kind is .Full { state.matched[this_inner] = 1 }
         }
         state.inner_row += 1
-        let stopped = look_for_stop(mut state, ROW_WORK)
-        if move stopped is .Some(report) {
-            drop_nested_loop(opened, mut state)
-            batch.stop(report)
-            return batch
-        }
-    }
-    batch
-}
-
-priv fn fill_pairs_with_keys(
-    opened: OpenedNestedLoop,
-    mut state: NestedLoopRun,
-    most: u64,
-    sizes: Sizes,
-    parameters: plan.ValueList,
-    mut context: builtins.Context,
-) -> plan.Batch needs { types.Zones, types.StopSign, std.sys.Clock } {
-    let batch = plan.Batch.new(opened.width)
-    let outer_count = outer_rows(state)
-    while state.outer_row < outer_count && takes_more(batch, most, sizes) {
-        if state.inner_row == 0 {
-            load_matches(opened, mut state)
-            if state.match_count == 0 {
-                if !state.outer_has_match && (opened.kind is .Left || opened.kind is .Full) {
-                    if state.outer_batch is .Some(outer) {
-                        append_null_inner(
-                            mut batch, outer, state.outer_row, opened.outer_width, opened.inner_width
-                        )
-                    }
-                }
-                state.outer_row += 1
-                state.outer_has_match = false
-                let stopped = look_for_stop(mut state, ROW_WORK)
-                if move stopped is .Some(report) {
-                    drop_nested_loop(opened, mut state)
-                    batch.stop(report)
-                    return batch
-                }
-                continue
-            }
-        }
-        if state.inner_row >= state.match_count {
-            if !state.outer_has_match && (opened.kind is .Left || opened.kind is .Full) {
-                if state.outer_batch is .Some(outer) {
-                    append_null_inner(
-                        mut batch, outer, state.outer_row, opened.outer_width, opened.inner_width
-                    )
-                }
-                let stopped = look_for_stop(mut state, ROW_WORK)
-                if move stopped is .Some(report) {
-                    drop_nested_loop(opened, mut state)
-                    batch.stop(report)
-                    return batch
-                }
-            }
-            state.outer_row += 1
-            state.inner_row = 0
-            state.outer_has_match = false
-            continue
-        }
-        let inner_row = matched_inner_row(state)
-        let matched_now = false
-        let failure: Option<wire.Report> = .None
-        if state.outer_batch is .Some(outer) {
-            let is_match = condition_matches(
-                opened, outer, state.outer_row, state.kept, inner_row, parameters, mut context
-            ) catch {
-                report => {
-                    failure = .Some(report)
-                    false
-                },
-            }
-            if is_match {
-                append_pair(
-                    mut batch,
-                    outer,
-                    state.outer_row,
-                    state.kept,
-                    inner_row,
-                    opened.outer_width,
-                    opened.inner_width
-                )
-                matched_now = true
-            }
-        }
-        if move failure is .Some(report) {
-            drop_nested_loop(opened, mut state)
-            batch.stop(report)
-            return batch
-        }
         if matched_now {
-            state.outer_has_match = true
-            if opened.kind is .Full { state.matched[inner_row] = 1 }
+            state.join.outer_has_match = true
+            if shape.kind is .Full { state.join.matched[this_inner] = 1 }
+            if !shape.kind.gives_inner() { state.inner_row = state.join.kept.count() }
         }
-        state.inner_row += 1
-        let stopped = look_for_stop(mut state, ROW_WORK)
+        let stopped = join_stop(mut state.join.effort)
         if move stopped is .Some(report) {
-            drop_nested_loop(opened, mut state)
+            state.join.is_done = true
             batch.stop(report)
             return batch
         }
@@ -450,176 +178,4 @@ priv fn fill_pairs_with_keys(
     batch
 }
 
-priv fn fill_unmatched_inner(
-    opened: OpenedNestedLoop,
-    mut state: NestedLoopRun,
-    most: u64,
-    sizes: Sizes,
-) -> plan.Batch needs { types.StopSign } {
-    let batch = plan.Batch.new(opened.width)
-    while state.unmatched_row < state.kept.count() && takes_more(batch, most, sizes) {
-        let row = state.unmatched_row
-        if state.matched[row] == 0 {
-            append_unmatched_inner(
-                mut batch, opened.outer_width, state.kept, row, opened.inner_width
-            )
-            let stopped = look_for_stop(mut state, ROW_WORK)
-            if move stopped is .Some(report) {
-                drop_nested_loop(opened, mut state)
-                batch.stop(report)
-                return batch
-            }
-        }
-        state.unmatched_row += 1
-    }
-    batch
-}
-
-priv fn load_matches(opened: OpenedNestedLoop, mut state: NestedLoopRun) {
-    state.match_entry = .None
-    state.match_count = 0
-    if state.outer_batch is .Some(outer) {
-        if keys_of(opened.keys, outer, state.outer_row, false) is .Some(key) {
-            if state.key_map.index_of_slice_opt(key.view_of()) is .Some(entry) {
-                let lists = state.key_map.values_view()
-                let count = lists[entry].len()
-                state.match_entry = .Some(entry)
-                state.match_count = count
-            }
-        }
-    }
-}
-
-priv fn matched_inner_row(state: NestedLoopRun) -> u64 {
-    if state.match_entry is .Some(entry) {
-        let lists = state.key_map.values_view()
-        let rows = lists[entry]
-        return rows[state.inner_row]
-    }
-    0
-}
-
-priv fn keys_of(keys: Vec<JoinPlace>, batch: plan.Batch, row: u64, is_inner: bool) -> Option<Vec<u8>> {
-    let out: Vec<u8> = []
-    for key in keys {
-        let place = if is_inner { key.inner } else { key.outer }
-        if !append_key_part(mut out, batch.value(row, place)) { return .None }
-    }
-    Option.Some(out)
-}
-
-priv fn append_key_part(mut out: Vec<u8>, value: types.Value) -> bool {
-    match value {
-        .Null => false,
-        .Bool(is_true) => {
-            out.push_u64_be(1)
-            out.push(if is_true { 1 } else { 0 })
-            true
-        },
-        .Int2(number) => append_int_key(mut out, number.to_i64()),
-        .Int4(number) => append_int_key(mut out, number.to_i64()),
-        .Int8(number) => append_int_key(mut out, number),
-        .Oid(number) => {
-            out.push_u64_be(4)
-            out.push_u32_be(number)
-            true
-        },
-        .Text(bytes) => append_bytes_key(mut out, bytes),
-        .Date(day) => {
-            out.push_u64_be(4)
-            out.push_u32_be(day.to_u32())
-            true
-        },
-        .Timestamp(stamp) => {
-            out.push_u64_be(8)
-            out.push_u64_be(stamp.to_u64())
-            true
-        },
-        .Uuid(bytes) => append_bytes_key(mut out, bytes),
-        _ => false,
-    }
-}
-
-priv fn append_int_key(mut out: Vec<u8>, number: i64) -> bool {
-    out.push_u64_be(8)
-    out.push_u64_be(number.to_u64())
-    true
-}
-
-priv fn append_bytes_key(mut out: Vec<u8>, bytes: [u8]) -> bool {
-    out.push_u64_be(bytes.len())
-    out.push_bytes(bytes)
-    true
-}
-
-priv fn remember_inner_key(
-    mut map: std.SecureMap<Vec<u8>, Vec<u64>>,
-    move key: Vec<u8>,
-    kept_row: u64,
-) -> u64 {
-    let key_bytes = key.len()
-    if map.index_of_slice_opt(key.view_of()) is .Some(found) {
-        map.push_at(found, kept_row)
-        KEY_ROW_BYTES
-    } else {
-        map.insert(move key, [kept_row])
-        key_bytes + KEY_MAP_ENTRY_BYTES + KEY_ROW_BYTES
-    }
-}
-
-priv fn append_pair(
-    mut out: plan.Batch,
-    outer: plan.Batch,
-    outer_row: u64,
-    inner: plan.Batch,
-    inner_row: u64,
-    outer_width: u64,
-    inner_width: u64,
-) {
-    let outer_start = outer.row_place(outer_row) * outer.width()
-    for column in 0..outer_width { out.values.push_from(outer.values, outer_start + column) }
-    let inner_start = inner.row_place(inner_row) * inner.width()
-    for column in 0..inner_width { out.values.push_from(inner.values, inner_start + column) }
-    out.end_row()
-}
-
-priv fn look_for_stop(mut state: NestedLoopRun, work: u64) -> Option<wire.Report> needs { types.StopSign } {
-    let stopped: Option<wire.Report> = try {
-        state.effort.spend(work)?
-        Option.None
-    } catch {
-        error => .Some(builtins.type_report(error, .None))
-    }
-    stopped
-}
-
-priv fn refuse_nested_loop(opened: OpenedNestedLoop, mut state: NestedLoopRun, move report: wire.Report) -> plan.Batch {
-    let batch = plan.Batch.new(opened.width)
-    batch.stop(report)
-    drop_nested_loop(opened, mut state)
-    batch
-}
-
-priv fn drop_nested_loop(opened: OpenedNestedLoop, mut state: NestedLoopRun) {
-    state.kept = plan.Batch.new(opened.inner_width)
-    state.outer_batch = .None
-    state.outer_row = 0
-    state.inner_row = 0
-    state.is_loaded = false
-    state.is_done = true
-    state.key_map = empty_key_map()
-    state.key_map_bytes = 0
-    state.keys_are_salted = false
-    state.match_entry = .None
-    state.match_count = 0
-    state.matched = []
-    state.outer_has_match = false
-    state.outer_is_done = false
-    state.unmatched_row = 0
-}
-
-priv fn kept_by_nested_loop(state: NestedLoopRun) -> u64 {
-    let held = state.kept.held_bytes() + state.key_map_bytes + state.matched.len()
-    if state.outer_batch is .Some(outer) { held += outer.held_bytes() }
-    held
-}
+priv fn kept_by_nested_loop(state: NestedLoopRun) -> u64 { kept_by_loaded_join(state.join) }

@@ -1,0 +1,243 @@
+namespace executor
+
+priv const JOIN_ROW_WORK: u64 = 1_024
+
+@derive(Copy)
+priv struct JoinPlace {
+    outer: u64
+    inner: u64
+}
+
+priv struct JoinShape {
+    outer_width: u64
+    inner_width: u64
+    pair_width: u64
+    width: u64
+    kind: plan.JoinKind
+    has_condition: bool
+    condition: builtins.Ready
+}
+
+priv struct LoadedJoin {
+    kept: plan.Batch
+    outer_batch: Option<plan.Batch> = .None
+    outer_row: u64 = 0
+    outer_has_match: bool = false
+    outer_is_done: bool = false
+    has_inner_row: bool = false
+    is_loaded: bool = false
+    matched: Vec<u8> = []
+    unmatched_row: u64 = 0
+    is_done: bool = false
+    effort: types.Effort
+}
+
+priv enum JoinFeed {
+    Answer(Option<plan.Batch>)
+    Inner(plan.Batch)
+    Pairs
+}
+
+priv fn join_shape(
+    outer_numbers: Vec<u32>,
+    inner_numbers: Vec<u32>,
+    kind: plan.JoinKind,
+    condition: Option<plan.Expression>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> JoinShape needs { types.StopSign } fails { wire.Report } {
+    let outer_width = outer_numbers.len()
+    let inner_width = inner_numbers.len()
+    let input_numbers = outer_numbers.clone()
+    input_numbers.append_move(inner_numbers.clone())
+    let has_condition = condition is .Some(_)
+    let condition_expression: plan.Expression = match condition.clone() {
+        .Some(written) => written,
+        .None => plan.Expression.Constant { stored: .Some([1]), type: plan.ColumnType { oid: 16 }, at: .None },
+    }
+    let ready = open_expression(condition_expression, input_numbers, mut run, mut context)?
+    let pair_width = outer_width + inner_width
+    let width = if kind.gives_inner() { pair_width } else { outer_width }
+    JoinShape { outer_width, inner_width, pair_width, width, kind, has_condition, condition: ready }
+}
+
+priv fn join_places(keys: Vec<plan.JoinKey>, outer_numbers: Vec<u32>, inner_numbers: Vec<u32>) -> Vec<JoinPlace> {
+    let places: Vec<JoinPlace> = []
+    for key in keys {
+        places.push(JoinPlace {
+            outer: outer_numbers.find_index({ number => number == key.outer }) ?? outer_numbers.len(),
+            inner: inner_numbers.find_index({ number => number == key.inner }) ?? inner_numbers.len(),
+        })
+    }
+    places
+}
+
+priv fn push_row_cells(mut out: plan.Batch, source: plan.Batch, row: u64, width: u64) {
+    let start = source.row_place(row) * source.width()
+    for column in 0..width { out.values.push_from(source.values, start + column) }
+}
+
+priv fn pair_matches(
+    shape: JoinShape,
+    outer: plan.Batch,
+    outer_row: u64,
+    inner: plan.Batch,
+    inner_row: u64,
+    mut pair: plan.Batch,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> bool needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
+    if !shape.has_condition { return true }
+    pair.clear()
+    push_row_cells(mut pair, outer, outer_row, shape.outer_width)
+    push_row_cells(mut pair, inner, inner_row, shape.inner_width)
+    pair.end_row()
+    if shape.condition.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+    shape.condition.is_true(parameters, pair, 0, mut context)?
+}
+
+priv fn append_joined(
+    mut out: plan.Batch,
+    shape: JoinShape,
+    outer: plan.Batch,
+    outer_row: u64,
+    inner: plan.Batch,
+    inner_row: u64,
+) {
+    push_row_cells(mut out, outer, outer_row, shape.outer_width)
+    push_row_cells(mut out, inner, inner_row, shape.inner_width)
+    out.end_row()
+}
+
+priv fn append_outer_alone(mut out: plan.Batch, shape: JoinShape, outer: plan.Batch, outer_row: u64) {
+    push_row_cells(mut out, outer, outer_row, shape.outer_width)
+    for _ in shape.outer_width..shape.width { out.values.push(.Null) }
+    out.end_row()
+}
+
+priv fn append_inner_alone(mut out: plan.Batch, shape: JoinShape, inner: plan.Batch, inner_row: u64) {
+    for _ in 0..shape.outer_width { out.values.push(.Null) }
+    push_row_cells(mut out, inner, inner_row, shape.inner_width)
+    out.end_row()
+}
+
+priv fn keeps_unmatched_outer(kind: plan.JoinKind) -> bool {
+    kind is .Left || kind is .Full || kind is .Anti
+}
+
+priv fn join_stop(mut effort: types.Effort) -> Option<wire.Report> needs { types.StopSign } {
+    let stopped: Option<wire.Report> = try {
+        effort.spend(JOIN_ROW_WORK)?
+        Option.None
+    } catch {
+        error => .Some(builtins.type_report(error, .None))
+    }
+    stopped
+}
+
+priv fn refused_batch(width: u64, move report: wire.Report) -> plan.Batch {
+    let batch = plan.Batch.new(width)
+    batch.stop(report)
+    batch
+}
+
+priv fn empty_loaded_join(inner_width: u64) -> LoadedJoin {
+    LoadedJoin { kept: plan.Batch.new(inner_width), effort: types.Effort.new() }
+}
+
+priv fn kept_by_loaded_join(state: LoadedJoin) -> u64 {
+    let held = state.kept.held_bytes() + state.matched.len()
+    if state.outer_batch is .Some(outer) { held += outer.held_bytes() }
+    held
+}
+
+priv fn outer_rows(state: LoadedJoin) -> u64 {
+    if state.outer_batch is .Some(outer) { outer.count() } else { 0 }
+}
+
+priv fn feed_join(
+    shape: JoinShape,
+    outer: Opened,
+    inner: Opened,
+    mut state: LoadedJoin,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> JoinFeed
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let batch_rows = run.sizes.batch_rows
+    if !state.outer_is_done && state.outer_batch is .None {
+        let pulled = next_batch(outer, mut run, mut t, mut context, batch_rows)?
+        match move pulled {
+            .None => {
+                state.outer_is_done = true
+                if !(shape.kind is .Full) {
+                    state.is_done = true
+                    return .Answer(.None)
+                }
+            },
+            .Some(input) => {
+                let trouble = input.take_trouble()
+                if move trouble is .Some(report) {
+                    state.is_done = true
+                    return .Answer(.Some(refused_batch(shape.width, move report)))
+                }
+                if input.count() == 0 { return .Answer(.Some(plan.Batch.new(shape.width))) }
+                state.outer_batch = .Some(input)
+                state.outer_row = 0
+                state.outer_has_match = false
+            },
+        }
+    }
+    if !state.is_loaded {
+        let pulled = next_batch(inner, mut run, mut t, mut context, batch_rows)?
+        match move pulled {
+            .None => {
+                state.is_loaded = true
+                if (shape.kind is .Inner || shape.kind is .Semi) && !state.has_inner_row {
+                    state.is_done = true
+                    return .Answer(.None)
+                }
+            },
+            .Some(input) => {
+                let trouble = input.take_trouble()
+                if move trouble is .Some(report) {
+                    state.is_done = true
+                    return .Answer(.Some(refused_batch(shape.width, move report)))
+                }
+                if input.count() > 0 { state.has_inner_row = true }
+                return .Inner(input)
+            },
+        }
+    }
+    .Pairs
+}
+
+priv fn give_unmatched_inner(
+    shape: JoinShape,
+    mut state: LoadedJoin,
+    most: u64,
+    sizes: Sizes,
+) -> Option<plan.Batch> needs { types.StopSign } {
+    let batch = plan.Batch.new(shape.width)
+    while state.unmatched_row < state.kept.count() && takes_more(batch, most, sizes) {
+        let row = state.unmatched_row
+        if state.matched[row] == 0 {
+            append_inner_alone(mut batch, shape, state.kept, row)
+            let stopped = join_stop(mut state.effort)
+            if move stopped is .Some(report) {
+                state.is_done = true
+                batch.stop(report)
+                return .Some(batch)
+            }
+        }
+        state.unmatched_row += 1
+    }
+    if state.unmatched_row >= state.kept.count() {
+        state.is_done = true
+        if batch.count() == 0 && !batch.has_trouble() { return .None }
+    }
+    .Some(batch)
+}

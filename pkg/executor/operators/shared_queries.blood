@@ -1,0 +1,273 @@
+namespace executor
+
+priv struct SharedItemRun {
+    number: u32
+    query: plan.Operator
+    opened: Option<Opened> = .None
+    run: Run
+    rows: plan.Batch
+    failure: Option<wire.Report> = .None
+    is_finished: bool = false
+}
+
+@derive(Copy)
+priv struct Lent {
+    shared: u64 = 0
+    work_tables: u64 = 0
+}
+
+priv struct OpenedSharedQueries {
+    below: Opened
+    width: u64
+    writers: Vec<u32>
+}
+
+@derive(Copy)
+priv struct OpenedSharedRows {
+    number: u32
+    width: u64
+    state: u64
+}
+
+priv fn run_without_parameters(sizes: Sizes, command: u32) -> Run {
+    Run { sizes, command, parameters: plan.ValueList.new() }
+}
+
+priv fn held_by_shared_item(item: SharedItemRun) -> u64 { item.rows.held_bytes() + bytes_held_by(item.run) }
+
+priv fn held_by_shared_items(run: Run) -> u64 {
+    let held: u64 = 0
+    for item in run.shared { held += held_by_shared_item(item) }
+    held
+}
+
+priv fn rows_after<T>(mut all: Vec<T>, count: u64) -> Vec<T> {
+    let after: Vec<T> = []
+    while all.try_remove(count) is .Some(one) { after.push(one) }
+    after
+}
+
+priv fn lend_to_child(mut run: Run, mut child: Run) {
+    child.lent = Lent { shared: run.shared.len(), work_tables: run.work_table_rows.len() }
+    let shared = std.mem.replace(mut run.shared, [])
+    shared.append_move(std.mem.replace(mut child.shared, []))
+    child.shared = shared
+    let work_tables = std.mem.replace(mut run.work_table_rows, [])
+    work_tables.append_move(std.mem.replace(mut child.work_table_rows, []))
+    child.work_table_rows = work_tables
+    child.foreign_keys = std.mem.replace(mut run.foreign_keys, PendingForeignKeys.new())
+}
+
+priv fn take_back_from_child(mut run: Run, mut child: Run) {
+    let own_shared = rows_after(mut child.shared, child.lent.shared)
+    run.shared = std.mem.replace(mut child.shared, own_shared)
+    let own_work_tables = rows_after(mut child.work_table_rows, child.lent.work_tables)
+    run.work_table_rows = std.mem.replace(mut child.work_table_rows, own_work_tables)
+    run.foreign_keys = std.mem.replace(mut child.foreign_keys, PendingForeignKeys.new())
+    child.lent = Lent {}
+}
+
+priv fn open_shared_queries(
+    shared: plan.SharedQueries,
+    limit_above: Option<u64>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedSharedQueries needs { types.StopSign } fails { wire.Report } {
+    let writers: Vec<u32> = []
+    for item in shared.items {
+        if item.query.writes() { writers.push(item.number) }
+        run.shared.push(SharedItemRun {
+            number: item.number,
+            query: item.query.clone(),
+            run: run_without_parameters(run.sizes, run.command),
+            rows: plan.Batch.new(item.query.output().len()),
+        })
+    }
+    let below = open_operator(shared.below, limit_above, mut run, mut context)?
+    OpenedSharedQueries { below, width: shared.output().len(), writers }
+}
+
+priv fn step_shared_queries(
+    opened: OpenedSharedQueries,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let pulled = next_batch(opened.below, mut run, mut t, mut context, most)?
+    if pulled is .Some(_) { return pulled }
+    for back in 1..opened.writers.len() + 1 {
+        let number = opened.writers[opened.writers.len() - back]
+        let failure = finish_shared_item(number, mut run, mut t, mut context)?
+        if move failure is .Some(report) {
+            let refused = plan.Batch.new(opened.width)
+            refused.stop(report)
+            return .Some(refused)
+        }
+    }
+    Option.None
+}
+
+priv fn finish_shared_item(
+    number: u32,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> Option<wire.Report>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(at) = shared_item_at(run, number) else { return .Some(missing_shared_item()) }
+    run.shared[at].rows = plan.Batch.new(run.shared[at].rows.width())
+    let most = run.sizes.batch_rows
+    while !run.shared[at].is_finished { pull_shared_item(mut run, at, false, mut t, mut context, most)? }
+    run.shared[at].failure.clone()
+}
+
+priv fn shared_item_at(run: Run, number: u32) -> Option<u64> {
+    run.shared.find_index({ item => item.number == number })
+}
+
+priv fn missing_shared_item() -> wire.Report { executor_error("XX000", "the plan has no such WITH query") }
+
+priv fn open_shared_rows(rows: plan.SharedRows, mut run: Run) -> OpenedSharedRows {
+    run.shared_readers.push(0)
+    OpenedSharedRows { number: rows.number, width: rows.columns.len(), state: run.shared_readers.len() - 1 }
+}
+
+priv fn step_shared_rows(
+    opened: OpenedSharedRows,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    let batch = plan.Batch.new(opened.width)
+    let .Some(at) = shared_item_at(run, opened.number) else {
+        batch.stop(missing_shared_item())
+        return .Some(batch)
+    }
+    let cursor = run.shared_readers[opened.state]
+    while cursor >= run.shared[at].rows.count() {
+        if run.shared[at].failure is .Some(report) {
+            batch.stop(report.clone())
+            return .Some(batch)
+        }
+        if run.shared[at].is_finished { return .None }
+        pull_shared_item(mut run, at, true, mut t, mut context, most)?
+    }
+    while cursor < run.shared[at].rows.count() && takes_more(batch, most, sizes) {
+        append_row(mut batch, run.shared[at].rows, cursor)
+        cursor += 1
+    }
+    run.shared_readers[opened.state] = cursor
+    .Some(batch)
+}
+
+priv fn pull_shared_item(
+    mut run: Run,
+    at: u64,
+    keeps_rows: bool,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(item) = run.shared.try_remove(at) else { return }
+    let after = rows_after(mut run.shared, at)
+    lend_to_child(mut run, mut item.run)
+    item.run.parameters = std.mem.replace(mut run.parameters, plan.ValueList.new())
+    item.run.kept_base = run.kept_base + run_kept_bytes(run) + item.rows.held_bytes()
+    let pulled = step_shared_item(mut item, mut t, mut context, most) catch {
+        error => {
+            put_back_shared_item(mut run, move item, move after)
+            fail error
+        },
+    }
+    if move pulled is .Some(input) {
+        keep_shared_rows(mut item, mut input, keeps_rows)
+    } else {
+        item.is_finished = true
+    }
+    let is_over = item.is_finished
+    put_back_shared_item(mut run, move item, move after)
+    if keeps_rows {
+        context.expect_room(held_by_shared_items(run)) catch {
+            report => {
+                run.shared[at].rows = plan.Batch.new(run.shared[at].rows.width())
+                run.shared[at].failure = .Some(report)
+                is_over = true
+            },
+        }
+    }
+    if is_over { close_shared_item(mut run.shared[at], mut t) }
+}
+
+priv fn put_back_shared_item(mut run: Run, move item: SharedItemRun, move after: Vec<SharedItemRun>) {
+    run.parameters = std.mem.replace(mut item.run.parameters, plan.ValueList.new())
+    take_back_from_child(mut run, mut item.run)
+    run.shared.push(item)
+    run.shared.append_move(after)
+}
+
+priv fn close_shared_item(mut item: SharedItemRun, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    stop_run_scans(mut item.run, mut t)
+    item.run = run_without_parameters(item.run.sizes, item.run.command)
+    item.opened = .None
+    item.is_finished = true
+}
+
+priv fn step_shared_item(
+    mut item: SharedItemRun,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if item.opened is .None {
+        let opened = open_operator(item.query, .None, mut item.run, mut context) catch {
+            report => {
+                let refused = plan.Batch.new(item.rows.width())
+                refused.stop(report)
+                return .Some(refused)
+            },
+        }
+        item.opened = .Some(opened)
+        if item.run.uses_random {
+            let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail txn.Error.NoRandomBytes }
+            context.begin_random(bytes)
+            item.run.random_started = true
+        }
+    }
+    let .Some(opened) = std.mem.take(mut item.opened) else { return .None }
+    let pulled = next_batch(opened, mut item.run, mut t, mut context, most)?
+    item.opened = .Some(opened)
+    pulled
+}
+
+priv fn keep_shared_rows(mut item: SharedItemRun, mut input: plan.Batch, keeps_rows: bool) {
+    for row in 0..input.count() {
+        let trouble = row_cell_trouble(input, row)
+        if move trouble is .Some(report) {
+            item.failure = .Some(report)
+            item.is_finished = true
+            return
+        }
+        if keeps_rows { append_row(mut item.rows, input, row) }
+    }
+    if input.has_trouble() {
+        item.failure = input.take_trouble()
+        item.is_finished = true
+    }
+}

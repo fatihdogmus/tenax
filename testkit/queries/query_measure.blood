@@ -4,7 +4,7 @@ const QUERY_MOST_KINDS: u64 = 10
 const QUERY_SHRINK_REPLAYS: u64 = 1_000
 
 @derive(Copy, Eq, Show)
-pub enum QueryServer { PostgreSQL, Tenax }
+pub enum QueryServer { PostgreSQL, Tenax, TenaxPlain }
 
 pub shareable service QueryServers {
     fn ask(server: QueryServer, script: WireScript) -> Vec<Vec<str>> fails { NotReady };
@@ -15,12 +15,21 @@ pub struct QueryExchange {
     pub wanted: Vec<Vec<str>>
     pub got: Vec<Vec<str>>
     pub difference: Option<QueryDifference>
+    pub is_set_aside: bool = false
 }
 
 pub struct QueryCount {
     pub piece: str
     pub drawn: u64 = 0
     pub agreed: u64 = 0
+    pub set_aside: u64 = 0
+}
+
+pub enum QueryVerdict {
+    Agree
+    SetAside
+    Difference(QueryDifference)
+    NeedsPlain(QueryDifference)
 }
 
 pub struct QueryFailures {
@@ -57,7 +66,10 @@ pub fn QueryTally.note(mut tally: QueryTally, number: u64, exchange: QueryExchan
     for count in mut tally.counts {
         if count.piece != exchange.drawn.piece { continue }
         count.drawn += 1
-        if exchange.difference is .None { count.agreed += 1 }
+        if exchange.difference is .None {
+            count.agreed += 1
+            if exchange.is_set_aside { count.set_aside += 1 }
+        }
     }
     let .Some(difference) = exchange.difference.clone() else { return }
     for failures in mut tally.kinds {
@@ -84,18 +96,112 @@ priv fn query_check_oracle(drawn: QueryCase, wanted: Vec<Vec<str>>) fails { BadS
     }
 }
 
+priv fn query_step_replies(answer: Vec<Vec<str>>, step: u64) -> Vec<str> {
+    if step < answer.len() { answer[step].clone() } else { [] }
+}
+
+priv fn query_reply_error_code(reply: str) -> Option<str> {
+    let message = parse_message(reply) catch { BadSuite { .. } => return .None }
+    if message.name != "ErrorResponse" { return .None }
+    for field in message.fields {
+        if field.name != "code" { continue }
+        let .Bytes(bytes) = field.value.clone() else { continue }
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+    .None
+}
+
+priv fn query_step_error_code(replies: Vec<str>) -> Option<str> {
+    for reply in replies {
+        if query_reply_error_code(reply) is .Some(code) { return .Some(code) }
+    }
+    .None
+}
+
+priv fn query_can_be_skipped(code: str) -> bool { code.starts_with("22") }
+
+priv fn query_step_gave_rows(replies: Vec<str>) -> bool {
+    query_step_error_code(replies) is .None && replies.any({ reply =>
+        reply.starts_with("RowDescription ") || reply.starts_with("DataRow ") || reply.starts_with("CommandComplete")
+    })
+}
+
+priv enum QueryStepVerdict { SetAside, Differs, NeedsPlain, Planner(str) }
+
+priv fn query_step_verdict(wanted: Vec<str>, got: Vec<str>, plain: Option<Vec<str>>) -> QueryStepVerdict {
+    let expected = query_step_error_code(wanted)
+    let .Some(code) = query_step_error_code(got) else {
+        let is_skipped = expected is .Some(missing) && query_can_be_skipped(missing) && query_step_gave_rows(got)
+        return if is_skipped { .SetAside } else { .Differs }
+    }
+    if !query_can_be_skipped(code) { return .Differs }
+    if expected is .Some(other) { return if other == code { .SetAside } else { .Differs } }
+    if !query_step_gave_rows(wanted) { return .Differs }
+    let .Some(replies) = plain else { return .NeedsPlain }
+    if query_step_error_code(replies) is .Some(again) && again == code { .SetAside } else { .Planner(code) }
+}
+
+pub fn query_verdict(
+    drawn: QueryCase,
+    wanted: Vec<Vec<str>>,
+    got: Vec<Vec<str>>,
+    plain: Option<Vec<Vec<str>>>,
+) -> QueryVerdict {
+    let is_free: Vec<bool> = [step.is_free for step in drawn.steps]
+    let started: u64 = 0
+    let did_set_aside = false
+    loop {
+        let found = query_difference(is_free, wanted, got, started)
+        let .Some(difference) = found else {
+            if did_set_aside { return .SetAside }
+            return .Agree
+        }
+        if difference.step >= drawn.steps.len() || !drawn.steps[difference.step].may_skip {
+            return .Difference(difference)
+        }
+        let step = difference.step
+        let plain_step: Option<Vec<str>> = if plain is .Some(answers) { .Some(query_step_replies(answers, step)) } else { .None }
+        match query_step_verdict(query_step_replies(wanted, step), query_step_replies(got, step), plain_step) {
+            .SetAside => {
+                did_set_aside = true
+                started = step + 1
+            },
+            .Differs => return .Difference(difference),
+            .NeedsPlain => return .NeedsPlain(difference),
+            .Planner(code) => {
+                difference.kind = "the planner caused an error: $code"
+                return .Difference(difference)
+            },
+        }
+    }
+}
+
 pub fn query_exchange(drawn: QueryCase) -> QueryExchange needs { QueryServers } fails { BadSuite } {
     let script = query_script(drawn)?
-    let wanted = QueryServers.ask(.PostgreSQL, script) catch {
+    let wanted: Vec<Vec<str>> = QueryServers.ask(.PostgreSQL, script) catch {
         NotReady { reason } => fail BadSuite { reason: "PostgreSQL gave no answer: $reason" },
     }
     query_check_oracle(drawn, wanted)?
     let got: Vec<Vec<str>> = QueryServers.ask(.Tenax, script) catch { NotReady { reason } => [["no answer: $reason"]] }
     wanted = query_with_names(drawn.steps, wanted)?
     got = query_with_names(drawn.steps, got)?
-    let is_free: Vec<bool> = [step.is_free for step in drawn.steps]
-    let difference = query_difference(is_free, wanted, got)
-    QueryExchange { drawn: drawn.clone(), wanted, got, difference }
+    let needs_plain = match query_verdict(drawn, wanted, got, .None) {
+        .NeedsPlain(_) => true,
+        _ => false,
+    }
+    let plain: Option<Vec<Vec<str>>> = .None
+    if needs_plain {
+        let raw: Vec<Vec<str>> = QueryServers.ask(.TenaxPlain, script) catch { NotReady { reason } => [["no answer: $reason"]] }
+        plain = .Some(query_with_names(drawn.steps, raw)?)
+    }
+    let verdict = query_verdict(drawn, wanted, got, plain)
+    let (difference, is_set_aside): (Option<QueryDifference>, bool) = match verdict {
+        .Agree => (.None, false),
+        .SetAside => (.None, true),
+        .Difference(found) => (.Some(found), false),
+        .NeedsPlain(_) => fail BadSuite { reason: "the plain Tenax was needed a second time" },
+    }
+    QueryExchange { drawn: drawn.clone(), wanted, got, difference, is_set_aside }
 }
 
 pub fn query_campaign(seed: u64, cases: u64, piece: str) -> QueryTally needs { QueryServers } fails { BadSuite } {
