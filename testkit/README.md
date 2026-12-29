@@ -806,7 +806,8 @@ testkit/out/testkit large --tenax testkit/out/tenax --gigabytes 5 --engine ssd
 
 It needs [Set up](#set-up) steps 1 to 4 (the parser library, FoundationDB's client and server, and the Blood packages), and no PostgreSQL. It starts one `fdbserver` with the
 `ssd-rocksdb-v1` storage engine by default (`--engine` takes another, such as `ssd`) and one `tenax` server, and stops both at the end, also after a
-failure, removing their files below `testkit/out`.
+failure, removing their files below `testkit/out`. Only FoundationDB's logs of the last run stay, in `testkit/out/large-fdb-logs`. The nightly run
+uploads them if this test fails.
 
 Before it starts it checks that `testkit/out` has four times the free disk the load needs: 12 GB for the default 3 GB, and 1.2 GB with `--small`
 (300 MB). The load size follows `--gigabytes`, and the seed of the generated rows follows `--seed`.
