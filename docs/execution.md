@@ -88,6 +88,7 @@ Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writ
 * A constant outside the type of the column, such as `3000000000` for an `int4`, is no error. The condition holds for every row or for none.
 * **An `ORDER BY` that the key already gives needs no sort.** A key column fixed to one value may be missing from it or stand anywhere in it. Backwards the scan reads the same ranges, last to first.
 * `ORDER BY id NULLS FIRST` still sorts, although a key holds no NULL.
+* **`enable_indexscan = off` turns the use of keys off:** the whole table is read, filtered and sorted. The planner property tests compare such plans with the usual ones.
 
 ### Joining tables
 
