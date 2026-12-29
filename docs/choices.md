@@ -184,12 +184,12 @@ cost: this first proof cannot cover later features, and long runs are started by
 
 From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`), because FoundationDB's developers run it in production and support it.
 
-* Milestone 4 runs KV and YCSB on `ssd` as well and publishes both. Every published result names the engine. `compose.yaml` stays on `ssd` until then.
+* The benchmarks of clusters also run on Redwood (`ssd-redwood-1`) and publish both. It is the successor of SQLite (`ssd`), which they no longer measure. Every published result names the engine.
 * RocksDB tidies up its files in the background, so runs must be long enough to include that. How it copes with the small memory limits of our containers is not known. Tried so far: it starts with the pinned image and
   stores a key.
-* *Turned down:* SQLite (`ssd`), which FoundationDB mentions only as the slower engine, and Redwood, which has no maintainer
+* *Turned down:* SQLite, which FoundationDB mentions only as the slower engine, and Redwood as the main engine, because it is in production but has no maintainer
   ([feature status at 8.0.1](https://github.com/apple/foundationdb/blob/8.0.1/design/feature-status.md)).
-* Look again after the comparison in Milestone 4. (0109)
+* Look again after the [full comparison](plan/milestone-5.6.md#after-this-part). (0109)
 
 ## Applications and benchmarks
 
