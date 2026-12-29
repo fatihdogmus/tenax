@@ -1,0 +1,185 @@
+namespace fdb_ffi
+
+const SHARD_MAP_TIMEOUT_MS: u32 = 10_000
+const SHARD_PAGE_ROWS: u32 = 1_000
+const MOST_REQUESTS_OPEN: u64 = 100
+const INTERNAL_ERROR: i32 = 4100
+const SHARD_MAP_READ_TAG: u64 = 1
+const STATUS_READ_TAG: u64 = 1
+const STATS_PREFIX: [u8; 35] = b"\xff\xff/metrics/data_distribution_stats/"
+const STATS_END: [u8; 37] = b"\xff\xff/metrics/data_distribution_stats/\xff\xff"
+const STATUS_KEY: [u8; 14] = b"\xff\xff/status/json"
+
+@derive(std.Json)
+priv struct ShardSizes {
+    shard_bytes: u64
+    shard_bytes_per_ksecond: u64
+}
+
+pub layer FdbShardMap: storage.ShardMap needs { storage.KvStore, Fdb } {
+    fn shards() -> Vec<storage.Shard> fails { storage.KvError } { all_shards()? }
+    fn holders(keys: Vec<Vec<u8>>) -> Vec<Vec<str>> fails { storage.KvError } { holders_with(SHARD_MAP_TIMEOUT_MS, keys)? }
+    fn sizes(spans: Vec<storage.Span>) -> Vec<u64> fails { storage.KvError } { sizes_with(SHARD_MAP_TIMEOUT_MS, spans)? }
+    fn cluster_status() -> Vec<u8> fails { storage.KvError } { status_document()? }
+}
+
+priv fn parse_shard_sizes(value: [u8]) -> (u64, u64) fails { storage.KvError } {
+    let sizes: ShardSizes = try {
+        std.json.decode_bytes<ShardSizes>(value)?
+    } catch {
+        std.json.Bad { .. } => fail kv_error(INTERNAL_ERROR),
+    }
+    (sizes.shard_bytes, sizes.shard_bytes_per_ksecond)
+}
+
+priv fn shard_from_row(key: [u8], value: [u8]) -> storage.Shard fails { storage.KvError } {
+    let (bytes, per_ksecond) = parse_shard_sizes(value)?
+    storage.Shard {
+        begin: key[STATS_PREFIX.len()..].to_vec(),
+        bytes,
+        written_per_ksecond: per_ksecond,
+    }
+}
+
+priv fn wait_any_answer(tx: storage.Transaction) -> storage.Answer
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let .Some(answer) = storage.KvStore.wait_answer(tx) else { fail kv_error(INTERNAL_ERROR) }
+    answer
+}
+
+priv fn all_shards() -> Vec<storage.Shard>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: SHARD_MAP_TIMEOUT_MS })?
+    defer storage.KvStore.cancel(move tx)
+    let shards: Vec<storage.Shard> = []
+    let begin = STATS_PREFIX[..].to_vec()
+    let is_over = false
+    while !is_over {
+        let span = storage.Span { begin: begin.clone(), end: STATS_END[..].to_vec() }
+        let read: storage.Read = .Range {
+            span: span,
+            max_rows: SHARD_PAGE_ROWS,
+            max_bytes: 0,
+            is_reverse: false,
+            is_snapshot: true,
+        }
+        storage.KvStore.start_read(tx, SHARD_MAP_READ_TAG, read)
+        let storage.Answer { tag: _, found } = wait_any_answer(tx)?
+        match move found {
+            .Rows { rows, has_more } => {
+                for at in 0..rows.len() {
+                    shards.push(shard_from_row(rows.key(at), rows.value(at))?)
+                }
+                is_over = !has_more
+                if !is_over {
+                    begin = rows.key(rows.len() - 1).to_vec()
+                    begin.push_byte(0)
+                }
+            },
+            .Failed(error) => fail error,
+            _ => fail kv_error(INTERNAL_ERROR),
+        }
+    }
+    shards
+}
+
+priv fn addresses_of(rows: storage.Rows) -> Vec<str> fails { storage.KvError } {
+    let addresses: Vec<str> = []
+    for at in 0..rows.len() {
+        let address = try {
+            std.text.from_utf8_slice(rows.key(at))?
+        } catch {
+            std.Malformed { .. } => fail kv_error(INTERNAL_ERROR),
+        }
+        addresses.push(address)
+    }
+    addresses
+}
+
+priv fn holders_with(timeout_ms: u32, keys: Vec<Vec<u8>>) -> Vec<Vec<str>>
+    needs { storage.KvStore, Fdb }
+    fails { storage.KvError }
+{
+    let count = keys.len()
+    if count == 0 { return [] }
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms })?
+    defer storage.KvStore.cancel(move tx)
+    let addresses: Vec<Vec<str>> = []
+    for _ in 0..count { addresses.push([]) }
+    let next = 0u64
+    let open = 0u64
+    while open < MOST_REQUESTS_OPEN && next < count {
+        Fdb.start_holders(inbox_of(tx.id), next, keys[next].view_of())
+        next += 1
+        open += 1
+    }
+    while open > 0 {
+        let storage.Answer { tag, found } = wait_any_answer(tx)?
+        open -= 1
+        match move found {
+            .Rows { rows, .. } => addresses[tag] = addresses_of(rows)?,
+            .Failed(error) => fail error,
+            _ => fail kv_error(INTERNAL_ERROR),
+        }
+        if next < count {
+            Fdb.start_holders(inbox_of(tx.id), next, keys[next].view_of())
+            next += 1
+            open += 1
+        }
+    }
+    addresses
+}
+
+priv fn sizes_with(timeout_ms: u32, spans: Vec<storage.Span>) -> Vec<u64>
+    needs { storage.KvStore, Fdb }
+    fails { storage.KvError }
+{
+    let count = spans.len()
+    if count == 0 { return [] }
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms })?
+    defer storage.KvStore.cancel(move tx)
+    let sizes: Vec<u64> = Vec.filled(count, 0)
+    let next = 0u64
+    let open = 0u64
+    while open < MOST_REQUESTS_OPEN && next < count {
+        Fdb.start_span_size(inbox_of(tx.id), next, spans[next].begin.view_of(), spans[next].end.view_of())
+        next += 1
+        open += 1
+    }
+    while open > 0 {
+        let storage.Answer { tag, found } = wait_any_answer(tx)?
+        open -= 1
+        match move found {
+            .Size(size) => sizes[tag] = size,
+            .Failed(error) => fail error,
+            _ => fail kv_error(INTERNAL_ERROR),
+        }
+        if next < count {
+            Fdb.start_span_size(inbox_of(tx.id), next, spans[next].begin.view_of(), spans[next].end.view_of())
+            next += 1
+            open += 1
+        }
+    }
+    sizes
+}
+
+priv fn status_document() -> Vec<u8>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: SHARD_MAP_TIMEOUT_MS })?
+    defer storage.KvStore.cancel(move tx)
+    let read: storage.Read = .Get { key: STATUS_KEY[..].to_vec(), is_snapshot: true }
+    storage.KvStore.start_read(tx, STATUS_READ_TAG, read)
+    let storage.Answer { tag: _, found } = wait_any_answer(tx)?
+    match move found {
+        .Value(.Some(value)) => value,
+        .Value(.None) => fail kv_error(INTERNAL_ERROR),
+        .Failed(error) => fail error,
+        _ => fail kv_error(INTERNAL_ERROR),
+    }
+}

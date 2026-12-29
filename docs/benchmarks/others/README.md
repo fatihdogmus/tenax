@@ -2,152 +2,77 @@
 
 **Question:** How far is Tenax from [the databases to beat](../../choices.md#the-databases-to-beat)?
 
-All four run the same statements on the same 100,000 rows, one after the other, on the [same machine](../README.md#2-where-runs-happen). `pgbench` 18.6 measures the time for all of them.
+`testkit bench-cluster` starts a cluster of each database on one machine, one after the other, and gives all of them the same work. Each run is a page in [runs](runs/), with a `.json` file that holds everything that was measured.
 
-## Results
+**All nodes share one machine and one disk.** So the numbers can only be compared with runs of the same setup. They show no real network cost, no large scale, and nothing about broken hardware.
 
-2026-12-26, Tenax at commit `2d355be`. Each cell is the mean of two rounds of 10 seconds, with both rounds in brackets.
+## Run it
 
-| Transactions per second, more is better | Tenax | CockroachDB | YugabyteDB | PostgreSQL |
-|---|---|---|---|---|
-| reads by key, 1 client | 1,140 (1,163, 1,117) | 1,906 (1,940, 1,872) | 2,542 (2,961, 2,124) | 12,689 (12,485, 12,893) |
-| reads by key, 8 clients | 6,923 (6,919, 6,928) | 14,676 (14,784, 14,569) | 15,989 (15,960, 16,017) | 84,146 (85,655, 82,637) |
-| reads by key, 32 clients | 16,714 (16,882, 16,546) | 44,061 (44,069, 44,052) | 49,034 (50,371, 47,697) | 206,402 (210,307, 202,496) |
-| inserts of one row, 1 client | 358 (315, 402) | 570 (608, 532) | 823 (842, 804) | 2,475 (2,427, 2,522) |
-| inserts of one row, 8 clients | 2,158 (2,224, 2,091) | 3,694 (3,479, 3,910) | 4,924 (4,933, 4,915) | 11,015 (11,332, 10,698) |
-| inserts of one row, 32 clients | 5,766 (5,804, 5,728) | 10,121 (9,861, 10,382) | 11,495 (11,509, 11,481) | 32,835 (34,534, 31,136) |
+**Do not start a full run on the development machine:** it takes hours, and nothing else can run meanwhile. The [plan](../../plan/milestone-5.6.md#after-this-part) says when and where it runs. `--small` is fine at any time.
 
-No transaction failed or was tried again.
-
-| Mean of 30 runs in ms, less is better | Tenax | CockroachDB | YugabyteDB | PostgreSQL |
-|---|---|---|---|---|
-| a filter that finds one row | 125 | 60 | 67 | 7 |
-| a filter that finds half of the table | 193 | 80 | 119 | 26 |
-| a text pattern that finds one row in 100 | 137 | 61 | 77 | 19 |
-| the first 10 rows in another order | 125 | 57 | 110 | 13 |
-| the whole table in another order | 353 | 139 | 186 | 86 |
-| the whole table | 289 | 90 | 116 | 42 |
-
-**In short:** Tenax does between a third and two thirds of what the other two do for small statements. Large queries take two to three times as long as on CockroachDB, and one to two and a half times as long as on YugabyteDB.
-
-## What to improve next
-
-1. **FoundationDB's storage engine matters for large queries.** The same Tenax on each engine, two passes with a fresh store each time:
-
-   | | `ssd-rocksdb-v1` | `ssd-redwood-1` | `ssd` | `memory` |
-   |---|---|---|---|---|
-   | a filter that finds one row, ms | 138 (132 to 147) | 80 (73 to 94) | 76 (71 to 85) | 68 (64 to 71) |
-   | the whole table, ms | 318 (293 to 354) | 268 (223 to 324) | 256 (234 to 283) | 241 (226 to 255) |
-   | reads by key per second, 32 clients | 14,285 (13,836, 14,733) | 14,426 (17,148, 11,705) | 14,445 (14,901, 13,989) | 16,805 (17,006, 16,603) |
-   | inserts of one row per second, 32 clients | 4,770 (5,087, 4,453) | 4,888 (5,341, 4,434) | 4,237 (4,529, 3,945) | 4,857 (4,931, 4,784) |
-
-   RocksDB takes nearly twice as long to read all rows. For small statements, the engines do not differ by more than the noise. Two settings of FoundationDB did not help: keeping RocksDB's iterators for the next read (`--knob_rocksdb_read_range_reuse_bounded_iterators=true`), and writing its memory to files early (`--knob_rocksdb_write_buffer_size=1048576`), which made it slower. The [other benchmarks](../README.md) use `memory`.
-2. **Many clients at once:** one task handles all sockets of a server ([measured](../clients/runs/2026-12-26T1604-391c228607a9.md#what-to-improve-next)).
-3. **Large answers:** the whole table takes twice as long as a filter that reads all of it, so making and sending the answer costs as much as reading.
-
-## What is not equal
-
-* **Every database is one node with one copy of the data.** CockroachDB's documentation says that a single node is not meant for performance tests. All three distributed databases are built for several machines, where a statement also waits for the network. This comparison shows what a statement costs, not how a cluster behaves.
-* **Every commit waits for the disk.** YugabyteDB does not do that by default, so it runs with `durable_wal_write=true`. Without it, one round of inserts gave 1,948, 10,824 and 21,043 per second for 1, 8 and 32 clients.
-* **Isolation:** each one has its default. Tenax is always strictly serializable, CockroachDB is serializable, YugabyteDB and PostgreSQL are at `READ COMMITTED`.
-* **YugabyteDB spreads a primary key by its hash,** which is its default. The other three keep rows in the order of the key.
-* **Processes:** Tenax's data is in another process, FoundationDB. No database has a limit on processors or memory.
-* Two short rounds on a virtual machine that is not quite alone: differences below about 20% mean little.
-
-## How to repeat it
-
-Run everything from the root of the repository, and stop other work first. [Build Tenax](../README.md#run-the-benchmarks) at the commit you want to measure. Run one database after the other, and remove each one before the next. Only PostgreSQL stays while Tenax is loaded, because it makes the rows.
-
-**1. Define the measurement** in a `bash` shell. It is the same for all:
+You need what the [other benchmarks](../README.md#run-the-benchmarks) need, and also Docker Compose, 32 processors, 40 GB of free memory and 20 GB of free disk. Do steps 1 to 3 there, then:
 
 ```sh
-ROWS="CREATE TABLE bench_rows (id int4 PRIMARY KEY, shuffled int4, name text)"
-CROWD="CREATE TABLE bench_crowd (id int4 PRIMARY KEY, name text)"
-FILL="INSERT INTO bench_rows SELECT i, (i * 7919) % 100000, 'row ' || i::text || ' of the benchmark, with some more text' FROM generate_series(1, 100000) AS g(i)"
-
-client() {
-  docker run --rm --interactive --network "$NETWORK" --volume "$PWD/testkit/bench/scripts:/bench:ro" postgres:18.6 "$@"
-}
-
-measure() {
-  for round in 1 2; do for script in read insert; do for clients in 1 8 32; do
-    client psql $SERVER --quiet --command "$EMPTY bench_crowd" "$DATABASE"
-    client pgbench $SERVER --no-vacuum --protocol prepared --client $clients --jobs $((clients < 8 ? clients : 8)) \
-      --time 10 --max-tries 10 --define rows=100000 --define n=0 --file /bench/$script.sql "$DATABASE"
-  done; done; done
-  for query in \
-    "SELECT * FROM bench_rows WHERE shuffled = 50000;" \
-    "SELECT * FROM bench_rows WHERE shuffled < 50000;" \
-    "SELECT * FROM bench_rows WHERE name LIKE '%77 of the benchmark%';" \
-    "SELECT * FROM bench_rows ORDER BY shuffled LIMIT 10;" \
-    "SELECT * FROM bench_rows ORDER BY shuffled;" \
-    "SELECT * FROM bench_rows;"
-  do
-    printf '%s\n' "$query" | client pgbench $SERVER --no-vacuum --client 1 --transactions 30 --file - "$DATABASE"
-  done
-}
+testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax
 ```
 
-**2. PostgreSQL 18.6**
+The first run downloads the images and builds the one of BenchBase. Then write under "What to improve next" on the new page, and commit the folder `docs/benchmarks`.
 
-```sh
-docker run --detach --name compare-postgres --shm-size 1g --env POSTGRES_HOST_AUTH_METHOD=trust \
-  --env "POSTGRES_INITDB_ARGS=--no-locale --encoding=UTF8" postgres:18.6
-sleep 10
-NETWORK=container:compare-postgres SERVER="-h 127.0.0.1 -p 5432 -U postgres" DATABASE=postgres EMPTY=TRUNCATE
-client psql $SERVER -c "$ROWS" -c "$CROWD" -c "$FILL" -c "ANALYZE bench_rows" "$DATABASE"
-measure
-```
+| Option | What it does |
+|---|---|
+| `--database NAME` | Only this database: `tenax-rocksdb`, `tenax-ssd`, `cockroach`, `yugabyte`, `yugabyte-range` or `postgres`. Can be given several times |
+| `--only kv` | Only this work: `kv`, `ycsb` or `statements` |
+| `--small` | Little data and short rounds on a machine of any size, to see that everything works. Saves nothing |
+| `--draft` | Also with uncommitted changes, on a busy machine or with other sizes (`--rows`, `--rounds`, `--seconds`, `--clients`). Saves nothing |
 
-**3. Tenax on FoundationDB 8.0.1.** The rows come from PostgreSQL, because Tenax has no `generate_series` in `FROM` yet. The folder `testkit/out` is ignored by Git.
+## The clusters
 
-```sh
-printf '"postgres" "" superuser\n' > testkit/out/compare-users
-printf 'compare:compare@127.0.0.1:4690\n' > testkit/out/compare-cluster
-docker run --detach --name compare-fdb --network host --env FDB_NETWORKING_MODE=host --env FDB_LISTEN_IP=127.0.0.1 \
-  --env FDB_PORT=4690 --env FDB_CLUSTER_FILE_CONTENTS=compare:compare@127.0.0.1:4690 --volume /var/fdb/data \
-  foundationdb/foundationdb:8.0.1
-sleep 8
-docker exec compare-fdb fdbcli --exec "configure new single ssd-rocksdb-v1"
-ulimit -S -n 4096
-testkit/out/tenax serve --users testkit/out/compare-users --cluster-file testkit/out/compare-cluster \
-  --fdb-library pkg/fdb-ffi/libfdb_c/libfdb_c.so --listen 127.0.0.1:15440 --login trust 2> testkit/out/compare-log &
-sleep 10
-LINES="SELECT 'INSERT INTO bench_rows VALUES ' || string_agg(format('(%s, %s, %L)', id, shuffled, name), ', ' ORDER BY id) || ';' FROM bench_rows GROUP BY (id - 1) / 1000"
-NETWORK=host SERVER="-h 127.0.0.1 -p 15440 -U postgres" DATABASE=postgres EMPTY=TRUNCATE
-client psql $SERVER -c "$ROWS" -c "$CROWD" "$DATABASE"
-docker exec compare-postgres psql -U postgres -At -c "$LINES" | client psql $SERVER --quiet "$DATABASE"
-measure
-kill %1
-docker rm --force --volumes compare-fdb compare-postgres
-```
+[compose.bench.yaml](../../../compose.bench.yaml) describes them all, with every version and limit.
 
-**4. CockroachDB v26.4.3.** One node for tests needs no licence key. The network has no way out, and reports to the vendor are off, which the licence allows for this use.
+| | Nodes | Copies of the data | Storage engine |
+|---|---|---|---|
+| Tenax, twice | 3 | 3 (`triple`) | `ssd-rocksdb-v1`, then `ssd` |
+| CockroachDB | 3 | 3 | its default |
+| YugabyteDB, twice | 3 | 3 | its default |
+| PostgreSQL | 1 | 1 | its default |
 
-```sh
-docker network create --internal compare
-docker run --detach --name compare-cockroach --network compare --env COCKROACH_SKIP_ENABLING_DIAGNOSTIC_REPORTING=true \
-  --volume /cockroach/cockroach-data cockroachdb/cockroach:v26.4.3 start-single-node --insecure
-sleep 12
-NETWORK=container:compare-cockroach SERVER="-h 127.0.0.1 -p 26257 -U root" DATABASE=defaultdb EMPTY=TRUNCATE
-client psql $SERVER -c "$ROWS" -c "$CROWD" -c "$FILL" -c "ANALYZE bench_rows" "$DATABASE"
-measure
-docker rm --force --volumes compare-cockroach
-```
+* **A node** has 8 processors of its own, 8 GB of memory, and a disk of 125 MB and 3,000 operations per second, for reads and again for writes. A node of Tenax is FoundationDB with 5.5 GB and the server with 2.5 GB, on the same 8 processors.
+* **The last 8 processors** make the load. All clients go through HAProxy to one address, for every database.
+* **Every commit waits for the disk.** YugabyteDB does not do that by default, so it has `durable_wal_write=true`.
+* **Order of the keys:** YugabyteDB spreads primary keys by hash, so a range of keys means a scan of the table. The others keep keys in order. So it runs once with its default and once with `yb_use_hash_splitting_by_default = false`.
+* **Isolation:** each has its default. Tenax is strictly serializable, CockroachDB serializable, YugabyteDB and PostgreSQL are at `READ COMMITTED`.
+* **The clusters have no way out to the network,** and reports to the vendors are off.
 
-**5. YugabyteDB 2026.1.3.3**
+What is not equal stands on the page of every run.
 
-```sh
-docker volume create compare-yugabyte
-docker run --rm --user root --volume compare-yugabyte:/data yugabytedb/yugabyte:2026.1.3.3-b3 chown 10001 /data
-docker run --detach --name compare-yugabyte --hostname compare-yugabyte --network compare \
-  --volume compare-yugabyte:/home/yugabyte/yb_data yugabytedb/yugabyte:2026.1.3.3-b3 bin/yugabyted start --insecure \
-  --base_dir=/home/yugabyte/yb_data --background=false --ui=false --callhome=false --tserver_flags=durable_wal_write=true
-sleep 60
-NETWORK=container:compare-yugabyte SERVER="-h compare-yugabyte -p 5433 -U yugabyte" DATABASE=yugabyte EMPTY="DELETE FROM"
-client psql $SERVER -c "$ROWS" -c "$CROWD" -c "$FILL" -c "ANALYZE bench_rows" "$DATABASE"
-measure
-docker rm --force --volumes compare-yugabyte
-docker volume rm compare-yugabyte
-docker network rm compare
-```
+## The work
+
+| | What runs | Measured by |
+|---|---|---|
+| KV | 1,000,000 rows with a value of 100 bytes. 64 clients read or write one row each time, with 0%, 50% and 95% reads | `pgbench` |
+| YCSB | 1,000,000 rows of about 1 kB, 64 clients, workloads A, B, C, F and E, in this order, because only E adds rows. A few rows are used far more often than the others | BenchBase |
+| Statements | The 23 statements of [keys](../keys/README.md), [lists](../lists/README.md), [filters](../filters/README.md) and [writes](../writes/README.md) on 100,000 rows, one client | `pgbench` |
+
+There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions that fail with a serialization error are repeated up to 10 times, and the time counts from the first try.
+
+**A run counts only if all data is right.** If one check fails, nothing is saved:
+
+* KV: every write adds 1 to a row. After every round, the sum over the table must be the number of writes that `pgbench` saw confirmed.
+* YCSB: after every workload, the table must hold the loaded rows and exactly the inserts that were confirmed, each with ten fields of full length.
+* Statements: every database must give the same answer to each statement, and must hold the same rows after the writes. A statement that a database refuses is shown with its error.
+
+## Reading the `.json` file
+
+`raw_pgbench` is what `pgbench` printed, and `raw_summary` and `raw_histograms` are the files of BenchBase. Throughput is BenchBase's `Throughput`: its `Goodput` also counts requests from before the measured time.
+
+`raw_log` sums up `pgbench`'s log, which has a line for each transaction and would be too large to keep. [read_log.sh](../../../testkit/bench/scripts/read_log.sh) makes it:
+
+| Line | Meaning |
+|---|---|
+| `done SCRIPT COUNT RETRIED RETRIES` | Confirmed transactions of a script, how many of them were tried again, and how often in all. With 0% reads, script 0 writes. Otherwise script 0 reads and script 1 writes |
+| `failed SCRIPT KIND COUNT RETRIES` | Transactions that were given up |
+| `time MICROSECONDS COUNT` | How many confirmed transactions took this long, cut to three digits |
+
+## Before this command
+
+[2026-12-26](runs/2026-12-26-by-hand.md) was run by hand with one node each.

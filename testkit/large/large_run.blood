@@ -1,0 +1,221 @@
+namespace testkit
+
+const LARGE_FDB_MEMORY_MB: u64 = 6_144
+const LARGE_FDB_STORAGE_MB: u64 = 4_096
+const LARGE_SPLIT_WAIT_NS: u64 = 120_000_000_000
+const LARGE_SPLIT_POLL_MS: i64 = 1_000
+
+@derive(cli.Command)
+pub struct LargeOptions {
+    @cli.Command(help: "The tenax program to start")
+    tenax: str,
+    @cli.Command(help: "How many gigabytes of payload to load")
+    gigabytes: u64 = 3,
+    @cli.Command(help: "Load 300 MB instead, for a quick check; every limit is still tried, but a range need not split")
+    small: bool = false,
+    @cli.Command(help: "The storage engine of FoundationDB, such as ssd-rocksdb-v1 or ssd")
+    engine: str = "ssd-rocksdb-v1",
+    @cli.Command(help: "Where the random choices start")
+    seed: u64 = 1,
+}
+
+pub fn run_large(options: LargeOptions) -> u8
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+        std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, BadSuite, NotReady }
+{
+    if !options.small && options.gigabytes == 0 {
+        fail BadSuite { reason: "testkit large needs at least 1 gigabyte, or --small" }
+    }
+    let data_bytes = large_data_bytes(options.small, options.gigabytes)
+    std.sys.Fs.make_dir_all("testkit/out")?
+    let free = large_free_disk_bytes()?
+    let needed = data_bytes * 4
+    if free < needed {
+        fail BadSuite {
+            reason: "testkit large needs 4 times the data free below testkit/out: ${large_show_gb(needed)} for ${large_show_gb(data_bytes)}, but only ${large_show_gb(free)} are free",
+        }
+    }
+    let room = FdbRoom {
+        memory_mb: LARGE_FDB_MEMORY_MB, storage_mb: LARGE_FDB_STORAGE_MB, engine: options.engine.clone(),
+    }
+    with_own_fdb(room, { cluster => run_large_on_fdb(options, cluster)? })?
+}
+
+priv fn large_note_ending(mut table: LoadTable, end: TenaxEnd) {
+    table.check("server after SIGTERM", end.how.clone(), "exit code 0", end.is_clean)
+    table.note("server log lines", "${end.log.lines}")
+    for state in end.log.statements.keys_view() {
+        table.note("statements logged with $state", "${end.log.statements.lookup(state) ?? 0}")
+    }
+}
+
+priv fn run_large_on_fdb(options: LargeOptions, cluster: str) -> u8
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+        std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, BadSuite, NotReady }
+{
+    let spec = TenaxSpec {
+        program: options.tenax.clone(),
+        cluster: cluster.clone(),
+        users: superuser_line("postgres"),
+        options: ["--login", "trust", "--database", "postgres"],
+    }
+    let (outcome, end): (Result<LoadTable, str>, TenaxEnd) = with_tenax<Result<LoadTable, str>>(spec, { server =>
+        let result: Result<LoadTable, str> = try {
+            .Ok(large_against(server, tenax_cluster_file(), options)?)
+        } catch {
+            BadSuite { reason } => .Err(reason),
+        }
+        result
+    })?
+    let table = match move outcome {
+        .Ok(found) => found,
+        .Err(reason) => {
+            let failed = LoadTable { name: "large" }
+            failed.check("stopped early", reason.clone(), "the run goes to its end", false)
+            failed
+        },
+    }
+    large_note_ending(mut table, end)
+    say(table.text())?
+    if table.is_passed() { 0 } else { 1 }
+}
+
+priv fn large_against(server: TenaxServer, cluster_file: str, options: LargeOptions) -> LoadTable
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+        std.tasks.Tasks,
+    }
+    fails { BadSuite }
+{
+    let table = LoadTable { name: "large" }
+    let client = large_connect(server)?
+    defer large_hang_up(client)
+    large_must(mut client, "CREATE TABLE big (id bigint PRIMARY KEY, bucket int NOT NULL, payload text NOT NULL)")?
+    large_must(mut client, "CREATE INDEX big_bucket ON big (bucket)")?
+
+    let before_shards: Option<u64> = try {
+        let report = large_locality(options.tenax, cluster_file)?
+        .Some(large_shards_of(report, "big") ?? 0)
+    } catch { BadSuite { .. } => .None }
+
+    let row_count = large_row_count(options.small, options.gigabytes)
+    let target = large_data_bytes(options.small, options.gigabytes)
+    let port = server.port
+    let seed = options.seed
+    let load_started = std.sys.Clock.now()
+    let parts = std.tasks.run_workers(4, { part => large_load_part(port, seed, row_count, part) })
+    let load_ns = std.sys.Clock.now() - load_started
+    let loaded_rows = 0u64
+    let loaded_bytes = 0u64
+    let load_problem = ""
+    for part in parts {
+        match part {
+            .Ok(done) => {
+                loaded_rows += done.rows
+                loaded_bytes += done.bytes
+            },
+            .Err(reason) => if load_problem.is_empty() { load_problem = reason.clone() },
+        }
+    }
+    let load_ok = load_problem.is_empty() && loaded_rows == row_count
+    let load_value = if load_problem.is_empty() { "$loaded_rows rows" } else { "$loaded_rows rows: $load_problem" }
+    table.check("rows loaded", load_value, "exactly $row_count rows", load_ok)
+    table.check_at_least("payload bytes", loaded_bytes, target - target / 10, "bytes")
+    table.note("load connections", "4")
+    table.note("load time", show_ms(load_ns))
+
+    large_part_splits(options, cluster_file, move before_shards, mut table)
+    try { large_part_keys(mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("keys stopped", reason.clone(), "runs to its end", false),
+    }
+    try { large_part_pieces(seed, mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("pieces stopped", reason.clone(), "runs to its end", false),
+    }
+    try { large_part_transactions(server, mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("transactions stopped", reason.clone(), "runs to its end", false),
+    }
+    try { large_part_results(mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("results stopped", reason.clone(), "runs to its end", false),
+    }
+    try { large_part_long_transaction(mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("long transaction stopped", reason.clone(), "runs to its end", false),
+    }
+    try { large_part_read_back(server, seed, row_count, mut client, mut table)? } catch {
+        BadSuite { reason } => table.check("read back stopped", reason.clone(), "runs to its end", false),
+    }
+    table
+}
+
+priv fn large_part_splits(
+    options: LargeOptions,
+    cluster_file: str,
+    move before: Option<u64>,
+    mut table: LoadTable,
+)
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let has_before = before.is_some()
+    let baseline = before ?? 0
+    let started = std.sys.Clock.now()
+    let after = 0u64
+    let problem = ""
+    let is_split = false
+    if options.small || !has_before {
+        let tried: Result<u64, BadSuite> = try {
+            .Ok(large_shards_of(large_locality(options.tenax, cluster_file)?, "big") ?? 0)
+        } catch { e => .Err(e) }
+        match move tried {
+            .Ok(shards) => after = shards,
+            .Err(BadSuite { reason }) => problem = reason.clone(),
+        }
+    } else {
+        while true {
+            let tried: Result<u64, BadSuite> = try {
+                .Ok(large_shards_of(large_locality(options.tenax, cluster_file)?, "big") ?? 0)
+            } catch { e => .Err(e) }
+            match move tried {
+                .Ok(shards) => {
+                    after = shards
+                    if after > 1 && after > baseline {
+                        is_split = true
+                        break
+                    }
+                },
+                .Err(BadSuite { reason }) => {
+                    problem = reason.clone()
+                    break
+                },
+            }
+            if std.sys.Clock.now() - started >= LARGE_SPLIT_WAIT_NS { break }
+            std.sys.Clock.sleep(std.time.millis(LARGE_SPLIT_POLL_MS))
+        }
+    }
+    let elapsed = std.sys.Clock.now() - started
+    if !problem.is_empty() {
+        table.check("shards of big", problem.clone(), "a locality report", false)
+    } else if !has_before {
+        table.check("shards of big", "before not read, after $after", "a locality report before the load", false)
+    } else if options.small {
+        table.check(
+            "shards of big",
+            "before $baseline, after $after",
+            "shown; a split is not demanded with --small",
+            true,
+        )
+        table.note("split check time", show_ms(elapsed))
+    } else {
+        let value = "before $baseline, after $after after ${show_ms(elapsed)}"
+        table.check(
+            "range of big split",
+            value,
+            "more than 1 shard and more than before the load",
+            is_split,
+        )
+    }
+}

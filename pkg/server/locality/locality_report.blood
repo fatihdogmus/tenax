@@ -1,0 +1,295 @@
+namespace server
+
+pub const MOST_HOT_RANGES: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub struct ShardSlice {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct LocalityServer {
+    pub address: str
+    pub stored_bytes: Option<u64>
+    pub read_bytes_per_sec: Option<u64>
+    pub written_bytes_per_sec: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct LocalityStatus {
+    pub copies: Option<str>
+    pub servers: Vec<LocalityServer>
+}
+
+@derive(Eq, Show)
+pub struct LocalityObjectReport {
+    pub name: str
+    pub size_bytes: u64
+    pub shards: u64
+    pub servers: u64
+}
+
+@derive(Eq, Show)
+pub struct LocalityDatabaseReport {
+    pub name: str
+    pub objects: Vec<LocalityObjectReport>
+}
+
+@derive(Eq, Show)
+pub struct LocalityHotRange {
+    pub written_per_ksecond: u64
+    pub shard_bytes: u64
+    pub from: str
+    pub holds: Vec<str>
+    pub servers: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct LocalityReport {
+    pub storage_servers: u64
+    pub copies: Option<str>
+    pub total_shards: u64
+    pub servers: Vec<LocalityServer>
+    pub databases: Vec<LocalityDatabaseReport>
+    pub hottest: Vec<LocalityHotRange>
+}
+
+pub fn parse_cluster_status(bytes: [u8]) -> LocalityStatus {
+    let parsed = try std.json.Value.parse_bytes(bytes)
+    let .Ok(root) = parsed else { return LocalityStatus { copies: .None, servers: [] } }
+    let .Some(cluster) = root.get_view("cluster") else {
+        return LocalityStatus { copies: .None, servers: [] }
+    }
+    let copies = status_copies(cluster)
+    let servers = status_storage_servers(cluster)
+    servers.sort_by({ a, b => std.text.cmp(a.address, b.address) })
+    LocalityStatus { copies, servers }
+}
+
+pub fn shards_touching(shards: [storage.Shard], span: storage.Span) -> ShardSlice {
+    let count = shards.len()
+    if count == 0 { return ShardSlice { start: 0, end: 0 } }
+    if !span.end.is_empty() && !(std.bytes.cmp(span.begin, span.end) is .Less) {
+        return ShardSlice { start: 0, end: 0 }
+    }
+    let after_begin = first_shard_after(shards, span.begin)
+    let start = if after_begin > 0 { after_begin - 1 } else { 0 }
+    let end = if span.end.is_empty() { count } else { first_shard_at_or_after(shards, span.end) }
+    if start < end { ShardSlice { start, end } } else { ShardSlice { start: 0, end: 0 } }
+}
+
+pub fn hottest_shard_indices(shards: [storage.Shard], scope: Option<storage.Span>) -> Vec<u64> {
+    let range = match scope {
+        .Some(span) => shards_touching(shards, span),
+        .None => ShardSlice { start: 0, end: shards.len() },
+    }
+    let hot: Vec<u64> = []
+    for at in range.start..range.end {
+        if shards[at].written_per_ksecond > 0 { hot.push(at) }
+    }
+    hot.sort_by({ a, b =>
+        let by_rate = shards[b].written_per_ksecond.cmp(shards[a].written_per_ksecond)
+        if by_rate is .Equal { a.cmp(b) } else { by_rate }
+    })
+    if hot.len() > MOST_HOT_RANGES { hot.truncate(MOST_HOT_RANGES) }
+    hot
+}
+
+pub fn needed_shard_indices(
+    shards: [storage.Shard],
+    databases: [LocalityDatabaseInfo],
+    hot: [u64],
+) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    for d in 0..databases.len() {
+        for o in 0..databases[d].objects.len() {
+            let slice = shards_touching(shards, databases[d].objects[o].span)
+            for at in slice.start..slice.end { let _ = seen.insert(at) }
+        }
+    }
+    for i in 0..hot.len() { let _ = seen.insert(hot[i]) }
+    let indices: Vec<u64> = []
+    for at in seen.items_view() { indices.push(at) }
+    indices.sort()
+    indices
+}
+
+pub fn build_locality_report(
+    status_bytes: [u8],
+    shards: [storage.Shard],
+    databases: [LocalityDatabaseInfo],
+    database_names: Map<u32, str>,
+    object_sizes: [u64],
+    holders_by_shard: Map<u64, Vec<str>>,
+    selected_database: Option<u32>,
+) -> LocalityReport {
+    let status = parse_cluster_status(status_bytes)
+    let object_slices: Vec<ShardSlice> = []
+    let object_names: Vec<str> = []
+    let database_reports: Vec<LocalityDatabaseReport> = []
+    let flat_index: u64 = 0
+    for d in 0..databases.len() {
+        let reported_objects: Vec<LocalityObjectReport> = []
+        for o in 0..databases[d].objects.len() {
+            let object = databases[d].objects[o]
+            let slice = shards_touching(shards, object.span)
+            let name = object.qualified_name()
+            object_slices.push(slice)
+            object_names.push(name.clone())
+            let size_bytes: u64 = if flat_index < object_sizes.len() { object_sizes[flat_index] } else { 0 }
+            flat_index += 1
+            reported_objects.push(LocalityObjectReport {
+                name,
+                size_bytes,
+                shards: slice.end - slice.start,
+                servers: distinct_servers(slice, holders_by_shard),
+            })
+        }
+        database_reports.push(LocalityDatabaseReport {
+            name: databases[d].name.clone(),
+            objects: reported_objects,
+        })
+    }
+    let scope: Option<storage.Span> = match selected_database {
+        .Some(oid) => .Some(storage.database_span(oid)),
+        .None => .None,
+    }
+    let hot_indices = hottest_shard_indices(shards, scope)
+    let hottest: Vec<LocalityHotRange> = []
+    for i in 0..hot_indices.len() {
+        let at = hot_indices[i]
+        let holds: Vec<str> = []
+        for obj in 0..object_slices.len() {
+            let slice = object_slices[obj]
+            if slice.start <= at && at < slice.end { holds.push(object_names[obj].clone()) }
+        }
+        let servers = sorted_unique_strings(holders_by_shard.get_cloned(at) ?? [])
+        hottest.push(LocalityHotRange {
+            written_per_ksecond: shards[at].written_per_ksecond,
+            shard_bytes: shards[at].bytes,
+            from: locality_key_in_words(shards[at].begin, databases, database_names),
+            holds,
+            servers,
+        })
+    }
+    let LocalityStatus { copies, servers } = move status
+    let storage_servers = servers.len()
+    LocalityReport {
+        storage_servers,
+        copies,
+        total_shards: shards.len(),
+        servers,
+        databases: database_reports,
+        hottest,
+    }
+}
+
+priv fn distinct_servers(slice: ShardSlice, holders_by_shard: Map<u64, Vec<str>>) -> u64 {
+    let seen: Set<str> = Set.new()
+    for at in slice.start..slice.end {
+        if holders_by_shard.get_view(at) is .Some(addrs) {
+            for i in 0..addrs.len() { let _ = seen.insert(addrs[i].clone()) }
+        }
+    }
+    seen.len()
+}
+
+priv fn sorted_unique_strings(items: Vec<str>) -> Vec<str> {
+    let sorted = items.clone()
+    sorted.sort()
+    let unique: Vec<str> = []
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i - 1] { unique.push(sorted[i].clone()) }
+    }
+    unique
+}
+
+priv fn first_shard_after(shards: [storage.Shard], key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = shards.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(shards[mid].begin, key) is .Greater {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+priv fn first_shard_at_or_after(shards: [storage.Shard], key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = shards.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(shards[mid].begin, key) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn status_copies(cluster: std.json.Value) -> Option<str> {
+    let .Some(configuration) = cluster.get_view("configuration") else { return .None }
+    let .Some(mode) = configuration.get_view("redundancy_mode") else { return .None }
+    mode.as_str()
+}
+
+priv fn status_storage_servers(cluster: std.json.Value) -> Vec<LocalityServer> {
+    let found: Vec<LocalityServer> = []
+    let .Some(processes) = cluster.get_view("processes") else { return found }
+    match processes {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            let entries = values.slice(0, count)
+            for i in 0..count { add_storage_roles(entries[i], mut found) }
+        },
+        _ => (),
+    }
+    found
+}
+
+priv fn add_storage_roles(process: std.json.Value, mut out: Vec<LocalityServer>) {
+    let .Some(address_value) = process.get_view("address") else { return }
+    let .Some(address) = address_value.as_str() else { return }
+    let .Some(roles) = process.get_view("roles") else { return }
+    match roles {
+        .List { items } => {
+            let entries = items.slice(0, items.len())
+            for i in 0..entries.len() {
+                let entry = entries[i]
+                let .Some(role_value) = entry.get_view("role") else { continue }
+                if role_value.as_str() != .Some("storage") { continue }
+                out.push(LocalityServer {
+                    address: address.clone(),
+                    stored_bytes: json_bytes_field(entry, "stored_bytes"),
+                    read_bytes_per_sec: json_hz_field(entry, "bytes_queried"),
+                    written_bytes_per_sec: json_hz_field(entry, "mutation_bytes"),
+                })
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn json_non_negative_u64(value: std.json.Value) -> Option<u64> {
+    if value.as_u64() is .Some(n) { return .Some(n) }
+    let .Some(x) = value.as_f64() else { return .None }
+    if !std.f64.is_finite(x) || x < 0.0 { return .None }
+    .Some(std.f64.round(x).to_u64())
+}
+
+priv fn json_bytes_field(object: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = object.get_view(key) else { return .None }
+    json_non_negative_u64(found)
+}
+
+priv fn json_hz_field(object: std.json.Value, key: str) -> Option<u64> {
+    let .Some(nested) = object.get_view(key) else { return .None }
+    let .Some(hz) = nested.get_view("hz") else { return .None }
+    json_non_negative_u64(hz)
+}

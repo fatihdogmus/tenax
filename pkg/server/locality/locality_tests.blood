@@ -1,0 +1,712 @@
+namespace server
+
+priv struct FixedLocalityData {
+    shards: Vec<storage.Shard>
+    holders: Map<Vec<u8>, Vec<str>>
+    sizes: Map<Vec<u8>, u64>
+    status: Vec<u8>
+}
+
+priv layer FixedShardMap(move data: FixedLocalityData): storage.ShardMap {
+    fn shards() -> Vec<storage.Shard> fails { storage.KvError } { data.shards.clone() }
+    fn holders(keys: Vec<Vec<u8>>) -> Vec<Vec<str>> fails { storage.KvError } {
+        let out: Vec<Vec<str>> = []
+        for i in 0..keys.len() { out.push(data.holders.get_cloned(keys[i]) ?? []) }
+        out
+    }
+    fn sizes(spans: Vec<storage.Span>) -> Vec<u64> fails { storage.KvError } {
+        let out: Vec<u64> = []
+        for i in 0..spans.len() { out.push(data.sizes.get_cloned(spans[i].begin) ?? 0) }
+        out
+    }
+    fn cluster_status() -> Vec<u8> fails { storage.KvError } { data.status.clone() }
+}
+
+priv fn loc_named_oid(c: catalog.TxnCatalog, name: catalog.ObjectName, mut uses: catalog.Uses) -> u32 {
+    let found = c.named(name, mut uses)
+    match move found {
+        .Some(version) => {
+            let oid = version.with({ object => object.oid })
+            std.sync.Shared.release<catalog.ObjectVersion>(move version)
+            oid
+        },
+        .None => 0,
+    }
+}
+
+priv fn loc_schema_oid(cache: catalog.CatalogCache, name: str) -> u32
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let tx = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move tx)
+    let c = catalog.TxnCatalog.open(cache)
+    defer catalog.TxnCatalog.close(move c)
+    c.look_up(mut tx, { held, mut uses => loc_named_oid(held, catalog.schema_name(name), mut uses) })?
+}
+
+priv fn loc_relation_oid(cache: catalog.CatalogCache, schema: u32, name: str) -> u32
+    needs { storage.KvStore, std.sys.Clock }
+    fails { catalog.Error }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let tx = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move tx)
+    let c = catalog.TxnCatalog.open(cache)
+    defer catalog.TxnCatalog.close(move c)
+    c.look_up(mut tx, { held, mut uses => loc_named_oid(held, catalog.relation_name(schema, name), mut uses) })?
+}
+
+priv fn loc_add_view(cache: catalog.CatalogCache, table_oid: u32)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { catalog.Error }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let command = t.begin_command()
+    let view = catalog.NewView {
+        schema: catalog.PUBLIC_SCHEMA,
+        name: "orders_view",
+        columns: [catalog.NewColumn { name: "id", type_oid: 23 }],
+        definition: "SELECT id FROM public.orders",
+        uses: [catalog.ViewUse { relation: table_oid, columns: [1] }],
+    }
+    let made = try c.create_view(mut t, oids, command, view)
+    t.end_command(command)
+    c.close()
+    if made is .Err(error) {
+        t.roll_back()
+        fail error
+    }
+    assert committed(move t)
+}
+
+priv fn loc_prefix(database: u32, table: u32, index: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    storage.push_index_prefix(mut out, storage.IndexPlace { database, table, index })
+    out
+}
+
+priv fn loc_int4_key(database: u32, table: u32, index: u32, value: i32) -> Vec<u8> {
+    let out = loc_prefix(database, table, index)
+    storage.push_key_column(mut out, .Int4(value), storage.KeyOrder {})
+    out
+}
+
+priv fn run_locality_captured(database: Option<str>) -> (u8, str, str)
+    needs { storage.KvStore, storage.ShardMap, std.sys.Clock }
+    fails { std.Malformed }
+{
+    provide { std.sys.Stdio.Capture } {
+        let status = print_locality(database)
+        (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv const OUTER_STATUS_JSON: str = """
+{
+  "cluster": {
+    "configuration": { "redundancy_mode": "double" },
+    "processes": {
+      "p3": {
+        "address": "172.30.4.13:4500",
+        "roles": [
+          { "role": "storage", "stored_bytes": 800000000, "bytes_queried": { "hz": 500.0 }, "mutation_bytes": { "hz": 0 } }
+        ]
+      },
+      "p1": {
+        "address": "172.30.4.11:4500",
+        "roles": [
+          { "role": "storage", "stored_bytes": 1200000000, "bytes_queried": { "hz": 3400000.0 }, "mutation_bytes": { "hz": 812000.0 } }
+        ]
+      },
+      "p4": {
+        "address": "172.30.4.99:4500",
+        "roles": [
+          { "role": "coordinator" }
+        ]
+      },
+      "p2": {
+        "address": "172.30.4.12:4500",
+        "roles": [
+          { "role": "storage", "stored_bytes": 950000000, "bytes_queried": { "hz": 1200000.0 }, "mutation_bytes": { "hz": 400000.0 } }
+        ]
+      }
+    }
+  }
+}
+"""
+
+test "tenax locality prints the whole report for a database with two schemas, tables, indexes, a view and a sequence" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        let settings = catalog.CatalogSettings {}
+        let tables = ci_boot()
+        catalog.start_cluster(tables, settings)?
+        let oids = catalog.OidSource.new()
+        defer catalog.OidSource.release(move oids)
+        let db_oid = catalog.create_database("shop", tables, oids, settings)?
+        let cache = catalog.CatalogCache.open(db_oid, settings)?
+        defer catalog.CatalogCache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(db_oid)?
+            client.backend.context.session.database = "shop"
+            expect_talk(mut client, [
+                ("CREATE SCHEMA billing", "CREATE SCHEMA | idle"),
+                ("CREATE TABLE public.orders (id int4 PRIMARY KEY, customer_id int4, email text)", "CREATE TABLE | idle"),
+                ("CREATE INDEX orders_customer_idx ON public.orders (customer_id)", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX orders_email_uq ON public.orders (email)", "CREATE INDEX | idle"),
+                ("CREATE TABLE billing.events (kind text)", "CREATE TABLE | idle"),
+                ("CREATE SEQUENCE public.order_seq", "CREATE SEQUENCE | idle"),
+            ])
+        }
+        let billing_oid = loc_schema_oid(cache, "billing")?
+        let orders_oid = loc_relation_oid(cache, catalog.PUBLIC_SCHEMA, "orders")?
+        let customer_idx_oid = loc_relation_oid(cache, catalog.PUBLIC_SCHEMA, "orders_customer_idx")?
+        let email_uq_oid = loc_relation_oid(cache, catalog.PUBLIC_SCHEMA, "orders_email_uq")?
+        let events_oid = loc_relation_oid(cache, billing_oid, "events")?
+        loc_add_view(cache, orders_oid)?
+
+        let k0: Vec<u8> = []
+        let k1 = loc_prefix(db_oid, orders_oid, LOCALITY_ROWS_INDEX)
+        let k2 = loc_int4_key(db_oid, orders_oid, LOCALITY_ROWS_INDEX, 1234)
+        let k3 = loc_int4_key(db_oid, orders_oid, customer_idx_oid, 42)
+        let k4 = loc_prefix(db_oid, events_oid, LOCALITY_ROWS_INDEX)
+        let k5 = std.bytes.of_str("sys\0")
+        let k6: Vec<u8> = [0xff]
+
+        let shards: Vec<storage.Shard> = [
+            storage.Shard { begin: k0.clone(), bytes: 4_000, written_per_ksecond: 0 },
+            storage.Shard { begin: k1.clone(), bytes: 120_000_000, written_per_ksecond: 0 },
+            storage.Shard { begin: k2.clone(), bytes: 180_000_000, written_per_ksecond: 2_100_000_000 },
+            storage.Shard { begin: k3.clone(), bytes: 50_000_000, written_per_ksecond: 800_000_000 },
+            storage.Shard { begin: k4.clone(), bytes: 25_000_000, written_per_ksecond: 500_000 },
+            storage.Shard { begin: k5.clone(), bytes: 10_000, written_per_ksecond: 0 },
+            storage.Shard { begin: k6.clone(), bytes: 20_000, written_per_ksecond: 0 },
+        ]
+        let holders: Map<Vec<u8>, Vec<str>> = Map.new()
+        holders.insert(k0, ["172.30.4.11:4500"])
+        holders.insert(k1, ["172.30.4.11:4500", "172.30.4.12:4500"])
+        holders.insert(k2, ["172.30.4.13:4500", "172.30.4.12:4500"])
+        holders.insert(k3, ["172.30.4.11:4500", "172.30.4.13:4500"])
+        holders.insert(k4, ["172.30.4.13:4500"])
+        holders.insert(k5, ["172.30.4.11:4500"])
+        holders.insert(k6, ["172.30.4.11:4500"])
+
+        let sizes: Map<Vec<u8>, u64> = Map.new()
+        sizes.insert(loc_prefix(db_oid, events_oid, LOCALITY_ROWS_INDEX), 25_000_000)
+        sizes.insert(loc_prefix(db_oid, orders_oid, LOCALITY_ROWS_INDEX), 1_400_000_000)
+        sizes.insert(loc_prefix(db_oid, orders_oid, customer_idx_oid), 210_000_000)
+        sizes.insert(loc_prefix(db_oid, orders_oid, email_uq_oid), 40_000_000)
+
+        let data = FixedLocalityData { shards, holders, sizes, status: std.bytes.of_str(OUTER_STATUS_JSON) }
+        provide { FixedShardMap(move data) } {
+            let (code, stdout, stderr) = run_locality_captured(.None)?
+            std.test.assert_eq("exit code", code, 0)
+            std.test.assert_eq_str("stderr", stderr, "")
+            let expected = std.text.join([
+                "Storage servers: 3, copies: double, shards: 7",
+                "",
+                "Storage server      Stored  Read/s  Written/s",
+                "172.30.4.11:4500    1.2 GB  3.4 MB   812.0 kB",
+                "172.30.4.12:4500  950.0 MB  1.2 MB   400.0 kB",
+                "172.30.4.13:4500  800.0 MB   500 B        0 B",
+                "",
+                "Database \"shop\"",
+                "Table or index                  Size  Shards  Servers",
+                "billing.events               25.0 MB       1        1",
+                "public.orders                 1.4 GB       2        3",
+                "public.orders_customer_idx  210.0 MB       2        3",
+                "public.orders_email_uq       40.0 MB       1        2",
+                "",
+                "Hottest ranges, by bytes written",
+                "Written/s  Shard size  From                                   Holds                                               Servers",
+                "   2.1 MB    180.0 MB  shop: public.orders (1234)             public.orders, public.orders_customer_idx           172.30.4.12:4500, 172.30.4.13:4500",
+                " 800.0 kB     50.0 MB  shop: public.orders_customer_idx (42)  public.orders_customer_idx, public.orders_email_uq  172.30.4.11:4500, 172.30.4.13:4500",
+                "    500 B     25.0 MB  shop: billing.events                   billing.events                                      172.30.4.13:4500",
+            ], "\n")
+            std.test.assert_eq_str("report", stdout, "${expected}\n")
+        }
+    }
+}
+
+priv fn slow_shards_touching(shards: [storage.Shard], span: storage.Span) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if !span.end.is_empty() && !(std.bytes.cmp(span.begin, span.end) is .Less) { return found }
+    for at in 0..shards.len() {
+        let starts_before_end = span.end.is_empty() || (std.bytes.cmp(shards[at].begin, span.end) is .Less)
+        let ends_after_begin = at + 1 == shards.len()
+            || (std.bytes.cmp(span.begin, shards[at + 1].begin) is .Less)
+        if starts_before_end && ends_after_begin { found.push(at) }
+    }
+    found
+}
+
+priv fn draw_small_key(mut t: std.Tape) -> Vec<u8> {
+    let len = t.pick(3)
+    let key: Vec<u8> = []
+    for _ in 0..len { key.push(t.pick(5).to_u8()) }
+    key
+}
+
+priv fn draw_sorted_shards(mut t: std.Tape) -> Vec<storage.Shard> {
+    let count = match t.pick(8) {
+        0 => 0u64,
+        _ => 1 + t.pick(6),
+    }
+    let raw: Vec<Vec<u8>> = []
+    for _ in 0..count { raw.push(draw_small_key(mut t)) }
+    raw.sort_by({ a, b => std.bytes.cmp(a, b) })
+    let shards: Vec<storage.Shard> = []
+    for i in 0..raw.len() {
+        if i > 0 && std.bytes.eq(raw[i], raw[i - 1]) { continue }
+        shards.push(storage.Shard { begin: raw[i].clone(), bytes: 0, written_per_ksecond: 0 })
+    }
+    shards
+}
+
+priv fn draw_span_for(mut t: std.Tape, shards: [storage.Shard]) -> storage.Span {
+    let pick_border = !shards.is_empty() && t.pick(3) == 0
+    let a: Vec<u8> = if pick_border { shards[t.pick(shards.len())].begin.clone() } else { draw_small_key(mut t) }
+    let pick_end = !shards.is_empty() && t.pick(3) == 0
+    let b: Vec<u8> = if pick_end { shards[t.pick(shards.len())].begin.clone() } else { draw_small_key(mut t) }
+    if std.bytes.cmp(a, b) is .Greater {
+        storage.Span { begin: b, end: a }
+    } else {
+        storage.Span { begin: a, end: b }
+    }
+}
+
+test "shards_touching agrees with a slow scan over every shard" {
+    let reached = verify.ReachTracker.new()
+    for goal in [
+        "empty shard list",
+        "border equals span begin",
+        "border equals span end",
+        "span inside one shard",
+        "span covers several shards",
+        "span touches no shard",
+    ] {
+        reached.expect(.Sometimes, goal)
+    }
+    verify.property(name: "shards touching a span", seed: 4301, trials: 1500) { mut t =>
+        let shards = draw_sorted_shards(mut t)
+        let span = draw_span_for(mut t, shards)
+        let fast = shards_touching(shards, span)
+        let fast_indices: Vec<u64> = [at for at in fast.start..fast.end]
+        let slow = slow_shards_touching(shards, span)
+        let begin_hit = shards.any({ s => std.bytes.eq(s.begin, span.begin) })
+        let end_hit = !span.end.is_empty() && shards.any({ s => std.bytes.eq(s.begin, span.end) })
+        let is_non_empty_span = span.end.is_empty() || (std.bytes.cmp(span.begin, span.end) is .Less)
+        let inside_one = slow.len() == 1 && is_non_empty_span && !begin_hit && !end_hit
+        let _ = reached.sometimes("empty shard list", shards.is_empty())
+        let _ = reached.sometimes("border equals span begin", begin_hit && is_non_empty_span)
+        let _ = reached.sometimes("border equals span end", end_hit && is_non_empty_span)
+        let _ = reached.sometimes("span inside one shard", inside_one)
+        let _ = reached.sometimes("span covers several shards", slow.len() > 1)
+        let _ = reached.sometimes("span touches no shard", !shards.is_empty() && slow.is_empty())
+        fast_indices == slow
+    }
+    reached.assert_all()
+}
+
+priv struct DrawnKeyColumn {
+    column: LocalityKeyColumn
+    encoded: Vec<u8>
+    expected: str
+    is_null: bool
+}
+
+priv fn draw_locality_key_column(mut t: std.Tape) -> DrawnKeyColumn {
+    let order = storage.KeyOrder { descending: t.bool(), nulls_first: t.bool() }
+    let is_null = t.pick(4) == 0
+    let encoded: Vec<u8> = []
+    match t.pick(7) {
+        0 => {
+            let column = LocalityKeyColumn { kind: .Bool, sql_type: .Bool, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.bool()
+                storage.push_key_column(mut encoded, .Bool(v), order)
+                DrawnKeyColumn { column, encoded, expected: if v { "t" } else { "f" }, is_null: false }
+            }
+        },
+        1 => {
+            let column = LocalityKeyColumn { kind: .Int2, sql_type: .Int2, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.int_span(-32768, 32767).to_i16()
+                storage.push_key_column(mut encoded, .Int2(v), order)
+                DrawnKeyColumn { column, encoded, expected: "${v}", is_null: false }
+            }
+        },
+        2 => {
+            let column = LocalityKeyColumn { kind: .Int4, sql_type: .Int4, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.int_span(-100_000, 100_000).to_i32()
+                storage.push_key_column(mut encoded, .Int4(v), order)
+                DrawnKeyColumn { column, encoded, expected: "${v}", is_null: false }
+            }
+        },
+        3 => {
+            let column = LocalityKeyColumn { kind: .Int8, sql_type: .Int8, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.int_span(-1_000_000_000_000, 1_000_000_000_000)
+                storage.push_key_column(mut encoded, .Int8(v), order)
+                DrawnKeyColumn { column, encoded, expected: "${v}", is_null: false }
+            }
+        },
+        4 => {
+            let column = LocalityKeyColumn { kind: .Oid, sql_type: .Oid, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.pick(100_000).to_u32()
+                storage.push_key_column(mut encoded, .Oid(v), order)
+                DrawnKeyColumn { column, encoded, expected: "${v}", is_null: false }
+            }
+        },
+        5 => {
+            let column = LocalityKeyColumn { kind: .Text, sql_type: .Text, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let texts: [(str, str); 6] = [
+                    ("", ""),
+                    ("a", "a"),
+                    ("hello", "hello"),
+                    ("é", "é"),
+                    ("a\nb", "a\\nb"),
+                    ("x\ty", "x\\ty"),
+                ]
+                let chosen = t.pick(6)
+                let raw = texts[chosen].0.clone()
+                let expected = texts[chosen].1.clone()
+                let raw_bytes = std.bytes.of_str(raw)
+                storage.push_key_column(mut encoded, .Text(raw_bytes), order)
+                DrawnKeyColumn { column, encoded, expected, is_null: false }
+            }
+        },
+        _ => {
+            let column = LocalityKeyColumn { kind: .Float8, sql_type: .Float8, order }
+            if is_null {
+                storage.push_key_column(mut encoded, .Null, order)
+                DrawnKeyColumn { column, encoded, expected: "NULL", is_null: true }
+            } else {
+                let v = t.int_span(-100, 100).to_f64() / 4.0
+                storage.push_key_column(mut encoded, .Float8(v), order)
+                DrawnKeyColumn { column, encoded, expected: "?", is_null: false }
+            }
+        },
+    }
+}
+
+test "a key cut at any length never fails and shows only the whole columns that are left" {
+    let reached = verify.ReachTracker.new()
+    for goal in [
+        "descending",
+        "null",
+        "nulls first",
+        "cut inside column",
+        "non-faithful",
+        "all columns",
+    ] {
+        reached.expect(.Sometimes, goal)
+    }
+    let db_oid: u32 = 16_384
+    let table_oid: u32 = 16_390
+    verify.property(name: "key cut at any length", seed: 4302, trials: 400) { mut t =>
+        let count = 1 + t.pick(4)
+        let columns: Vec<LocalityKeyColumn> = []
+        let expected: Vec<str> = []
+        let end_offsets: Vec<u64> = []
+        let full = loc_prefix(db_oid, table_oid, LOCALITY_ROWS_INDEX)
+        for _ in 0..count {
+            let drawn = draw_locality_key_column(mut t)
+            let _ = reached.sometimes("descending", drawn.column.order.descending && !drawn.is_null)
+            let _ = reached.sometimes("null", drawn.is_null)
+            let _ = reached.sometimes("nulls first", drawn.is_null && drawn.column.order.nulls_first)
+            let _ = reached.sometimes("non-faithful", !storage.is_faithful(drawn.column.kind) && !drawn.is_null)
+            columns.push(drawn.column)
+            expected.push(drawn.expected)
+            full.push_bytes(drawn.encoded)
+            end_offsets.push(full.len())
+        }
+        let object = LocalityObject {
+            database: db_oid,
+            table: table_oid,
+            index: LOCALITY_ROWS_INDEX,
+            schema: "public",
+            name: "t",
+            span: storage.prefix_span(loc_prefix(db_oid, table_oid, LOCALITY_ROWS_INDEX)),
+            key_columns: columns,
+        }
+        let database = LocalityDatabaseInfo { oid: db_oid, name: "shop", objects: [object] }
+        let databases: Vec<LocalityDatabaseInfo> = [database]
+        let names: Map<u32, str> = Map.new()
+        names.insert(db_oid, "shop")
+        for cut in 0..=full.len() {
+            let shown = locality_key_in_words(full.view_of()[0..cut], databases, names)
+            let whole: u64 = 0
+            for i in 0..end_offsets.len() {
+                if end_offsets[i] <= cut { whole += 1 }
+            }
+            if cut > 15 && cut < full.len() && whole < end_offsets.len() {
+                let prev_end: u64 = if whole == 0 { 15 } else { end_offsets[whole - 1] }
+                let _ = reached.sometimes("cut inside column", cut > prev_end && cut < end_offsets[whole])
+            }
+            if cut == full.len() { let _ = reached.sometimes("all columns", whole == count) }
+            let wanted: str = if cut < 5 {
+                "before user data"
+            } else if cut < 11 {
+                "shop"
+            } else if cut < 15 || whole == 0 {
+                "shop: public.t"
+            } else {
+                let kept: Vec<str> = [expected[i].clone() for i in 0..whole]
+                "shop: public.t (${std.text.join(kept, ", ")})"
+            }
+            if shown != wanted {
+                t.show("cut", cut)
+                t.show("shown", shown)
+                t.show("wanted", wanted)
+                return false
+            }
+        }
+        true
+    }
+    reached.assert_all()
+}
+
+test "format_bytes uses units of 1,000 with one decimal from kB on" {
+    let cases: Vec<(u64, str)> = [
+        (0, "0 B"),
+        (1, "1 B"),
+        (999, "999 B"),
+        (1_000, "1.0 kB"),
+        (1_050, "1.1 kB"),
+        (812_000, "812.0 kB"),
+        (999_949, "999.9 kB"),
+        (999_950, "1.0 MB"),
+        (210_000_000, "210.0 MB"),
+        (1_200_000_000, "1.2 GB"),
+        (999_950_000_000, "1.0 TB"),
+        (2_550_000_000_000, "2.6 TB"),
+    ]
+    for (amount, wanted) in cases {
+        std.test.assert_eq_str("${amount}", format_bytes(amount), wanted)
+    }
+}
+
+test "an unknown database ends with exit status 1 and a message on stderr" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let settings = catalog.CatalogSettings {}
+        let tables = small_boot()
+        catalog.start_cluster(tables, settings)?
+        let oids = catalog.OidSource.new()
+        defer catalog.OidSource.release(move oids)
+        let _ = catalog.create_database("shop", tables, oids, settings)?
+        let data = FixedLocalityData { shards: [], holders: Map.new(), sizes: Map.new(), status: [] }
+        provide { FixedShardMap(move data) } {
+            let (code, stdout, stderr) = run_locality_captured(.Some("missing"))?
+            std.test.assert_eq("exit code", code, 1)
+            std.test.assert_eq_str("stdout", stdout, "")
+            std.test.assert_eq_str("stderr", stderr, "tenax: database \"missing\" does not exist\n")
+        }
+    }
+}
+
+test "a cluster status with missing fields never fails and shows empty sections in words" {
+    let empty_status = parse_cluster_status(b"")
+    assert empty_status.copies is .None && empty_status.servers.is_empty()
+    let broken_status = parse_cluster_status(b"{not json")
+    assert broken_status.copies is .None && broken_status.servers.is_empty()
+
+    let partial_json = """
+    {
+      "cluster": {
+        "processes": {
+          "p1": {
+            "address": "10.0.0.1:4500",
+            "roles": [ { "role": "storage", "stored_bytes": 5000 } ]
+          },
+          "p2": {
+            "roles": [ { "role": "storage", "stored_bytes": 1000 } ]
+          }
+        }
+      }
+    }
+    """
+    let parsed = parse_cluster_status(std.bytes.of_str(partial_json))
+    assert parsed.copies is .None
+    std.test.assert_eq("server count", parsed.servers.len(), 1)
+    std.test.assert_eq_str("address", parsed.servers[0].address, "10.0.0.1:4500")
+    assert parsed.servers[0].stored_bytes == .Some(5000)
+    assert parsed.servers[0].read_bytes_per_sec is .None
+    assert parsed.servers[0].written_bytes_per_sec is .None
+
+    let db = LocalityDatabaseInfo { oid: 16_384, name: "empty_db", objects: [] }
+    let names: Map<u32, str> = Map.new()
+    names.insert(16_384, "empty_db")
+    let report = build_locality_report(
+        std.bytes.of_str(partial_json),
+        [],
+        [db],
+        names,
+        [],
+        Map.new(),
+        .None,
+    )
+    let expected = std.text.join([
+        "Storage servers: 1, copies: unknown, shards: 0",
+        "",
+        "Storage server  Stored  Read/s  Written/s",
+        "10.0.0.1:4500   5.0 kB       -          -",
+        "",
+        "Database \"empty_db\"",
+        "No tables.",
+        "",
+        "Hottest ranges, by bytes written",
+        "Nothing is being written.",
+    ], "\n")
+    std.test.assert_eq_str("partial report", format_locality_report(report), "${expected}\n")
+}
+
+test "with --database, a shard that only partly belongs to the chosen database is included in hottest ranges" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        let settings = catalog.CatalogSettings {}
+        let tables = ci_boot()
+        catalog.start_cluster(tables, settings)?
+        let oids = catalog.OidSource.new()
+        defer catalog.OidSource.release(move oids)
+        let alpha_oid = catalog.create_database("alpha", tables, oids, settings)?
+        let shop_oid = catalog.create_database("shop", tables, oids, settings)?
+        let shop_cache = catalog.CatalogCache.open(shop_oid, settings)?
+        defer catalog.CatalogCache.release(move shop_cache)
+        provide { GivenCatalog(shop_cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(shop_oid)?
+            client.backend.context.session.database = "shop"
+            expect_talk(mut client, [
+                ("CREATE TABLE public.orders (id int4 PRIMARY KEY)", "CREATE TABLE | idle"),
+            ])
+        }
+        let orders_oid = loc_relation_oid(shop_cache, catalog.PUBLIC_SCHEMA, "orders")?
+
+        let s0_begin: Vec<u8> = []
+        let s1_begin = storage.database_span(alpha_oid).begin
+        let s2_begin = loc_int4_key(shop_oid, orders_oid, LOCALITY_ROWS_INDEX, 50)
+        let s3_begin = std.bytes.of_str("sys\0")
+        let s4_begin: Vec<u8> = [0xff]
+
+        let shards: Vec<storage.Shard> = [
+            storage.Shard { begin: s0_begin, bytes: 1_000, written_per_ksecond: 9_000_000 },
+            storage.Shard { begin: s1_begin.clone(), bytes: 20_000_000, written_per_ksecond: 3_000_000_000 },
+            storage.Shard { begin: s2_begin.clone(), bytes: 10_000_000, written_per_ksecond: 1_000_000_000 },
+            storage.Shard { begin: s3_begin, bytes: 5_000, written_per_ksecond: 8_000_000_000 },
+            storage.Shard { begin: s4_begin, bytes: 5_000, written_per_ksecond: 7_000_000_000 },
+        ]
+        let holders: Map<Vec<u8>, Vec<str>> = Map.new()
+        holders.insert(s1_begin, ["10.0.0.1:4500"])
+        holders.insert(s2_begin, ["10.0.0.2:4500"])
+        let sizes: Map<Vec<u8>, u64> = Map.new()
+        sizes.insert(loc_prefix(shop_oid, orders_oid, LOCALITY_ROWS_INDEX), 15_000_000)
+
+        let data = FixedLocalityData { shards, holders, sizes, status: std.bytes.of_str("{}") }
+        provide { FixedShardMap(move data) } {
+            let report = read_locality_report(.Some("shop"))?
+            std.test.assert_eq("total cluster shards", report.total_shards, 5)
+            std.test.assert_eq("databases shown", report.databases.len(), 1)
+            std.test.assert_eq_str("database name", report.databases[0].name, "shop")
+            std.test.assert_eq("hottest count", report.hottest.len(), 2)
+            std.test.assert_eq("first hot rate", report.hottest[0].written_per_ksecond, 3_000_000_000)
+            std.test.assert_eq_str("first hot from", report.hottest[0].from, "alpha")
+            std.test.assert_eq("first hot holds", report.hottest[0].holds, ["public.orders"])
+            std.test.assert_eq("second hot rate", report.hottest[1].written_per_ksecond, 1_000_000_000)
+            std.test.assert_eq_str("second hot from", report.hottest[1].from, "shop: public.orders (50)")
+            std.test.assert_eq("second hot holds", report.hottest[1].holds, ["public.orders"])
+        }
+    }
+}
+
+test "Holds lists at most 3 objects and appends and N more, and special prefixes say so in words" {
+    let names: Map<u32, str> = Map.new()
+    names.insert(16_384, "shop")
+    let catalog_key: Vec<u8> = []
+    storage.push_row_prefix(mut catalog_key, .Catalog { database: 16_384, table: catalog.PG_CLASS })
+    std.test.assert_eq_str("catalog", locality_key_in_words(catalog_key, [], names), "shop: catalog")
+    std.test.assert_eq_str("tenax", locality_key_in_words(b"sys\0format\0", [], names), "Tenax's own data")
+    std.test.assert_eq_str("fdb", locality_key_in_words(b"\xff/metadataVersion", [], names), "FoundationDB's own data")
+    std.test.assert_eq_str("before", locality_key_in_words(b"", [], names), "before user data")
+
+    let report = LocalityReport {
+        storage_servers: 0,
+        copies: .None,
+        total_shards: 2,
+        servers: [],
+        databases: [],
+        hottest: [
+            LocalityHotRange {
+                written_per_ksecond: 2_000_000,
+                shard_bytes: 10_000,
+                from: "shop: catalog",
+                holds: ["public.a", "public.b", "public.c", "public.d", "public.e"],
+                servers: ["10.0.0.1:4500"],
+            },
+            LocalityHotRange {
+                written_per_ksecond: 1_000_000,
+                shard_bytes: 5_000,
+                from: "Tenax's own data",
+                holds: [],
+                servers: [],
+            },
+        ],
+    }
+    let text = format_locality_report(report)
+    assert text.contains("No storage servers.")
+    assert text.contains("public.a, public.b, public.c, and 2 more")
+    assert text.contains("Tenax's own data  -")
+}
+
+test "the command line parses tenax locality options" {
+    let parsed = cli.parse<Command>([
+        "locality", "--cluster-file", "fdb.cluster", "--fdb-library", "custom.so", "--database", "shop",
+    ])?
+    match move parsed {
+        .Locality(options) => {
+            assert options.cluster_file == .Some("fdb.cluster")
+            std.test.assert_eq_str("library", options.fdb_library, "custom.so")
+            assert options.database == .Some("shop")
+        },
+        _ => assert false,
+    }
+}

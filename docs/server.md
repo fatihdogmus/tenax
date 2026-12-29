@@ -8,6 +8,7 @@ How the program `tenax` serves many clients with few tasks: who owns a connectio
 tenax serve --users FILE [--cluster-file FILE] [--fdb-library libfdb_c.so] [--listen 127.0.0.1:5432]
             [--login scram|trust] [--database NAME]... [--health-listen ADDRESS] [-c NAME=VALUE]...
 tenax user NAME [--superuser] [--iterations 4096]
+tenax locality [--cluster-file FILE] [--fdb-library libfdb_c.so] [--database NAME]
 ```
 
 `tenax serve` needs a FoundationDB cluster and FoundationDB's client library ([how to get it](../pkg/fdb-ffi/README.md#the-library)). It opens its sockets at once, so that the health check answers. Then it does this, in this order:
@@ -89,6 +90,17 @@ The made up salts come from all verifiers of the file, so servers with the same 
 ### `tenax user`
 
 It reads one line from standard input as the password, in UTF-8 and at most 1024 bytes, and prints one line for the file. At a terminal it asks for the password and does not show what is typed. Characters outside ASCII are normalized as in PostgreSQL ([SASLprep](postgres-compatibility.md#the-login)).
+
+### `tenax locality`
+
+It reads the cluster without writing anything, never starts an empty cluster and never joins a database. It prints:
+
+* The count of storage servers, the redundancy mode and the total number of shards.
+* Each storage server with its stored bytes, read rate and write rate.
+* For every usable database, or for the one named by `--database`, each user table and each non-primary index, with its estimated size, the number of shards that touch its key span and the number of distinct storage servers that hold those shards. A table's own line stands for its rows in primary key order, so primary keys have no separate line. Views, sequences and temporary tables are not listed.
+* The ten hottest shards with a write rate above zero, ordered by bytes written per second (ties in key order), showing the first key in words, up to three listed objects held in the shard and the storage servers holding it. With `--database`, only shards that touch that database are considered.
+
+Sizes are FoundationDB's estimates, not exact byte counts. Heat is measured by bytes written because FoundationDB reports no per-shard read rate; the per-server table shows both reads and writes. Small tables share a shard with their neighbours in key order, which is why no write rate is shown on a table's line: a shard's writes belong to everything inside it. An unknown or unusable `--database` ends with exit code 1.
 
 ## Tasks
 

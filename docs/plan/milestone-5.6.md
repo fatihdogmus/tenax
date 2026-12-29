@@ -27,3 +27,7 @@ No new kind of SQL. This part runs what others wrote against all of Milestone 5 
 * [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] The [scan and write](../benchmarks/README.md#3-workloads) workload is measured, and the owner has the share of scanning transactions that commit, next to PostgreSQL's.
 * [ ] The fault schedules of Milestone 4.2 hold all invariants with the TPC-C derived workload, and the data checker finds nothing afterwards.
+
+## After this part
+
+**The full comparison with CockroachDB, YugabyteDB and PostgreSQL** ([how it is run](../benchmarks/others/README.md)) runs on real machines, because it is [too heavy for the development machine](../choices.md#one-development-machine). `testkit bench-cluster` puts all nodes on one machine, so it must first learn to use several. The results are committed.

@@ -37,6 +37,7 @@ priv struct BenchGroup {
     name: str
     lines: Vec<BenchLine>
     crowds: Vec<BenchCrowd>
+    failures: Vec<str> = []
 }
 
 priv linear struct BenchPair {
@@ -134,45 +135,77 @@ priv fn bench_must(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Pol
     }
 }
 
-priv fn bench_round(mut conn: pg.Conn, mut side: BenchSide, work: BenchWork, round: u64, rows: u64) -> Vec<str>
+priv fn bench_check(mut conn: pg.Conn, work: BenchWork, rows: u64) -> BenchAnswer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let began = std.sys.Clock.now()
-    let last: Vec<str> = []
-    for at in 0..BENCH_RUNS_PER_ROUND {
-        if !side.problem.is_empty() { break }
-        let is_long = std.sys.Clock.now() - began >= BENCH_ROUND_LIMIT_NS
-        if at > 0 && is_long && !bench_is_write(work) { break }
-        let run = round * BENCH_RUNS_PER_ROUND + at
-        let preparation = bench_preparation(work, run)
-        if !preparation.is_empty() { side.problem = bench_ask(mut conn, preparation).problem }
-        if !side.problem.is_empty() { break }
-        let answer = bench_ask(mut conn, bench_sql(work, run, rows))
-        side.problem = answer.problem.clone()
-        if !side.problem.is_empty() { break }
-        side.times_us.push(answer.time_us)
-        side.rows = answer.rows.len()
-        last = answer.rows
+    let preparation = bench_preparation(work, 0)
+    if !preparation.is_empty() {
+        let prepared = bench_ask(mut conn, preparation)
+        if !prepared.problem.is_empty() { return BenchAnswer { problem: prepared.problem.clone() } }
     }
-    last
+    bench_ask(mut conn, bench_sql(work, 0, rows))
 }
 
-priv fn bench_line(mut pair: BenchPair, work: BenchWork, options: BenchOptions) -> BenchLine
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn bench_target(container: str, port: u64) -> PgbenchTarget {
+    let server: Vec<str> = ["--host", "127.0.0.1", "--port", "$port", "--username", "postgres"]
+    PgbenchTarget { container: container.clone(), server: server, database: "postgres" }
+}
+
+priv fn bench_pgbench_round(mut conn: pg.Conn, mut side: BenchSide, target: PgbenchTarget, work: BenchWork, round: u64, rows: u64, check_us: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, BadSuite }
+{
+    if !side.problem.is_empty() { return "" }
+    let first_run = 1 + round * BENCH_RUNS_PER_ROUND
+    let runs = bench_runs_that_fit(work, check_us)
+    for run in first_run..first_run + runs {
+        let preparation = bench_preparation(work, run)
+        if !preparation.is_empty() { bench_must(mut conn, preparation)? }
+    }
+    let script = bench_script(work, first_run, runs, rows)
+    let outcome: Result<Vec<u64>, str> = try { .Ok(pgbench_times(target, script, first_run, runs)?) } catch {
+        BadSuite { reason } => .Err(reason),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+    match move outcome {
+        .Ok(times) => {
+            for time in times { side.times_us.push(time) }
+            ""
+        },
+        .Err(reason) => {
+            side.problem = reason.clone()
+            reason
+        },
+    }
+}
+
+priv fn bench_line(mut pair: BenchPair, work: BenchWork, ports: (u64, u64), container: str, options: BenchOptions) -> (BenchLine, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, BadSuite }
 {
     let tenax = BenchSide {}
     let postgres = BenchSide {}
-    let is_same = true
+    let ours = bench_check(mut pair.tenax, work, options.rows)
+    let theirs = bench_check(mut pair.postgres, work, options.rows)
+    tenax.problem = ours.problem.clone()
+    tenax.rows = ours.rows.len()
+    postgres.problem = theirs.problem.clone()
+    postgres.rows = theirs.rows.len()
+    let is_same = bench_same_answer(ours.rows, theirs.rows, bench_is_ordered(work)) && tenax.problem == postgres.problem
+    let tenax_target = bench_target(container, ports.0)
+    let postgres_target = bench_target(container, ports.1)
+    let failure = ""
     for round in 0..options.rounds {
-        let ours = bench_round(mut pair.tenax, mut tenax, work, round, options.rows)
-        let theirs = bench_round(mut pair.postgres, mut postgres, work, round, options.rows)
-        if !bench_same_answer(ours, theirs, bench_is_ordered(work)) { is_same = false }
+        let ours_failure = bench_pgbench_round(mut pair.tenax, mut tenax, tenax_target, work, round, options.rows, ours.time_us)?
+        if failure.is_empty() && !ours_failure.is_empty() { failure = "Tenax: $ours_failure" }
+        let theirs_failure = bench_pgbench_round(mut pair.postgres, mut postgres, postgres_target, work, round, options.rows, theirs.time_us)?
+        if failure.is_empty() && !theirs_failure.is_empty() { failure = "PostgreSQL: $theirs_failure" }
     }
     let sql = bench_sql(work, 0, options.rows)
-    BenchLine {
+    (BenchLine {
         name: bench_name(work), sql: sql[0..std.num.min(BENCH_SHOWN_SQL, sql.len())].clone(),
-        is_same: is_same && tenax.problem == postgres.problem, tenax, postgres,
-    }
+        is_same, tenax, postgres,
+    }, failure)
 }
 
 priv fn bench_crowd_round(container: str, script: str, clients: u64, port: u64, name: str, options: BenchOptions) -> BenchPace
@@ -248,13 +281,15 @@ priv fn bench_groups(mut pair: BenchPair, ports: (u64, u64), tenax_pid: u32, con
         if options.only != .All && options.only != group { continue }
         say(bench_group_name(group))?
         let lines: Vec<BenchLine> = []
+        let failures: Vec<str> = []
         for work in bench_works(group) {
-            let line = bench_line(mut pair, work, options)
+            let (line, failure) = bench_line(mut pair, work, ports, container, options)?
+            if !failure.is_empty() { failures.push("${line.name}: $failure") }
             say("  ${line.name}, in ms: Tenax ${bench_side_cell(line.tenax)}, PostgreSQL ${bench_side_cell(line.postgres)}")?
             lines.push(line)
         }
         let crowds = if group == .Clients { bench_crowds(mut pair, ports, tenax_pid, container, options)? } else { [] }
-        groups.push(BenchGroup { name: bench_group_name(group), lines, crowds })
+        groups.push(BenchGroup { name: bench_group_name(group), lines, crowds, failures })
     }
     let written = "SELECT * FROM bench_written ORDER BY id"
     let ours = bench_ask(mut pair.tenax, written)
@@ -393,7 +428,11 @@ pub fn bench_save(documents: str, run: BenchRun, is_new_reference: bool) needs {
     for entry in std.sys.Fs.list("$directory/runs")? {
         if entry.name.ends_with(".json") { runs.push(bench_read("$directory/runs/${entry.name}")?) }
     }
-    let previous: Option<BenchRun> = if runs.len() > 0 { .Some(runs[runs.len() - 1].clone()) } else { .None }
+    let tool = bench_tool(run)
+    let previous: Option<BenchRun> = .None
+    for at in 0..runs.len() {
+        if bench_tool(runs[at]) == tool { previous = .Some(runs[at].clone()) }
+    }
     let known = "$directory/postgres.json"
     if is_new_reference || !std.sys.Fs.exists(known)? {
         std.sys.write_text(known, "${std.json.encode(run)}\n")?
@@ -404,6 +443,21 @@ pub fn bench_save(documents: str, run: BenchRun, is_new_reference: bool) needs {
     std.sys.write_text("$directory/runs/${bench_id(run)}.md", bench_run_page(run, reference, previous))?
     runs.push(run.clone())
     std.sys.write_text("$directory/trend.md", bench_trend(runs, reference))?
+}
+
+pub fn bench_check_reference(documents: str, options: BenchOptions) needs { std.sys.Fs } fails { std.sys.IoError, BadSuite } {
+    if options.draft || options.new_reference { return }
+    for group in BENCH_GROUPS {
+        if options.only != .All && options.only != group { continue }
+        let name = bench_group_name(group)
+        let path = "$documents/$name/postgres.json"
+        if !std.sys.Fs.exists(path)? { continue }
+        let reference = bench_read(path)?
+        let tool = bench_tool(reference)
+        if tool != "pgbench" {
+            fail BadSuite { reason: "the reference of $name was measured by $tool and not by pgbench. --new-reference makes a new one" }
+        }
+    }
 }
 
 priv fn bench_check_options(options: BenchOptions) fails { BadSuite } {
@@ -425,6 +479,7 @@ pub fn run_bench(options: BenchOptions, cluster: str) -> u8
     fails { std.sys.IoError, BadSuite, NotReady, Unchecked }
 {
     bench_check_options(options)?
+    bench_check_reference(BENCH_DOCUMENTS, options)?
     let commit = bench_commit(options.tenax)?
     let load = bench_load_average(read_process_file("/proc/loadavg") ?? "") ?? 0.0
     let processors = bench_first_line("nproc", [])
@@ -439,21 +494,32 @@ pub fn run_bench(options: BenchOptions, cluster: str) -> u8
     let facts = bench_facts(options, load)
     let groups = bench_measure(options, cluster)?
     let status: u8 = 0
+    let answers_differ = false
+    let pgbench_failed = false
     for group in groups {
+        for reason in group.failures {
+            say("PGBENCH FAILED: $reason")?
+            pgbench_failed = true
+            status = 1
+        }
         for line in group.lines {
             let has_answers = line.tenax.problem.is_empty() && line.postgres.problem.is_empty()
             if has_answers && !line.is_same {
                 say("DIFFERENT ANSWERS: ${line.name}")?
+                answers_differ = true
                 status = 1
             }
         }
     }
-    if status != 0 { say("the answers differ, so nothing is saved")? }
+    if status != 0 {
+        if answers_differ { say("the answers differ, so nothing is saved")? }
+        if pgbench_failed { say("pgbench failed, so nothing is saved")? }
+    }
     if status != 0 || options.draft { return status }
     for group in groups {
         let run = BenchRun {
-            benchmark: group.name.clone(), began: began.clone(), commit: commit.clone(), command: command.clone(), facts: facts.clone(),
-            lines: group.lines.clone(), crowds: group.crowds.clone(),
+            benchmark: group.name.clone(), began: began.clone(), commit: commit.clone(), command: command.clone(), timed_by: "pgbench",
+            facts: facts.clone(), lines: group.lines.clone(), crowds: group.crowds.clone(),
         }
         bench_save(BENCH_DOCUMENTS, run, options.new_reference)?
         say("wrote $BENCH_DOCUMENTS/${run.benchmark}/runs/${bench_id(run)}.md: fill in what to improve next")?

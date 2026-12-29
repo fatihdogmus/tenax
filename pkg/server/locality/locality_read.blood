@@ -1,0 +1,311 @@
+namespace server
+
+priv const PG_CLASS_RELKIND: u64 = 17
+
+@derive(Eq, Show)
+pub struct BadLocality { pub message: str }
+
+priv struct ListedDatabase {
+    oid: u32
+    name: str
+    is_usable: bool
+}
+
+priv struct SelectedDatabases {
+    chosen: Vec<ListedDatabase>
+    selected_oid: Option<u32>
+    names: Map<u32, str>
+}
+
+priv struct TableWithIndexes {
+    table: LocalityObject
+    indexes: Vec<LocalityObject>
+}
+
+pub fn print_locality(database: Option<str>) -> u8
+    needs { storage.KvStore, storage.ShardMap, std.sys.Clock, std.sys.Stdio }
+{
+    try {
+        let report = read_locality_report(database)?
+        let text = format_locality_report(report)
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        BadLocality { message } => complain(message),
+        std.sys.IoError { kind, .. } => complain("cannot write the report: ${kind.message()}"),
+    }
+}
+
+pub fn read_locality_report(database: Option<str>) -> LocalityReport
+    needs { storage.KvStore, storage.ShardMap, std.sys.Clock }
+    fails { BadLocality }
+{
+    let selected = read_selected_databases(database)?
+    let databases: Vec<LocalityDatabaseInfo> = []
+    for i in 0..selected.chosen.len() {
+        let entry = selected.chosen[i]
+        databases.push(read_database_objects(entry.oid, entry.name)?)
+    }
+    let status_bytes = storage.ShardMap.cluster_status() catch { error => fail bad_kv(error) }
+    let shards = storage.ShardMap.shards() catch { error => fail bad_kv(error) }
+    let spans: Vec<storage.Span> = []
+    for d in 0..databases.len() {
+        for o in 0..databases[d].objects.len() { spans.push(databases[d].objects[o].span.clone()) }
+    }
+    let object_sizes: Vec<u64> = if spans.is_empty() {
+        []
+    } else {
+        storage.ShardMap.sizes(spans) catch { error => fail bad_kv(error) }
+    }
+    let scope: Option<storage.Span> = match selected.selected_oid {
+        .Some(oid) => .Some(storage.database_span(oid)),
+        .None => .None,
+    }
+    let hot = hottest_shard_indices(shards, scope)
+    let needed = needed_shard_indices(shards, databases, hot)
+    let keys: Vec<Vec<u8>> = [shards[needed[i]].begin.clone() for i in 0..needed.len()]
+    let returned_holders: Vec<Vec<str>> = if keys.is_empty() {
+        []
+    } else {
+        storage.ShardMap.holders(keys) catch { error => fail bad_kv(error) }
+    }
+    let holders_by_shard: Map<u64, Vec<str>> = Map.new()
+    for i in 0..needed.len() {
+        let addrs: Vec<str> = if i < returned_holders.len() { returned_holders[i].clone() } else { [] }
+        holders_by_shard.insert(needed[i], addrs)
+    }
+    build_locality_report(
+        status_bytes,
+        shards,
+        databases,
+        selected.names,
+        object_sizes,
+        holders_by_shard,
+        selected.selected_oid,
+    )
+}
+
+priv fn read_selected_databases(wanted: Option<str>) -> SelectedDatabases
+    needs { storage.KvStore, std.sys.Clock }
+    fails { BadLocality }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    check_cluster_format_if_present(mut t)?
+    let rows = catalog.table_rows(mut t, 0, catalog.PG_DATABASE) catch { error => fail bad_catalog(error) }
+    let all: Vec<ListedDatabase> = []
+    let names: Map<u32, str> = Map.new()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let oid = row.oid(0) catch { types.Damaged { reason } => fail bad_damaged(reason) }
+        let name = row.text(1) catch { types.Damaged { reason } => fail bad_damaged(reason) }
+        let limit = row.int4(catalog.DATABASE_LIMIT) catch { types.Damaged { reason } => fail bad_damaged(reason) }
+        names.insert(oid, name.clone())
+        all.push(ListedDatabase { oid, name, is_usable: limit != catalog.UNUSABLE_DATABASE })
+    }
+    match wanted {
+        .Some(target) => {
+            for i in 0..all.len() {
+                if all[i].name == target {
+                    if !all[i].is_usable { fail BadLocality { message: "database \"${target}\" is not usable" } }
+                    let entry = ListedDatabase { oid: all[i].oid, name: all[i].name.clone(), is_usable: true }
+                    return SelectedDatabases { chosen: [entry], selected_oid: .Some(all[i].oid), names }
+                }
+            }
+            fail BadLocality { message: "database \"${target}\" does not exist" }
+        },
+        .None => {
+            let chosen: Vec<ListedDatabase> = []
+            for i in 0..all.len() {
+                if all[i].is_usable {
+                    chosen.push(ListedDatabase { oid: all[i].oid, name: all[i].name.clone(), is_usable: true })
+                }
+            }
+            chosen.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+            SelectedDatabases { chosen, selected_oid: .None, names }
+        },
+    }
+}
+
+priv fn check_cluster_format_if_present(mut t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { BadLocality }
+{
+    let stored = try {
+        let read = t.start_get(storage.format_version_key(), .Latest)?
+        errdefer t.stop_read(read)
+        t.take_value(read)?
+    } catch { error => fail bad_txn(error) }
+    if stored is .Some(bytes) {
+        storage.check_format_version(bytes) catch {
+            types.Damaged { reason } => fail bad_damaged(reason),
+            storage.UnknownFormat { place, version } => fail BadLocality {
+                message: "unknown ${place} format version ${version}",
+            },
+        }
+    }
+}
+
+priv fn read_database_objects(database: u32, name: str) -> LocalityDatabaseInfo
+    needs { storage.KvStore, std.sys.Clock }
+    fails { BadLocality }
+{
+    let cache = catalog.CatalogCache.open(database, catalog.CatalogSettings {}) catch {
+        error => fail bad_catalog(error),
+    }
+    defer catalog.CatalogCache.release(move cache)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.TxnSettings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let class_rows = catalog.table_rows(mut t, database, catalog.PG_CLASS) catch {
+        error => fail bad_catalog(error),
+    }
+    let table_oids: Vec<u32> = []
+    for i in 0..class_rows.len() {
+        let oid = class_rows[i].oid(0) catch { types.Damaged { reason } => fail bad_damaged(reason) }
+        let kind = class_rows[i].char(PG_CLASS_RELKIND) catch { types.Damaged { reason } => fail bad_damaged(reason) }
+        if oid >= catalog.FIRST_USER_OID && kind == 'r' { table_oids.push(oid) }
+    }
+    let c = catalog.TxnCatalog.open(cache)
+    defer catalog.TxnCatalog.close(move c)
+    let tables = c.look_up(mut t, { held, mut uses =>
+        collect_database_tables(database, table_oids, held, mut uses)
+    }) catch { error => fail bad_catalog(error) }
+    LocalityDatabaseInfo { oid: database, name: name.clone(), objects: flatten_tables(tables) }
+}
+
+priv fn collect_database_tables(
+    database: u32,
+    table_oids: Vec<u32>,
+    c: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+) -> Vec<TableWithIndexes> {
+    let tables: Vec<TableWithIndexes> = []
+    for i in 0..table_oids.len() {
+        let table_oid = table_oids[i]
+        let .Some(rel) = relation_of(c, table_oid, mut uses) else { continue }
+        let .Table { layout, is_shared } = rel.body.clone() else { continue }
+        if is_shared { continue }
+        let schema = schema_name_of(c, rel.schema, mut uses)
+        let table_obj = LocalityObject {
+            database,
+            table: table_oid,
+            index: LOCALITY_ROWS_INDEX,
+            schema,
+            name: rel.name.clone(),
+            span: locality_index_span(database, table_oid, LOCALITY_ROWS_INDEX),
+            key_columns: key_columns_of_parts(layout.parts, rel.columns),
+        }
+        let indexes: Vec<LocalityObject> = []
+        let index_oids = c.indexes_of(table_oid, mut uses)
+        for j in 0..index_oids.len() {
+            let idx_oid = index_oids[j]
+            if idx_oid < catalog.FIRST_USER_OID { continue }
+            let .Some(idx_rel) = relation_of(c, idx_oid, mut uses) else { continue }
+            let .Index { table: parent, layout: idx_layout, is_primary, .. } = idx_rel.body.clone() else { continue }
+            if parent != table_oid || is_primary { continue }
+            let idx_schema = schema_name_of(c, idx_rel.schema, mut uses)
+            indexes.push(LocalityObject {
+                database,
+                table: table_oid,
+                index: idx_oid,
+                schema: idx_schema,
+                name: idx_rel.name.clone(),
+                span: locality_index_span(database, table_oid, idx_oid),
+                key_columns: key_columns_of_parts(idx_layout.parts, rel.columns),
+            })
+        }
+        indexes.sort_by({ a, b => compare_schema_and_name(a.schema, a.name, b.schema, b.name) })
+        tables.push(TableWithIndexes { table: table_obj, indexes })
+    }
+    tables.sort_by({ a, b => compare_schema_and_name(a.table.schema, a.table.name, b.table.schema, b.table.name) })
+    tables
+}
+
+priv fn flatten_tables(tables: Vec<TableWithIndexes>) -> Vec<LocalityObject> {
+    let objects: Vec<LocalityObject> = []
+    for i in 0..tables.len() {
+        objects.push(tables[i].table.clone())
+        for j in 0..tables[i].indexes.len() { objects.push(tables[i].indexes[j].clone()) }
+    }
+    objects
+}
+
+priv fn locality_index_span(database: u32, table: u32, index: u32) -> storage.Span {
+    let prefix: Vec<u8> = []
+    storage.push_index_prefix(mut prefix, storage.IndexPlace { database, table, index })
+    storage.prefix_span(prefix)
+}
+
+priv fn compare_schema_and_name(sa: str, na: str, sb: str, nb: str) -> Ordering {
+    let by_schema = std.text.cmp(sa, sb)
+    if by_schema is .Equal { std.text.cmp(na, nb) } else { by_schema }
+}
+
+priv fn schema_name_of(c: catalog.TxnCatalog, oid: u32, mut uses: catalog.Uses) -> str {
+    let found = c.object(oid, mut uses)
+    match move found {
+        .Some(version) => {
+            let name: str = version.with({ object =>
+                match object.content {
+                    .Schema(text) => text.clone(),
+                    .Relation(_) => "${oid}",
+                }
+            })
+            std.sync.Shared.release<catalog.ObjectVersion>(move version)
+            name
+        },
+        .None => "${oid}",
+    }
+}
+
+priv fn relation_of(c: catalog.TxnCatalog, oid: u32, mut uses: catalog.Uses) -> Option<catalog.Relation> {
+    let found = c.object(oid, mut uses)
+    match move found {
+        .Some(version) => {
+            let relation: Option<catalog.Relation> = version.with({ object =>
+                match object.content {
+                    .Relation(held) => .Some(held.clone()),
+                    .Schema(_) => .None,
+                }
+            })
+            std.sync.Shared.release<catalog.ObjectVersion>(move version)
+            relation
+        },
+        .None => .None,
+    }
+}
+
+priv fn bad_kv(error: storage.KvError) -> BadLocality {
+    BadLocality { message: "FoundationDB error ${error.code} (${error.name()})" }
+}
+
+priv fn bad_damaged(reason: str) -> BadLocality {
+    BadLocality { message: "the stored data is damaged: ${reason}" }
+}
+
+priv fn bad_txn(error: txn.Error) -> BadLocality {
+    match error {
+        .Store(kv) => bad_kv(kv),
+        .Damaged(damaged) => bad_damaged(damaged.reason),
+        .UnknownFormat(unknown) => BadLocality {
+            message: "unknown ${unknown.place} format version ${unknown.version}",
+        },
+        other => BadLocality { message: "cannot read from FoundationDB: ${other}" },
+    }
+}
+
+priv fn bad_catalog(error: catalog.Error) -> BadLocality {
+    match error {
+        .Txn(inner) => bad_txn(inner),
+        .UnknownFormat(unknown) => BadLocality {
+            message: "unknown ${unknown.place} format version ${unknown.version}",
+        },
+        .NoDatabase(oid) => BadLocality { message: "database ${oid} does not exist" },
+        .UnusableDatabase(name) => BadLocality { message: "database \"${name}\" is not usable" },
+        other => BadLocality { message: "cannot read the catalog: ${other}" },
+    }
+}

@@ -60,6 +60,8 @@ Records: [ADR-0057](decisions/0057-one-read-queue-per-statement.md), [ADR-0061](
 * **Every loop that waits by the clock asks `is_interrupted`** before each pause: a retry, or a wait for something that another task does. It is the only question for all causes, so nobody asks `scope_cancelled` where a `KvStore` is at hand. A test layer that replaces a wait and stands below `Interruptible` must replace `begin_unless`, `wait_answer_unless` or `commit_unless`.
 * **A transaction is used by one task at a time.** Three codes are Tenax's own: -1 if too many transactions are open, -2 if the system has no file descriptor left, and -3 if FoundationDB's client library cannot be loaded.
 
+**`storage.ShardMap`** tells where FoundationDB keeps its data: `shards()` lists the shards in key order, `holders()` the addresses of the storage servers for keys, `sizes()` estimates the bytes in ranges, and `cluster_status()` returns the status JSON. It reads FoundationDB's special keys (`\xff\xff/...`), which `KvStore` leaves undefined. The list of shards lives under `\xff\xff/metrics/data_distribution_stats/` and must be read whole: a range that starts inside a shard returns nothing for that shard. Its sizes are estimates calculated from samples, not exact byte counts.
+
 ### Surprises
 
 What FoundationDB 8.0.1 does although one would not expect it. `SimKvStore` does the same, and `testkit store` compares it.

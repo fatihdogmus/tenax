@@ -78,6 +78,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit bench --tenax PROGRAM` | Measures Tenax and PostgreSQL 18.6 with [the same statements](../docs/benchmarks/README.md#run-the-benchmarks), and saves each run |
+| `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
 | `testkit/out/testkit serve` | Serves clients as `tenax serve` does, [names the cause of every conflict](#a-server-for-tests) and can make mistakes on purpose |
@@ -790,6 +791,53 @@ The test needs Linux, because it reads the server's memory and threads from `/pr
 inherits it. If the hard limit is too low, it says so; raise it with `ulimit -n`. The large test needs about 8 GB of free memory. It stops a scenario
 if the server holds more than the limit in `load_plan.blood`, and it stops as a whole if it takes longer than its time limit.
 
+## Large runs without faults
+
+`large` loads several gigabytes through SQL into one `tenax` server on a real FoundationDB, goes just below and just above every size limit, makes
+FoundationDB split a range on the way, and reads everything back unchanged. It injects no faults.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit large --tenax testkit/out/tenax
+testkit/out/testkit large --tenax testkit/out/tenax --small
+testkit/out/testkit large --tenax testkit/out/tenax --gigabytes 5 --engine ssd
+```
+
+It needs [Set up](#set-up) steps 1 to 4 (the parser library, FoundationDB's client and server, and the Blood packages), and no PostgreSQL. It starts one `fdbserver` with the
+`ssd-rocksdb-v1` storage engine by default (`--engine` takes another, such as `ssd`) and one `tenax` server, and stops both at the end, also after a
+failure, removing their files below `testkit/out`.
+
+Before it starts it checks that `testkit/out` has four times the free disk the load needs: 12 GB for the default 3 GB, and 1.2 GB with `--small`
+(300 MB). The load size follows `--gigabytes`, and the seed of the generated rows follows `--seed`.
+
+The parts, each with its own lines in the result table:
+
+- **Load:** 4 connections load `big (id bigint PRIMARY KEY, bucket int NOT NULL, payload text NOT NULL)`, with an index on `bucket`, using
+  `COPY big FROM STDIN WITH (CHUNKED true)`. Each connection takes a quarter of the ids. Payloads vary from 0 to 4,000 bytes, except every
+  hundredth row, which has 200,000 bytes and is stored in pieces. The seed and id produce each payload by a plain function, so any row can be
+  checked without keeping the table in memory.
+- **Splits:** the locality report of `tenax` shows the shards of `big` before the load and is asked again every second for at most two minutes
+  until the table has more than one shard and more than before. With `--small` the shards are shown, but a split is not demanded.
+- **Keys:** the largest text primary key that fits is accepted, one byte more is refused with `54000`, and the row comes back by its key. The
+  same is tried for an ordinary index on a text column, whose entries also hold the primary key.
+- **Pieces:** rows with payloads from 89,900 to 90,100 bytes and from 179,900 to 180,100 bytes, one byte at a time, are written and read back
+  unchanged. They cross the borders of one, two and three stored pieces whatever the small row overhead is.
+- **Transactions:** the largest transaction that fits is found by halving the length of its last row, after 100 rows of 80,000 bytes. Every
+  attempt of the search is rolled back; only the largest is committed on FoundationDB and its rows are checked. One more byte fails with `54000`
+  and leaves nothing behind. The accepted payload sum must lie between 8,500,000 and 9,000,000 bytes.
+- **Results:** a row built by `SELECT repeat('x', N)` 1,000 bytes below `tenax.result_buffer` comes back with the right length, one 1,000 bytes
+  above fails with `53200`, and the connection still answers afterwards.
+- **More than five seconds:** one transaction counts and sums all of `big` until it is older than 12 seconds, with the same answer each time,
+  then inserts into another table and commits. The run shows how long it took and fails if it was shorter than 12 seconds.
+- **Read back:** `COPY big TO STDOUT` streams every row through one connection and checks each against its id, with no id missing or doubled.
+  A count with a condition on `bucket` must find them all too. Tenax reads no index in queries yet, so this does not check the index itself. This
+  statement outlives its snapshot too.
+
+The load and the read back take most of the time on a full run. Waiting for a range to split can add up to two minutes, and the long transaction
+always takes at least 12 seconds. The limit checks themselves are quick. The `--small` run keeps every limit test but loads and reads far less,
+for a quick check on a shared machine.
+
 ## Two servers on one cluster
 
 A cancel request may arrive at another server than the one of its session. That server
@@ -922,6 +970,33 @@ afterwards.
 | `lost`, `twice` | A writer drops one acknowledged write, or applies one transaction a second time |
 | `server-lost`, `server-twice` | The three servers run [`testkit serve`](#a-server-for-tests) with `lost-write` or `done-twice` |
 | `idle` | Every fault is left out, also the freeze of the flood |
+
+## Moving data between storage servers
+
+`moving` starts the replicated cluster of `compose.faults.yaml` (14 FoundationDB processes with `double` copies on `ssd-rocksdb-v1`, three Tenax servers behind HAProxy), loads plain SQL tables, adds two more storage servers (`storage-6`, `storage-7`) and later excludes and stops two existing ones (`storage-1`, `storage-2`) while 8 SQL clients write continuously through HAProxy.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build server.main -o testkit/out/tenax
+testkit/out/testkit moving
+testkit/out/testkit moving --small --seed 7
+testkit/out/testkit moving --small --mistake lost
+```
+
+It needs the same as [`one-address`](#one-address-for-clients) and Linux. The project is called `tenax-moving-<process number>`. Its containers are removed at the end, and the next run removes what a killed one left.
+
+A run creates `orders` (with its index `orders_customer`) and `confirmed` using plain SQL without any sharding choice. It loads 300 MB into `orders` (150 MB with `--small`), and the index holds as much again, because it covers the long column too. More does not fit: the cluster keeps its files in 8 GB of memory, and FoundationDB stops all transactions when that is nearly full. The run then waits until FoundationDB finishes moving data, and then starts 8 writers. Each writer alternates between a single `INSERT` into `confirmed`, a `BEGIN` / two `INSERT`s / `COMMIT` transaction, and an `UPDATE` on a shared `orders` row that causes real `40001` conflicts, repeating after `40001`. While they write, the command adds `storage-6` and `storage-7`, runs FoundationDB's consistency check, excludes and stops `storage-1` and `storage-2`, and runs the consistency check again. If FoundationDB's check repeats shards and cannot finish beside the writers, the writers pause for the check, start again afterwards, and the report notes it.
+
+| What is checked | What must hold |
+|---|---|
+| Spread | `tenax locality` shows at least 3 storage servers for `orders` and for `orders_customer` |
+| Scale-out | `storage-6` and `storage-7` take the `storage` role, hold stored bytes in `tenax locality`, and data stops moving (`in_flight_bytes` and `in_queue_bytes` are 0 in 3 looks one second apart, with `cluster.data.state.healthy` true) |
+| Scale-in | `storage-1` and `storage-2` drop the `storage` role, are stopped, and the cluster stays available with `double` copies complete again |
+| Consistency | FoundationDB's `consistencycheck` runs to its end after scale-out and after scale-in and finds nothing |
+| Writers | Every SQLSTATE seen by writers is `40001`, no connection breaks, and every writer confirms writes in each of steps 4 to 6. The longest time without any confirmed write is shown as a note |
+| Data at the end | Every confirmed row of `confirmed` is read back once with its payload, no refused row is present, every row of `orders` matches its row number (and the shared row matches the confirmed updates), and a count with a condition on the indexed column finds them all. Tenax reads no index in queries yet, so this does not check the index itself |
+
+`--mistake` builds in a mistake, and the run must fail: `lost` deletes one confirmed row behind the writers' back before reading back, and `still` neither adds nor excludes storage servers.
 
 ## The simulated store against FoundationDB
 

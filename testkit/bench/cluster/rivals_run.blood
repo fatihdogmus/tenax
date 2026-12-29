@@ -1,0 +1,618 @@
+namespace testkit
+
+priv const RIVALS_POLL_MS: i64 = 1_000
+priv const RIVALS_CHECK_KV_SECONDS: u64 = 300
+priv const RIVALS_CHECK_YCSB_SECONDS: u64 = 600
+priv const RIVALS_YCSB_CHECK_SQL: str = "SELECT count(*), min(ycsb_key), max(ycsb_key), sum(CASE WHEN length(field1) = 100 AND length(field2) = 100 AND length(field3) = 100 AND length(field4) = 100 AND length(field5) = 100 AND length(field6) = 100 AND length(field7) = 100 AND length(field8) = 100 AND length(field9) = 100 AND length(field10) = 100 THEN 1 ELSE 0 END) FROM usertable"
+
+priv fn rivals_container(project: str, service: str) -> str { "$project-$service-1" }
+
+priv fn rivals_docker_with_timeout(arguments: Vec<str>, seconds: u64) -> std.sys.Command {
+    let command = docker_command(arguments)
+    command.timeout_ns = seconds * NS_PER_SECOND
+    command
+}
+
+priv fn rivals_run_docker(command: std.sys.Command) -> str needs { std.sys.Process } fails { BadSuite } {
+    let answer = run_docker(command)
+    if answer.problem is .Some(problem) { fail BadSuite { reason: problem.clone() } }
+    answer.out
+}
+
+priv fn rivals_lower(project: str, disk: str, program_dir: str, cpus: RivalsCpuSets) -> Option<str>
+    needs { std.sys.Process }
+{
+    run_docker(rivals_compose_down_command(project, disk, program_dir, cpus)).problem.clone()
+}
+
+priv fn rivals_cluster_logs(
+    project: str,
+    db: RivalsDatabase,
+    with_ycsb: bool,
+    disk: str,
+    program_dir: str,
+    cpus: RivalsCpuSets,
+) -> str
+    needs { std.sys.Process }
+{
+    let answer = run_docker(rivals_compose_logs_command(project, db, with_ycsb, disk, program_dir, cpus))
+    if answer.problem is .Some(problem) { problem.clone() } else { last_lines_of_each(answer.out, RIVALS_LOG_LINES) }
+}
+
+priv fn rivals_find_disk() -> str needs { std.sys.Process } fails { BadSuite } {
+    let root = rivals_run_docker(docker_command(["info", "--format", "{{.DockerRootDir}}"]))?.trim().clone()
+    if root.is_empty() { fail BadSuite { reason: "docker info returned no DockerRootDir" } }
+    let command = std.sys.command("findmnt")
+    command.args = ["--noheadings", "--output", "SOURCE", "--target", root]
+    command.timeout_ns = DOCKER_SECONDS * NS_PER_SECOND
+    let out = rivals_run_docker(command)?
+    rivals_disk_device(out)?
+}
+
+priv fn rivals_copy_text(container: str, remote_path: str, local_name: str, content: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, BadSuite }
+{
+    let file = "testkit/out/$local_name-${std.sys.Process.pid()}"
+    std.sys.write_text(file, content)?
+    defer { std.sys.Fs.remove(file) ?? () }
+    let _ = rivals_run_docker(docker_command(["cp", file.clone(), "$container:$remote_path"]))?
+}
+
+priv fn rivals_psql_query(load_container: str, db: RivalsDatabase, sql: str, seconds: u64) -> str
+    needs { std.sys.Process }
+    fails { BadSuite }
+{
+    let args: Vec<str> = [
+        "exec", load_container.clone(), "psql", "--host", "address", "--port", "5432",
+        "--username", rivals_db_user(db), "--dbname", rivals_db_database(db),
+        "--no-align", "--tuples-only", "--field-separator", "|", "--set", "ON_ERROR_STOP=1",
+        "--command", sql.clone(),
+    ]
+    rivals_run_docker(rivals_docker_with_timeout(args, seconds))?
+}
+
+priv fn rivals_psql_file(load_container: str, db: RivalsDatabase, remote_path: str, seconds: u64)
+    needs { std.sys.Process }
+    fails { BadSuite }
+{
+    let args: Vec<str> = [
+        "exec", load_container.clone(), "psql", "--host", "address", "--port", "5432",
+        "--username", rivals_db_user(db), "--dbname", rivals_db_database(db),
+        "--quiet", "--set", "ON_ERROR_STOP=1", "--file", remote_path.clone(),
+    ]
+    let _ = rivals_run_docker(rivals_docker_with_timeout(args, seconds))?
+}
+
+priv fn rivals_retry_until(label: str, seconds: u64, arguments: Vec<str>)
+    needs { std.sys.Clock, std.sys.Process }
+    fails { BadSuite }
+{
+    let deadline = std.sys.Clock.now() + seconds * NS_PER_SECOND
+    let last_problem = "did not run"
+    while true {
+        let answer = run_docker(docker_command(arguments))
+        if answer.problem is .None { return }
+        if answer.problem is .Some(problem) { last_problem = problem.clone() }
+        if std.sys.Clock.now() >= deadline {
+            fail BadSuite { reason: "$label did not succeed within $seconds s: $last_problem" }
+        }
+        std.sys.Clock.sleep(std.time.millis(RIVALS_POLL_MS))
+    }
+}
+
+priv fn rivals_wait_ready(project: str, db: RivalsDatabase)
+    needs { std.sys.Clock, std.sys.Process }
+    fails { BadSuite }
+{
+    let load = rivals_container(project, "load")
+    let wanted_nodes = rivals_db_nodes(db)
+    let deadline = std.sys.Clock.now() + RIVALS_READY_SECONDS * NS_PER_SECOND
+    let last_seen = "waiting for HAProxy"
+    while true {
+        let stats = run_docker(docker_command(["exec", load.clone(), "bash", "/bench/haproxy_statistics.sh"]))
+        if stats.problem is .Some(problem) {
+            last_seen = problem.clone()
+        } else {
+            let calm_check: Result<bool, str> = try {
+                let body = rivals_haproxy_body(stats.out)?
+                let servers = read_statistics(body)?
+                let sample = HaproxySample { asked_at: 0, at: 0, servers }
+                if sample.is_calm(wanted_nodes) {
+                    .Ok(true)
+                } else {
+                    .Err("HAProxy not calm for $wanted_nodes nodes: ${sample.text()}")
+                }
+            } catch { BadSuite { reason } => .Err(reason) }
+            match move calm_check {
+                .Ok(_) => {
+                    let probe = run_docker(docker_command([
+                        "exec", load.clone(), "psql", "--host", "address", "--port", "5432",
+                        "--username", rivals_db_user(db), "--dbname", rivals_db_database(db),
+                        "--no-align", "--tuples-only", "--command", "SELECT 1",
+                    ]))
+                    if probe.problem is .None && probe.out.trim() == "1" { return }
+                    last_seen = if probe.problem is .Some(problem) { problem.clone() } else { "SELECT 1 returned ${probe.out.trim()}" }
+                },
+                .Err(reason) => { last_seen = reason },
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail BadSuite { reason: "${rivals_db_label(db)} was not ready in $RIVALS_READY_SECONDS s: $last_seen" }
+        }
+        std.sys.Clock.sleep(std.time.millis(RIVALS_POLL_MS))
+    }
+}
+
+priv fn rivals_init_cluster(project: str, db: RivalsDatabase, mut result: RivalsDatabaseResult)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadSuite }
+{
+    match db {
+        .TenaxRocksdb | .TenaxSsd => {
+            let engine = rivals_db_engine(db)
+            say("  Configuring FoundationDB triple $engine")?
+            rivals_retry_until("fdbcli configure triple $engine", RIVALS_INIT_SECONDS, [
+                "exec", rivals_container(project, "fdb-1"), "fdbcli", "-C", "/var/fdb/fdb.cluster",
+                "--exec", "configure new triple $engine",
+            ])?
+        },
+        .Cockroach => {
+            say("  Initialising CockroachDB cluster")?
+            rivals_retry_until("cockroach init", RIVALS_INIT_SECONDS, [
+                "exec", rivals_container(project, "cockroach-1"), "./cockroach", "init", "--insecure",
+                "--host=cockroach-1",
+            ])?
+        },
+        .Yugabyte | .YugabyteRange | .Postgres => (),
+    }
+    say("  Waiting for HAProxy (${rivals_db_nodes(db)} nodes) and SQL")?
+    rivals_wait_ready(project, db)?
+    if rivals_db_is_yugabyte(db) {
+        let config_out = rivals_run_docker(docker_command([
+            "exec", rivals_container(project, "yugabyte-1"), "yb-admin",
+            "--master_addresses", "yugabyte-1,yugabyte-2,yugabyte-3", "get_universe_config",
+        ]))?
+        let replicas = rivals_yugabyte_replicas(config_out)?
+        if replicas != 3 {
+            fail BadSuite { reason: "YugabyteDB liveReplicas.numReplicas is $replicas, expected 3" }
+        }
+        result.checks.push("YugabyteDB universe config confirmed 3 live replicas")
+    }
+    if rivals_key_order_sql(db) is .Some(sql) {
+        let load = rivals_container(project, "load")
+        let _ = rivals_psql_query(load, db, sql, DOCKER_SECONDS)?
+        let hashed = rivals_psql_query(load, db, "SHOW yb_use_hash_splitting_by_default", DOCKER_SECONDS)?.trim().clone()
+        if hashed != "off" {
+            fail BadSuite { reason: "yb_use_hash_splitting_by_default is $hashed in a new session, expected off" }
+        }
+        result.checks.push("a new session has yb_use_hash_splitting_by_default = off")
+    }
+}
+
+priv fn rivals_read_version(project: str, db: RivalsDatabase) -> str needs { std.sys.Process } fails { BadSuite } {
+    let load = rivals_container(project, "load")
+    let sql_version: str = try {
+        let out = rivals_psql_query(load, db, "SELECT version()", DOCKER_SECONDS)?.trim().clone()
+        if out.is_empty() {
+            rivals_psql_query(load, db, "SHOW server_version", DOCKER_SECONDS)?.trim().clone()
+        } else {
+            out
+        }
+    } catch { BadSuite { .. } => rivals_psql_query(load, db, "SHOW server_version", DOCKER_SECONDS)?.trim().clone() }
+    if rivals_db_is_tenax(db) {
+        let fdb = run_docker(docker_command(["exec", rivals_container(project, "fdb-1"), "fdbserver", "--version"]))
+        let fdb_line = if fdb.problem is .None && fdb.out.lines().len() > 0 { fdb.out.lines()[0].trim().clone() } else { "unknown" }
+        return "$sql_version; $fdb_line"
+    }
+    sql_version
+}
+
+priv fn rivals_run_kv(project: str, db: RivalsDatabase, plan: RivalsPlan, mut result: RivalsDatabaseResult)
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadSuite }
+{
+    let load = rivals_container(project, "load")
+    say("  KV: loading ${plan.rows} rows into ${rivals_db_label(db)}")?
+    let load_cmd = rivals_docker_with_timeout([
+        "exec",
+        "--env", "PGHOST=address",
+        "--env", "PGUSER=${rivals_db_user(db)}",
+        "--env", "PGDATABASE=${rivals_db_database(db)}",
+        load.clone(), "bash", "/bench/load_kv.sh", "${plan.rows}",
+    ], RIVALS_LOAD_SECONDS)
+    let _ = rivals_run_docker(load_cmd)?
+
+    let expected_writes: u64 = 0
+    let loaded_check = rivals_psql_query(load, db, "SELECT count(*), sum(n) FROM kv", RIVALS_CHECK_KV_SECONDS)?
+    if rivals_judge_kv(loaded_check, plan.rows, expected_writes) is .Some(why) {
+        fail BadSuite { reason: "after loading KV: $why" }
+    }
+
+    for read_percent in RIVALS_KV_READ_PERCENTS {
+        let mix = RivalsKvMix { read_percent }
+        for round in 0..plan.rounds {
+            say("  KV $read_percent% reads, round ${round + 1} of ${plan.rounds}")?
+            let args: Vec<str> = ["exec", load.clone()]
+            args.append_move(rivals_kv_pgbench_args(db, read_percent, plan.rows, plan.clients, plan.seconds, "/tmp/kv"))
+            let pgbench_out = rivals_run_docker(rivals_docker_with_timeout(args, plan.seconds + 600))?
+            let log_out = rivals_run_docker(rivals_docker_with_timeout(["exec", load.clone(), "bash", "/bench/read_log.sh", "/tmp/kv"], 600))?
+            let kv_round = rivals_build_kv_round(pgbench_out, log_out, read_percent)?
+            expected_writes += kv_round.confirmed_writes
+            let check_out = rivals_psql_query(load, db, "SELECT count(*), sum(n) FROM kv", RIVALS_CHECK_KV_SECONDS)?
+            if rivals_judge_kv(check_out, plan.rows, expected_writes) is .Some(why) {
+                fail BadSuite { reason: "after KV $read_percent% reads round ${round + 1}: $why" }
+            }
+            say(
+                "    ${kv_round.tps} tps, p50 ${bench_ms(kv_round.p50_us)} ms, p95 ${bench_ms(kv_round.p95_us)} ms, p99 ${bench_ms(kv_round.p99_us)} ms, ${kv_round.retried} retried (${kv_round.retries} retries), ${kv_round.confirmed_writes} confirmed writes",
+            )?
+            mix.rounds.push(kv_round)
+        }
+        result.kv.push(mix)
+    }
+    result.checks.push("KV count(*) = ${plan.rows} and sum(n) = $expected_writes matched after load and after every round")
+}
+
+priv fn rivals_run_ycsb(project: str, db: RivalsDatabase, plan: RivalsPlan, mut result: RivalsDatabaseResult)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadSuite }
+{
+    let load = rivals_container(project, "load")
+    let ycsb = rivals_container(project, "ycsb")
+    say("  YCSB: loading ${plan.rows} rows into ${rivals_db_label(db)}")?
+    let load_xml = rivals_ycsb_xml(db, .A, plan.rows, plan.clients, plan.seconds)
+    rivals_copy_text(ycsb, "/tmp/ycsb.xml", "rivals-ycsb.xml", load_xml)?
+    let load_cmd = rivals_docker_with_timeout([
+        "exec", ycsb.clone(), "java", "-cp", "benchbase.jar:hsqldb-2.7.4.jar",
+        "com.oltpbenchmark.DBWorkload", "-b", "ycsb", "-c", "/tmp/ycsb.xml",
+        "--create=true", "--load=true", "--execute=false", "-d", "/tmp/results",
+    ], RIVALS_LOAD_SECONDS)
+    let _ = rivals_run_docker(load_cmd)?
+
+    let total_inserts: u64 = 0
+    let lost_keys_possible = false
+    for workload in RIVALS_YCSB_WORKLOADS {
+        let name = rivals_ycsb_name(workload)
+        let slug = rivals_ycsb_slug(workload)
+        let xml = rivals_ycsb_xml(db, workload, plan.rows, plan.clients, plan.seconds)
+        rivals_copy_text(ycsb, "/tmp/ycsb.xml", "rivals-ycsb.xml", xml)?
+        let item = RivalsYcsbResult { workload: name.clone() }
+        for round in 0..plan.rounds {
+            let run_name = "$slug-${round + 1}"
+            say("  YCSB $name, round ${round + 1} of ${plan.rounds}")?
+            let exec_cmd = rivals_docker_with_timeout([
+                "exec", ycsb.clone(), "java", "-cp", "benchbase.jar:hsqldb-2.7.4.jar",
+                "com.oltpbenchmark.DBWorkload", "-b", "ycsb", "-c", "/tmp/ycsb.xml",
+                "--create=false", "--load=false", "--execute=true",
+                "-d", "/tmp/results-$run_name", "--json-histograms", "/tmp/histograms-$run_name.json",
+            ], plan.seconds + 600)
+            let _ = rivals_run_docker(exec_cmd)?
+            let summary_out = rivals_run_docker(docker_command([
+                "exec", ycsb.clone(), "sh", "-c", "cat /tmp/results-$run_name/ycsb_*.summary.json",
+            ]))?
+            let histograms_out = rivals_run_docker(docker_command([
+                "exec", ycsb.clone(), "cat", "/tmp/histograms-$run_name.json",
+            ]))?
+            let ycsb_round = rivals_read_ycsb(summary_out, histograms_out)?
+            total_inserts += ycsb_round.completed_inserts
+            if workload == .E && ycsb_round.rejected + ycsb_round.aborted + ycsb_round.unexpected > 0 { lost_keys_possible = true }
+            say(
+                "    ${ycsb_round.throughput} req/s, p50 ${bench_ms(ycsb_round.p50_us)} ms, p95 ${bench_ms(ycsb_round.p95_us)} ms, p99 ${bench_ms(ycsb_round.p99_us)} ms, ${ycsb_round.rejected} rejected, ${ycsb_round.aborted} aborted, ${ycsb_round.unexpected} unexpected",
+            )?
+            item.rounds.push(ycsb_round)
+        }
+        let expected_count = plan.rows + total_inserts
+        let check_out = rivals_psql_query(load, db, RIVALS_YCSB_CHECK_SQL, RIVALS_CHECK_YCSB_SECONDS)?
+        if rivals_judge_ycsb(check_out, expected_count, lost_keys_possible) is .Some(why) {
+            fail BadSuite { reason: "after YCSB $name: $why" }
+        }
+        result.ycsb.push(item)
+    }
+    result.checks.push("YCSB usertable count (${plan.rows + total_inserts}), key range and all 10 field lengths matched after every workload")
+}
+
+priv fn rivals_run_check_script(load_container: str, db: RivalsDatabase, sql: str, is_ordered: bool) -> DockerAnswer
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, BadSuite }
+{
+    rivals_copy_text(load_container, "/tmp/check.sql", "rivals-check.sql", "$sql;\n")?
+    let order = if is_ordered { "ordered" } else { "unordered" }
+    let cmd = rivals_docker_with_timeout([
+        "exec",
+        "--env", "PGHOST=address",
+        "--env", "PGPORT=5432",
+        "--env", "PGUSER=${rivals_db_user(db)}",
+        "--env", "PGDATABASE=${rivals_db_database(db)}",
+        load_container.clone(), "bash", "/bench/check_statement.sh", "/tmp/check.sql", order,
+    ], PGBENCH_SECONDS)
+    run_docker(cmd)
+}
+
+priv fn rivals_prepare_writes(load_container: str, db: RivalsDatabase, work: BenchWork, first_run: u64, runs: u64)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, BadSuite }
+{
+    let lines: Vec<str> = []
+    for run in first_run..first_run + runs {
+        let prep = bench_preparation(work, run)
+        if !prep.is_empty() { lines.push("$prep;") }
+    }
+    if lines.is_empty() { return }
+    let text = "${std.text.join(lines, "\n")}\n"
+    rivals_copy_text(load_container, "/tmp/prep.sql", "rivals-prep.sql", text)?
+    rivals_psql_file(load_container, db, "/tmp/prep.sql", 300)?
+}
+
+priv fn rivals_run_statements(project: str, db: RivalsDatabase, plan: RivalsPlan, mut result: RivalsDatabaseResult)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadSuite }
+{
+    let load = rivals_container(project, "load")
+    say("  Statements: loading ${plan.statement_rows} rows into ${rivals_db_label(db)}")?
+    let setup_lines: Vec<str> = ["$stmt;" for stmt in bench_setup(plan.statement_rows)]
+    rivals_copy_text(load, "/tmp/setup.sql", "rivals-setup.sql", "${std.text.join(setup_lines, "\n")}\n")?
+    rivals_psql_file(load, db, "/tmp/setup.sql", RIVALS_LOAD_SECONDS)?
+    match db {
+        .Postgres => { let _ = rivals_psql_query(load, db, "VACUUM ANALYZE", RIVALS_LOAD_SECONDS)? },
+        .Cockroach | .Yugabyte | .YugabyteRange => { let _ = rivals_psql_query(load, db, "ANALYZE bench_rows", RIVALS_LOAD_SECONDS)? },
+        .TenaxRocksdb | .TenaxSsd => (),
+    }
+
+    let target = PgbenchTarget {
+        container: load.clone(),
+        server: ["--host", "address", "--port", "5432", "--username", rivals_db_user(db)],
+        database: rivals_db_database(db),
+    }
+
+    for group in RIVALS_STATEMENT_GROUPS {
+        say("  Statements: ${bench_group_name(group)}")?
+        for work in bench_works(group) {
+            let name = bench_name(work)
+            let full_sql = bench_sql(work, 0, plan.statement_rows)
+            let short_sql = full_sql[0..std.num.min<u64>(BENCH_SHOWN_SQL, full_sql.len())].clone()
+            rivals_prepare_writes(load, db, work, 0, 1)?
+            let answer = rivals_run_check_script(load, db, full_sql, bench_is_ordered(work))?
+            if answer.problem is .Some(problem) {
+                let err_text = answer.err.trim().clone()
+                let refused = if err_text.is_empty() { problem.clone() } else { err_text }
+                say("    $name: refused ($refused)")?
+                result.statements.push(RivalsStatement { name, sql: short_sql, problem: refused })
+                continue
+            }
+            let checked = rivals_read_statement_check(answer.out)?
+            let runs = bench_runs_that_fit(work, checked.time_us)
+            let times: Vec<u64> = []
+            for round in 0..plan.rounds {
+                let first_run = 1 + round * BENCH_RUNS_PER_ROUND
+                if bench_is_write(work) {
+                    rivals_prepare_writes(load, db, work, first_run, runs)?
+                }
+                let script = bench_script(work, first_run, runs, plan.statement_rows)
+                let round_times = pgbench_times(target, script, first_run, runs)?
+                times.append_move(move round_times)
+            }
+            let side = BenchSide { times_us: times.clone(), rows: checked.rows, problem: "" }
+            say("    $name: ${bench_side_cell(side)} ms (${checked.rows} rows, ${times.len()} runs)")?
+            result.statements.push(RivalsStatement {
+                name,
+                sql: short_sql,
+                times_us: times,
+                rows: checked.rows,
+                checksum: checked.checksum,
+                problem: "",
+            })
+        }
+    }
+
+    let written_answer = rivals_run_check_script(load, db, "SELECT * FROM bench_written ORDER BY id", true)?
+    if written_answer.problem is .Some(problem) {
+        fail BadSuite { reason: "reading bench_written failed: $problem" }
+    }
+    let written = rivals_read_statement_check(written_answer.out)?
+    result.written = .Some(RivalsWrittenCheck { rows: written.rows, checksum: written.checksum.clone(), problem: "" })
+    result.checks.push("bench_written returned ${written.rows} rows (md5 ${written.checksum})")
+}
+
+priv fn rivals_collect_tool_versions(
+    project: str,
+    with_ycsb: bool,
+    mut pgbench_ver: str,
+    mut psql_ver: str,
+    mut java_ver: str,
+)
+    needs { std.sys.Process }
+{
+    let load = rivals_container(project, "load")
+    if pgbench_ver.is_empty() {
+        let out = run_docker(docker_command(["exec", load.clone(), "pgbench", "--version"]))
+        if out.problem is .None && out.out.lines().len() > 0 { pgbench_ver = out.out.lines()[0].trim().clone() }
+    }
+    if psql_ver.is_empty() {
+        let out = run_docker(docker_command(["exec", load, "psql", "--version"]))
+        if out.problem is .None && out.out.lines().len() > 0 { psql_ver = out.out.lines()[0].trim().clone() }
+    }
+    if with_ycsb && java_ver.is_empty() {
+        let ycsb = rivals_container(project, "ycsb")
+        let out = run_docker(docker_command(["exec", ycsb, "java", "--version"]))
+        if out.problem is .None && out.out.lines().len() > 0 { java_ver = out.out.lines()[0].trim().clone() }
+    }
+}
+
+priv fn rivals_measure_database(
+    project: str,
+    db: RivalsDatabase,
+    plan: RivalsPlan,
+    disk: str,
+    cpus: RivalsCpuSets,
+    mut pgbench_ver: str,
+    mut psql_ver: str,
+    mut java_ver: str,
+) -> RivalsDatabaseResult
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let with_ycsb = rivals_wants_ycsb(plan.only)
+    let nodes = rivals_db_nodes(db)
+    let result = RivalsDatabaseResult {
+        name: rivals_db_name(db),
+        label: rivals_db_label(db),
+        engine: rivals_db_engine(db),
+        isolation: rivals_db_isolation(db),
+        nodes,
+        copies: nodes,
+    }
+
+    say("Starting ${result.label} as $project")?
+    let failed: Option<str> = try {
+        let _ = rivals_run_docker(rivals_compose_up_command(project, db, with_ycsb, disk, plan.program_dir, cpus))?
+        rivals_init_cluster(project, db, mut result)?
+        result.version = rivals_read_version(project, db)?
+        rivals_collect_tool_versions(project, with_ycsb, mut pgbench_ver, mut psql_ver, mut java_ver)
+        say("  ${result.label} ready: ${result.version}")?
+        if rivals_wants_kv(plan.only) {
+            rivals_run_kv(project, db, plan, mut result)?
+        }
+        if with_ycsb {
+            rivals_run_ycsb(project, db, plan, mut result)?
+        }
+        if rivals_wants_statements(plan.only) {
+            rivals_run_statements(project, db, plan, mut result)?
+        }
+        .None
+    } catch {
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { path, kind } => .Some("$path: $kind"),
+    }
+
+    if failed is .Some(reason) {
+        result.problem = reason.clone()
+        std.sys.Stdio.eprintln("${result.label} FAILED: $reason")
+        let logs = rivals_cluster_logs(project, db, with_ycsb, disk, plan.program_dir, cpus)
+        say("\n## last lines of the logs of ${result.label}\n$logs\n") ?? ()
+    }
+
+    say("Taking down ${result.label} ($project)")?
+    if rivals_lower(project, disk, plan.program_dir, cpus) is .Some(problem) {
+        std.sys.Stdio.eprintln("teardown of $project failed: $problem")
+        if result.problem.is_empty() { result.problem = "teardown failed: $problem" }
+    }
+    result
+}
+
+priv fn rivals_facts(
+    plan: RivalsPlan,
+    load: f64,
+    processors: str,
+    disk: str,
+    cpus: RivalsCpuSets,
+    pgbench_ver: str,
+    psql_ver: str,
+    java_ver: str,
+) -> Vec<BenchFact>
+    needs { std.sys.Fs }
+{
+    let pgbench_shown = if pgbench_ver.is_empty() { "unknown" } else { pgbench_ver.clone() }
+    let psql_shown = if psql_ver.is_empty() { "unknown" } else { psql_ver.clone() }
+    let tools = "pgbench: $pgbench_shown; psql: $psql_shown; HAProxy $RIVALS_HAPROXY_VERSION"
+    if rivals_wants_ycsb(plan.only) {
+        tools.push("; BenchBase commit $RIVALS_BENCHBASE_COMMIT")
+        if !java_ver.is_empty() { tools.push(" ($java_ver)") }
+    }
+    let facts: Vec<BenchFact> = []
+    for (name, value) in [
+        ("Processor", "$processors × ${bench_field_of("/proc/cpuinfo", "model name")}"),
+        ("Memory", bench_field_of("/proc/meminfo", "MemTotal")),
+        ("Load of the machine before the run", "$load"),
+        ("Disk device", "$disk (125 MB/s and 3,000 IOPS read and write cap per node)"),
+        ("Node sizes", "8 GB RAM per node (Tenax: FoundationDB 5.5 GB + Tenax 2.5 GB); CPUs: node 1=${cpus.node1}, node 2=${cpus.node2}, node 3=${cpus.node3}, proxy and load=${cpus.rest}"),
+        ("Workload sizes", "KV/YCSB rows=${plan.rows}, statement rows=${plan.statement_rows}, rounds=${plan.rounds}, seconds=${plan.seconds}, clients=${plan.clients}"),
+        ("Tools", tools),
+    ] {
+        facts.push(BenchFact { name: name.clone(), value: value.clone() })
+    }
+    facts
+}
+
+pub fn run_bench_cluster(options: BenchClusterOptions) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite, NotReady, Unchecked }
+{
+    let plan = rivals_plan(options)?
+    let needs_tenax = plan.databases.any({ db => rivals_db_is_tenax(db) })
+    if needs_tenax {
+        for path in [options.tenax.clone(), TENAX_FDB_LIBRARY] {
+            if !std.sys.Fs.exists(path)? {
+                fail BadSuite { reason: "$path is missing" }
+            }
+        }
+    }
+
+    let commit = bench_commit(options.tenax)?
+    let load = bench_load_average(read_process_file("/proc/loadavg") ?? "") ?? 0.0
+    let processors_text = bench_first_line("nproc", [])
+    let processors = std.num.parse_u64(processors_text) ?? 0
+    let cpus = rivals_cpu_sets(processors, plan.is_small)?
+
+    if !plan.is_draft && bench_is_busy(load, processors_text) {
+        fail BadSuite {
+            reason: "the machine is busy: its load is $load, and more than a quarter of its $processors_text processors gives numbers that cannot be compared. Stop other work, or use --draft, which saves nothing",
+        }
+    }
+    if !plan.is_draft && commit.ends_with("-changed") {
+        fail BadSuite {
+            reason: "the checkout of ${options.tenax} has uncommitted changes, so nobody could repeat this run. Commit and build first, or use --draft, which saves nothing",
+        }
+    }
+
+    std.sys.Fs.make_dir_all("testkit/out")?
+    let disk = rivals_find_disk()?
+    sweep_stacks(RIVALS_STACK_PREFIX, { project => rivals_lower(project, disk, plan.program_dir, cpus) })?
+
+    let began = std.time.format_rfc3339(std.sys.Clock.wall())
+    let command = "testkit ${std.text.join(std.os.args(), " ")}"
+    let pgbench_ver = ""
+    let psql_ver = ""
+    let java_ver = ""
+    let results: Vec<RivalsDatabaseResult> = []
+    let has_failure = false
+
+    for db in plan.databases {
+        let free = large_free_disk_bytes()?
+        if free < RIVALS_MIN_FREE_DISK_BYTES {
+            fail BadSuite {
+                reason: "testkit bench-cluster needs at least 20.0 GB free below testkit/out before ${rivals_db_label(db)}, but only ${large_show_gb(free)} are free",
+            }
+        }
+        let project = "$RIVALS_STACK_PREFIX${std.sys.Process.pid()}"
+        let db_result = rivals_measure_database(
+            project, db, plan, disk, cpus, mut pgbench_ver, mut psql_ver, mut java_ver,
+        )?
+        if !db_result.problem.is_empty() { has_failure = true }
+        results.push(db_result)
+    }
+
+    let facts = rivals_facts(plan, load, processors_text, disk, cpus, pgbench_ver, psql_ver, java_ver)
+    if rivals_wants_statements(plan.only) {
+        let mismatches = rivals_judge_statements(results)
+        if !mismatches.is_empty() {
+            has_failure = true
+            for mismatch in mismatches { say("DIFFERENT ANSWERS: $mismatch")? }
+        } else if !has_failure {
+            facts.push(BenchFact {
+                name: "Statement comparison",
+                value: "every answering database agreed on every statement checksum and bench_written",
+            })
+        }
+    }
+
+    let run = RivalsRun { began, commit, command, facts, databases: results }
+    if has_failure {
+        say("a check failed, so nothing is saved")?
+        return 1
+    }
+    match rivals_save(BENCH_DOCUMENTS, run, plan.is_draft, has_failure)? {
+        .Some(path) => say("wrote $path: fill in what to improve next")?,
+        .None => say("draft run, so nothing is saved")?,
+    }
+    0
+}

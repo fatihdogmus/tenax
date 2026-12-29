@@ -1,0 +1,506 @@
+namespace testkit
+
+const MOVING_CONNECT_SECONDS: u64 = 10
+const MOVING_SETUP_TIMEOUT_MS: u64 = 60_000
+const MOVING_WRITER_TIMEOUT_MS: u64 = 60_000
+const MOVING_READ_TIMEOUT_MS: u64 = 300_000
+const MOVING_WRITER_RUN: u64 = 0
+const MOVING_WRITER_PAUSE: u64 = 1
+const MOVING_WRITER_STOP: u64 = 2
+const MOVING_PAUSE_POLL_MS: i64 = 20
+const MOVING_RECONNECT_WAIT_MS: i64 = 100
+const MOVING_READY_SECONDS: u64 = 120
+const MOVING_MAX_ORDER_PROBLEMS: u64 = 20
+
+pub fn moving_connect(port: u64, timeout_ms: u64) -> ReplayClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    provide { WireNet.Tcp(WireTarget { port, timeout: MOVING_CONNECT_SECONDS }) } {
+        replay_connect("postgres", "postgres", timeout_ms)?
+    }
+}
+
+pub fn moving_query(mut client: ReplayClient, sql: str) -> ReplayAnswer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    provide { WireNet.Tcp(WireTarget {}) } { replay_query(mut client, sql)? }
+}
+
+pub fn moving_close(client: ReplayClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { WireNet.Tcp(WireTarget {}) } { replay_close(client) }
+}
+
+priv fn moving_must(mut client: ReplayClient, sql: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let answer = moving_query(mut client, sql)?
+    if !answer.code.is_empty() { fail BadSuite { reason: "$sql: ${answer.code} ${answer.message}" } }
+}
+
+pub fn moving_wait_sql_ready(port: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { NotReady }
+{
+    let deadline = std.sys.Clock.now() + MOVING_READY_SECONDS * NS_PER_SECOND
+    let last_problem = "not tried yet"
+    while std.sys.Clock.now() < deadline {
+        let tried: Result<(), BadSuite> = try {
+            let client = moving_connect(port, 5_000)?
+            defer moving_close(client)
+            let answer = moving_query(mut client, "SELECT 1")?
+            if !answer.code.is_empty() {
+                fail BadSuite { reason: "SELECT 1: ${answer.code} ${answer.message}" }
+            }
+            ()
+        }
+        match tried {
+            .Ok(_) => return,
+            .Err(BadSuite { reason }) => { last_problem = reason },
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail NotReady { reason: "Tenax through HAProxy was not ready in $MOVING_READY_SECONDS s: $last_problem" }
+}
+
+pub fn moving_create_tables(port: u64, seed: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let client = moving_connect(port, MOVING_SETUP_TIMEOUT_MS)?
+    defer moving_close(client)
+    moving_must(mut client, "CREATE TABLE orders (id bigint PRIMARY KEY, customer int NOT NULL, note text NOT NULL)")?
+    moving_must(mut client, "CREATE INDEX orders_customer ON orders (customer, note)")?
+    moving_must(mut client, "CREATE TABLE confirmed (writer int, number int, payload text NOT NULL, PRIMARY KEY (writer, number))")?
+    let shared_note = moving_order_note(MOVING_SHARED_ORDER_ID, seed)
+    moving_must(mut client, "INSERT INTO orders (id, customer, note) VALUES ($MOVING_SHARED_ORDER_ID, 0, '$shared_note')")?
+}
+
+priv fn moving_load_worker(
+    port: u64,
+    total_batches: u64,
+    seed: u64,
+    next_batch: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<bool>,
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let client = try { moving_connect(port, MOVING_SETUP_TIMEOUT_MS)? } catch {
+        BadSuite { reason } => {
+            failed.store(true, std.sync.Ordering.Release)
+            return .Err(reason)
+        },
+    }
+    defer moving_close(client)
+    while !failed.load(std.sync.Ordering.Acquire) {
+        let batch = next_batch.fetch_add(1, std.sync.Ordering.Relaxed)
+        if batch >= total_batches { return .Ok(()) }
+        let sql = orders_batch_insert_sql(batch, seed)
+        while !failed.load(std.sync.Ordering.Acquire) {
+            let answer = try { moving_query(mut client, sql)? } catch {
+                BadSuite { reason } => {
+                    failed.store(true, std.sync.Ordering.Release)
+                    return .Err("loading batch $batch: $reason")
+                },
+            }
+            if answer.code.is_empty() { break }
+            if answer.code != "40001" {
+                failed.store(true, std.sync.Ordering.Release)
+                return .Err("loading batch $batch: ${answer.code} ${answer.message}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn moving_load_orders(port: u64, small: bool, seed: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
+    fails { BadSuite }
+{
+    let total_batches = orders_batch_count(small)
+    let next_batch = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<bool>(false)
+    let results = std.tasks.for_n_bounded(MOVING_LOAD_WORKERS, MOVING_LOAD_WORKERS, |_: u64| -> Result<(), str> {
+        moving_load_worker(port, total_batches, seed, next_batch, failed)
+    })
+    for result in results {
+        if result is .Err(reason) { fail BadSuite { reason: reason.clone() } }
+    }
+}
+
+priv struct MovingWriterConn {
+    client: ReplayClient
+    is_open: bool
+}
+
+priv fn moving_writer_open(
+    port: u64,
+    control: std.sync.Atomic<u64>,
+    mut attempts: Vec<MovingAttempt>,
+    writer: i32,
+    step: std.sync.Atomic<u64>,
+) -> Option<MovingWriterConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    while control.load(std.sync.Ordering.Acquire) != MOVING_WRITER_STOP {
+        match try moving_connect(port, MOVING_WRITER_TIMEOUT_MS) {
+            .Ok(client) => return .Some(MovingWriterConn { client, is_open: true }),
+            .Err(BadSuite { reason }) => {
+                attempts.push(MovingAttempt {
+                    writer,
+                    step: step.load(std.sync.Ordering.Acquire),
+                    ended_at: std.sys.Clock.now(),
+                    kind: .SharedUpdate,
+                    end: .ConnectionBroken(reason),
+                })
+                std.sys.Clock.sleep(std.time.millis(MOVING_RECONNECT_WAIT_MS))
+            },
+        }
+    }
+    .None
+}
+
+priv fn moving_writer_reconnect(
+    mut conn: MovingWriterConn,
+    port: u64,
+    control: std.sync.Atomic<u64>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if conn.is_open {
+        moving_close(conn.client)
+        conn.is_open = false
+    }
+    while control.load(std.sync.Ordering.Acquire) != MOVING_WRITER_STOP {
+        if (try moving_connect(port, MOVING_WRITER_TIMEOUT_MS)) is .Ok(client) {
+            conn.client = client
+            conn.is_open = true
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(MOVING_RECONNECT_WAIT_MS))
+    }
+    false
+}
+
+priv fn moving_writer_rollback(mut conn: MovingWriterConn, port: u64, control: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if (try moving_query(mut conn.client, "ROLLBACK")) is .Ok(_) { return true }
+    moving_writer_reconnect(mut conn, port, control)
+}
+
+priv fn moving_end_of_code(code: str) -> MovingEnd {
+    if code == "08007" { .UnknownState(code.clone()) } else { .Refused(code.clone()) }
+}
+
+priv fn moving_insert_sql(writer: i32, number: i32, seed: u64) -> str {
+    "INSERT INTO confirmed (writer, number, payload) VALUES ($writer, $number, '${confirmed_payload(writer, number, seed)}')"
+}
+
+priv fn moving_statements(writer: i32, kind: MovingWriteKind, seed: u64) -> Vec<str> {
+    match kind {
+        .SingleInsert(number) => [moving_insert_sql(writer, number, seed)],
+        .PairInsert { first, second } => [
+            "BEGIN", moving_insert_sql(writer, first, seed), moving_insert_sql(writer, second, seed), "COMMIT",
+        ],
+        .SharedUpdate => ["BEGIN", "UPDATE orders SET customer = customer + 1 WHERE id = $MOVING_SHARED_ORDER_ID", "COMMIT"],
+    }
+}
+
+priv fn moving_try_once(mut client: ReplayClient, statements: Vec<str>) -> MovingEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    for sql in statements {
+        let answer = moving_query(mut client, sql) catch { BadSuite { reason } => return .ConnectionBroken(reason) }
+        if !answer.code.is_empty() { return moving_end_of_code(answer.code) }
+        if sql == "COMMIT" && answer.tag != "COMMIT" { return .Refused("unexpected tag ${answer.tag}") }
+    }
+    .Confirmed
+}
+
+priv fn moving_write(
+    mut conn: MovingWriterConn,
+    port: u64,
+    writer: i32,
+    kind: MovingWriteKind,
+    seed: u64,
+    control: std.sync.Atomic<u64>,
+    step: std.sync.Atomic<u64>,
+    mut attempts: Vec<MovingAttempt>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let statements = moving_statements(writer, kind, seed)
+    while true {
+        let current_step = step.load(std.sync.Ordering.Acquire)
+        let end = moving_try_once(mut conn.client, statements)
+        attempts.push(MovingAttempt { writer, step: current_step, ended_at: std.sys.Clock.now(), kind, end: end.clone() })
+        match end {
+            .Confirmed => return true,
+            .UnknownState(_) | .ConnectionBroken(_) => return moving_writer_reconnect(mut conn, port, control),
+            .Refused(code) => {
+                if statements.len() > 1 && !moving_writer_rollback(mut conn, port, control) { return false }
+                if code != "40001" || control.load(std.sync.Ordering.Acquire) != MOVING_WRITER_RUN { return true }
+            },
+        }
+    }
+    true
+}
+
+pub fn moving_run_writer(
+    port: u64,
+    writer: i32,
+    seed: u64,
+    control: std.sync.Atomic<u64>,
+    step: std.sync.Atomic<u64>,
+    parked: std.sync.Atomic<u64>,
+) -> Vec<MovingAttempt>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    defer { let _ = parked.fetch_add(1, std.sync.Ordering.AcqRel) }
+    let attempts: Vec<MovingAttempt> = []
+    let .Some(conn) = moving_writer_open(port, control, mut attempts, writer, step) else { return attempts }
+    let next_number: i32 = 1
+    let turn: u64 = (writer.cast_unsigned().to_u64() + seed) % 3
+    while control.load(std.sync.Ordering.Acquire) != MOVING_WRITER_STOP {
+        if control.load(std.sync.Ordering.Acquire) == MOVING_WRITER_PAUSE {
+            let _ = parked.fetch_add(1, std.sync.Ordering.AcqRel)
+            while control.load(std.sync.Ordering.Acquire) == MOVING_WRITER_PAUSE {
+                std.sys.Clock.sleep(std.time.millis(MOVING_PAUSE_POLL_MS))
+            }
+            let _ = parked.fetch_sub(1, std.sync.Ordering.AcqRel)
+            if control.load(std.sync.Ordering.Acquire) == MOVING_WRITER_STOP { break }
+        }
+        let kind: MovingWriteKind = match turn % 3 {
+            0 => .SingleInsert(next_number),
+            1 => .PairInsert { first: next_number, second: next_number + 1 },
+            _ => .SharedUpdate,
+        }
+        next_number += 2
+        turn += 1
+        if !moving_write(mut conn, port, writer, kind, seed, control, step, mut attempts) { break }
+    }
+    if conn.is_open { moving_close(conn.client) }
+    attempts
+}
+
+pub fn moving_delete_one_confirmed(port: u64, attempts: Vec<MovingAttempt>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    for attempt in attempts {
+        if !(attempt.end is .Confirmed) { continue }
+        let number: Option<i32> = match attempt.kind {
+            .SingleInsert(n) => .Some(n),
+            .PairInsert { first, .. } => .Some(first),
+            .SharedUpdate => .None,
+        }
+        if number is .Some(n) {
+            let client = moving_connect(port, MOVING_SETUP_TIMEOUT_MS)?
+            defer moving_close(client)
+            moving_must(mut client, "DELETE FROM confirmed WHERE writer = ${attempt.writer} AND number = $n")?
+            return
+        }
+    }
+}
+
+priv fn moving_parse_u64_cell(answer: ReplayAnswer, what: str) -> u64 fails { BadSuite } {
+    if !answer.code.is_empty() { fail BadSuite { reason: "$what: ${answer.code} ${answer.message}" } }
+    if answer.rows.len() != 1 || answer.rows[0].len() != 1 {
+        fail BadSuite { reason: "$what returned ${answer.rows.len()} rows" }
+    }
+    let text = answer.rows[0][0].clone() ?? fail BadSuite { reason: "$what returned NULL" }
+    std.num.parse_u64(text) ?? fail BadSuite { reason: "$what returned \"$text\"" }
+}
+
+priv fn moving_parse_confirmed_rows(rows: Vec<Vec<Option<str>>>, mut problems: Vec<str>) -> Vec<ConfirmedRow> {
+    let out: Vec<ConfirmedRow> = []
+    for row in rows {
+        if row.len() != 3 {
+            problems.push("confirmed row has ${row.len()} columns")
+            continue
+        }
+        let w_text = row[0].clone() ?? ""
+        let n_text = row[1].clone() ?? ""
+        let payload = row[2].clone() ?? ""
+        let parsed_writer: Option<i32> = try { .Some(std.num.parse_i32(w_text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(writer) = parsed_writer else {
+            problems.push("bad writer \"$w_text\"")
+            continue
+        }
+        let parsed_number: Option<i32> = try { .Some(std.num.parse_i32(n_text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(number) = parsed_number else {
+            problems.push("bad number \"$n_text\"")
+            continue
+        }
+        out.push(ConfirmedRow { writer, number, payload })
+    }
+    out
+}
+
+pub fn moving_check_confirmed(port: u64, attempts: Vec<MovingAttempt>, seed: u64, mut table: LoadTable)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let client = moving_connect(port, MOVING_READ_TIMEOUT_MS)?
+    defer moving_close(client)
+    let problems: Vec<str> = []
+    let total_confirmed: u64 = 0
+    let total_read: u64 = 0
+    let total_in_db = moving_parse_u64_cell(moving_query(mut client, "SELECT count(*) FROM confirmed")?, "count confirmed")?
+
+    let outside = moving_query(
+        mut client,
+        "SELECT writer, number, payload FROM confirmed WHERE writer < 1 OR writer > $MOVING_WRITERS",
+    )?
+    if !outside.code.is_empty() { fail BadSuite { reason: "reading confirmed outside writers: ${outside.code} ${outside.message}" } }
+    for row in moving_parse_confirmed_rows(outside.rows, mut problems) {
+        total_read += 1
+        problems.push("unexpected row (${row.writer}, ${row.number}) outside writers 1..$MOVING_WRITERS")
+    }
+
+    for writer in 1..=MOVING_WRITERS {
+        let writer_id = writer.to_i32()
+        let writer_attempts = [attempt.clone() for attempt in attempts if attempt.writer == writer_id]
+        let confirmed_attempts = confirmed_attempts_of(writer_attempts, seed)
+        total_confirmed += confirmed_attempts.count({ attempt => attempt.end is .Confirmed })
+
+        let writer_rows: Vec<ConfirmedRow> = []
+        let low = moving_query(
+            mut client,
+            "SELECT writer, number, payload FROM confirmed WHERE writer = $writer_id AND number < 1",
+        )?
+        if !low.code.is_empty() { fail BadSuite { reason: "reading low confirmed for writer $writer_id: ${low.code} ${low.message}" } }
+        writer_rows.append_move(moving_parse_confirmed_rows(low.rows, mut problems))
+
+        let max_ans = moving_query(mut client, "SELECT max(number) FROM confirmed WHERE writer = $writer_id")?
+        if !max_ans.code.is_empty() { fail BadSuite { reason: "max confirmed for writer $writer_id: ${max_ans.code} ${max_ans.message}" } }
+        if max_ans.rows.len() == 1 && max_ans.rows[0].len() == 1 {
+            if max_ans.rows[0][0].clone() is .Some(max_text) {
+                let max_num = std.num.parse_i64(max_text) ?? fail BadSuite { reason: "bad max(number) \"$max_text\"" }
+                let lo: i64 = 1
+                while lo <= max_num {
+                    let hi = lo + MOVING_SLICE_ROWS.to_i64()
+                    let slice = moving_query(
+                        mut client,
+                        "SELECT writer, number, payload FROM confirmed WHERE writer = $writer_id AND number >= $lo AND number < $hi ORDER BY number",
+                    )?
+                    if !slice.code.is_empty() {
+                        fail BadSuite { reason: "reading confirmed slice [$lo, $hi) for writer $writer_id: ${slice.code} ${slice.message}" }
+                    }
+                    writer_rows.append_move(moving_parse_confirmed_rows(slice.rows, mut problems))
+                    lo = hi
+                }
+            }
+        }
+        total_read += writer_rows.len()
+        problems.append_move(confirmed_row_problems(confirmed_attempts, writer_rows))
+    }
+    if total_read != total_in_db {
+        problems.push("read $total_read confirmed rows in slices, but count(*) was $total_in_db")
+    }
+    judge_confirmed_summary(mut table, total_confirmed, total_read, problems)
+}
+
+pub fn moving_check_orders(port: u64, small: bool, seed: u64, attempts: Vec<MovingAttempt>, mut table: LoadTable)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { BadSuite }
+{
+    let client = moving_connect(port, MOVING_READ_TIMEOUT_MS)?
+    defer moving_close(client)
+    let expected_total = orders_total_rows(small)
+    let max_id = expected_total - 1
+    let (confirmed_updates, unknown_updates) = shared_update_bounds(attempts)
+    let problems: Vec<str> = []
+    let checked: u64 = 0
+
+    let stray = moving_parse_u64_cell(
+        moving_query(mut client, "SELECT count(*) FROM orders WHERE id < 0 OR id > $max_id")?,
+        "count stray orders",
+    )?
+    if stray > 0 { problems.push("$stray orders rows outside 0..=$max_id") }
+
+    let lo: u64 = 0
+    while lo < expected_total {
+        let hi = std.num.min(lo + MOVING_SLICE_ROWS, expected_total)
+        let answer = moving_query(
+            mut client,
+            "SELECT id, customer, note FROM orders WHERE id >= $lo AND id < $hi ORDER BY id",
+        )?
+        if !answer.code.is_empty() {
+            fail BadSuite { reason: "reading orders slice [$lo, $hi): ${answer.code} ${answer.message}" }
+        }
+        let expected_id = lo
+        for row in answer.rows {
+            if row.len() != 3 {
+                if problems.len() < MOVING_MAX_ORDER_PROBLEMS { problems.push("orders row has ${row.len()} columns") }
+                continue
+            }
+            let id_text = row[0].clone() ?? ""
+            let cust_text = row[1].clone() ?? ""
+            let note = row[2].clone() ?? ""
+            let parsed_id: Option<u64> = try { .Some(std.num.parse_u64(id_text)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(id) = parsed_id else {
+                if problems.len() < MOVING_MAX_ORDER_PROBLEMS { problems.push("bad order id \"$id_text\"") }
+                continue
+            }
+            let parsed_customer: Option<i64> = try { .Some(std.num.parse_i64(cust_text)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(customer) = parsed_customer else {
+                if problems.len() < MOVING_MAX_ORDER_PROBLEMS { problems.push("bad customer \"$cust_text\" for order $id") }
+                continue
+            }
+            if id != expected_id && problems.len() < MOVING_MAX_ORDER_PROBLEMS {
+                problems.push("expected order $expected_id, got $id")
+            }
+            expected_id = id + 1
+            if id == MOVING_SHARED_ORDER_ID {
+                let min_cust = confirmed_updates.to_i64()
+                let max_cust = (confirmed_updates + unknown_updates).to_i64()
+                if customer < min_cust || customer > max_cust {
+                    if problems.len() < MOVING_MAX_ORDER_PROBLEMS {
+                        problems.push("shared order 0 has customer $customer, expected $min_cust..=$max_cust")
+                    }
+                }
+                if note != moving_order_note(MOVING_SHARED_ORDER_ID, seed) {
+                    if problems.len() < MOVING_MAX_ORDER_PROBLEMS { problems.push("shared order 0 has changed note") }
+                }
+            } else {
+                let want_cust = order_customer(id, seed).to_i64()
+                if customer != want_cust && problems.len() < MOVING_MAX_ORDER_PROBLEMS {
+                    problems.push("order $id has customer $customer, expected $want_cust")
+                }
+                if note != moving_order_note(id, seed) && problems.len() < MOVING_MAX_ORDER_PROBLEMS {
+                    problems.push("order $id has changed note")
+                }
+            }
+            checked += 1
+        }
+        if answer.rows.len() != hi - lo && problems.len() < MOVING_MAX_ORDER_PROBLEMS {
+            problems.push("slice [$lo, $hi) returned ${answer.rows.len()} rows, expected ${hi - lo}")
+        }
+        lo = hi
+    }
+
+    let index_answer = moving_query(mut client, "SELECT count(*) FROM orders WHERE customer >= 0")?
+    let index_count: Option<u64> = try { .Some(moving_parse_u64_cell(index_answer, "orders index count")?) } catch {
+        BadSuite { reason } => {
+            if problems.len() < MOVING_MAX_ORDER_PROBLEMS { problems.push(reason) }
+            .None
+        },
+    }
+    judge_orders_check(mut table, checked, expected_total, problems, index_count)
+}

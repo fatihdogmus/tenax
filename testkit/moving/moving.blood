@@ -1,0 +1,519 @@
+namespace testkit
+
+const MOVING_WAIT_NS: u64 = MOVING_WAIT_SECONDS * NS_PER_SECOND
+const MOVING_BESIDE_WRITERS_NS: u64 = 60 * NS_PER_SECOND
+const MOVING_LOOK_MS: i64 = 1_000
+const MOVING_STILL_WAIT_MS: i64 = 3_000
+const MOVING_STEP_WARMUP_MS: i64 = 1_000
+const MOVING_PAUSE_WAIT_NS: u64 = 60 * NS_PER_SECOND
+
+priv struct MovingCoordinatorDone {
+    rows: Vec<LoadRow>
+    windows: Vec<MovingWindow>
+    stopped: Option<str>
+}
+
+priv enum MovingActorDone {
+    Writer(Vec<MovingAttempt>)
+    Coordinator(MovingCoordinatorDone)
+}
+
+priv fn moving_run_docker(command: std.sys.Command) -> Result<str, str> needs { std.sys.Process } {
+    let answer = run_docker(command)
+    if answer.problem is .Some(problem) { return .Err(problem.clone()) }
+    .Ok(answer.out)
+}
+
+priv fn moving_ask_status(project: str) -> Result<(FaultStatus, MovingStatus), str> needs { std.sys.Process } {
+    let text = moving_run_docker(fault_status_command(project))?
+    let fault_status = try { read_fault_status(text)? } catch { BadSuite { reason } => return .Err(reason) }
+    let moving_status = try { read_moving_status(text)? } catch { BadSuite { reason } => return .Err(reason) }
+    .Ok((fault_status, moving_status))
+}
+
+priv fn moving_ask_locality(project: str) -> Result<Locality, str> needs { std.sys.Process } {
+    let text = moving_run_docker(moving_locality_command(project))?
+    try { .Ok(read_locality(text)?) } catch { BadSuite { reason } => .Err(reason) }
+}
+
+priv fn moving_wait_cluster_ready(stack: FaultStack)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process }
+    fails { NotReady }
+{
+    let deadline = std.sys.Clock.now() + MOVING_READY_SECONDS * NS_PER_SECOND
+    let last_seen = "status not read yet"
+    while std.sys.Clock.now() < deadline {
+        match moving_ask_status(stack.project) {
+            .Err(reason) => { last_seen = reason },
+            .Ok((fault_status, _)) => {
+                if fault_status.trouble is .Some(why) {
+                    last_seen = why
+                } else if fault_status.data_trouble is .Some(why) {
+                    last_seen = why
+                } else {
+                    moving_wait_sql_ready(stack.port)?
+                    return
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+    }
+    fail NotReady { reason: "FoundationDB was not healthy in $MOVING_READY_SECONDS s: $last_seen" }
+}
+
+priv fn moving_wait_calm(project: str, require_scale_in: bool) -> Result<MovingStatus, str>
+    needs { std.sys.Clock, std.sys.Process }
+{
+    let deadline = std.sys.Clock.now() + MOVING_WAIT_NS
+    let calm_looks: u64 = 0
+    let last_seen = "status not read yet"
+    while true {
+        match moving_ask_status(project) {
+            .Err(reason) => {
+                calm_looks = 0
+                last_seen = reason
+            },
+            .Ok((_, moving)) => {
+                let scale_trouble: Option<str> = if require_scale_in { moving.scale_in_trouble() } else { .None }
+                let trouble: Option<str> = if scale_trouble is .Some(why) {
+                    .Some(why.clone())
+                } else {
+                    moving.moving_trouble()
+                }
+                match trouble {
+                    .None => {
+                        calm_looks += 1
+                        if calm_looks >= MOVING_CALM_LOOKS { return .Ok(moving) }
+                    },
+                    .Some(why) => {
+                        calm_looks = 0
+                        last_seen = why
+                    },
+                }
+            },
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .Err("did not settle within $MOVING_WAIT_SECONDS s; last saw: $last_seen")
+        }
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+    }
+    .Err(last_seen)
+}
+
+priv fn moving_added_ready(status: FaultStatus, moving: MovingStatus, locality: Locality) -> Option<str> {
+    for node in MOVING_ADDED_NODES {
+        if !fault_roles_of(status, node).contains("storage") {
+            return .Some("$node does not have role storage yet")
+        }
+        let .Some(address) = moving.address_of(node) else {
+            return .Some("$node has no address in status yet")
+        }
+        let .Some(stored) = locality_server_stored(locality, address) else {
+            return .Some("$node ($address) is not in the locality report yet")
+        }
+        if !stored_has_bytes(stored) {
+            return .Some("$node ($address) still has $stored stored")
+        }
+    }
+    .None
+}
+
+priv fn moving_excluded_ready(status: FaultStatus) -> Option<str> {
+    for node in MOVING_EXCLUDED_NODES {
+        if fault_roles_of(status, node).contains("storage") {
+            return .Some("$node still has role storage")
+        }
+    }
+    .None
+}
+
+priv fn moving_wait_until_paused(parked: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + MOVING_PAUSE_WAIT_NS
+    while parked.load(std.sync.Ordering.Acquire) < MOVING_WRITERS && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(MOVING_PAUSE_POLL_MS))
+    }
+}
+
+priv fn moving_consistency_check(
+    project: str,
+    run_id: u64,
+    label: str,
+    control: std.sync.Atomic<u64>,
+    parked: std.sync.Atomic<u64>,
+    mut windows: Vec<MovingWindow>,
+    mut active_since: u64,
+    mut table: LoadTable,
+) -> bool
+    needs { std.sys.Clock, std.sys.Process }
+{
+    if moving_run_docker(consistency_begin_command(project, run_id)) is .Err(reason) {
+        table.check(label, "could not start consistencycheck: $reason", "runs to its end and finds nothing", false)
+        return false
+    }
+    let beside_deadline = std.sys.Clock.now() + MOVING_BESIDE_WRITERS_NS
+    let state: ConsistencyState = .Running
+    let saw_retry = false
+    while state is .Running && std.sys.Clock.now() < beside_deadline {
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+        if moving_run_docker(consistency_log_command(project, run_id)) is .Ok(text) {
+            state = read_consistency(text)
+            if consistency_saw_retry(text) { saw_retry = true }
+            if state is .Running && saw_retry && text.contains("\"ConsistencyCheck_FinishedCheck\"") { break }
+        }
+    }
+    let _ = run_docker(consistency_end_command(project, run_id))
+    match state {
+        .Clean { shards } => {
+            table.check(
+                label,
+                "$shards shards are the same everywhere (while writers ran)",
+                "runs to its end and finds nothing",
+                true,
+            )
+            return false
+        },
+        .Found(problems) => {
+            table.check(label, std.text.join(problems, "; "), "runs to its end and finds nothing", false)
+            return false
+        },
+        .Running => (),
+    }
+
+    let pause_reason = if saw_retry {
+        "FoundationDB repeated a shard beside writers"
+    } else {
+        "did not finish beside writers within 60 s"
+    }
+    windows.push(MovingWindow { from: active_since, until: std.sys.Clock.now() })
+    control.store(MOVING_WRITER_PAUSE, std.sync.Ordering.Release)
+    moving_wait_until_paused(parked)
+
+    let quiet_id = run_id + 10
+    let quiet_state: ConsistencyState = .Running
+    if moving_run_docker(consistency_begin_command(project, quiet_id)) is .Err(reason) {
+        active_since = std.sys.Clock.now()
+        control.store(MOVING_WRITER_RUN, std.sync.Ordering.Release)
+        table.check(label, "could not start quiet consistencycheck: $reason", "runs to its end and finds nothing", false)
+        return true
+    }
+    let quiet_deadline = std.sys.Clock.now() + MOVING_WAIT_NS
+    while quiet_state is .Running && std.sys.Clock.now() < quiet_deadline {
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+        if moving_run_docker(consistency_log_command(project, quiet_id)) is .Ok(text) {
+            quiet_state = read_consistency(text)
+        }
+    }
+    let _ = run_docker(consistency_end_command(project, quiet_id))
+    active_since = std.sys.Clock.now()
+    control.store(MOVING_WRITER_RUN, std.sync.Ordering.Release)
+
+    let shown = match quiet_state {
+        .Running => "did not finish within $MOVING_WAIT_SECONDS s (writers paused: $pause_reason)",
+        .Clean { shards } => "$shards shards are the same everywhere (writers paused: $pause_reason)",
+        .Found(problems) => std.text.join(problems, "; "),
+    }
+    table.check(label, shown, "runs to its end and finds nothing", quiet_state is .Clean { .. })
+    true
+}
+
+priv fn moving_step_scale_out(
+    stack: FaultStack,
+    mistake: MovingMistake,
+    mut table: LoadTable,
+) -> Option<str>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let added = [node.clone() for node in MOVING_ADDED_NODES]
+    if mistake == .Still {
+        std.sys.Clock.sleep(std.time.millis(MOVING_STILL_WAIT_MS))
+        let (fault_status, moving_status) = match moving_ask_status(stack.project) {
+            .Ok(pair) => pair,
+            .Err(reason) => return .Some("reading status in step 4: $reason"),
+        }
+        let locality = match moving_ask_locality(stack.project) {
+            .Ok(found) => found,
+            .Err(reason) => return .Some("reading locality in step 4: $reason"),
+        }
+        judge_added_servers(mut table, fault_status, moving_status, locality, added)
+        return .None
+    }
+    say("Adding storage-6 and storage-7") ?? ()
+    if moving_run_docker(moving_add_storage_command(stack.project)) is .Err(reason) {
+        return .Some("adding storage-6 and storage-7: $reason")
+    }
+    let deadline = std.sys.Clock.now() + MOVING_WAIT_NS
+    let last_seen = "waiting for storage-6 and storage-7"
+    let last_fault = FaultStatus { trouble: .Some(last_seen.clone()), data_trouble: .None, roles: [] }
+    let last_moving = MovingStatus {}
+    let last_locality = Locality {}
+    let is_ready = false
+    while std.sys.Clock.now() < deadline {
+        match moving_ask_status(stack.project) {
+            .Err(reason) => { last_seen = reason },
+            .Ok((fault_status, moving_status)) => {
+                last_fault = fault_status
+                last_moving = moving_status
+                match moving_ask_locality(stack.project) {
+                    .Err(reason) => { last_seen = reason },
+                    .Ok(locality) => {
+                        last_locality = locality
+                        match moving_added_ready(last_fault, last_moving, last_locality) {
+                            .None => {
+                                is_ready = true
+                                break
+                            },
+                            .Some(why) => { last_seen = why },
+                        }
+                    },
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+    }
+    judge_added_servers(mut table, last_fault, last_moving, last_locality, added)
+    if !is_ready {
+        table.note("scale-out wait timed out", last_seen)
+        return .Some("storage-6 and storage-7 were not ready within $MOVING_WAIT_SECONDS s: $last_seen")
+    }
+    match moving_wait_calm(stack.project, false) {
+        .Ok(_) => table.check("data stopped moving after scale-out", "0 in flight, 0 in queue, healthy", "3 calm looks 1 s apart", true),
+        .Err(reason) => {
+            table.check("data stopped moving after scale-out", reason.clone(), "3 calm looks 1 s apart", false)
+            return .Some(reason)
+        },
+    }
+    .None
+}
+
+priv fn moving_step_scale_in(
+    stack: FaultStack,
+    mistake: MovingMistake,
+    mut table: LoadTable,
+) -> Option<str>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let excluded = [node.clone() for node in MOVING_EXCLUDED_NODES]
+    if mistake == .Still {
+        std.sys.Clock.sleep(std.time.millis(MOVING_STILL_WAIT_MS))
+        let (fault_status, _) = match moving_ask_status(stack.project) {
+            .Ok(pair) => pair,
+            .Err(reason) => return .Some("reading status in step 6: $reason"),
+        }
+        judge_excluded_servers(mut table, fault_status, excluded)
+        return .None
+    }
+    say("Excluding storage-1 and storage-2") ?? ()
+    let exclude_command = try { moving_exclude_command(stack.project, stack.nodes, excluded)? } catch {
+        BadSuite { reason } => return .Some(reason),
+    }
+    if moving_run_docker(exclude_command) is .Err(reason) {
+        return .Some("excluding storage-1 and storage-2: $reason")
+    }
+    let deadline = std.sys.Clock.now() + MOVING_WAIT_NS
+    let last_seen = "waiting for storage-1 and storage-2 to drop role storage"
+    let last_fault = FaultStatus { trouble: .Some(last_seen.clone()), data_trouble: .None, roles: [] }
+    let is_excluded = false
+    while std.sys.Clock.now() < deadline {
+        match moving_ask_status(stack.project) {
+            .Err(reason) => { last_seen = reason },
+            .Ok((fault_status, _)) => {
+                last_fault = fault_status
+                match moving_excluded_ready(last_fault) {
+                    .None => {
+                        is_excluded = true
+                        break
+                    },
+                    .Some(why) => { last_seen = why },
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(MOVING_LOOK_MS))
+    }
+    judge_excluded_servers(mut table, last_fault, excluded)
+    if !is_excluded {
+        return .Some("storage-1 and storage-2 kept role storage after $MOVING_WAIT_SECONDS s: $last_seen")
+    }
+    say("Stopping storage-1 and storage-2") ?? ()
+    if moving_run_docker(moving_stop_storage_command(stack.project, excluded)) is .Err(reason) {
+        return .Some("stopping storage-1 and storage-2: $reason")
+    }
+    match moving_wait_calm(stack.project, true) {
+        .Ok(_) => table.check(
+            "cluster available and double copies complete after scale-in",
+            "available, healthy, double copies complete, 0 moving",
+            "available and double copies complete",
+            true,
+        ),
+        .Err(reason) => {
+            table.check(
+                "cluster available and double copies complete after scale-in",
+                reason.clone(),
+                "available and double copies complete",
+                false,
+            )
+            return .Some(reason)
+        },
+    }
+    .None
+}
+
+priv fn moving_coordinate(
+    stack: FaultStack,
+    options: MovingOptions,
+    control: std.sync.Atomic<u64>,
+    step: std.sync.Atomic<u64>,
+    parked: std.sync.Atomic<u64>,
+) -> MovingCoordinatorDone
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    defer control.store(MOVING_WRITER_STOP, std.sync.Ordering.Release)
+    let table = LoadTable { name: "steps" }
+    let windows: Vec<MovingWindow> = []
+    let active_since = std.sys.Clock.now()
+
+    std.sys.Clock.sleep(std.time.millis(MOVING_STEP_WARMUP_MS))
+
+    step.store(4, std.sync.Ordering.Release)
+    if moving_step_scale_out(stack, options.mistake, mut table) is .Some(reason) {
+        windows.push(MovingWindow { from: active_since, until: std.sys.Clock.now() })
+        return MovingCoordinatorDone { rows: table.rows, windows, stopped: .Some(reason) }
+    }
+
+    step.store(5, std.sync.Ordering.Release)
+    std.sys.Clock.sleep(std.time.millis(MOVING_STEP_WARMUP_MS))
+    say("Running FoundationDB consistency check after scale-out") ?? ()
+    let paused_after_out = moving_consistency_check(
+        stack.project, 1, "consistency check after scale-out", control, parked, mut windows, mut active_since, mut table,
+    )
+    if paused_after_out { std.sys.Clock.sleep(std.time.millis(MOVING_STEP_WARMUP_MS)) }
+
+    step.store(6, std.sync.Ordering.Release)
+    if moving_step_scale_in(stack, options.mistake, mut table) is .Some(reason) {
+        windows.push(MovingWindow { from: active_since, until: std.sys.Clock.now() })
+        return MovingCoordinatorDone { rows: table.rows, windows, stopped: .Some(reason) }
+    }
+    say("Running FoundationDB consistency check after scale-in") ?? ()
+    let paused_after_in = moving_consistency_check(
+        stack.project, 2, "consistency check after scale-in", control, parked, mut windows, mut active_since, mut table,
+    )
+    if paused_after_in { std.sys.Clock.sleep(std.time.millis(MOVING_STEP_WARMUP_MS)) }
+
+    windows.push(MovingWindow { from: active_since, until: std.sys.Clock.now() })
+    MovingCoordinatorDone { rows: table.rows, windows, stopped: .None }
+}
+
+priv fn play_moving(stack: FaultStack, options: MovingOptions) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError }
+{
+    let size_label = if options.small { "150 MB" } else { "300 MB" }
+    let table = LoadTable { name: "moving data between storage servers ($size_label, seed ${options.seed})" }
+    let started_at = std.sys.Clock.now()
+    let stopped: Option<str> = try {
+        say("Waiting for FoundationDB and Tenax through HAProxy")?
+        moving_wait_cluster_ready(stack)?
+        say("Creating tables and loading $size_label into orders")?
+        moving_create_tables(stack.port, options.seed)?
+        moving_load_orders(stack.port, options.small, options.seed)?
+
+        say("Waiting for FoundationDB to finish moving data and checking initial spread")?
+        match moving_wait_calm(stack.project, false) {
+            .Ok(_) => table.check("data stopped moving after load", "0 in flight, 0 in queue, healthy", "3 calm looks 1 s apart", true),
+            .Err(reason) => {
+                table.check("data stopped moving after load", reason.clone(), "3 calm looks 1 s apart", false)
+                fail BadSuite { reason }
+            },
+        }
+        let initial_locality = match moving_ask_locality(stack.project) {
+            .Ok(found) => found,
+            .Err(reason) => fail BadSuite { reason },
+        }
+        judge_spread(mut table, initial_locality, "postgres", ["orders", "orders_customer"], MOVING_MIN_SERVERS)
+
+        say("Starting $MOVING_WRITERS SQL writers through HAProxy")?
+        let control = std.sync.Atomic.new<u64>(MOVING_WRITER_RUN)
+        let step = std.sync.Atomic.new<u64>(3)
+        let parked = std.sync.Atomic.new<u64>(0)
+        let actors = MOVING_WRITERS + 1
+        let parts = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> MovingActorDone {
+            if actor < MOVING_WRITERS {
+                .Writer(moving_run_writer(stack.port, (actor + 1).to_i32(), options.seed, control, step, parked))
+            } else {
+                .Coordinator(moving_coordinate(stack, options, control, step, parked))
+            }
+        })
+        let all_attempts: Vec<MovingAttempt> = []
+        let windows: Vec<MovingWindow> = []
+        let coord_stopped: Option<str> = .None
+        for part in move parts {
+            match move part {
+                .Writer(attempts) => all_attempts.append_move(attempts),
+                .Coordinator(done) => {
+                    table.rows.append_move(done.rows)
+                    windows = done.windows
+                    coord_stopped = done.stopped
+                },
+            }
+        }
+        if coord_stopped is .Some(reason) {
+            table.check("stopped early", reason.clone(), "all steps run to their end", false)
+        }
+
+        if options.mistake == .Lost {
+            moving_delete_one_confirmed(stack.port, all_attempts)?
+        }
+        say("Reading back confirmed rows, orders and index count")?
+        moving_check_confirmed(stack.port, all_attempts, options.seed, mut table)?
+        moving_check_orders(stack.port, options.small, options.seed, all_attempts, mut table)?
+        judge_writer_errors(mut table, all_attempts)
+        judge_writer_progress(mut table, all_attempts, MOVING_WRITERS, [4, 5, 6])
+        table.note("longest time without a confirmed write", show_ms(longest_quiet_gap(all_attempts, windows)))
+        if moving_run_docker(memory_command()) is .Ok(text) {
+            table.note("memory of all containers", "${memory_of_project(stack.project, text)} MiB")
+        }
+        .None
+    } catch {
+        NotReady { reason } => .Some(reason),
+        BadSuite { reason } => .Some(reason),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+    }
+    table.note("time", show_ms(std.sys.Clock.now() - started_at))
+    if stopped is .Some(reason) {
+        table.check("stopped early", reason.clone(), "the run reaches its end", false)
+    }
+    say(table.text())?
+    table.is_passed()
+}
+
+pub fn run_moving(options: MovingOptions) -> u8
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, NotReady }
+{
+    for path in [STACK_PROGRAM, TENAX_FDB_LIBRARY] {
+        if !std.sys.Fs.exists(path)? {
+            fail NotReady { reason: "$path is missing. testkit/README.md says under \"Moving data between storage servers\" what to build first" }
+        }
+    }
+    sweep_stacks(MOVING_STACK_PREFIX, { project => lower_faults(project) })?
+    let project = moving_project(std.sys.Process.pid())
+    say("Starting 14 processes of FoundationDB, $STACK_SERVERS servers and HAProxy as $project")?
+    let is_passed: bool = try { play_moving(raise_faults(project)?, options)? } catch {
+        NotReady { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            false
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            false
+        },
+    }
+    if !is_passed { say("\n## the last lines of the logs\n${fault_logs(project)}") ?? () }
+    if lower_faults(project) is .Some(problem) { fail NotReady { reason: "$project is still there: $problem" } }
+    if is_passed { 0 } else { 1 }
+}

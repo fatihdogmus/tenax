@@ -43,6 +43,7 @@
 	EACH(future_get_key)                       \
 	EACH(future_get_value)                     \
 	EACH(future_get_keyvalue_array)            \
+	EACH(future_get_string_array)              \
 	EACH(transaction_destroy)                  \
 	EACH(transaction_set_option)               \
 	EACH(transaction_set_read_version)         \
@@ -50,6 +51,8 @@
 	EACH(transaction_get)                      \
 	EACH(transaction_get_range)                \
 	EACH(transaction_get_approximate_size)     \
+	EACH(transaction_get_addresses_for_key)    \
+	EACH(transaction_get_estimated_range_size_bytes) \
 	EACH(transaction_set)                      \
 	EACH(transaction_clear)                    \
 	EACH(transaction_clear_range)              \
@@ -76,7 +79,7 @@ struct client {
 static struct client clients[MOST_CLIENTS];
 static uint32_t client_count;
 
-enum kind { VALUE, ROWS, SIZE, VERSION, COMMIT, STAMP, CONFLICTS, CHANGE, METADATA };
+enum kind { VALUE, ROWS, SIZE, VERSION, COMMIT, STAMP, CONFLICTS, CHANGE, METADATA, HOLDERS };
 
 struct inbox;
 
@@ -92,6 +95,8 @@ struct request {
 	int length;
 	const FDBKeyValue *rows;
 	int row_count;
+	const char **strings;
+	int string_count;
 };
 
 TAILQ_HEAD(requests, request);
@@ -600,6 +605,8 @@ static fdb_error_t read_result(struct request *request, struct finished *out)
 						     &out->has_more);
 	case SIZE:
 		return fdb->future_get_int64(request->future, &out->number);
+	case HOLDERS:
+		return fdb->future_get_string_array(request->future, &request->strings, &request->string_count);
 	case VERSION:
 		error = fdb->future_get_int64(request->future, &out->number);
 		if (error == 0)
@@ -620,8 +627,16 @@ static struct request *read_out(struct request *request, struct finished *out)
 	out->error = read_result(request, out);
 	out->bytes = request->length;
 	out->rows = request->row_count;
-	for (int row = 0; row < request->row_count; row++)
-		out->bytes += (uint64_t) request->rows[row].key_length + request->rows[row].value_length;
+	if (request->kind == HOLDERS) {
+		if (out->error == 0) {
+			out->rows = (uint64_t) request->string_count;
+			for (int row = 0; row < request->string_count; row++)
+				out->bytes += (uint64_t) strlen(request->strings[row]);
+		}
+	} else {
+		for (int row = 0; row < request->row_count; row++)
+			out->bytes += (uint64_t) request->rows[row].key_length + request->rows[row].value_length;
+	}
 	return request;
 }
 
@@ -653,6 +668,13 @@ void tenax_fdb_copy_out(const struct request *request, uint8_t *bytes, size_t by
 		at = append(bytes, at, request->rows[row].key, request->rows[row].key_length);
 		ends[2 * row] = at;
 		at = append(bytes, at, request->rows[row].value, request->rows[row].value_length);
+		ends[2 * row + 1] = at;
+	}
+	for (int row = 0; row < request->string_count; row++) {
+		const char *string = request->strings[row];
+
+		at = append(bytes, at, (const uint8_t *) string, (int) strlen(string));
+		ends[2 * row] = at;
 		ends[2 * row + 1] = at;
 	}
 }
@@ -688,6 +710,20 @@ void tenax_fdb_start_range(struct inbox *inbox, int32_t kind, uint64_t tag, cons
 void tenax_fdb_start_size(struct inbox *inbox, uint64_t tag)
 {
 	expect(inbox, SIZE, tag, of(inbox)->transaction_get_approximate_size(inbox->transaction));
+}
+
+void tenax_fdb_start_holders(struct inbox *inbox, uint64_t tag, const uint8_t *key, size_t key_size)
+{
+	expect(inbox, HOLDERS, tag,
+	       of(inbox)->transaction_get_addresses_for_key(inbox->transaction, key, as_length(key_size)));
+}
+
+void tenax_fdb_start_span_size(struct inbox *inbox, uint64_t tag, const uint8_t *begin, size_t begin_size,
+			       const uint8_t *end, size_t end_size)
+{
+	expect(inbox, SIZE, tag,
+	       of(inbox)->transaction_get_estimated_range_size_bytes(inbox->transaction, begin, as_length(begin_size), end,
+								     as_length(end_size)));
 }
 
 void tenax_fdb_start_watch(struct inbox *inbox, struct inbox *watcher, uint64_t tag, const uint8_t *key,

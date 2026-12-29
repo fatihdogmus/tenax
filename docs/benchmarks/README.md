@@ -10,7 +10,7 @@ Each benchmark has a folder of its own. We run them again and again, so that a t
 | [writes](writes/README.md) | How fast are inserts and deletes? | [trend](writes/trend.md), [PostgreSQL](writes/postgres.md) |
 | [clients](clients/README.md) | How much do 1, 8 and 32 clients get done at once? | [trend](clients/trend.md), [PostgreSQL](clients/postgres.md) |
 
-**[Tenax beside CockroachDB, YugabyteDB and PostgreSQL](others/README.md)** has the numbers that we want to beat. It is run by hand, with the commands on that page.
+**[Tenax beside CockroachDB, YugabyteDB and PostgreSQL](others/README.md)** has the numbers that we want to beat. `testkit bench-cluster` measures clusters of all of them, as that page describes. The rest of this page is about `testkit bench`, which measures one server.
 
 In each of the other folders:
 
@@ -68,13 +68,13 @@ docker compose build oracle
 * It starts one FoundationDB process (`memory` engine, one copy), one Tenax server and one PostgreSQL 18.6 container, all empty, on this machine. Tenax and PostgreSQL have their default settings, so PostgreSQL waits for the disk at each commit (`fsync` on). At the end it removes all three.
 * FoundationDB gets 4 GiB for data, far more than the benchmarks need. It slows down all writers when less than 100 MB is free, so a small store would measure that and not Tenax.
 * It loads the same 100,000 rows into both, and runs `VACUUM ANALYZE` on PostgreSQL. Row number `n` always holds the same values, so nothing is random except which rows many clients read.
-* It takes three rounds. In each round every statement runs up to 10 times on Tenax and then on PostgreSQL, over one connection to `127.0.0.1`. A statement for which this takes longer than 3 seconds runs fewer times, but at least once a round. A statement may take at most 5 minutes.
-* A time runs from sending the statement until the last row has arrived. The first runs count too, so the greatest time often shows a cold start. Read the median.
-* **It compares every answer.** If Tenax and PostgreSQL disagree about any row, the run fails and nothing is saved.
+* **It compares every answer first.** `testkit` runs each statement once on both. If Tenax and PostgreSQL disagree about any row, the run fails and nothing is saved. After the writes, it compares the rows that both hold.
+* **Then `pgbench` measures.** It takes three rounds. In each round every statement runs up to 10 times on Tenax and then on PostgreSQL, over one connection to `127.0.0.1`. A statement for which this takes longer than 3 seconds runs fewer times, but at least once a round.
+* A time runs from sending the statement until the last row has arrived. The greatest time often shows the start of a new connection. Read the median.
 
 **To try something out** while you work, add `--draft`. It also runs on a busy machine and with uncommitted changes, and takes other sizes such as `--rows 10000 --rounds 1`. It saves nothing, because nobody could repeat it.
 
-**The reference of PostgreSQL** is set by the first run and then stays, so that all runs are compared with the same values. Each run still measures PostgreSQL. If "PostgreSQL in this run" is far from the reference, the machine was slower or faster that day, and Tenax's times changed for the same reason. Set a new reference with `--new-reference` only after moving to another machine, another PostgreSQL version, or other statements, and say so in the commit.
+**The reference of PostgreSQL** is set by the first run and then stays, so that all runs are compared with the same values. Each run still measures PostgreSQL. If "PostgreSQL in this run" is far from the reference, the machine was slower or faster that day, and Tenax's times changed for the same reason. Set a new reference with `--new-reference` only after moving to another machine, another PostgreSQL version, or other statements, and say so in the commit. Times from two tools cannot be compared, so the trend shows only the runs that were measured by the same tool as the reference.
 
 **What these numbers do not show:** All programs share one machine, so there is no network between them, and FoundationDB keeps one copy. A real cluster is slower for a single statement and can serve more clients.
 
@@ -98,7 +98,7 @@ Records: [published benchmarks](../choices.md#published-benchmarks) on which ben
 | Development machine | Every benchmark, before milestone gates | Tracking Tenax over time, and comparing it with other databases run on the same machine |
 | Rented cloud machines | Optional. Runs that match the published setups | Comparing with the vendors' published numbers |
 
-**Everything required for v1.0 runs on the development machine.** This is a solo project without a hardware budget, so no milestone gate may need rented machines. If the owner ever wants a rented run, they approve its expected cost first.
+**Everything required for v1.0 runs on the development machine,** except the [first full comparison of clusters](../plan/milestone-5.6.md#after-this-part). This is a solo project without a hardware budget, so no milestone gate may need rented machines. If the owner ever wants a rented run, they approve its expected cost first.
 
 **The machine** (December 2026): a virtual machine with 32 CPUs, 60 GB of memory and no swap, and one 250 GB virtual disk with 66 GB free. Other work was using about 30 GB of the memory.
 
@@ -142,7 +142,7 @@ Notes:
 
 | Tool | Licence | Use |
 |---|---|---|
-| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so pin a commit. It already retries `40001`. |
+| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so a commit is pinned. It already retries `40001`. For YCSB every database has its type `NOISEPAGE`, because with `POSTGRES` it reads the tables' description from catalogs that Tenax does not have. Which type TPC-C gets is not decided. |
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 

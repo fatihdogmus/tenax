@@ -10,7 +10,7 @@ the same change.
 | Blood | 0.0.25 | release archive for x86-64, SHA-256 `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84` | `workspace.blood`, `.github/actions/tools/action.yaml`, `AGENTS.md` (skill) |
 | Blood for arm64 | 0.0.25 | release archive, SHA-256 `68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249` | `.github/actions/tools/action.yaml` |
 | Blood packages `pg` (with `tls`), `syntax`, `toml`, `verify` | tag `v0.0.25` | commit `427981f4d5a53da52eaa1f70b75170bd23c2de46` | `package.lock` |
-| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/regression/psql.blood` |
+| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/regression/psql.blood`, `compose.bench.yaml` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
 | PostgreSQL isolation suite | 18.6 | one SHA-256 for each file | `third_party/postgres-isolation.sha256` |
@@ -19,10 +19,10 @@ the same change.
 | Unicode data | 16.0.0, as in PostgreSQL 18.6 | SHA-256 of `UnicodeData.txt` `ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f`, and of `CompositionExclusions.txt` `89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee` | `testkit/tables/unicode_tables.blood` |
 | Hermitage, `postgres.md` | commit `f029bec8e32af6a9506508638fdf74ef61286225` | adapted once by hand, not downloaded | `testkit/hermitage/` |
 | libpg_query | 18.1.0, with the grammar of PostgreSQL 18.6 | source archive, SHA-256 `2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d` | `pkg/parser-ffi/libpg_query.sha256`, `pkg/parser-ffi/README.md`, `.github/actions/tools/action.yaml` |
-| FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml`, `compose.faults.yaml` |
+| FoundationDB | 8.0.1, API version 800 | image `foundationdb/foundationdb:8.0.1@sha256:8ee19baa1a9f8232d52423971901a0e72e9910aa05f2a3130813cef86fe5e569` | `compose.yaml`, `compose.faults.yaml`, `compose.bench.yaml` |
 | FoundationDB's C client `libfdb_c` and its headers | 8.0.1, API version 800 | release files for x86-64 and arm64, one SHA-256 for each | `pkg/fdb-ffi/libfdb_c.sha256`, `pkg/fdb-ffi/README.md`, `pkg/fdb-ffi/shim.c`, `.github/actions/tools/action.yaml` |
 | FoundationDB's `fdbserver` and `fdbcli`, only for tests | 8.0.1, the version of the client | release files for x86-64 and arm64, one SHA-256 for each | `testkit/foundationdb.sha256`, `testkit/README.md`, `.github/actions/fdbserver/action.yaml` |
-| HAProxy, the [one address](architecture.md#how-clients-reach-a-server) | 3.4.10, the line with long-term support | image `haproxy:3.4.10@sha256:8d21e6334057c422ccebaed3d02a5c477569fa7bb2580c5d44185c07dd358bad` | `compose.servers.yaml`, `compose.faults.yaml` |
+| HAProxy, the [one address](architecture.md#how-clients-reach-a-server) | 3.4.10, the line with long-term support | image `haproxy:3.4.10@sha256:8d21e6334057c422ccebaed3d02a5c477569fa7bb2580c5d44185c07dd358bad` | `compose.servers.yaml`, `compose.faults.yaml`, `compose.bench.yaml` (twice) |
 | PgBouncer, optional | 1.26.2 | image of the CloudNativePG project, `ghcr.io/cloudnative-pg/pgbouncer:1.26.2@sha256:8de393efefa500815547af9008474a8af5ae7b1d50ef2197a027443c345d7b28` | `compose.servers.yaml` |
 | Ubuntu, where the [image of Tenax](choices.md#a-chiselled-image) is put together | 26.04 | image `ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `deploy/Dockerfile` |
 | `chisel`, which picks the files for it, not in the image | 1.5.1, AGPL 3.0 | release files for x86-64 and arm64, one SHA-256 for each | `deploy/Dockerfile` |
@@ -48,6 +48,18 @@ those of the Rust crates.
 | `tokio`, `futures-util` | 1.55.0, 0.3.34 | checksums in `testkit/drivers/tokio/Cargo.lock`, which also pins everything they need. All of it may be used under MIT or Apache 2.0, a few parts together with Unicode 3.0 | MIT; MIT or Apache 2.0 |
 | Rust | 1.100.1 | image `rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e` | Only builds |
 | Java (Eclipse Temurin) | 25.0.5.1+2 | image `eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1` | GPL 2 with Classpath Exception |
+
+## Benchmarks
+
+Only [`testkit bench-cluster`](benchmarks/others/README.md) uses them. Java is the one of the drivers above. The build of BenchBase's image fails if a checksum differs.
+The other Java libraries, which BenchBase's own build downloads, have exact versions but no checksum of ours, which the owner accepted.
+
+| What | Version | Pinned by | Where | Licence |
+|---|---|---|---|---|
+| BenchBase | commit `33c00473807ebd49304d114a6d769d2d2b2bbb34` | source archive, SHA-256 `804c9b3018f2f230f4ebbb5d0ebfed28ca417650037736f13fe9212d406fc4bc` | `testkit/bench/benchbase.Dockerfile`, `testkit/bench/cluster/rivals_types.blood` | Apache 2.0 |
+| HSQLDB, in which BenchBase describes its tables | 2.7.4, the version that BenchBase asks for | `hsqldb-2.7.4.jar`, SHA-256 `5fab2bb4384ac06b762638c8fa2740c944b8d080e4796c0c6c2af8b90dd4e5ad` | `testkit/bench/benchbase.Dockerfile`, `testkit/bench/cluster/rivals_run.blood` | BSD |
+| CockroachDB | v26.4.3 | image `cockroachdb/cockroach:v26.4.3@sha256:e65ed42aecf4ff3090301a06c3bfcc1e7a079bc97878cefb844b7b811f40c764` | `compose.bench.yaml` | CockroachDB Software License, [our reading](choices.md#the-databases-to-beat) |
+| YugabyteDB | 2026.1.3.3-b3 | image `yugabytedb/yugabyte:2026.1.3.3-b3@sha256:5a7ac6780b76cc4953b5d1eabf9112c77d551a3eaf1af08742181c2e40919383` | `compose.bench.yaml` | Apache 2.0, and Polyform Free Trial for the parts that manage clusters |
 
 ## CI
 

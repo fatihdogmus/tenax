@@ -38,7 +38,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [**4**](milestone-4.md) | **Proof under failures** | |
 | [4.1](milestone-4.1.md) | One address for clients: the image, HAProxy, stopping and adding servers | Done |
 | [4.2](milestone-4.2.md) | Network splits, killed and frozen processes | Done |
-| [4.3](milestone-4.3.md) | Moving data, large data, the first benchmarks | In progress |
+| [4.3](milestone-4.3.md) | Moving data, large data, the first benchmarks | Done |
 | [**5**](milestone-5.md) | **A relational database** | |
 | [5.1](milestone-5.1.md) | Indexes, `UNIQUE`, `ON CONFLICT` | |
 | [5.2](milestone-5.2.md) | Joins, grouping, subqueries, `WITH` | |

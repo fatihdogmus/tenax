@@ -271,7 +271,10 @@ We run the same kinds of benchmarks that CockroachDB and YugabyteDB publish, so 
 Everything that v1.0 needs runs on the development machine, because this is one person's project without a budget for hardware. PostgreSQL 18, CockroachDB and YugabyteDB run there too, one at a time, with the same
 limits. The cost: all nodes share one machine and disk, so such runs show no real network cost, no large scale and no hardware failure, and every report says so.
 
-*Before:* comparisons on rented machines. They stay optional, and the owner approves the cost first. (0061, 0063)
+**One exception:** the first full comparison of clusters runs on real machines, [after Milestone 5.6](plan/milestone-5.6.md#after-this-part). It keeps the development machine busy for hours, and nothing else can run meanwhile. If the
+machines are rented, the owner approves the cost first.
+
+*Before:* comparisons on rented machines. All others stay optional, and the owner approves the cost first. (0061, 0063)
 
 ## Ways of working
 
