@@ -355,6 +355,6 @@ Writing never blocks a statement. The log task collects lines for 5 ms and write
 
 ## Simulation
 
-The server reaches the outside only through services: `Sockets`, `StatementTasks`, `Cluster`, `ServerLog`, `Databases`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
+The server reaches the outside only through services: `Sockets`, `StatementTasks`, `Cluster`, `Log`, `Databases`, `Directory`, `std.sys.Clock` and `std.sys.Random`. In simulation all of them are replaced, and `Server.turn` runs unchanged on one fiber. A tape ([ADR-0063](decisions/0063-the-tape-orders-the-simulation.md)) decides every order and delay, so a failing run repeats from its token. See [testing.md](testing.md).
 
 The tasks that wait for FoundationDB on behalf of the server have a simulation of their own in `pkg/server/cluster/`. Their real code runs for two to five servers on one `SimWorld`. The servers start, stop, crash, pause and lose the network, and their clocks run at different speeds. A small table of sessions stands in for the rest of each server.

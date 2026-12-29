@@ -60,7 +60,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 * **The time.** Call `tell_time(now)` before each `next()` and `run()`, again at `work_deadline()` while the statement waits or sleeps, and at `silence_deadline()` while the client is silent. Call `begin_silence(now)` when the client has taken everything and has to send something. Without them, the [time limits](server.md#time-limits-of-a-session) do nothing.
 * **At any time** a cancel, a shutdown, the end of `authentication_timeout` or a lost client may come: `cancel()`, `shut_down()`, `pass_deadline()`, `lose_client()`.
 * **The secret for cancel requests** is 32 random bytes. A client of protocol 3.0 is told only the first four, so after the login give `told_secret()` to `ServerSessions.replace_secret`.
-* **Users and databases** come from the service `Directory`. None of the calls above computes a password hash. Only `Verifier.make` is slow, and it is needed only when a password is set.
+* **Users and databases** come from the service `Directory`. None of the calls above computes a password hash. Only `Verifier.new` is slow, and it is needed only when a password is set.
 * **`LoginSeed`** needs 18 fresh random bytes for each connection, and one `salt_secret` that stays the same for the whole cluster. Its `iterations` must be those of the real verifiers, and their salts must have 16 bytes. Otherwise a client can tell which users exist.
 
 ## The login

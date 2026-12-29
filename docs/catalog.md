@@ -54,13 +54,13 @@ A conflict range on the single global key would abort every running write transa
 
 ## Using `tenax-catalog`
 
-A server has one `CatalogCache` for each database that it serves, and one `OidSource`. Its sessions `share` both. Every SQL transaction has a `TxnCatalog` beside its `ActiveTxn`.
+A server has one `Cache` for each database that it serves, and one `OidSource`. Its sessions `share` both. Every SQL transaction has a `TxnCatalog` beside its `ActiveTxn`.
 
 | To | Call |
 |---|---|
 | Begin a cluster or a database | `start_cluster`, `create_database` |
 | Find a database by its name | `find_database`, which gives its OID and says whether it is complete |
-| Load the catalog of a database | `CatalogCache.open`, `share`, `release` |
+| Load the catalog of a database | `Cache.open`, `share`, `release` |
 | Give out OIDs | `OidSource.new`, `share`, `release` |
 | Begin and end with a transaction | `TxnCatalog.open`, `close` |
 | Look something up | `look_up`, with a function that calls `named`, `object` and `indexes_of`. It may run more than once, so it must do nothing else |
@@ -73,7 +73,7 @@ A server has one `CatalogCache` for each database that it serves, and one `OidSo
 * **Every lookup is declared as a use,** by `look_up` itself or by `declare_used`. What it returns holds until the next `look_up` or `refresh`. An object is an unchangeable version that the caller releases.
 * **Limits.** As in PostgreSQL, a table or view has at most 1,600 columns, and an index or primary key at most 32, included ones counted (`54011`).
 * **Errors.** `Error.sqlstate` gives PostgreSQL's code. The binder writes the message from the names in the error.
-* **Settings.** `CatalogSettings` holds every time and size, so tests can change them.
+* **Settings.** `Settings` holds every time and size, so tests can change them.
 
 ## Online schema changes
 

@@ -227,4 +227,4 @@ A server has one `Renewals`, and one task that runs `keep_renewing` on it. A sta
 * **A version for declared reads.** `declare_reads_at` takes the read version the caller's copy came from. A renewal between the lookup and the declaration checked nothing about those keys, so the call returns `false` and the caller must look again.
 * **Sight.** Every read says what it sees of the transaction's own writes: `sight(command)` for a query, `.Latest` for a check.
 * **Errors.** `Error.sqlstate` gives `40001`, `54000`, `57014` for a cancelled scope, `08007`, `58030` if the store fails, `XX000` for an unknown format version, and `XX001` for damaged data.
-* **Settings.** `TxnSettings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).
+* **Settings.** `Settings` holds every time and size, so tests can [change them](testing.md#the-same-tests-under-other-settings).

@@ -222,7 +222,7 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
   and in every subagent that touches Blood code.
 - Blood is pre-alpha and changes often. Trust the skill, `blood guide <topic>` and
   `blood map --sig '<pattern>'` over what you remember about the language.
-- After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`.
+- After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`, which must find nothing, not even advice.
 - **When Blood blocks you** ([Blood's gaps](docs/choices.md#bloods-gaps)), work around it (a small C shim inside an
   existing FFI package is fine), and add the problem and the workaround to
   [docs/blood-problems.md](docs/blood-problems.md) as it says there. **Report nothing upstream without the owner's permission.** Blood takes no outside pull requests, and we do not maintain a fork. If there is no
