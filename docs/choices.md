@@ -182,7 +182,7 @@ cost: this first proof cannot cover later features, and long runs are started by
 
 ### RocksDB for fault tests and benchmarks
 
-From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`), because FoundationDB's developers run it in production and support it.
+From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`), because FoundationDB's developers run it in production and support it. The cluster of `compose.yaml` uses it too, so that we develop on the engine that we test and measure.
 
 * The benchmarks of clusters also run on Redwood (`ssd-redwood-1`) and publish both. It is the successor of SQLite (`ssd`), which they no longer measure. Every published result names the engine.
 * RocksDB tidies up its files in the background, so runs must be long enough to include that. How it copes with the small memory limits of our containers is not known. Tried so far: it starts with the pinned image and
