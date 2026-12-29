@@ -3,7 +3,7 @@
 [Back to Milestone 5](milestone-5.md)
 
 * **Joins:** nested loop, index nested loop that looks up many rows at once through the [read queue](../execution.md#the-read-queue), hash join and merge join; inner, outer, semi and anti joins, `LATERAL`, and the order of joins by [fixed rules](../decisions/0027-rules-before-costs.md).
-* **`UPDATE ... FROM` and `DELETE ... USING`,** which Keycloak sends.
+* **`UPDATE ... FROM` and `DELETE ... USING`,** which Keycloak sends, also with subqueries. `UPDATE ... SET (a, b) = (SELECT ...)`, and `RETURNING` with `old` and `new`.
 * **Grouping:** `GROUP BY`, aggregates, `HAVING`, `DISTINCT` and `DISTINCT ON`.
 * **Set operations:** `UNION`, `INTERSECT` and `EXCEPT`, with the types that PostgreSQL gives their columns.
 * **Subqueries,** scalar and correlated, in `WHERE`, `FROM` and the list of results, and `IN` and `EXISTS`.
