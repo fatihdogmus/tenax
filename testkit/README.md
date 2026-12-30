@@ -167,6 +167,7 @@ them did not run.
 
 After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>`.
 Any such line fails the run, and `--record` then writes nothing; a finding already seen after an earlier file is not printed again.
+The check runs while the next file runs, and that file starts only once the check has its view of the data. A check that fails for a passing reason is tried again and may then see a later state, so the checker's last line says how many were repeated.
 
 ### The same tests under other settings
 
