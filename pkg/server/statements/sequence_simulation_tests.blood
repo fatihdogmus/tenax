@@ -1,0 +1,917 @@
+namespace server
+
+priv const SEQSIM_SEED: u64 = 6_100
+priv const SEQSIM_TRIALS: u64 = 120
+priv const SEQSIM_STEPS: u64 = 8
+priv const SEQSIM_SPREAD: u64 = 16
+priv const SEQSIM_TIMEOUT_MS: u32 = 40
+priv const SEQSIM_PATIENCE_MS: u64 = 120
+priv const SEQSIM_RENEW_AFTER_MS: u64 = 60
+priv const SEQSIM_HELPER_TIMEOUT_MS: u32 = 40
+priv const SEQSIM_BLOCK_SIZE: u64 = 33
+
+priv const SEQSIM_DUPLICATE: str = "between two changes of the epoch a number was given twice"
+priv const SEQSIM_FOLLOWS: str = "a number did not follow from the change of its epoch"
+priv const SEQSIM_NEXTVAL_CONFLICT: str = "nextval alone made its transaction fail with 40001"
+priv const SEQSIM_ALTER_ROLLBACK: str = "after an ALTER that rolled back a number was given again"
+priv const SEQSIM_ALTER_KEEP: str = "an ALTER that kept the value gave a number of the previous epoch again"
+
+priv const SEQSIM_TWO_BLOCKS: str = "two servers held blocks at once"
+priv const SEQSIM_OLD_BLOCK_DROPPED: str = "a block of an old epoch was dropped"
+priv const SEQSIM_UNKNOWN_RESERVATION: str = "a reservation had an unknown commit"
+priv const SEQSIM_UNKNOWN_DONE: str = "an unknown commit had landed"
+priv const SEQSIM_UNKNOWN_LOST: str = "an unknown commit had not landed"
+priv const SEQSIM_TIMED_OUT: str = "a reservation commit timed out"
+priv const SEQSIM_REFUSED: str = "a reservation commit was refused for a conflict"
+priv const SEQSIM_ALTER_MET: str = "an ALTER met a reservation of another server"
+priv const SEQSIM_ALTER_ROLLED_BACK: str = "an ALTER rolled back after taking numbers back"
+priv const SEQSIM_DRAWN_LATE: str = "a transaction that began before an ALTER drew a number after it"
+
+@derive(Copy, Eq, Show)
+priv enum SeqSimChangeKind {
+    Initial
+    Setval
+    AlterRestart
+    AlterKeep
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeqSimChange {
+    epoch: u64
+    kind: SeqSimChangeKind
+    floor: i64
+    step: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeqSimGiven {
+    number: i64
+    epoch: u64
+    began_epoch: u64
+    server: u64
+    order: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeqSimRollback {
+    after: u64
+    epoch: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeqSimFailure {
+    only_nextval: bool
+    refused: bool
+    faulted: bool
+}
+
+@derive(Eq, Show)
+priv struct SeqSimHistory {
+    changes: Vec<SeqSimChange> = []
+    givens: Vec<SeqSimGiven> = []
+    alter_rollbacks: Vec<SeqSimRollback> = []
+    failures: Vec<SeqSimFailure> = []
+}
+
+priv fn seqsim_change(h: SeqSimHistory, epoch: u64) -> SeqSimChange {
+    match epoch {
+        1 => SeqSimChange { epoch: 1, kind: .Initial, floor: 1, step: 1 },
+        _ => {
+            for one in h.changes {
+                if one.epoch == epoch { return one }
+            }
+            SeqSimChange { epoch, kind: .Initial, floor: 1, step: 1 }
+        },
+    }
+}
+
+priv fn seqsim_starts_again_between(h: SeqSimHistory, old: SeqSimGiven, now: SeqSimGiven) -> bool {
+    let from = std.num.min(old.began_epoch, now.began_epoch)
+    h.changes.any({ change =>
+        change.kind is .Setval | .AlterRestart && change.epoch > from && change.epoch <= now.epoch
+    })
+}
+
+priv fn seqsim_repeated(h: SeqSimHistory, first: u64, second: u64) -> str {
+    let old = h.givens[first]
+    let now = h.givens[second]
+    let is_after_rollback = h.alter_rollbacks.any({ rollback => rollback.after > first && rollback.after <= second })
+    let rule = if is_after_rollback {
+        SEQSIM_ALTER_ROLLBACK
+    } else if old.epoch != now.epoch {
+        SEQSIM_ALTER_KEEP
+    } else {
+        SEQSIM_DUPLICATE
+    }
+    "$rule: ${now.number} in epoch ${now.epoch}"
+}
+
+priv fn seqsim_problems(h: SeqSimHistory) -> Vec<str> {
+    let problems: Vec<str> = []
+    let i: u64 = 0
+    while i < h.givens.len() {
+        let now = h.givens[i]
+        for j in 0..i {
+            if h.givens[j].number != now.number || seqsim_starts_again_between(h, h.givens[j], now) { continue }
+            problems.push(seqsim_repeated(h, j, i))
+        }
+        let change = seqsim_change(h, now.epoch)
+        if now.epoch == now.began_epoch && !(change.kind is .AlterKeep) {
+            if now.number < change.floor {
+                problems.push("$SEQSIM_FOLLOWS: ${now.number} is below ${change.floor} in epoch ${now.epoch}")
+            } else if change.step > 0 && (now.number - change.floor) % change.step != 0 {
+                problems.push("$SEQSIM_FOLLOWS: ${now.number} does not step by ${change.step} from ${change.floor}")
+            }
+        }
+        i += 1
+    }
+    for failure in h.failures {
+        if failure.only_nextval && failure.refused && !failure.faulted {
+            problems.push(SEQSIM_NEXTVAL_CONFLICT.clone())
+        }
+    }
+    problems
+}
+
+priv fn seqsim_given(number: i64, epoch: u64, began_epoch: u64) -> SeqSimGiven {
+    SeqSimGiven { number, epoch, began_epoch, server: 0, order: 0 }
+}
+
+priv fn seqsim_change_of(epoch: u64, kind: SeqSimChangeKind, floor: i64, step: i64) -> SeqSimChange {
+    SeqSimChange { epoch, kind, floor, step }
+}
+
+test "the sequence simulation judge finds every mistake in hand-made histories" {
+    let duplicate = SeqSimHistory { givens: [seqsim_given(5, 1, 1), seqsim_given(5, 1, 1)] }
+    std.test.assert_msg(
+        seqsim_problems(duplicate).any({ problem => problem.contains(SEQSIM_DUPLICATE) }),
+        "a number given twice in one epoch was not found",
+    )
+    let follows = SeqSimHistory {
+        changes: [seqsim_change_of(2, .Setval, 10, 1)],
+        givens: [seqsim_given(5, 2, 2)],
+    }
+    std.test.assert_msg(
+        seqsim_problems(follows).any({ problem => problem.contains(SEQSIM_FOLLOWS) }),
+        "a number below the floor of its epoch was not found",
+    )
+    let conflict = SeqSimHistory {
+        failures: [SeqSimFailure { only_nextval: true, refused: true, faulted: false }],
+    }
+    std.test.assert_msg(
+        seqsim_problems(conflict).any({ problem => problem.contains(SEQSIM_NEXTVAL_CONFLICT) }),
+        "a nextval-only conflict was not found",
+    )
+    let rollback = SeqSimHistory {
+        givens: [seqsim_given(2, 1, 1), seqsim_given(2, 1, 1)],
+        alter_rollbacks: [SeqSimRollback { after: 1, epoch: 1 }],
+    }
+    std.test.assert_msg(
+        seqsim_problems(rollback).any({ problem => problem.contains(SEQSIM_ALTER_ROLLBACK) }),
+        "a number given again after a rolled-back ALTER was not found",
+    )
+    let kept = SeqSimHistory {
+        changes: [seqsim_change_of(2, .AlterKeep, 0, 1)],
+        givens: [seqsim_given(2, 1, 1), seqsim_given(2, 2, 2)],
+    }
+    std.test.assert_msg(
+        seqsim_problems(kept).any({ problem => problem.contains(SEQSIM_ALTER_KEEP) }),
+        "a number given again after an ALTER that kept the value was not found",
+    )
+    let late = SeqSimHistory {
+        changes: [seqsim_change_of(2, .AlterKeep, 0, 1)],
+        givens: [seqsim_given(2, 2, 1), seqsim_given(2, 2, 2)],
+    }
+    std.test.assert_msg(
+        seqsim_problems(late).any({ problem => problem.contains(SEQSIM_DUPLICATE) }),
+        "a number of a transaction that began before the ALTER was not compared",
+    )
+    let restarted = SeqSimHistory {
+        changes: [seqsim_change_of(2, .Setval, 1, 1)],
+        givens: [seqsim_given(2, 1, 1), seqsim_given(1, 2, 2), seqsim_given(2, 2, 2), seqsim_given(2, 2, 1)],
+    }
+    std.test.assert_eq("a sequence that was set back may repeat its numbers", seqsim_problems(restarted), [])
+}
+
+@derive(Copy)
+priv struct SeqSimTxWrites {
+    sets: u64 = 0
+    other: u64 = 0
+    sequence: Option<storage.SequenceStateRecord> = .None
+}
+
+@derive(Copy)
+priv struct SeqSimReservation {
+    server: u64
+    epoch: u64
+    code: i32
+    order: u64
+}
+
+priv struct SeqSimStoreLog {
+    database: u32
+    order: u64 = 0
+    open: Map<u64, SeqSimTxWrites> = Map.new()
+    reservations: Vec<SeqSimReservation> = []
+}
+
+priv fn seqsim_sequence_oid(key: [u8], database: u32) -> Option<u32> {
+    if key.len() != 11 || key[0] != 1 { return .None }
+    if std.bytes.load_u32_be(key, 1) != database { return .None }
+    if key[5] != 's' || key[6] != 0 { return .None }
+    .Some(std.bytes.load_u32_be(key, 7))
+}
+
+priv layer SeqSimStore(server: u64, log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>): storage.KvStore needs { storage.KvStore } {
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        log.with_mutex { mut held =>
+            let written = held.open.get_cloned(tx.id) ?? SeqSimTxWrites {}
+            written.sets += 1
+            if seqsim_sequence_oid(key, held.database) is .Some(_) {
+                let state = storage.sequence_state_of(value) catch {
+                    types.Damaged { .. } => storage.SequenceStateRecord { last_value: 0, is_called: false, epoch: 0 },
+                    storage.UnknownFormat { .. } => storage.SequenceStateRecord { last_value: 0, is_called: false, epoch: 0 },
+                }
+                written.sequence = .Some(state)
+            } else {
+                written.other += 1
+            }
+            held.open.insert(tx.id, written)
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let written: SeqSimTxWrites = log.with_mutex { mut held => held.open.shift_remove(id) ?? SeqSimTxWrites {} }
+        let is_reservation = written.sets == 1 && written.other == 0 && written.sequence is .Some(_)
+        let epoch = match written.sequence {
+            .Some(state) => state.epoch,
+            .None => 0,
+        }
+        match (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => {
+                if is_reservation {
+                    log.with_mutex { mut held =>
+                        held.reservations.push(SeqSimReservation { server, epoch, code: 0, order: held.order })
+                    }
+                }
+                commit
+            },
+            .Err(failed) => {
+                if is_reservation {
+                    let code = failed.error.code
+                    log.with_mutex { mut held =>
+                        held.reservations.push(SeqSimReservation { server, epoch, code, order: held.order })
+                    }
+                }
+                fail failed
+            },
+        }
+    }
+    fn cancel(move tx: storage.Transaction) {
+        let id = tx.id
+        log.with_mutex { mut held => let _ = held.open.shift_remove(id) }
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}
+
+priv struct SeqSimServerSet {
+    database: u32
+    caches: Vec<catalog.Cache>
+    transactions: Vec<OpenTransactions>
+    oids: Vec<catalog.OidSource>
+}
+
+priv fn seqsim_release_servers(move set: SeqSimServerSet) {
+    let SeqSimServerSet { caches, transactions, oids, .. } = move set
+    for cache in move caches { catalog.Cache.release(move cache) }
+    for own in move transactions { OpenTransactions.release(move own) }
+    for source in move oids { catalog.OidSource.release(move source) }
+}
+
+priv fn seqsim_settings() -> txn.Settings {
+    txn.Settings {
+        renew_after_ms: SEQSIM_RENEW_AFTER_MS,
+        helper_timeout_ms: SEQSIM_HELPER_TIMEOUT_MS,
+        store_timeout_ms: SEQSIM_TIMEOUT_MS,
+        patience_ms: SEQSIM_PATIENCE_MS,
+        ..txn.Settings {}
+    }
+}
+
+priv fn seqsim_sizes() -> StatementSizes {
+    StatementSizes { transactions: seqsim_settings(), ..StatementSizes {} }
+}
+
+priv layer SeqSimDatabases(
+    server: u64,
+    move facts: std.sync.Shared<catalog.BuiltIns>,
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>,
+): Databases {
+    let held: std.sync.Shared<catalog.BuiltIns> = move facts
+    defer release_facts(move held)
+    fn named(name: [u8]) -> Option<u32> {
+        let _ = name
+        holder.with_mutex { mut set => .Some(set.database) }
+    }
+    fn catalog(database: u32) -> Option<catalog.Cache> {
+        holder.with_mutex { mut set =>
+            if set.database == database { .Some(set.caches[server].share()) } else { .None }
+        }
+    }
+    fn built_ins() -> std.sync.Shared<catalog.BuiltIns> { held.share() }
+    fn transactions() -> OpenTransactions {
+        holder.with_mutex { mut set => set.transactions[server].share() }
+    }
+    fn oids() -> catalog.OidSource {
+        holder.with_mutex { mut set => set.oids[server].share() }
+    }
+    fn statement_sizes() -> StatementSizes { seqsim_sizes() }
+}
+
+priv fn seqsim_open_servers(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32, count: u64) -> SeqSimServerSet
+    needs { std.sys.Clock }
+    fails { catalog.Error }
+{
+    let set = SeqSimServerSet { database, caches: [], transactions: [], oids: [] }
+    errdefer seqsim_release_servers(move set)
+    for at in 0..count {
+        provide { storage.SimKvStore(world, at) } {
+            set.caches.push(catalog.Cache.open(database, catalog.Settings {})?)
+        }
+        set.transactions.push(OpenTransactions.new(seqsim_settings()))
+        set.oids.push(catalog.OidSource.new())
+    }
+    set
+}
+
+@derive(Copy)
+priv struct SeqSimSession {
+    server: u64
+    in_block: bool = false
+    failed: bool = false
+    ran: bool = false
+    stale: bool = false
+    stale_schema: bool = false
+    began_epoch: u64 = 1
+    view_order: u64 = 0
+    only_nextval: bool = true
+    altered: bool = false
+    took_back: bool = false
+    has_alter: bool = false
+    pending_kind: SeqSimChangeKind = .AlterKeep
+    pending_floor: i64 = 0
+    pending_step: i64 = 1
+}
+
+priv struct SeqSimState {
+    history: SeqSimHistory = SeqSimHistory {}
+    order: u64 = 0
+    epoch: u64 = 1
+    step: i64 = 1
+    server_givens: Vec<u64> = []
+    alter_met: bool = false
+    alter_rolled: bool = false
+}
+
+priv fn seqsim_parse_int(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn seqsim_numbers(answer: str) -> Vec<i64> {
+    let numbers: Vec<i64> = []
+    for part in answer.split(" | ") {
+        if part.len() < 3 || !part.starts_with("[") || !part.ends_with("]") { continue }
+        let inside = part[1..part.len() - 1]
+        if inside == "NULL" { continue }
+        match seqsim_parse_int(inside) {
+            .Some(value) => numbers.push(value),
+            .None => (),
+        }
+    }
+    numbers
+}
+
+priv fn seqsim_has_reservation(log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>, server: u64, epoch: u64) -> bool {
+    log.with_mutex { mut held =>
+        held.reservations.any({ one => one.server == server && one.code == 0 && one.epoch == epoch })
+    }
+}
+
+priv fn seqsim_alter_met_other(log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>, server: u64, epoch: u64) -> bool {
+    log.with_mutex { mut held =>
+        held.reservations.any({ one => one.server != server && one.code == 0 && one.epoch == epoch })
+    }
+}
+
+priv fn seqsim_ask(
+    mut state: SeqSimState,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>,
+    log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut client: Client,
+    server: u64,
+    sql: str,
+) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    state.order += 1
+    let order = state.order
+    log.with_mutex { mut held => held.order = order }
+    provide { storage.SimKvStore(world, server) } {
+        provide { SeqSimStore(server, log) } {
+            provide { SeqSimDatabases(server, facts.share(), holder) } {
+                client.ask(sql)
+            }
+        }
+    }
+}
+
+priv fn seqsim_note_numbers(
+    mut state: SeqSimState,
+    numbers: Vec<i64>,
+    epoch: u64,
+    began_epoch: u64,
+    server: u64,
+    order: u64,
+) {
+    for number in numbers {
+        state.history.givens.push(SeqSimGiven { number, epoch, began_epoch, server, order })
+        if server < state.server_givens.len() { state.server_givens[server] = state.server_givens[server] + 1 }
+    }
+}
+
+priv fn seqsim_new_epoch(
+    mut state: SeqSimState,
+    mut sessions: Vec<SeqSimSession>,
+    actor: u64,
+    kind: SeqSimChangeKind,
+    floor: i64,
+    step: i64,
+) {
+    state.epoch += 1
+    state.step = step
+    state.history.changes.push(SeqSimChange { epoch: state.epoch, kind, floor, step })
+    for at in 0..state.server_givens.len() { state.server_givens[at] = 0 }
+    for at in 0..sessions.len() {
+        if at == actor { continue }
+        if sessions[at].in_block && sessions[at].ran {
+            sessions[at].stale = true
+            if !(kind is .Setval) { sessions[at].stale_schema = true }
+        }
+    }
+}
+
+priv fn seqsim_finish_block(
+    mut t: std.Tape,
+    mut state: SeqSimState,
+    mut sessions: Vec<SeqSimSession>,
+    who: u64,
+    rolls_back: bool,
+    answer: str,
+) -> bool {
+    let server = sessions[who].server
+    let altered = sessions[who].altered
+    let took_back = sessions[who].took_back
+    if rolls_back {
+        if answer != "ROLLBACK | idle" {
+            t.show("ROLLBACK", answer)
+            return false
+        }
+        if altered {
+            state.history.alter_rollbacks.push(SeqSimRollback { after: state.history.givens.len(), epoch: state.epoch })
+            if took_back { state.alter_rolled = true }
+        }
+        let _ = std.mem.replace(mut sessions[who], SeqSimSession { server })
+        return true
+    }
+    if answer == "COMMIT | idle" {
+        if sessions[who].has_alter {
+            let kind = sessions[who].pending_kind
+            let floor = sessions[who].pending_floor
+            let step = sessions[who].pending_step
+            seqsim_new_epoch(mut state, mut sessions, who, kind, floor, step)
+        }
+        let _ = std.mem.replace(mut sessions[who], SeqSimSession { server })
+        return true
+    }
+    if answer.contains("ERROR 40001") {
+        let only_nextval = sessions[who].only_nextval
+        state.history.failures.push(SeqSimFailure { only_nextval, refused: true, faulted: false })
+        if altered {
+            state.history.alter_rollbacks.push(SeqSimRollback { after: state.history.givens.len(), epoch: state.epoch })
+            if took_back { state.alter_rolled = true }
+        }
+        let _ = std.mem.replace(mut sessions[who], SeqSimSession { server })
+        return true
+    }
+    t.show("COMMIT", answer)
+    false
+}
+
+priv fn seqsim_run_deed(
+    mut t: std.Tape,
+    mut state: SeqSimState,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>,
+    log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut clients: Vec<Client>,
+    mut sessions: Vec<SeqSimSession>,
+    who: u64,
+    in_block: bool,
+    deed: u64,
+) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let server = sessions[who].server
+    let value: i64 = 0
+    let flag = false
+    let count: u64 = 1
+    let increment: i64 = 1
+    let maximum: i64 = 0
+    let sql = ""
+    let is_alter = deed == 5 || deed == 6 || deed == 7
+    match deed {
+        0 | 1 => sql = "SELECT nextval('s') AS n",
+        2 => {
+            count = 2 + t.pick(4)
+            sql = "INSERT INTO seq_t SELECT nextval('s') FROM generate_series(1, $count) RETURNING id"
+        },
+        3 | 4 => {
+            value = if t.bool() { 1 + t.pick(40).to_i64() } else { 200 + t.pick(60).to_i64() }
+            flag = t.bool()
+            let called = if flag { "true" } else { "false" }
+            sql = "SELECT setval('s', $value, $called) AS v"
+        },
+        5 => {
+            value = 1 + t.pick(60).to_i64()
+            sql = "ALTER SEQUENCE s RESTART WITH $value"
+        },
+        6 => {
+            increment = 1 + t.pick(3).to_i64()
+            sql = "ALTER SEQUENCE s INCREMENT BY $increment"
+        },
+        7 => {
+            maximum = 10_000 + t.pick(1_000).to_i64()
+            sql = "ALTER SEQUENCE s MAXVALUE $maximum"
+        },
+        _ => sql = "SELECT last_value FROM s",
+    }
+    if in_block && !sessions[who].ran {
+        sessions[who].ran = true
+        sessions[who].began_epoch = state.epoch
+        sessions[who].view_order = state.order + 1
+    }
+    let began_epoch = if in_block { sessions[who].began_epoch } else { state.epoch }
+    if !(deed == 0 || deed == 1 || deed == 2) && in_block { sessions[who].only_nextval = false }
+    let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, sql)
+    let order = state.order
+    t.show(sql, answer)
+    if answer.contains("ERROR ") {
+        if in_block && sessions[who].stale_schema && answer.contains("ERROR 40001") {
+            sessions[who].failed = true
+            return true
+        }
+        t.show("a statement may not fail", answer)
+        return false
+    }
+    match deed {
+        0 | 1 => {
+            let numbers = seqsim_numbers(answer)
+            if numbers.len() != 1 {
+                t.show("wanted one number", answer)
+                return false
+            }
+            seqsim_note_numbers(mut state, numbers, state.epoch, began_epoch, server, order)
+            true
+        },
+        2 => {
+            let numbers = seqsim_numbers(answer)
+            if numbers.len() != count {
+                t.show("wanted $count numbers", answer)
+                return false
+            }
+            seqsim_note_numbers(mut state, numbers, state.epoch, began_epoch, server, order)
+            true
+        },
+        3 | 4 => {
+            let numbers = seqsim_numbers(answer)
+            if numbers.len() != 1 || numbers[0] != value {
+                t.show("setval wanted $value", answer)
+                return false
+            }
+            let floor = if flag { value + state.step } else { value }
+            let step = state.step
+            seqsim_new_epoch(mut state, mut sessions, who, .Setval, floor, step)
+            sessions[who].began_epoch = state.epoch
+            true
+        },
+        _ => {
+            if is_alter && !answer.starts_with("ALTER SEQUENCE") {
+                t.show("ALTER SEQUENCE wanted", answer)
+                return false
+            }
+            if is_alter && seqsim_alter_met_other(log, server, state.epoch) { state.alter_met = true }
+            if is_alter && in_block {
+                if seqsim_has_reservation(log, server, state.epoch)
+                    && state.server_givens[server] < SEQSIM_BLOCK_SIZE {
+                    sessions[who].took_back = true
+                }
+                sessions[who].altered = true
+                sessions[who].has_alter = true
+                sessions[who].pending_floor = 0
+                sessions[who].pending_step = state.step
+                match deed {
+                    5 => {
+                        sessions[who].pending_kind = .AlterRestart
+                        sessions[who].pending_floor = value
+                    },
+                    6 => {
+                        sessions[who].pending_kind = .AlterKeep
+                        sessions[who].pending_step = increment
+                    },
+                    _ => sessions[who].pending_kind = .AlterKeep,
+                }
+                return answer.ends_with("| open")
+            }
+            if is_alter {
+                if !answer.ends_with("| idle") { t.show("ALTER SEQUENCE wanted idle", answer); return false }
+                let old_step = state.step
+                match deed {
+                    5 => seqsim_new_epoch(mut state, mut sessions, who, .AlterRestart, value, old_step),
+                    6 => seqsim_new_epoch(mut state, mut sessions, who, .AlterKeep, 0, increment),
+                    _ => seqsim_new_epoch(mut state, mut sessions, who, .AlterKeep, 0, old_step),
+                }
+                return true
+            }
+            let numbers = seqsim_numbers(answer)
+            if numbers.len() != 1 {
+                t.show("last_value wanted one number", answer)
+                return false
+            }
+            true
+        },
+    }
+}
+
+priv fn seqsim_step(
+    mut t: std.Tape,
+    mut state: SeqSimState,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>,
+    log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut clients: Vec<Client>,
+    mut sessions: Vec<SeqSimSession>,
+    who: u64,
+) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let server = sessions[who].server
+    let may_draw_late = sessions[who].stale && !sessions[who].altered && !sessions[who].failed
+    if may_draw_late && t.pick(3) > 0 {
+        return seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, who, true, 0)
+    }
+    if sessions[who].in_block && (sessions[who].stale || sessions[who].altered) {
+        let roll = sessions[who].stale_schema || t.pick(2) == 0
+        let end = if roll { "ROLLBACK" } else { "COMMIT" }
+        let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, end)
+        t.show(end, answer)
+        return seqsim_finish_block(mut t, mut state, mut sessions, who, roll, answer)
+    }
+    if !sessions[who].in_block {
+        if sessions[who].failed { return false }
+        if t.pick(3) == 0 {
+            let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, "BEGIN")
+            t.show("BEGIN", answer)
+            if answer != "BEGIN | open" { return false }
+            let _ = std.mem.replace(mut sessions[who], SeqSimSession { server, in_block: true })
+            return true
+        }
+        let deed = t.pick(9)
+        return seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, who, false, deed)
+    }
+    if sessions[who].failed {
+        let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, "ROLLBACK")
+        t.show("ROLLBACK", answer)
+        return seqsim_finish_block(mut t, mut state, mut sessions, who, true, answer)
+    }
+    if t.pick(4) == 0 {
+        let roll = t.pick(3) == 0
+        let end = if roll { "ROLLBACK" } else { "COMMIT" }
+        let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, end)
+        t.show(end, answer)
+        return seqsim_finish_block(mut t, mut state, mut sessions, who, roll, answer)
+    }
+    let deed = t.pick(9)
+    seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, who, true, deed)
+}
+
+priv fn seqsim_plan(mut t: std.Tape, servers: u64) -> storage.SimPlan {
+    let faults: Vec<storage.SimFault> = []
+    let first: storage.SimCommitFault = if t.bool() { .UnknownButDone } else { .UnknownAndLost }
+    faults.push(.FailedCommit { server: 0, commit: 0, how: first })
+    for server in 1..servers {
+        let how: storage.SimCommitFault = match t.pick(3) {
+            0 => .TimedOutAndLost,
+            1 => .TimedOutThenDone((1 + t.pick(5)) * MILLISECOND),
+            _ => .Refused(1020),
+        }
+        faults.push(.FailedCommit { server, commit: 0, how })
+    }
+    storage.SimPlan { faults }
+}
+
+priv fn seqsim_block_pair(givens: Vec<SeqSimGiven>, server: u64, epoch: u64, from: u64, until: u64) -> u64 {
+    let count: u64 = 0
+    for one in givens {
+        if one.server == server && one.epoch == epoch && one.order >= from && one.order < until { count += 1 }
+    }
+    count
+}
+
+priv fn seqsim_reaches_two_blocks(reservations: Vec<SeqSimReservation>, givens: Vec<SeqSimGiven>) -> bool {
+    let i: u64 = 0
+    while i < reservations.len() {
+        let one = reservations[i]
+        if one.code == 0 {
+            let j = i + 1
+            while j < reservations.len() {
+                let other = reservations[j]
+                if other.code == 0 && other.epoch == one.epoch && other.server != one.server {
+                    if seqsim_block_pair(givens, one.server, one.epoch, one.order, other.order) < SEQSIM_BLOCK_SIZE {
+                        return true
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn seqsim_reaches_old_dropped(reservations: Vec<SeqSimReservation>, givens: Vec<SeqSimGiven>) -> bool {
+    let i: u64 = 0
+    while i < reservations.len() {
+        let one = reservations[i]
+        if one.code == 0 {
+            let j = i + 1
+            while j < reservations.len() {
+                let other = reservations[j]
+                if other.code == 0 && other.server == one.server && other.epoch > one.epoch
+                    && seqsim_block_pair(givens, one.server, one.epoch, one.order, other.order) < SEQSIM_BLOCK_SIZE {
+                    return true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn seqsim_body(
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>,
+    log: std.sync.Shared<std.sync.Mutex<SeqSimStoreLog>>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut clients: Vec<Client>,
+    sessions_n: u64,
+    servers_n: u64,
+) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let sessions: Vec<SeqSimSession> = []
+    for who in 0..sessions_n {
+        let server = if who < servers_n { who } else { t.pick(servers_n) }
+        sessions.push(SeqSimSession { server })
+    }
+    let state = SeqSimState { history: SeqSimHistory {}, order: 0, epoch: 1, step: 1, server_givens: Vec.filled(servers_n, 0) }
+    for server in 0..servers_n {
+        if !seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, server, false, 0) {
+            return false
+        }
+    }
+    if !seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, 0, false, 6) {
+        return false
+    }
+    if !seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, 1, false, 0) {
+        return false
+    }
+    let one_server = sessions[1].server
+    let begun = seqsim_ask(mut state, world, holder, log, facts, mut clients[1], one_server, "BEGIN")
+    t.show("BEGIN", begun)
+    if begun != "BEGIN | open" { return false }
+    let _ = std.mem.replace(mut sessions[1], SeqSimSession { server: one_server, in_block: true })
+    if !seqsim_run_deed(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, 1, true, 7) {
+        return false
+    }
+    let rolled = seqsim_ask(mut state, world, holder, log, facts, mut clients[1], one_server, "ROLLBACK")
+    t.show("ROLLBACK", rolled)
+    if !seqsim_finish_block(mut t, mut state, mut sessions, 1, true, rolled) { return false }
+    let steps = SEQSIM_STEPS + t.pick(SEQSIM_SPREAD)
+    for _ in 0..steps {
+        let who = t.pick(sessions_n)
+        t.show("session", who)
+        if !seqsim_step(mut t, mut state, world, holder, log, facts, mut clients, mut sessions, who) {
+            return false
+        }
+    }
+    for who in 0..sessions_n {
+        if !sessions[who].in_block { continue }
+        let server = sessions[who].server
+        let answer = seqsim_ask(mut state, world, holder, log, facts, mut clients[who], server, "ROLLBACK")
+        t.show("ROLLBACK", answer)
+        if !seqsim_finish_block(mut t, mut state, mut sessions, who, true, answer) { return false }
+    }
+    let reservations = log.with_mutex { mut held => std.mem.take(mut held.reservations) }
+    let counts = world.with_mutex { mut w => w.counts() }
+    let givens = state.history.givens.clone()
+    let _ = reached.sometimes(SEQSIM_TWO_BLOCKS, seqsim_reaches_two_blocks(reservations.clone(), givens))
+    let _ = reached.sometimes(SEQSIM_OLD_BLOCK_DROPPED, seqsim_reaches_old_dropped(reservations.clone(), givens))
+    let _ = reached.sometimes(
+        SEQSIM_UNKNOWN_RESERVATION,
+        reservations.any({ one => one.code == 1021 || one.code == 1031 }),
+    )
+    let _ = reached.sometimes(SEQSIM_UNKNOWN_DONE, counts.unknown_but_done > 0)
+    let _ = reached.sometimes(SEQSIM_UNKNOWN_LOST, counts.unknown_and_lost > 0)
+    let _ = reached.sometimes(SEQSIM_TIMED_OUT, counts.timed_out > 0)
+    let _ = reached.sometimes(SEQSIM_REFUSED, counts.refused > 0 || counts.conflicts > 0)
+    let _ = reached.sometimes(SEQSIM_ALTER_MET, state.alter_met)
+    let _ = reached.sometimes(SEQSIM_ALTER_ROLLED_BACK, state.alter_rolled)
+    let _ = reached.sometimes(
+        SEQSIM_DRAWN_LATE,
+        state.history.givens.any({ given =>
+            given.began_epoch < given.epoch && seqsim_change(state.history, given.epoch).kind is .AlterKeep
+        }),
+    )
+    let problems = seqsim_problems(state.history)
+    for problem in problems {
+        t.show("sequence rule", problem)
+    }
+    problems.is_empty()
+}
+
+priv fn seqsim_run(mut t: std.Tape, mut reached: verify.ReachTracker, prepared: PreparedDatabase) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    let sessions_n = 2 + t.pick(3)
+    let servers_n = 2 + t.pick(std.num.min(3, sessions_n) - 1)
+    let plan = seqsim_plan(mut t, servers_n)
+    let clients: Vec<Client> = []
+    for _ in 0..sessions_n { clients.push(select_client(prepared.database)?) }
+    let world = prepared.trial_world(plan)
+    defer std.sync.Shared.release_mutex(move world)
+    let facts = prepared.shared_facts()
+    defer release_facts(move facts)
+    let set = seqsim_open_servers(world, prepared.database, servers_n)?
+    let holder = std.sync.Shared.new_mutex<SeqSimServerSet>(move set)
+    let log = std.sync.Shared.new_mutex<SeqSimStoreLog>(SeqSimStoreLog { database: prepared.database })
+    let ok = seqsim_body(mut t, mut reached, world, holder, log, facts, mut clients, sessions_n, servers_n)
+    std.sync.Shared.release_mutex_with<SeqSimServerSet>(move holder) { move left => seqsim_release_servers(move left) }
+    std.sync.Shared.release_mutex<SeqSimStoreLog>(move log)
+    ok
+}
+
+@tag("simulation")
+test "sequences on several servers keep one epoch's numbers unique, follow setval and ALTER, and drop old blocks" {
+    let reached = verify.ReachTracker.new()
+    for goal in [
+        SEQSIM_TWO_BLOCKS, SEQSIM_OLD_BLOCK_DROPPED, SEQSIM_UNKNOWN_RESERVATION, SEQSIM_UNKNOWN_DONE,
+        SEQSIM_UNKNOWN_LOST, SEQSIM_TIMED_OUT, SEQSIM_REFUSED, SEQSIM_ALTER_MET, SEQSIM_ALTER_ROLLED_BACK,
+        SEQSIM_DRAWN_LATE,
+    ] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                let client = select_client(cache.database)?
+                expect_talk(mut client, [
+                    ("CREATE SEQUENCE s START 1", "CREATE SEQUENCE | idle"),
+                    ("CREATE TABLE seq_t (id int8)", "CREATE TABLE | idle"),
+                ])
+            }
+        }
+        verify.property(name: "sequences on several servers", seed: SEQSIM_SEED, trials: SEQSIM_TRIALS) { mut t =>
+            provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(2) } {
+                seqsim_run(mut t, mut reached, prepared) ?? false
+            }
+        }
+    }
+    reached.assert_all()
+}

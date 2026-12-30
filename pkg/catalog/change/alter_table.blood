@@ -55,7 +55,7 @@ pub fn TxnCatalog.rename_column(mut c: TxnCatalog, mut t: txn.ActiveTxn, command
 }
 
 priv fn check_column_rename(c: TxnCatalog, oid: u32, number: u16, name: str, mut uses: Uses) -> Relation fails { Error } {
-    let relation = check_altered_relation(c, oid, number, mut uses)?
+    let relation = check_table_or_view_column(c, oid, number, mut uses)?
     check_system_column_name(name)?
     for column in relation.columns {
         if column.name == name {
@@ -66,9 +66,13 @@ priv fn check_column_rename(c: TxnCatalog, oid: u32, number: u16, name: str, mut
 }
 
 priv fn check_altered_relation(c: TxnCatalog, oid: u32, number: u16, mut uses: Uses) -> Relation fails { Error } {
-    let relation = held_relation(c, oid, mut uses)?
-    if oid < FIRST_USER_OID { fail Error.SystemRelation(relation.name.clone()) }
+    let relation = check_table_or_view_column(c, oid, number, mut uses)?
     if !(relation.body is .Table { .. }) { fail Error.WrongKind(relation_ref(c, relation, mut uses)?) }
+    relation
+}
+
+priv fn check_table_or_view_column(c: TxnCatalog, oid: u32, number: u16, mut uses: Uses) -> Relation fails { Error } {
+    let relation = check_relation_options(c, oid, mut uses)?
     let _ = column_at(relation, number)?
     relation
 }
@@ -76,7 +80,7 @@ priv fn check_altered_relation(c: TxnCatalog, oid: u32, number: u16, mut uses: U
 priv fn check_relation_options(c: TxnCatalog, oid: u32, mut uses: Uses) -> Relation fails { Error } {
     let relation = held_relation(c, oid, mut uses)?
     if oid < FIRST_USER_OID { fail Error.SystemRelation(relation.name.clone()) }
-    if !(relation.body is .Table { .. }) { fail Error.WrongKind(relation_ref(c, relation, mut uses)?) }
+    if !(relation.body is .Table { .. } | .View { .. }) { fail Error.WrongKind(relation_ref(c, relation, mut uses)?) }
     relation
 }
 
@@ -155,12 +159,16 @@ pub fn TxnCatalog.set_column_default(
     fails { Error }
 {
     let before = settled(c.look_up(mut t, { found, mut uses =>
-        try check_altered_relation(found, oid, number, mut uses)
+        try check_table_or_view_column(found, oid, number, mut uses)
     })?)?
     let relation = before.clone()
     let column = column_at(relation, number)?
     relation.columns[number.to_u64() - 1] = Column { default: definition.clone(), ..column }
     if is_temporary_relation(c, before) {
+        relation.session_dependencies.retain({ row => !is_default_of_column(row, number) })
+        if definition is .Some(_) {
+            relation.session_dependencies.append_copy(default_session_rows(mut c, mut t, oids, number, uses)?)
+        }
         change_temporary(mut c, mut t, command, oid, relation)?
         return
     }
@@ -201,6 +209,10 @@ pub fn TxnCatalog.set_column_default(
         },
     }
     change_object(mut c, mut t, writer, oid, .Relation(relation))?
+}
+
+priv fn is_default_of_column(row: DependRow, number: u16) -> bool {
+    row.class == PG_ATTRDEF && row.part == number.to_i32()
 }
 
 priv fn default_row_by_number(mut t: txn.ActiveTxn, database: u32, oid: u32, number: u16) -> Option<FoundRow>
@@ -329,6 +341,10 @@ pub fn TxnCatalog.add_column(
             let row = DefaultRow { oid: default_oid, relation: oid, number, definition: definition.clone() }
             put_row(mut t, writer, PG_ATTRDEF, 0, default_row(row))?
             put_object_uses(mut c, mut t, writer, PG_ATTRDEF, default_oid, column.default_uses)?
+        } else {
+            relation.session_dependencies.append_copy(
+                default_session_rows(mut c, mut t, oids, number, column.default_uses)?,
+            )
         }
     }
     relation.columns.push(added)
@@ -406,48 +422,36 @@ pub fn TxnCatalog.drop_column(
     })?)?
     let ColumnDropPlan { relation: before, indexes } = plan
     let temporary = is_temporary_relation(c, before)
-    if !temporary {
-        if column_has_other_dependents(mut t, c.database(), oid, number)? {
-            fail Error.Unsupported("dropping a column with dependent objects")
-        }
+    let entries = column_entries(c, mut t, oid, number, temporary)?
+    if entries.any({ entry => entry.class != PG_CLASS && entry.class != PG_CONSTRAINT }) {
+        fail Error.Unsupported("dropping a column with dependent objects")
     }
     let column = column_at(before, number)?
     let items: Vec<ColumnFkDrop> = []
     let sequence_oids: Vec<u32> = []
-    if !temporary {
-        let entries: Vec<DependRow> = []
-        for found in txn_rows(mut t, c.database(), PG_DEPEND_REFERENCE, [PG_CLASS, oid])? {
-            let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
-            if entry.on_class != PG_CLASS || entry.on_object != oid || entry.on_part != number.to_i32() { continue }
-            let known = entries.any({ other =>
-                other.class == entry.class && other.object == entry.object && other.kind == entry.kind
-            })
-            if !known { entries.push(entry) }
+    let views = views_of_entries(entries)
+    for entry in entries {
+        if entry.class == PG_CLASS {
+            if entry.kind != NORMAL_DEPENDENCY && !indexes.contains(entry.object)
+                && !sequence_oids.contains(entry.object) {
+                sequence_oids.push(entry.object)
+            }
+            continue
         }
-        for entry in entries {
-            if entry.class == PG_CLASS {
-                if entry.kind == AUTOMATIC_DEPENDENCY && !indexes.contains(entry.object)
-                    && !sequence_oids.contains(entry.object) {
-                    sequence_oids.push(entry.object)
-                }
-                continue
-            }
-            if entry.class != PG_CONSTRAINT { continue }
-            let row = constraint_row_of(mut t, c.database(), entry.object)?
-            if row.kind != 'f' { continue }
-            let child = row.relation
-            let key = foreign_key_of_constraint(row)
-            let is_auto = entry.kind != NORMAL_DEPENDENCY
-            let is_parent = entry.kind == NORMAL_DEPENDENCY && row.parent == oid
-                && row.parent_columns.contains(number)
-            let place = items.find_index({ one => one.key.oid == key.oid })
-            match place {
-                .Some(at) => {
-                    items[at].is_auto = items[at].is_auto || is_auto
-                    items[at].is_parent = items[at].is_parent || is_parent
-                },
-                .None => items.push(ColumnFkDrop { key, child, parent: row.parent, is_auto, is_parent }),
-            }
+        let row = constraint_row_of(mut t, c.database(), entry.object)?
+        if row.kind != 'f' { continue }
+        let child = row.relation
+        let key = foreign_key_of_constraint(row)
+        let is_auto = entry.kind != NORMAL_DEPENDENCY
+        let is_parent = entry.kind == NORMAL_DEPENDENCY && row.parent == oid
+            && row.parent_columns.contains(number)
+        let place = items.find_index({ one => one.key.oid == key.oid })
+        match place {
+            .Some(at) => {
+                items[at].is_auto = items[at].is_auto || is_auto
+                items[at].is_parent = items[at].is_parent || is_parent
+            },
+            .None => items.push(ColumnFkDrop { key, child, parent: row.parent, is_auto, is_parent }),
         }
     }
     let auto_fks: Vec<ColumnFkDrop> = []
@@ -462,15 +466,25 @@ pub fn TxnCatalog.drop_column(
     let dropped_fks: Vec<ColumnFkDrop> = []
     for one in auto_fks.clone() { dropped_fks.push(one.clone()) }
     for one in parent_fks.clone() { dropped_fks.push(one.clone()) }
-    let shown_objects: Option<ColumnDropObjects> = .None
-    if !parent_fks.is_empty() {
+    let reported: Vec<Dependent> = []
+    if !parent_fks.is_empty() || !views.is_empty() {
         let objects = settled(c.look_up(mut t, { found, mut uses =>
             try column_drop_objects(found, oid, column.name.clone(), parent_fks.clone(), path.clone(), mut uses)
         })?)?
-        if behavior is .Restrict {
-            fail Error.HasDependents { object: .Some(objects.column.clone()), dependents: objects.dependents.clone() }
+        let groups = column_view_dependents(mut c, mut t, views, objects.column, path)?
+        for at in 0..objects.dependents.len() {
+            groups.push((parent_fks[at].key.oid, [objects.dependents[at].clone()]))
         }
-        shown_objects = .Some(objects)
+        groups.sort_by({ a, b => a.0.cmp(b.0) })
+        for group in groups {
+            for one in group.1 { reported.push(one.clone()) }
+        }
+        if behavior is .Restrict {
+            fail Error.HasDependents { object: .Some(objects.column.clone()), dependents: reported.clone() }
+        }
+    }
+    if !views.is_empty() {
+        let _ = c.drop(mut t, command, Drop { class: .Relation, oids: views, behavior: .Cascade, path: path.clone() })?
     }
     let dropped_children: Map<u32, Vec<u32>> = Map.new()
     let dropped_parents: Map<u32, Vec<u32>> = Map.new()
@@ -488,7 +502,8 @@ pub fn TxnCatalog.drop_column(
     for index in indexes { auto_dropped.push(index) }
     for sequence in sequence_oids { auto_dropped.push(sequence) }
     if !auto_dropped.is_empty() {
-        let _ = c.drop(mut t, command, Drop { class: .Relation, oids: auto_dropped, behavior: .Cascade })?
+        let wanted = Drop { class: .Relation, oids: auto_dropped, behavior: .Cascade }
+        let _ = drop_wanted(mut c, mut t, command, wanted, false)?
     }
     let ids: Vec<u32> = []
     add_unique_id(mut ids, oid)
@@ -534,6 +549,7 @@ pub fn TxnCatalog.drop_column(
             is_dropped: true,
             has_missing: false,
             missing: .None,
+            identity: 0,
             facts,
             ..attribute
         })?
@@ -568,8 +584,10 @@ pub fn TxnCatalog.drop_column(
         is_dropped: true,
         has_missing: false,
         missing: .None,
+        identity: .None,
         ..column.clone()
     }
+    updated.session_dependencies.retain({ row => !is_default_of_column(row, number) })
     change_object(mut c, mut t, writer, oid, .Relation(updated))?
     for id in ids {
         if id == oid { continue }
@@ -588,10 +606,7 @@ pub fn TxnCatalog.drop_column(
         let other_writer = writer_of_temp(c, command, is_temporary_relation(c, other))
         change_object(mut c, mut t, other_writer, id, .Relation(updated_other))?
     }
-    match shown_objects {
-        .Some(objects) => objects.dependents,
-        .None => [],
-    }
+    reported
 }
 
 priv fn add_dropped_constraint(mut map: Map<u32, Vec<u32>>, relation: u32, oid: u32) {
@@ -649,16 +664,100 @@ priv fn column_drop_objects(
     ColumnDropObjects { column, dependents }
 }
 
-priv fn column_has_other_dependents(mut t: txn.ActiveTxn, database: u32, oid: u32, number: u16) -> bool
+priv fn column_entries(c: TxnCatalog, mut t: txn.ActiveTxn, oid: u32, number: u16, temporary: bool) -> Vec<DependRow>
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
-    for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [PG_CLASS, oid])? {
-        let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
-        if entry.on_class != PG_CLASS || entry.on_object != oid || entry.on_part != number.to_i32() { continue }
-        if entry.class != PG_CLASS && entry.class != PG_CONSTRAINT { return true }
+    let found_entries: Vec<DependRow> = []
+    if !temporary {
+        for found in txn_rows(mut t, c.database(), PG_DEPEND_REFERENCE, [PG_CLASS, oid])? {
+            let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+            if entry.on_class != PG_CLASS || entry.on_object != oid { continue }
+            if entry.class == PG_REWRITE {
+                let view = view_of_rule(mut t, c.database(), entry.object)?
+                found_entries.push(DependRow { class: PG_CLASS, object: view, ..entry })
+            } else {
+                found_entries.push(entry)
+            }
+        }
     }
-    false
+    found_entries.append_copy(session_dependents(c, PG_CLASS, oid))
+    let entries: Vec<DependRow> = []
+    for entry in found_entries {
+        if entry.on_part != number.to_i32() { continue }
+        let known = entries.any({ other =>
+            other.class == entry.class && other.object == entry.object && other.kind == entry.kind
+        })
+        if !known { entries.push(entry) }
+    }
+    entries
+}
+
+priv fn views_of_entries(entries: Vec<DependRow>) -> Vec<u32> {
+    let views: Vec<u32> = []
+    for entry in entries {
+        if entry.class == PG_CLASS && entry.kind == NORMAL_DEPENDENCY && !views.contains(entry.object) {
+            views.push(entry.object)
+        }
+    }
+    views.sort()
+    views
+}
+
+priv fn column_view_dependents(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    views: Vec<u32>,
+    column: ObjectRef,
+    path: Vec<u32>,
+) -> Vec<(u32, Vec<Dependent>)> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    if views.is_empty() { return [] }
+    let walk = DropWalk { seen: Set.new(), silent: Set.new() }
+    let at = views.len()
+    while at > 0 {
+        at -= 1
+        let root = Fallen { class: .Relation, oid: views[at], on: views[at], is_silent: false }
+        collect_fallen(c, mut t, c.database(), root, mut walk)?
+    }
+    let stored = load_fallen_stored(c, mut t, walk.fallen)?
+    let plan = settled(c.look_up(mut t, { found, mut uses =>
+        try plan_drop(found, walk.fallen.clone(), path.clone(), [], stored, mut uses)
+    })?)?
+    let groups: Vec<(u32, Vec<Dependent>)> = []
+    let place = plan.objects.len()
+    while place > 0 {
+        place -= 1
+        let fallen = plan.objects[place].fallen.clone()
+        if walk.silent.contains(fallen.oid) { continue }
+        if views.contains(fallen.oid) {
+            groups.push((fallen.oid, [Dependent { object: plan.objects[place].shown.clone(), on: column.clone() }]))
+            continue
+        }
+        for other in plan.objects {
+            if other.fallen.oid == fallen.on && !groups.is_empty() {
+                groups[groups.len() - 1].1.push(Dependent {
+                    object: plan.objects[place].shown.clone(), on: other.shown.clone(),
+                })
+            }
+        }
+    }
+    groups
+}
+
+priv fn column_dependents(
+    c: TxnCatalog,
+    oid: u32,
+    column_name: str,
+    views: Vec<u32>,
+    path: Vec<u32>,
+    mut uses: Uses,
+) -> ColumnDropObjects fails { Error } {
+    let objects = column_drop_objects(c, oid, column_name, [], path, mut uses)?
+    for view in views {
+        let shown = shown_relation(c, held_relation(c, view, mut uses)?, path, mut uses)?
+        objects.dependents.push(Dependent { object: shown, on: objects.column.clone() })
+    }
+    objects
 }
 
 priv fn check_droppable_column(c: TxnCatalog, oid: u32, number: u16, mut uses: Uses) -> Relation fails { Error } {
@@ -677,6 +776,7 @@ pub fn TxnCatalog.change_column_type(
     modifier: i32,
     collation: u32,
     definition: Option<str>,
+    path: Vec<u32>,
 )
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
@@ -685,8 +785,22 @@ pub fn TxnCatalog.change_column_type(
         try check_droppable_column(found, oid, number, mut uses)
     })?)?
     let temporary = is_temporary_relation(c, before)
+    let views = views_of_entries(column_entries(c, mut t, oid, number, temporary)?)
+    if !views.is_empty() {
+        let name = column_at(before, number)?.name.clone()
+        let objects = settled(c.look_up(mut t, { found, mut uses =>
+            try column_dependents(found, oid, name.clone(), views.clone(), path, mut uses)
+        })?)?
+        let .Some(first) = objects.dependents.get_cloned(0) else {
+            fail damaged("a view depends on column $name without a name")
+        }
+        fail Error.ColumnUsedByView { view: first.object, column: name }
+    }
     let writer = writer_of_temp(c, command, temporary)
     let relation = before.clone()
+    if temporary && definition is .None {
+        relation.session_dependencies.retain({ row => !is_default_of_column(row, number) })
+    }
     let type_facts_of = type_facts(mut t, writer.database, type_oid)?
     let facts = if collation == 0 {
         type_facts_of
@@ -794,7 +908,7 @@ priv fn owned_sequence_oids(mut t: txn.ActiveTxn, database: u32, table: u32) -> 
     for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [PG_CLASS, table])? {
         let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
         if entry.class == PG_CLASS && entry.on_class == PG_CLASS && entry.on_object == table
-            && entry.on_part > 0 && entry.kind == AUTOMATIC_DEPENDENCY {
+            && entry.on_part > 0 && (entry.kind == AUTOMATIC_DEPENDENCY || entry.kind == INTERNAL_DEPENDENCY) {
             if !owned.contains(entry.object) { owned.push(entry.object) }
         }
     }
@@ -823,7 +937,7 @@ priv fn check_relation_move(
 ) -> MovePlan fails { Error } {
     let table = held_relation(c, oid, mut uses)?
     if oid < FIRST_USER_OID { fail Error.SystemRelation(table.name.clone()) }
-    if !(table.body is .Table { .. }) && !(table.body is .Sequence(_)) {
+    if !(table.body is .Table { .. } | .View { .. }) && !(table.body is .Sequence(_)) {
         fail Error.WrongKind(relation_ref(c, table, mut uses)?)
     }
     let _ = held_schema(c, schema, mut uses)?

@@ -16,7 +16,8 @@ const SEQ_OWN_CHANGE: u8 = 8
 const SEQ_NEXTVAL_CONFLICT: u8 = 16
 
 const SEQ_INITIAL_STATE: txn.SequenceState = txn.SequenceState { last_value: 1, is_called: false, epoch: 0 }
-const SEQ_EMPTY_BLOCK: txn.SequenceBlock = txn.SequenceBlock { next: 0, left: 0, epoch: 0, increment: 1 }
+const SEQ_RULE: txn.SequenceRule = txn.SequenceRule { increment: 1, min: 1, max: 1_000_000, cycles: false }
+const SEQ_EMPTY_BLOCK: txn.SequenceBlock = txn.SequenceBlock { next: 0, left: 0, epoch: 0, rule: SEQ_RULE }
 
 @derive(Copy, Eq)
 pub enum SequenceFault {
@@ -26,14 +27,20 @@ pub enum SequenceFault {
     NoteEpochKeepsBlocks
     RepeatsUnknownSetval
     SetvalKeepsEpoch
+    KeepsUnusedNumbers
+    TakesAnyBlockBack
+    GivesBackAfterCommit
 }
 
-pub const SEQUENCE_MISTAKES: [(SequenceFault, str); 5] = [
+pub const SEQUENCE_MISTAKES: [(SequenceFault, str); 8] = [
     (.InstallIgnoresEpoch, "a block of an older epoch is installed without looking at the epoch"),
     (.ReserveWithoutConflictRange, "a reservation commits without a conflict range"),
     (.NoteEpochKeepsBlocks, "blocks are not dropped when a newer epoch is seen"),
     (.RepeatsUnknownSetval, "an unknown setval that committed is repeated"),
     (.SetvalKeepsEpoch, "setval keeps the epoch"),
+    (.KeepsUnusedNumbers, "ALTER continues from the last number given, but leaves the unused numbers in memory"),
+    (.TakesAnyBlockBack, "ALTER takes back a block although another server has reserved after it"),
+    (.GivesBackAfterCommit, "ALTER gives the unused numbers back although it committed"),
 ]
 
 @derive(Copy, Eq)
@@ -63,6 +70,8 @@ pub struct SequenceModel {
     pub block_size: u8 = 1
     pub server_of: [u8; 3] = [0, 0, 0]
     pub alters: bool = false
+    pub keeps: bool = false
+    pub sets: bool = true
     pub fault: SequenceFault = .None
 }
 
@@ -85,7 +94,15 @@ pub enum SeqMode {
     RetryTakeDropped { tries_left: u8 }
     SetvalReady { read_state: txn.SequenceState, read_version: u64, value: i64, is_called: bool }
     SetvalInFlight { read_state: txn.SequenceState, read_version: u64, value: i64, is_called: bool, landed: bool }
-    Altering { read_state: txn.SequenceState, read_version: u64, own_state: txn.SequenceState, own_floor: i64, own_history: u64 }
+    Altering {
+        read_state: txn.SequenceState
+        read_version: u64
+        own_state: txn.SequenceState
+        own_floor: i64
+        own_history: u64
+        keeps: bool
+        withdrawn: [txn.SequenceBlock; 2]
+    }
     Done
 }
 
@@ -108,7 +125,10 @@ pub struct SeqWorld {
     pub sessions: [SeqSession; 3] = [SeqSession {}, SeqSession {}, SeqSession {}]
     pub floors: [i64; 6] = [0i64; 6]
     pub histories: [u64; 6] = [0u64; 6]
+    pub groups: [u8; 6] = [0, 1, 2, 3, 4, 5]
     pub took_newer: bool = false
+    pub gave_back: bool = false
+    pub kept_on: bool = false
     pub wrong: u8 = 0
 }
 
@@ -128,12 +148,9 @@ pub enum SeqAct {
     SetvalLand(u8)
     SetvalSettle(u8)
     Alter(u8)
+    AlterKeeping(u8)
     Commit(u8)
     Rollback(u8)
-}
-
-priv fn sequence_rule() -> txn.SequenceRule {
-    txn.SequenceRule { increment: 1, min: 1, max: 1_000_000, cycles: false }
 }
 
 priv fn first_sequence_world() -> SeqWorld {
@@ -204,7 +221,7 @@ priv fn sequence_next_block_epoch(server: SeqServer) -> Option<u64> {
 
 priv fn sequence_take_one(server: SeqServer) -> (SeqServer, Option<i64>, u64) {
     let used_epoch = match sequence_next_block_epoch(server) { .Some(epoch) => epoch, .None => 0 }
-    let (after, numbers) = txn.take(sequence_known(server), 1)
+    let (after, numbers) = txn.take(sequence_known(server), SEQ_RULE, 1)
     let next_server = sequence_server(after)
     if numbers.len() == 0 { (next_server, .None, used_epoch) } else { (next_server, .Some(numbers[0]), used_epoch) }
 }
@@ -239,11 +256,12 @@ priv fn sequence_hand_block(w: SeqWorld, s: u8, session: SeqSession, number: i64
     let old = w.sessions[s.to_u64()]
     let bit = sequence_bit(number)
     if bit != 0 && epoch < SEQ_EPOCHS {
-        let bits = w.histories[epoch]
+        let group = w.groups[epoch].to_u64()
+        let bits = w.histories[group]
         if (bits & bit) != 0 {
             n.wrong |= SEQ_DUPLICATE
         } else {
-            n.histories[epoch] = bits | bit
+            n.histories[group] = bits | bit
         }
     }
     if epoch < old.snap_epoch {
@@ -323,12 +341,12 @@ pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option
                     ns.mode = .Between
                     .Some(sequence_hand_block(n, s, ns, number, epoch))
                 },
-                .Altering { read_state, read_version, own_state, own_floor, own_history } => {
+                .Altering { read_state, read_version, own_state, own_floor, own_history, keeps, withdrawn } => {
                     let n = w.clone()
                     let ns = old.clone()
                     ns.calls_left = old.calls_left - 1
                     ns.did_read_epoch = true
-                    let reservation = txn.reserved(own_state, sequence_rule(), 1)
+                    let reservation = txn.reserved(own_state, SEQ_RULE, 1)
                     let answer = match reservation {
                         .Reserved(answer) => answer,
                         .AtLimit(_) => return .None,
@@ -357,6 +375,8 @@ pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option
                         own_state: answer.state,
                         own_floor,
                         own_history: next_history,
+                        keeps,
+                        withdrawn,
                     }
                     n.sessions[s.to_u64()] = ns
                     .Some(n)
@@ -409,7 +429,7 @@ pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option
                 n.sessions[s.to_u64()] = ns
                 return .Some(n)
             }
-            let answer = match txn.reserved(read_state, sequence_rule(), m.block_size.to_u64()) {
+            let answer = match txn.reserved(read_state, SEQ_RULE, m.block_size.to_u64()) {
                 .Reserved(answer) => answer,
                 .AtLimit(_) => return .None,
             }
@@ -426,7 +446,7 @@ pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option
             let .Reserving { read_state, read_version, tries_left } = old.mode else { return .None }
             let applies = read_version == w.version || m.fault == .ReserveWithoutConflictRange
             if !applies { return .None }
-            let answer = match txn.reserved(read_state, sequence_rule(), m.block_size.to_u64()) {
+            let answer = match txn.reserved(read_state, SEQ_RULE, m.block_size.to_u64()) {
                 .Reserved(answer) => answer,
                 .AtLimit(_) => return .None,
             }
@@ -573,38 +593,20 @@ pub fn next_sequence_world(m: SequenceModel, w: SeqWorld, act: SeqAct) -> Option
                 own_state,
                 own_floor: first_allowed(own_state),
                 own_history: 0,
+                keeps: false,
+                withdrawn: SEQ_NONE_WITHDRAWN,
             }
             n.sessions[s.to_u64()] = ns
             .Some(n)
         },
+        .AlterKeeping(s) => sequence_alter_keeping(m, w, s),
         .Commit(s) => {
-            let old = w.sessions[s.to_u64()]
-            match old.mode {
-                .Between => .Some(sequence_session_done(w, s)),
-                .Altering { read_version, own_state, own_floor, own_history, .. } => {
-                    if read_version != w.version { return .Some(sequence_session_done(w, s)) }
-                    let n = w.clone()
-                    n.latest = own_state
-                    n.version = w.version + 1
-                    let epoch = own_state.epoch
-                    if epoch < SEQ_EPOCHS {
-                        let bits = w.histories[epoch]
-                        if (bits & own_history) != 0 { n.wrong |= SEQ_DUPLICATE }
-                        n.histories[epoch] = bits | own_history
-                        n.floors[epoch] = own_floor
-                    }
-                    .Some(sequence_session_done(n, s))
-                },
-                _ => .None,
-            }
+            if w.sessions[s.to_u64()].mode is .Between { return .Some(sequence_session_done(w, s)) }
+            sequence_end_alter(m, w, s, true)
         },
         .Rollback(s) => {
-            let old = w.sessions[s.to_u64()]
-            match old.mode {
-                .Between => .Some(sequence_session_done(w, s)),
-                .Altering { .. } => .Some(sequence_session_done(w, s)),
-                _ => .None,
-            }
+            if w.sessions[s.to_u64()].mode is .Between { return .Some(sequence_session_done(w, s)) }
+            sequence_end_alter(m, w, s, false)
         },
     }
 }
@@ -632,8 +634,9 @@ impl verify.Model<SeqWorld, SeqAct> for SequenceModel {
                 .Between => {
                     if session.calls_left > 0 {
                         out.push(.Nextval(s))
-                        out.push(.Setval(s))
+                        if m.sets { out.push(.Setval(s)) }
                         if m.alters { out.push(.Alter(s)) }
+                        if m.keeps { out.push(.AlterKeeping(s)) }
                     }
                     out.push(.Commit(s))
                     out.push(.Rollback(s))

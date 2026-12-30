@@ -1,0 +1,301 @@
+namespace catalog
+
+priv enum ViewStep {
+    Replace { view: u32, wanted: NewView }
+    Alter { view: u32, schema: u32 }
+    DropColumn { table: u32, column: u16, behavior: DropBehavior }
+    ChangeType { table: u32, column: u16 }
+    Drop { oid: u32, behavior: DropBehavior }
+}
+
+priv fn view_work(mut c: TxnCatalog, mut t: txn.ActiveTxn, step: ViewStep) -> Vec<Dependent>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    let fell: Vec<Dependent> = match step {
+        .Replace { view, wanted } => {
+            c.replace_view(mut t, command, view, wanted)?
+            []
+        },
+        .Alter { view, schema } => {
+            c.rename_relation(mut t, command, view, "v2")?
+            c.rename_column(mut t, command, view, 1, "x")?
+            let oids = OidSource.new()
+            defer OidSource.release(move oids)
+            c.set_column_default(mut t, oids, command, view, 1, .Some("7"), [])?
+            c.set_reloptions(mut t, command, view, ["security_invoker=true"])?
+            c.move_relation(mut t, command, view, schema, "s")?
+            []
+        },
+        .DropColumn { table, column, behavior } => {
+            c.drop_column(mut t, command, table, column, [], behavior, [PUBLIC_SCHEMA])?
+        },
+        .ChangeType { table, column } => {
+            c.change_column_type(mut t, command, table, column, 20, -1, 0, .None, [PUBLIC_SCHEMA])?
+            []
+        },
+        .Drop { oid, behavior } => c.drop_relation(mut t, command, oid, behavior)?,
+    }
+    t.end_command(command)
+    fell
+}
+
+priv fn view_stepped(cache: Cache, step: ViewStep) -> str needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let did = try view_work(mut c, mut t, step)
+    c.close()
+    seq_ended(move t, did)
+}
+
+priv fn view_tried(cache: Cache, step: ViewStep) -> Result<Vec<Dependent>, Error>
+    needs { storage.KvStore, std.sys.Clock }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let did = try view_work(mut c, mut t, step)
+    c.close()
+    t.roll_back()
+    match did {
+        .Ok(fell) => .Ok(fell.clone()),
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+priv fn view_oids(cache: Cache, names: Vec<str>) -> Vec<u32> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let found = try view_oids_in(mut c, mut t, names)
+    c.close()
+    t.roll_back()
+    settled(move found)?
+}
+
+priv fn view_oids_in(mut c: TxnCatalog, mut t: txn.ActiveTxn, names: Vec<str>) -> Vec<u32>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let oids: Vec<u32> = []
+    for name in names { oids.push(cat_relation(mut c, mut t, name)?) }
+    oids
+}
+
+priv fn view_rules(world: Shared<Mutex<storage.SimWorld>>, database: u32) -> Vec<RuleRow> fails { Error } {
+    let rules: Vec<RuleRow> = []
+    for row in cat_rows(world, database, PG_REWRITE)? {
+        rules.push(read_rule(row) catch { types.Damaged { reason } => fail damaged(reason) })
+    }
+    rules
+}
+
+priv fn view_replacement(used: u32, columns: Vec<NewColumn>) -> NewView {
+    NewView {
+        schema: PUBLIC_SCHEMA,
+        name: "v",
+        columns: columns.clone(),
+        definition: "new",
+        uses: [ViewUse { relation: used, columns: [1] }],
+        reloptions: ["security_barrier=true"],
+    }
+}
+
+test "replacing a view keeps its OIDs and its users, and changes its definition, dependencies and options" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = Cache.open(database, Settings {})?
+        defer Cache.release(move cache)
+        let observer = Cache.open(database, Settings {})?
+        defer Cache.release(move observer)
+        let setup: Vec<CatDeed> = [
+            .CreateTable { schema: "public", name: "t", key: [1] }, .CreateTable { schema: "public", name: "u", key: [] },
+            .CreateView { name: "v", over: ["t"] }, .CreateView { name: "w", over: ["v"] },
+        ]
+        std.test.assert_eq_str("setup", cat_change(cache, oids, setup), "committed")
+        let found = view_oids(cache, ["v", "u"])?
+        let (view, used) = (found[0], found[1])
+        let before = view_rules(world, database)?.filter({ rule => rule.view_oid == view })[0].clone()
+        let columns: Vec<NewColumn> = [NewColumn { name: "a", type_oid: 23 }, NewColumn { name: "b", type_oid: 25 }]
+        let replaced = view_stepped(cache, .Replace { view, wanted: view_replacement(used, columns) })
+        std.test.assert_eq_str("replaced", replaced, "committed")
+
+        let fresh = Cache.open(database, Settings {})?
+        defer Cache.release(move fresh)
+        let relation = seq_relation(fresh, view)?
+        assert relation.columns.map({ column => column.name.clone() }) == ["a", "b"]
+        assert relation.reloptions == ["security_barrier=true"]
+        assert relation.body == .View { definition: "new", rule: before.oid, uses: [used] }
+        let rules = view_rules(world, database)?
+        assert rules.len() == 2
+        let after = rules.filter({ rule => rule.view_oid == view })[0].clone()
+        assert after == RuleRow { oid: before.oid, view_oid: view, definition: "new" }
+        std.test.assert_eq_str("a reloaded cache", cat_reloaded(observer)?, cat_loaded(database)?)
+        std.test.assert_eq_str("the old table", drop_told(cache, oids, "t", .Restrict), "committed: ")
+        let needed = "2BP01: public.v on public.u, public.w on public.v"
+        std.test.assert_eq_str("the new table", drop_told(cache, oids, "u", .Restrict), needed)
+
+        let wider: Vec<NewColumn> = [NewColumn { name: "a", type_oid: 20 }, NewColumn { name: "b", type_oid: 25 }]
+        let renamed: Vec<NewColumn> = [NewColumn { name: "z", type_oid: 23 }, NewColumn { name: "b", type_oid: 25 }]
+        let fewer: Vec<NewColumn> = [NewColumn { name: "a", type_oid: 23 }]
+        for wrong in [wider, renamed, fewer] {
+            let refused = view_stepped(cache, .Replace { view, wanted: view_replacement(used, wrong.clone()) })
+            std.test.assert_eq_str("columns that are not the view's", refused, "XX001")
+        }
+    }
+}
+
+test "a view is renamed, moved to another schema, its column renamed, its default set and its options changed" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = Cache.open(database, Settings {})?
+        defer Cache.release(move cache)
+        let observer = Cache.open(database, Settings {})?
+        defer Cache.release(move observer)
+        let setup: Vec<CatDeed> = [
+            .CreateSchema("s"), .CreateTable { schema: "public", name: "t", key: [1] },
+            .CreateView { name: "v", over: ["t"] },
+        ]
+        std.test.assert_eq_str("setup", cat_change(cache, oids, setup), "committed")
+        let view = view_oids(cache, ["v"])?[0]
+        let schema = view_schema(cache, "s")?
+        std.test.assert_eq_str("altered", view_stepped(cache, .Alter { view, schema }), "committed")
+
+        let fresh = Cache.open(database, Settings {})?
+        defer Cache.release(move fresh)
+        let relation = seq_relation(fresh, view)?
+        assert relation.name == "v2" && relation.schema == schema
+        assert relation.columns[0].name == "x" && relation.columns[0].default == .Some("7")
+        assert relation.reloptions == ["security_invoker=true"]
+        std.test.assert_eq_str("a reloaded cache", cat_reloaded(observer)?, cat_loaded(database)?)
+        std.test.assert_eq_str("dropped", view_stepped(cache, .Drop { oid: view, behavior: .Restrict }), "committed")
+        assert cat_rows(world, database, PG_ATTRDEF)?.is_empty()
+    }
+}
+
+priv fn view_schema(cache: Cache, name: str) -> u32 needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let found = try cat_schema(mut c, mut t, name)
+    c.close()
+    t.roll_back()
+    settled(move found)?
+}
+
+test "a view that uses a column is named by DROP COLUMN and ALTER COLUMN TYPE, and CASCADE drops it" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = Cache.open(database, Settings {})?
+        defer Cache.release(move cache)
+        let setup: Vec<CatDeed> = [
+            .CreateTable { schema: "public", name: "t", key: [] }, .CreateView { name: "v", over: ["t"] },
+            .CreateView { name: "w", over: ["v"] },
+        ]
+        std.test.assert_eq_str("setup", cat_change(cache, oids, setup), "committed")
+        let table = view_oids(cache, ["t"])?[0]
+        let column = ObjectRef { kind: .Column, schema: "", name: "a", table: "t" }
+        let v = ObjectRef { kind: .View, schema: "", name: "v" }
+        let w = ObjectRef { kind: .View, schema: "", name: "w" }
+        let on_column = Dependent { object: v.clone(), on: column.clone() }
+        let on_view = Dependent { object: w, on: v }
+
+        let refused = view_tried(cache, .DropColumn { table, column: 1, behavior: .Restrict })
+        assert refused is .Err(.HasDependents { .. })
+        if refused is .Err(.HasDependents { object, dependents }) {
+            assert object == .Some(column.clone())
+            assert dependents == [on_column.clone(), on_view.clone()]
+        }
+        let retyped = view_tried(cache, .ChangeType { table, column: 1 })
+        assert retyped is .Err(.ColumnUsedByView { .. })
+        if retyped is .Err(.ColumnUsedByView { view, column: used }) {
+            assert view == on_column.object
+            assert used == "a"
+        }
+        let other = view_stepped(cache, .DropColumn { table, column: 2, behavior: .Restrict })
+        std.test.assert_eq_str("a column that no view uses", other, "committed")
+
+        let cascaded = view_tried(cache, .DropColumn { table, column: 1, behavior: .Cascade })
+        assert cascaded == .Ok([on_column, on_view])
+        let gone = view_stepped(cache, .DropColumn { table, column: 1, behavior: .Cascade })
+        std.test.assert_eq_str("cascaded", gone, "committed")
+        assert cat_rows(world, database, PG_REWRITE)?.is_empty()
+        assert cat_rows(world, database, PG_CLASS)?.len() == 3
+        assert view_rule_dependencies(world, database)? == 0
+    }
+}
+
+priv fn view_rule_dependencies(world: Shared<Mutex<storage.SimWorld>>, database: u32) -> u64 fails { Error } {
+    let count: u64 = 0
+    for row in cat_rows(world, database, PG_DEPEND)? {
+        let entry = read_depend(row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if entry.class == PG_REWRITE { count += 1 }
+    }
+    count
+}
+
+priv fn view_over_sequence(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource) -> (u32, u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    let sequence = identity_sequence(mut c, mut t, oids, command, PUBLIC_SCHEMA, "sq")?
+    let columns: Vec<NewColumn> = [NewColumn { name: "a", type_oid: 23 }]
+    let view = c.create_view(mut t, oids, command, NewView {
+        schema: PUBLIC_SCHEMA,
+        name: "v",
+        columns,
+        definition: "x",
+        object_uses: [ObjectUse { class: .Relation, oid: sequence }],
+    })?
+    t.end_command(command)
+    (view, sequence)
+}
+
+test "a view that names a sequence blocks its drop" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let cache = Cache.open(database, Settings {})?
+        defer Cache.release(move cache)
+        let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+        let c = TxnCatalog.open(cache)
+        let did = try view_over_sequence(mut c, mut t, oids)
+        c.close()
+        std.test.assert_eq_str("made", seq_ended(move t, did.clone()), "committed")
+        let (view, sequence) = settled(move did)?
+        let fresh = Cache.open(database, Settings {})?
+        defer Cache.release(move fresh)
+        let relation = seq_relation(fresh, view)?
+        assert relation.body is .View { .. }
+        if relation.body is .View { uses, .. } { assert uses == [sequence] }
+        let needed = "2BP01: public.v on public.sq"
+        std.test.assert_eq_str("refused", drop_told(cache, oids, "sq", .Restrict), needed)
+        std.test.assert_eq_str("cascaded", drop_told(cache, oids, "sq", .Cascade), "committed: public.v on public.sq")
+        assert cat_rows(world, database, PG_REWRITE)?.is_empty()
+        assert cat_rows(world, database, PG_DEPEND)?.is_empty()
+    }
+}

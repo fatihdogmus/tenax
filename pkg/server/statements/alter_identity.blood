@@ -1,0 +1,181 @@
+namespace server
+
+priv fn identity_missing_column(column: str, relation: str) -> wire.Report {
+    server_error("42703", "column \"$column\" of relation \"$relation\" does not exist")
+}
+
+priv fn identity_not_null_refusal(column: str, relation: str) -> wire.Report {
+    let message = "column \"$column\" of relation \"$relation\" must be declared NOT NULL before identity can be added"
+    server_error("55000", message)
+}
+
+priv fn not_validated_report(constraint: str, relation: str) -> wire.Report {
+    wire.Report {
+        hint: .Some("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."),
+        ..server_error("55000", "incompatible NOT VALID constraint \"$constraint\" on relation \"$relation\"")
+    }
+}
+
+priv fn identity_default_refusal(column: str, relation: str) -> wire.Report {
+    server_error("55000", "column \"$column\" of relation \"$relation\" already has a default value")
+}
+
+priv fn not_identity_report(column: str, relation: str) -> wire.Report needs { Interruption } {
+    change_report(catalog.Error.NotIdentityColumn { column: column.clone(), relation: relation.clone() })
+}
+
+priv fn identity_option_refusal(name: str, at: u32) -> wire.Report {
+    wire.Report {
+        position: .Some(at),
+        ..server_error("42601", "sequence option \"$name\" not supported here")
+    }
+}
+
+priv fn refuse_identity_set_options(options: Vec<parser.SequenceOption>) fails { wire.Report } {
+    for option in options {
+        match option.kind.clone() {
+            .As(_) => fail identity_option_refusal("as", option.at),
+            .OwnedBy(_) => fail identity_option_refusal("owned_by", option.at),
+            .SequenceName(_) | .Increment(_) | .MinValue(_) | .MaxValue(_) | .Start(_) | .Restart(_)
+            | .Cache(_) | .Cycle(_) => (),
+        }
+    }
+}
+
+priv fn add_column_identity(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    column: str,
+    kind: parser.IdentityKind,
+    options: Vec<parser.SequenceOption>,
+) needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let number = binder.find_alter_column(relation, column)?
+    let current = relation.columns[number.to_u64() - 1].clone()
+    let around = surroundings(b)?
+    let sequence = create_column_identity_sequence(
+        mut lent, command, relation.name, relation.schema,
+        temporary_place(around, found.is_temporary), column, kind, current.type_oid, options,
+    )?
+    if !current.is_not_null {
+        fail identity_not_null_refusal(current.name, relation.name)
+    }
+    if catalog.not_null_on_column(relation, number) is .Some(existing) && !existing.is_validated {
+        fail not_validated_report(existing.name, relation.name)
+    }
+    if current.identity is .Some(_) {
+        fail change_report(catalog.Error.AlreadyIdentityColumn {
+            column: current.name.clone(), relation: relation.name.clone(),
+        })
+    }
+    if current.default.is_some() {
+        fail identity_default_refusal(current.name, relation.name)
+    }
+    lent.held.set_column_identity(
+        mut lent.t, command, oid, number, binder.catalog_identity_kind(kind), sequence,
+    ) catch { error => fail change_report(error) }
+}
+
+priv fn set_column_identity_change(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    column: str,
+    kind: Option<parser.IdentityKind>,
+    options: Vec<parser.SequenceOption>,
+) needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let .Some(number) = live_number(relation, column) else {
+        fail identity_missing_column(column, relation.name)
+    }
+    let current = relation.columns[number.to_u64() - 1].clone()
+    let .Some(identity) = current.identity else {
+        fail not_identity_report(current.name, relation.name)
+    }
+    refuse_identity_set_options(options)?
+    if !options.is_empty() {
+        alter_sequence_by_oid(mut b, mut lent, command, identity.sequence, options)?
+    }
+    if kind is .Some(known) {
+        lent.held.change_identity_kind(
+            mut lent.t, command, oid, number, binder.catalog_identity_kind(known),
+        ) catch { error => fail change_report(error) }
+    }
+}
+
+priv fn drop_column_identity_statement(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    column: str,
+    missing_ok: bool,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let relation = current_relation(mut lent, oid)?
+    let .Some(number) = live_number(relation, column) else {
+        fail identity_missing_column(column, relation.name)
+    }
+    let current = relation.columns[number.to_u64() - 1].clone()
+    if current.identity is .None {
+        let refusal = not_identity_report(current.name, relation.name)
+        if !missing_ok { fail refusal }
+        b.context.notices.push(wire.Report {
+            severity: "NOTICE",
+            ..server_error("00000", "${std.text.from_utf8_lossy(refusal.message)}, skipping")
+        })
+        return
+    }
+    lent.held.drop_column_identity(mut lent.t, command, oid, number) catch {
+        error => fail change_report(error),
+    }
+}
+
+priv fn live_number(relation: catalog.Relation, column: str) -> Option<u16> {
+    for known in relation.columns {
+        if !known.is_dropped && known.name == column { return .Some(known.number) }
+    }
+    .None
+}
+
+pub fn alter_identity_column_type(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    relation: catalog.Relation,
+    column: str,
+    wanted: parser.TypeName,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+) needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let .Some(number) = live_number(relation, column) else { return }
+    let current = relation.columns[number.to_u64() - 1].clone()
+    let .Some(identity) = current.identity else { return }
+    let type_oid = match facts.with({ known => try binder.column_type_oid(wanted.clone(), known) }) {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    if type_oid != 21 && type_oid != 23 && type_oid != 20 {
+        fail server_error("22023", "identity column type must be smallint, integer, or bigint")
+    }
+    let names: Vec<str> = match type_oid {
+        21 => ["pg_catalog", "int2"],
+        23 => ["pg_catalog", "int4"],
+        _ => ["pg_catalog", "int8"],
+    }
+    let options: Vec<parser.SequenceOption> = [
+        parser.SequenceOption {
+            kind: parser.SequenceOptionKind.As(parser.TypeName { names, at: wanted.at }),
+            at: wanted.at,
+        },
+    ]
+    alter_sequence_by_oid(mut b, mut lent, command, identity.sequence, options)?
+}

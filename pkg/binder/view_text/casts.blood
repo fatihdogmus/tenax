@@ -1,0 +1,154 @@
+namespace binder
+
+priv fn view_constant_text(
+    built_ins: catalog.BuiltIns,
+    type_oid: u32,
+    stored: Vec<u8>,
+    output: types.OutputSettings,
+) -> str fails { wire.Report } {
+    let .Some(sql_type) = types.SqlType.of(type_oid) else {
+        fail unsupported("a constant of the type ${type_label(built_ins, type_oid)} in the text of a view", .None)
+    }
+    let value = types.Value.read(sql_type.kind(types.NO_MODIFIER), stored) catch {
+        types.Damaged { reason } => fail binder_error("XX001", reason, .None),
+    }
+    let written: Vec<u8> = []
+    types.write_text(sql_type, value, output, mut written)
+    std.text.from_utf8_lossy(written)
+}
+
+priv fn view_constant_of(r: ViewReader, built_ins: catalog.BuiltIns, value: plan.Expression) -> ViewValue
+    fails { wire.Report }
+{
+    let .Constant { stored, type, .. } = value else { fail unknown_statement() }
+    let .Some(bytes) = stored else { return view_constant(type, .None) }
+    if types.SqlType.of(type.oid) is .Some(.Reg(kind)) {
+        return ViewValue { type, node: .NamedObject { kind, oid: std.bytes.load_u32_be(bytes, 0) } }
+    }
+    view_constant(type, .Some(view_constant_text(built_ins, type.oid, bytes, r.output)?))
+}
+
+priv fn settled_view_literal(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    text: Option<str>,
+    wanted: u32,
+    at: u32,
+    modifier: i32 = types.NO_MODIFIER,
+) -> ViewValue needs { types.Zones } fails { wire.Report } {
+    let .Some(written) = text else {
+        return view_constant(plan.ColumnType { modifier, ..own_type(built_ins, wanted) }, .None)
+    }
+    let kept = written.clone()
+    if depends_on_session(wanted) {
+        let .Some(place) = r.literals.find_index({ one => one.at == at && one.type == wanted }) else {
+            fail damaged_view("a view has no value for the constant at $at")
+        }
+        kept = r.literals[place].text.clone()
+    }
+    let input = types.InputSettings { interval_style: .Postgres, zone: r.output.zone, transaction_start: 0 }
+    let read = typed_literal(built_ins, .Some(std.bytes.of_str(kept)), wanted, input, .None, modifier)?
+    view_constant_of(r, built_ins, read)?
+}
+
+priv fn with_view_type(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    move value: ViewValue,
+    wanted: u32,
+    is_explicit: bool = false,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let given = value.type.oid
+    if given == wanted { return value }
+    if given == UNKNOWN_TYPE {
+        if value.node is .Literal { text, at } { return settled_view_literal(r, built_ins, text, wanted, at)? }
+        if value.node is .Collate { operand, collation, name } {
+            let converted = with_view_type(r, built_ins, operand.clone(), wanted, is_explicit)?
+            if own_collation(built_ins, wanted) == 0 { return converted }
+            let type = plan.ColumnType { collation, ..converted.type }
+            return ViewValue { type, node: .Collate { operand: converted, collation, name: name.clone() } }
+        }
+    }
+    let context: catalog.CastContext = if is_explicit { .Explicit } else { .Implicit }
+    let .Some(pathway) = cast_pathway(built_ins, given, wanted, context) else {
+        fail missing_cast(type_label(built_ins, given), type_label(built_ins, wanted), .None)
+    }
+    let type = own_type(built_ins, wanted)
+    match pathway {
+        .Function(oid) => view_cast_call(built_ins, oid, value, type, is_explicit)?,
+        .Relabel | .ViaText => ViewValue { type, node: .Relabel { operand: value, is_implicit: !is_explicit } },
+        .Elements => fail unsupported_cast(built_ins, given, wanted, .None),
+    }
+}
+
+priv fn view_cast_call(
+    built_ins: catalog.BuiltIns,
+    function: u32,
+    move value: ViewValue,
+    type: plan.ColumnType,
+    is_explicit: bool,
+) -> ViewValue fails { wire.Report } {
+    let .Some(facts) = built_ins.function(function) else { fail unknown_statement() }
+    let form: ViewCallForm = if is_explicit { .ExplicitCast } else { .ImplicitCast }
+    ViewValue { type, node: .Call(ViewCall { function, name: facts.name.clone(), arguments: [value], form }) }
+}
+
+priv fn cast_view_value(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    move value: ViewValue,
+    target: plan.ColumnType,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if target.oid == INTERVAL && value.type.oid == UNKNOWN_TYPE && value.node is .Literal { text, at } {
+        return settled_view_literal(r, built_ins, text, target.oid, at, target.modifier)?
+    }
+    let is_converted = value.type.oid != target.oid && value.type.oid != UNKNOWN_TYPE
+    let converted = with_view_type(r, built_ins, value, target.oid, true)?
+    if converted.type.modifier == target.modifier { return converted }
+    let inner = if is_converted { hidden_view_cast(converted) } else { converted }
+    if target.modifier >= 0 && length_function(built_ins, target.oid) is .Some(function) {
+        return view_cast_call(built_ins, function, inner, target, true)?
+    }
+    if inner.node is .Constant { .. } { return ViewValue { type: target, node: inner.node.clone() } }
+    ViewValue { type: target, node: .Relabel { operand: inner, is_implicit: false } }
+}
+
+priv fn hidden_view_cast(value: ViewValue) -> ViewValue {
+    let node: ViewNode = match value.node {
+        .Call(call) if call.form is .ExplicitCast => .Call(ViewCall { form: .ImplicitCast, ..call.clone() }),
+        .Relabel { operand, .. } => .Relabel { operand: operand.clone(), is_implicit: true },
+        _ => value.node.clone(),
+    }
+    ViewValue { type: value.type, node }
+}
+
+priv fn read_view_cast(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    value: parser.Expression,
+    wanted: parser.TypeName,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let target = written_cast_target(built_ins, wanted)?
+    let modifier = type_modifier(target, wanted)?
+    let operand = read_view_value(mut r, built_ins, value)?
+    cast_view_value(r, built_ins, operand, plan.ColumnType { modifier, ..own_type(built_ins, target) })?
+}
+
+priv fn fitting_view_value(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    written: Option<parser.Expression>,
+    wanted: u32,
+) -> Option<ViewValue> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .Some(expression) = written else { return .None }
+    let value = read_view_value(mut r, built_ins, expression)?
+    .Some(with_view_type(r, built_ins, value, wanted)?)
+}
+
+priv fn decided_view_value(r: ViewReader, built_ins: catalog.BuiltIns, move value: ViewValue) -> ViewValue
+    needs { types.Zones, parser_ffi.SqlParser }
+    fails { wire.Report }
+{
+    if value.type.oid != UNKNOWN_TYPE { return value }
+    with_view_type(r, built_ins, value, TEXT_TYPE)?
+}

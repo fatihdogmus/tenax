@@ -5,6 +5,7 @@ priv fn is_schema_change(body: parser.StatementBody) -> bool {
         | .CreateRange(_) | .CreateFunction(_) | .CreateOpClass(_) | .CreateSequence(_) | .AlterSequence(_)
         | .Drop(_) | .Truncate(_) | .AlterTable(_) | .RenameColumn(_) | .RenameTable(_) | .RenameIndex(_)
         | .RenameSequence(_) | .SetTableSchema(_) | .SetSequenceSchema(_)
+        | .CreateView(_) | .RenameView(_) | .SetViewSchema(_)
 }
 
 priv fn change_tag(body: parser.StatementBody) -> str {
@@ -18,6 +19,7 @@ priv fn change_tag(body: parser.StatementBody) -> str {
         .CreateOpClass(_) => "CREATE OPERATOR CLASS",
         .CreateSequence(_) => "CREATE SEQUENCE",
         .AlterSequence(_) => "ALTER SEQUENCE",
+        .CreateView(_) => "CREATE VIEW",
         .Drop(drop) => match drop.kind {
             .Schema => "DROP SCHEMA",
             .Type => "DROP TYPE",
@@ -26,12 +28,21 @@ priv fn change_tag(body: parser.StatementBody) -> str {
             .Table => "DROP TABLE",
             .Index => "DROP INDEX",
             .Sequence => "DROP SEQUENCE",
+            .View => "DROP VIEW",
         },
         .Truncate(_) => "TRUNCATE TABLE",
         .RenameIndex(_) => "ALTER INDEX",
         .RenameSequence(_) | .SetSequenceSchema(_) => "ALTER SEQUENCE",
-        .AlterTable(wanted) => if wanted.is_sequence { "ALTER SEQUENCE" } else { "ALTER TABLE" },
-        .RenameColumn(_) | .RenameTable(_) | .SetTableSchema(_) => "ALTER TABLE",
+        .RenameView(_) | .SetViewSchema(_) => "ALTER VIEW",
+        .AlterTable(wanted) => if wanted.is_sequence {
+            "ALTER SEQUENCE"
+        } else if wanted.is_view {
+            "ALTER VIEW"
+        } else {
+            "ALTER TABLE"
+        },
+        .RenameColumn(wanted) => if wanted.is_view { "ALTER VIEW" } else { "ALTER TABLE" },
+        .RenameTable(_) | .SetTableSchema(_) => "ALTER TABLE",
         _ => "",
     }
 }
@@ -66,9 +77,39 @@ priv fn run_schema_change(mut b: Backend, body: parser.StatementBody, in_block: 
     let lent = b.borrow_transaction()?
     defer b.return_transaction(move lent)
     settle_portals(mut b, mut lent)
+    let tag: Option<str> = match body.clone() {
+        .CreateSchema(wanted) if !wanted.elements.is_empty() => {
+            create_schema_with_elements(mut b, mut lent, wanted)?
+            .None
+        },
+        _ => run_one_schema_change(mut b, mut lent, body)?,
+    }
+    b.has_changed_schema = true
+    b.memory.grow(lent.t.held_bytes())?
+    tag
+}
+
+priv fn run_one_schema_change(mut b: Backend, mut lent: SessionTransaction, body: parser.StatementBody) -> Option<str>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
     let command = lent.t.begin_command()
     errdefer lent.t.end_command(command)
-    let tag: Option<str> = match body {
+    let tag = apply_schema_change(mut b, mut lent, command, body)?
+    lent.t.end_command(command)
+    tag
+}
+
+priv fn apply_schema_change(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    body: parser.StatementBody,
+) -> Option<str>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    match body {
         .CreateSchema(wanted) => {
             make_schema(mut b, mut lent, command, wanted)?
             .None
@@ -106,6 +147,10 @@ priv fn run_schema_change(mut b: Backend, body: parser.StatementBody, in_block: 
             alter_sequence_statement(mut b, mut lent, command, wanted)?
             .None
         },
+        .CreateView(wanted) => {
+            make_view(mut b, mut lent, command, wanted)?
+            .None
+        },
         .Drop(wanted) => {
             drop_objects(mut b, mut lent, command, wanted)?
             .None
@@ -130,6 +175,10 @@ priv fn run_schema_change(mut b: Backend, body: parser.StatementBody, in_block: 
             rename_column(mut b, mut lent, command, wanted)?
             .None
         },
+        .RenameView(wanted) => {
+            rename_table(mut b, mut lent, command, "ALTER VIEW", wanted)?
+            .None
+        },
         .SetTableSchema(wanted) => {
             move_table_schema(mut b, mut lent, command, "ALTER TABLE", wanted)?
             .None
@@ -138,31 +187,15 @@ priv fn run_schema_change(mut b: Backend, body: parser.StatementBody, in_block: 
             move_table_schema(mut b, mut lent, command, "ALTER SEQUENCE", wanted)?
             .None
         },
+        .SetViewSchema(wanted) => {
+            move_table_schema(mut b, mut lent, command, "ALTER VIEW", wanted)?
+            .None
+        },
         .AlterTable(wanted) => {
             alter_table(mut b, mut lent, wanted)?
             .None
         },
         _ => .None,
-    }
-    lent.t.end_command(command)
-    b.has_changed_schema = true
-    b.memory.grow(lent.t.held_bytes())?
-    tag
-}
-
-priv fn make_schema(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateSchema)
-    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
-    fails { wire.Report }
-{
-    if !b.superuser { fail server_error("42501", "permission denied for database ${b.context.session.database}") }
-    let oids = Databases.oids()
-    defer catalog.OidSource.release(move oids)
-    match (try lent.held.create_schema(mut lent.t, oids, command, wanted.name)) {
-        .Ok(_) => (),
-        .Err(.DuplicateSchema(name)) if wanted.if_not_exists => {
-            b.context.notices.push(already_there("42P06", "schema \"$name\""))
-        },
-        .Err(error) => fail change_report(error),
     }
 }
 
@@ -227,7 +260,7 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         (with_defaults, table_columns, own_checks, bound_checks)
     }
     let _ = declare_names(mut lent)?
-    let key = binder.choose_like_key(name, sources, table_columns, plain.key)?
+    let key = binder.choose_like_key(name, sources, table_columns.clone(), plain.key)?
     let bound_uniques = facts.with({ known =>
         try binder.bind_table_uniques(wanted, table_columns, plain.key, known)
     })
@@ -282,6 +315,15 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
     let schema = place_schema(mut lent, oids, command, place, still_around)?
+    let applied = AppliedColumnSequences { columns: table_columns.clone() }
+    if with_defaults.is_ok() {
+        let made = add_column_sequences(
+            mut lent, command, name, schema, temporary_place(still_around, place.is_temporary),
+            plain.sequences.clone(), table_columns.clone(),
+        )?
+        table_columns = made.columns.clone()
+        applied = made
+    }
     let table = catalog.NewTable {
         schema,
         name,
@@ -295,6 +337,22 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         reloptions,
     }
     let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
+    for serial in applied.serial.clone() {
+        let .Some(at) = table_columns.find_index({ column => column.name == serial.column }) else {
+            fail server_error("XX001", "the column of a serial sequence is missing")
+        }
+        lent.held.set_sequence_owner(mut lent.t, command, serial.sequence, catalog.OwnedBy {
+            table: oid, column: (at.to_u16() + 1),
+        }) catch { error => fail change_report(error) }
+    }
+    for identity in applied.identities.clone() {
+        let .Some(at) = table_columns.find_index({ column => column.name == identity.column }) else {
+            fail server_error("XX001", "the column of an identity sequence is missing")
+        }
+        lent.held.set_column_identity(
+            mut lent.t, command, oid, (at.to_u16() + 1), identity.kind, identity.sequence,
+        ) catch { error => fail change_report(error) }
+    }
     if with_defaults is .Err(report) {
         let answer = stored_function_refusal(
             mut lent, parser.StatementBody.CreateTable(wanted.clone()), report.clone(), still_around
@@ -361,74 +419,6 @@ priv fn planned_on_commit(wanted: parser.OnCommit, place: binder.NewPlace) -> ca
     }
 }
 
-priv fn make_table_as(
-    mut b: Backend,
-    mut lent: SessionTransaction,
-    command: u32,
-    wanted: parser.CreateTableAs,
-) -> str
-    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
-    fails { wire.Report }
-{
-    let tables = look_up_tables(mut lent, parser.StatementBody.CreateTableAs(wanted.clone()), surroundings(b)?)?
-    let around = binder.Surroundings { schemas: tables.schemas.clone(), ..surroundings(b)? }
-    let facts = Databases.built_ins()
-    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let bound = bind_statement_in(mut lent, wanted.query, tables, around.clone(), .NotAllowed)?
-    let plan.BoundStatement { body: query, output: made_output, .. } = move bound
-    let .Some(output) = made_output else { fail server_error("XX001", "the query has no output") }
-    let word = if wanted.is_select_into { "SELECT INTO" } else { "CREATE TABLE AS" }
-    check_writable(b.context.settings, word)?
-    let place = try {
-        found_place(mut lent, wanted.name, around, b.superuser, wanted.temporary)?
-    } catch {
-        report => fail wire.Report { position: .None, ..report }
-    }
-    let name = wanted.name.names[wanted.name.names.len() - 1].clone()
-    if place.is_taken {
-        if wanted.if_not_exists {
-            b.context.notices.push(already_there("42P07", "relation \"$name\""))
-            return "CREATE TABLE AS"
-        }
-        fail server_error("42P07", "relation \"$name\" already exists")
-    }
-    if wanted.with_data && query is .Query(selected) {
-        let _ = provide { StopWhenInterrupted } { planner.plan_query(selected, plan.ValueList.new(), mut b.context)? }
-    }
-    let around = binder.Surroundings { schemas: tables.schemas.clone(), ..surroundings(b)? }
-    let reloptions = create_table_options(wanted.options)?
-    check_table_as_tablespace(mut lent, wanted.tablespace)?
-    let on_commit = planned_on_commit(wanted.on_commit, place)?
-    let columns = binder.table_as_columns(wanted.columns, output)?
-    let oids = Databases.oids()
-    defer catalog.OidSource.release(move oids)
-    let schema = place_schema(mut lent, oids, command, place, around)?
-    let table = catalog.NewTable {
-        schema,
-        name: name.clone(),
-        columns,
-        key: [],
-        temporary: place.is_temporary,
-        on_commit,
-        reloptions,
-    }
-    let oid = lent.held.create_table(mut lent.t, oids, command, table) catch { error => fail change_report(error) }
-    if !wanted.with_data { return "CREATE TABLE AS" }
-    let target = created_table(mut lent, oid, schema)?
-    let insert_bound = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
-        facts.with({ known =>
-            try binder.bind_table_as_insert(wanted.clone(), target, tables.clone(), around, known)
-        })
-    }
-    let _ = declare_names(mut lent)?
-    let insert = insert_bound?
-    let operator = provide { StopWhenInterrupted } {
-        planner.plan_insert(insert, plan.ValueList.new(), mut b.context)?
-    }
-    let inserted = alter_execute(mut b, mut lent, operator)?
-    "SELECT $inserted"
-}
-
 priv fn created_table(
     mut lent: SessionTransaction,
     oid: u32,
@@ -455,6 +445,18 @@ priv fn found_place(
     match move found {
         .Ok(place) => place,
         .Err(report) => fail report,
+    }
+}
+
+priv fn found_unplaced(
+    mut lent: SessionTransaction,
+    name: parser.TableName,
+    around: binder.Surroundings,
+    may_create: bool,
+    temporary: bool,
+) -> binder.NewPlace needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    found_place(mut lent, name, around, may_create, temporary) catch {
+        report => fail wire.Report { position: .None, ..report }
     }
 }
 
@@ -541,8 +543,9 @@ priv fn rename_column(mut b: Backend, mut lent: SessionTransaction, command: u32
     fails { wire.Report }
 {
     let edges = inherit_edges(mut lent)?
+    let what = if wanted.is_view { "ALTER VIEW" } else { "ALTER TABLE" }
     let .Some(found) = altered_target(
-        mut b, mut lent, wanted.table, wanted.is_missing_ok, "ALTER TABLE", false, edges,
+        mut b, mut lent, wanted.table, wanted.is_missing_ok, what, false, edges,
     )? else { return }
     if found.relation.body is .Sequence(_) {
         let detail = "This operation is not supported for sequences."
@@ -636,16 +639,17 @@ priv fn drop_objects(mut b: Backend, mut lent: SessionTransaction, command: u32,
     let dropped = lent.held.drop(mut lent.t, command, drop) catch { error => fail change_report(error) }
     if !dropped.is_empty() { b.context.notices.push(cascade_notice(dropped)) }
     let being_read = tables_being_read(b)
+    let what = if wanted.kind is .View { "DROP VIEW" } else { "DROP TABLE" }
     for oid in targets.oids {
         for table in being_read {
             let falls = if wanted.kind is .Schema { table.relation.schema == oid } else { table.oid == oid }
-            if falls { fail binder.table_in_use("DROP TABLE", table.relation.name) }
+            if falls { fail binder.table_in_use(what, table.relation.name) }
         }
     }
 }
 
 priv fn truncate_tables(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.Truncate)
-    needs { storage.KvStore, std.sys.Clock, Interruption }
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let around = surroundings(b)?
@@ -653,12 +657,15 @@ priv fn truncate_tables(mut b: Backend, mut lent: SessionTransaction, command: u
     let being_read = [table.oid for table in tables_being_read(b)]
     let edges = inherit_edges(mut lent)?
     let found = lent.held.look_up(mut lent.t, { held, mut uses =>
-        try binder.find_truncated(held, mut uses, wanted, around, is_owner, being_read, edges)
+        try binder.find_truncated(held, mut uses, wanted.clone(), around, is_owner, being_read, edges)
     }) catch { error => fail store_report(error) }
     let tables = match move found {
         .Ok(tables) => tables,
         .Err(report) => fail report,
     }
     for notice in tables.notices.clone() { b.context.notices.push(notice.clone()) }
+    if wanted.restarts_identity {
+        restart_truncated_identities(mut b, mut lent, command, tables.oids)?
+    }
     lent.held.truncate(mut lent.t, command, tables.oids) catch { error => fail change_report(error) }
 }

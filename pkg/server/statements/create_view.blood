@@ -1,0 +1,179 @@
+namespace server
+
+priv struct ViewTarget {
+    place: binder.NewPlace
+    existing: Option<catalog.Relation>
+    existing_oid: u32
+}
+
+priv fn make_view(mut b: Backend, mut lent: SessionTransaction, command: u32, wanted: parser.CreateView)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?.clone()
+    let tables = look_up_tables(mut lent, parser.StatementBody.CreateView(wanted.clone()), around)?
+    around.schemas = tables.schemas.clone()
+    let name = wanted.name.names[wanted.name.names.len() - 1].clone()
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let place = binder.name_place(around)
+    let outcome = provide { NamesInCatalog(lent.held, lent.facts, place.clone(), lent.asked) } {
+        facts.with({ known => try binder.bind_view(wanted.clone(), tables.clone(), around.clone(), known) })
+    }
+    if load_missed_names(mut lent)? {
+        outcome = provide { NamesInCatalog(lent.held, lent.facts, place, lent.asked) } {
+            facts.with({ known => try binder.bind_view(wanted.clone(), tables.clone(), around.clone(), known) })
+        }
+    }
+    let _ = declare_names(mut lent)?
+    let bound = outcome?
+    let options: Vec<parser.StorageOption> = wanted.options.clone()
+    if wanted.check is .Local {
+        options.push(parser.StorageOption { space: "", name: "check_option", value: .Text("local"), at: 0 })
+    } else if wanted.check is .Cascaded {
+        options.push(parser.StorageOption { space: "", name: "check_option", value: .Text("cascaded"), at: 0 })
+    }
+    if bound.read_only_reason is .Some(reason) && options.any({ option => option.name == "check_option" }) {
+        fail not_updatable_view(reason)
+    }
+    let reloptions = view_options(options)?
+    let kind: binder.TableKind = if bound.is_temporary { .Temporary } else { .Permanent }
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        target_of_view(held, mut uses, wanted.name, around, b.superuser, kind, name)
+    }) catch { error => fail store_report(error) }
+    match move looked {
+        .Ok(target) => {
+            if target.place.is_taken && wanted.replaces {
+                let .Some(existing) = target.existing.clone() else {
+                    fail server_error("XX001", "the view to replace is missing")
+                }
+                if !(existing.body is .View { .. }) {
+                    fail server_error("42809", "\"$name\" is not a view")
+                }
+                let mismatch: Option<wire.Report> = facts.with({ known =>
+                    view_column_change_report(known, existing.clone(), bound.columns.clone())
+                })
+                if mismatch is .Some(report) { fail report.clone() }
+            }
+            for notice in bound.notices.clone() { b.context.notices.push(notice.clone()) }
+            if target.place.is_taken {
+                if !wanted.replaces {
+                    fail server_error("42P07", "relation \"$name\" already exists")
+                }
+                let new_view = catalog.NewView {
+                    schema: target.place.schema,
+                    name: name.clone(),
+                    columns: bound.columns.clone(),
+                    definition: bound.definition.clone(),
+                    uses: bound.uses.clone(),
+                    temporary: bound.is_temporary,
+                    reloptions,
+                    object_uses: bound.object_uses.clone(),
+                }
+                lent.held.replace_view(mut lent.t, command, target.existing_oid, new_view) catch {
+                    error => fail change_report(error),
+                }
+            } else {
+                let oids = Databases.oids()
+                defer catalog.OidSource.release(move oids)
+                let schema = place_schema(mut lent, oids, command, target.place, surroundings(b)?)?
+                let new_view = catalog.NewView {
+                    schema,
+                    name: name.clone(),
+                    columns: bound.columns,
+                    definition: bound.definition,
+                    uses: bound.uses,
+                    temporary: target.place.is_temporary,
+                    reloptions,
+                    object_uses: bound.object_uses,
+                }
+                let _ = lent.held.create_view(mut lent.t, oids, command, new_view) catch {
+                    error => fail change_report(error),
+                }
+            }
+        },
+        .Err(report) => {
+            for notice in bound.notices.clone() { b.context.notices.push(notice.clone()) }
+            fail report
+        },
+    }
+}
+
+priv fn target_of_view(
+    held: catalog.TxnCatalog,
+    mut uses: catalog.Uses,
+    table: parser.TableName,
+    around: binder.Surroundings,
+    may_create: bool,
+    kind: binder.TableKind,
+    name: str,
+) -> Result<ViewTarget, wire.Report> {
+    let place = match try { binder.new_table_place(held, mut uses, table, around, may_create, kind)? } {
+        .Ok(found) => found,
+        .Err(report) => return .Err(wire.Report { position: .None, ..report }),
+    }
+    let existing: Option<catalog.Relation> = .None
+    let existing_oid: u32 = 0
+    if place.is_taken {
+        let .Some(version) = held.named(catalog.relation_name(place.schema, name), mut uses) else {
+            return .Err(server_error("XX001", "the view to replace is missing"))
+        }
+        existing_oid = version.with({ object => object.oid })
+        existing = version.with({ object =>
+            match object.content {
+                .Relation(relation) => .Some(relation.clone()),
+                .Schema(_) => .None,
+            }
+        })
+        std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    }
+    .Ok(ViewTarget { place, existing, existing_oid })
+}
+
+priv fn view_column_change_report(
+    known: catalog.BuiltIns,
+    existing: catalog.Relation,
+    new_columns: Vec<catalog.NewColumn>,
+) -> Option<wire.Report> {
+    if new_columns.len() < existing.columns.len() {
+        return .Some(server_error("42P16", "cannot drop columns from view"))
+    }
+    let at: u64 = 0
+    while at < existing.columns.len() {
+        let before = existing.columns[at].clone()
+        let after = new_columns[at].clone()
+        if before.is_dropped {
+            return .Some(server_error("42P16", "cannot drop columns from view"))
+        }
+        if before.name != after.name {
+            let message = "cannot change name of view column \"${before.name}\" to \"${after.name}\""
+            let hint = "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."
+            return .Some(wire.Report { hint: .Some(hint), ..server_error("42P16", message) })
+        }
+        if before.type_oid != after.type_oid || before.modifier != after.modifier {
+            let old_type = view_type_label(known, before.type_oid, before.modifier)
+            let new_type = view_type_label(known, after.type_oid, after.modifier)
+            let message = "cannot change data type of view column \"${before.name}\" from $old_type to $new_type"
+            return .Some(server_error("42P16", message))
+        }
+        if before.collation != after.collation {
+            let old_collation = binder.quoted_collation_name(known, before.collation)
+            let new_collation = binder.quoted_collation_name(known, after.collation)
+            let message = "cannot change collation of view column \"${before.name}\" from $old_collation to $new_collation"
+            return .Some(server_error("42P16", message))
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn view_type_label(known: catalog.BuiltIns, oid: u32, modifier: i32) -> str {
+    if oid == 1042 && modifier < 0 { return "bpchar" }
+    if types.SqlType.of(oid) is .Some(sql_type) {
+        let written: Vec<u8> = []
+        types.write_type_name(sql_type, modifier, mut written)
+        return std.text.from_utf8_lossy(written)
+    }
+    let label = binder.display_type(oid, known)
+    "${label}${types.modifier_text(oid, modifier)}"
+}
