@@ -234,6 +234,21 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
 `v0.0.28` (MIT, see its `LICENSE`, which we add). Don't edit it by hand. When the Blood toolchain version changes, copy the skill again from the matching tag and
 update the version here.
 
+## Tasks and handover between sessions
+
+This applies only where `session-master-kit/` exists. It is [Session Master Kit](https://github.com/lsliwko/session-master-kit),
+installed locally and ignored by Git, like its data in `.smk/`. A checkout or worktree without it works as before.
+
+- **One session is the master.** Only it writes the numbered tasks and questions and `.smk/handover.md`. Load the skill
+  `handover-session-master` to continue earlier work, take over, hand off, or record a task or question.
+- **Never claim the master role on your own.** `python3 -I session-master-kit/master.py who` names the master, and `claim`
+  replaces it without asking. Claim if there is none and you need to write, or if the user asks for it.
+- **`BLOCKED (master lock)` and `BLOCKED (file lock)` are stops.** Another session owns the file. Report it.
+- **Orchestrators and workers never claim.** Their own rules are in the `subagent` skill.
+- This is the place for progress and open work. Decisions still go to the plan or a topic document, and nothing in `docs/`
+  may refer to a task or question number.
+- This file wins over the kit's manual. Do not use the kit's own agents, copies, merges or commit commands here.
+
 ## Working in this repository
 
 - Only the main session commits and pushes, after checking the change. Orchestrators and workers never commit.
