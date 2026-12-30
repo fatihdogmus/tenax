@@ -50,7 +50,7 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 **A piece goes through a pull request:**
 
 1. Push the branch `feature/NAME` and open the pull request as a draft as soon as the piece holds together. CI runs everything on it, simulations included, merged with `main`. If the branch conflicts with `main`, CI does not start at all: merge `main` into it first.
-2. If the change touches the store, transactions, the planner or a comparison with a real server, also start the large sizes: `gh workflow run nightly.yaml --ref feature/NAME`.
+2. If the change touches the store, transactions, the planner or a comparison with a real server, also start the large sizes: `gh workflow run nightly.yaml --ref feature/NAME`. A later push cancels the older runs of the branch, CI and nightly, and starts only CI again. So start the nightly run again too when the piece is complete.
 3. Go on with the next work, and look at the results later. Repair a failure before anything else, with the one test that failed.
 4. When both runs pass, mark the pull request as ready. The main session reads the whole diff, and sends the piece back or merges it as one commit. Then the branch is deleted.
 
