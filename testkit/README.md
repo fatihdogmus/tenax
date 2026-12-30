@@ -1333,8 +1333,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
-  that is not fed by an ordered query; rows of `COPY table TO` and `COPY (query) TO` without `ORDER BY` count too. `EXPLAIN`,
-  `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  that is not fed by an ordered query; rows of `COPY table TO`, `COPY (query) TO` and `\copy` to stdout without `ORDER BY` count too.
+  `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much
