@@ -15,6 +15,7 @@ Drivers, ORMs and `psql` read the catalog with queries of their own before an ap
 * **Stored JSON:** `json` and `jsonb` columns that are stored and read back, without operators and functions ([why](../choices.md#stored-json-in-phase-1)).
 * **`COMMENT`, `DISCARD ALL` and `DEALLOCATE ALL`** ([seven more applications](../choices.md#seven-more-applications)).
 * **`psql` meta-commands** (`\d`, `\dt`, `\di`, `\d <table>`) and the `pg_catalog` helper functions they depend on (`pg_get_expr`, `format_type`, `pg_get_indexdef`, etc.).
+* **Expressions of indexes and `CHECK` constraints stored with the casts that PostgreSQL adds,** which `pg_get_indexdef` shows. Until then they are bound again as they were written: with an index on `(a + c)` over two `int` columns, changing `c` to `numeric` and then `a` to `text` fails with `42883`, where PostgreSQL keeps `a::numeric + c`.
 * **The views of the catalog** that applications read: `information_schema.columns`, `information_schema.sequences`, `pg_indexes`, and [the functions seen in the logs](../audit/application-sql.md#other-things-to-know), such as `to_regproc` and `pg_get_keywords`.
 * **Advisory locks that really lock** ([how](../transactions.md#advisory-locks)), with `LOCK TABLE` and `lock_timeout`. The model comes first. Redmine takes such a lock at its first start, so [Milestone 7.2](milestone-7.2.md) cannot begin without them.
 

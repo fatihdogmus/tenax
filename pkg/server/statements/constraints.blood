@@ -8,7 +8,7 @@ priv fn add_column_uniques(
     oid: u32,
     definition: parser.ColumnDefinition,
 )
-    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     if !definition.constraints.any({ constraint => constraint is .Unique { .. } }) { return }
@@ -34,7 +34,7 @@ priv fn add_unique_constraint(
     at: u32,
     nulls_not_distinct: bool,
 )
-    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let relation = current_relation(mut lent, oid)?
@@ -58,7 +58,7 @@ priv fn add_uniques(
     relation: catalog.Relation,
     uniques: Vec<binder.TableIndex>,
 )
-    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let table = binder.FoundTable { oid, relation: relation.clone(), ..found.clone() }
@@ -76,12 +76,60 @@ priv fn make_table_indexes(
     command: u32,
     oid: u32,
     wanted: Vec<binder.TableIndex>,
-) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
     if wanted.is_empty() { return }
     let relation = current_relation(mut lent, oid)?
     for one in wanted {
         let index = table_index(mut lent, oid, relation, one)?
-        let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+        let complete = match one.copied {
+            .Some(copied) => copied_table_index(mut lent, relation, index, copied)?,
+            .None => index,
+        }
+        let _ = lent.held.create_index(mut lent.t, oids, command, complete) catch { error => fail change_report(error) }
+    }
+}
+
+priv fn copied_table_index(
+    mut lent: SessionTransaction,
+    relation: catalog.Relation,
+    move index: catalog.NewIndex,
+    copied: binder.CopiedIndex,
+) -> catalog.NewIndex
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let zone = types.Zone.gmt()
+    let around = binder.Surroundings {
+        database: "",
+        database_oid: lent.held.database(),
+        user: "",
+        search_path: "",
+        input: types.InputSettings { zone, transaction_start: 0 },
+        server: 0,
+        session: 0,
+        temporary: "",
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound_result = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+        facts.with({ known => try binder.rebound_index(copied, relation, around, known) })
+    }
+    let _ = declare_names(mut lent)?
+    let bound = match move bound_result {
+        .Ok(columns) => columns,
+        .Err(report) => fail report,
+    }
+    catalog.NewIndex {
+        columns: bound.columns.clone(),
+        included: bound.included.clone(),
+        expressions: bound.expressions.clone(),
+        expression_names: bound.expression_names.clone(),
+        predicate: bound.predicate.clone(),
+        expression_columns: bound.expression_columns.clone(),
+        uses: bound.uses.clone(),
+        ..index
     }
 }
 
@@ -121,13 +169,18 @@ priv fn create_filled_index(
     command: u32,
     table: binder.FoundTable,
     index: catalog.NewIndex,
-) needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
     let oid = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
     let created = current_relation(mut lent, oid)?
-    let .Index { layout, .. } = created.body else { fail server_error("XX001", "the created index is not an index") }
+    let .Index { layout, expressions, predicate, .. } = created.body else {
+        fail server_error("XX001", "the created index is not an index")
+    }
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     let columns = facts.with({ known => binder.table_fill_columns(table.relation.columns, table.oid, known) })
+    let texts = plan.IndexTexts { expressions, predicate }
     let database = lent.held.database()
     let (server, session): (u16, u32) = wire.process_parts(b.context.session.process)
     let place = if table.is_temporary {
@@ -140,24 +193,51 @@ priv fn create_filled_index(
     } else {
         storage.IndexPlace { database, table: table.oid, index: oid }
     }
+    let written = plan.WrittenIndex {
+        name: index.name.clone(),
+        place: index_place,
+        layout,
+        texts,
+    }
+    let bound_index = bound_for_writing(mut b, mut lent, table.relation, written)?
     let filling = lent.t.begin_command()
     defer lent.t.end_command(filling)
-    let refused = executor.fill_index(
-        place,
-        catalog.relation_layout(table.relation),
-        columns,
-        plan.WrittenIndex {
-            name: index.name.clone(),
-            place: index_place,
-            layout,
-        },
-        table.schema,
-        table.relation.name,
-        filling,
-        builtins.output_settings(b.context.styles, b.context.zone),
-        Databases.statement_sizes().execution,
-        storage.FormatLimits {},
-        mut lent.t,
-    ) catch { error => fail store_report(.Txn(error)) }
+    let refused = provide { StopWhenInterrupted } {
+        executor.fill_index(
+            place,
+            catalog.relation_layout(table.relation),
+            columns,
+            bound_index,
+            table.schema,
+            table.relation.name,
+            filling,
+            Databases.statement_sizes().execution,
+            storage.FormatLimits {},
+            mut b.context,
+            mut lent.t,
+        ) catch { error => fail store_report(.Txn(error)) }
+    }
     if refused is .Some(report) { fail report.clone() }
+}
+
+priv fn bound_for_writing(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    relation: catalog.Relation,
+    index: plan.WrittenIndex,
+) -> plan.WrittenIndex needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if index.texts.is_plain() { return index.clone() }
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound_result = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+        facts.with({ known => try binder.bind_written_index(index, relation, around, known) })
+    }
+    let _ = declare_names(mut lent)?
+    match move bound_result {
+        .Ok(bound) => bound,
+        .Err(report) => fail report,
+    }
 }

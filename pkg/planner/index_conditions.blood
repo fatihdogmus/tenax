@@ -1,0 +1,190 @@
+namespace planner
+
+priv const SIGN_TYPE: u32 = 23
+
+priv struct TextStart {
+    text: Vec<u8> = []
+    is_whole: bool = false
+}
+
+@derive(Copy)
+priv struct RowStep {
+    key_part: u64
+    value: KeyValue
+    goes_up: bool
+    is_inclusive: bool
+}
+
+priv struct RowTail {
+    values: Vec<types.Value>
+    is_inclusive: bool
+}
+
+priv fn key_null(table: plan.TableSource, key: ScanKey, part: plan.Expression) -> Option<KeyCondition> {
+    if key.index is .None { return .None }
+    let .IsNull { operand, is_negated, .. } = part else { return .None }
+    if is_negated { return .None }
+    let .Some(key_part) = key_part_of(table, key, operand) else { return .None }
+    let nothing: Vec<types.Value> = [.Null]
+    Option.Some(KeyCondition { key_part, check: .OneOf(nothing) })
+}
+
+priv fn starts_a_text(body: builtins.Body) -> bool {
+    body is .Patterns(.Like) | .TextSearches(.StartsWith)
+}
+
+priv fn key_beginning(
+    kind: types.Kind,
+    key_part: u64,
+    written_text: plan.Expression,
+    is_pattern: bool,
+    parameters: plan.ValueList,
+) -> Option<KeyCondition> from { written_text, parameters } {
+    if !(kind is .Text) { return .None }
+    let .Some(known) = known_value(written_text, parameters) else { return .None }
+    let .Text(written) = known else { return .None }
+    let start = if is_pattern { start_of_pattern(written) } else { TextStart { text: written.to_vec() } }
+    if start.is_whole && std.bytes.starts_with(written, start.text) {
+        let whole: types.Value = .Text(written[..start.text.len()])
+        let values: Vec<types.Value> = if can_be_in_key(whole) { [whole] } else { [] }
+        return .Some(KeyCondition { key_part, check: .OneOf(values), is_exact: false })
+    }
+    if start.text.is_empty() { return .None }
+    Option.Some(KeyCondition { key_part, check: .Begins(start.text), is_exact: false })
+}
+
+priv fn start_of_pattern(pattern: [u8]) -> TextStart {
+    let start = TextStart {}
+    let at: u64 = 0
+    while at < pattern.len() {
+        if pattern[at] == '%' || pattern[at] == '_' { return start }
+        if pattern[at] == '\\' {
+            at += 1
+            if at == pattern.len() { break }
+        }
+        start.text.push(pattern[at])
+        at += 1
+    }
+    start.is_whole = true
+    start
+}
+
+priv fn key_row_bound(
+    table: plan.TableSource,
+    key: ScanKey,
+    part: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<KeyCondition> from { part, parameters } {
+    if !(part is .Case { .. }) { return .None }
+    let .Some(first) = row_step(table, key, part, parameters) else { return .None }
+    let RowTail { values, is_inclusive } = row_tail(table, key, first_result_of_case(part), first.key_part, first.goes_up, parameters)
+    let comparison: builtins.Comparison = if first.goes_up {
+        if is_inclusive { .GreaterOrEqual } else { .Greater }
+    } else {
+        if is_inclusive { .LessOrEqual } else { .Less }
+    }
+    let check: KeyCheck = .Bound { comparison, value: first.value, later: values }
+    Option.Some(KeyCondition { key_part: first.key_part, check, is_exact: false })
+}
+
+priv fn row_tail(
+    table: plan.TableSource,
+    key: ScanKey,
+    rest: plan.Expression,
+    before: u64,
+    goes_up: bool,
+    parameters: plan.ValueList,
+) -> RowTail from { rest, parameters } {
+    let parts = key.reach.parts
+    let values: Vec<types.Value> = []
+    let part: view plan.Expression = rest
+    let last = before
+    while !is_null_constant(part) {
+        let .Some(step) = row_step(table, key, part, parameters) else { return RowTail { values, is_inclusive: true } }
+        let .Held(held) = step.value else { return RowTail { values, is_inclusive: true } }
+        let is_next = step.key_part == last + 1 && step.goes_up == goes_up
+            && parts[step.key_part].order.descending == parts[last].order.descending
+        if !is_next || held is .Null { return RowTail { values, is_inclusive: true } }
+        values.push(held)
+        if !(part is .Case { .. }) { return RowTail { values, is_inclusive: step.is_inclusive } }
+        part = first_result_of_case(part)
+        last = step.key_part
+    }
+    RowTail { values, is_inclusive: false }
+}
+
+priv fn first_result_of_case(part: plan.Expression) -> view plan.Expression from part {
+    let .Case { branches, .. } = part else { return part }
+    branches[0].result
+}
+
+priv fn row_step(
+    table: plan.TableSource,
+    key: ScanKey,
+    part: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<RowStep> from { part, parameters } {
+    if part is .Case { .. } { return decided_step(table, key, part, parameters) }
+    let .Call(call) = part else { return .None }
+    let .Some(body) = builtins.body_of(call.function.oid) else { return .None }
+    let .Some(comparison) = key_comparison_of(body) else { return .None }
+    if comparison is .Equal || !is_ordered_comparison(comparison) || call.arguments.len() != 2 { return .None }
+    let is_less = comparison is .Less | .LessOrEqual
+    let is_inclusive = comparison is .LessOrEqual | .GreaterOrEqual
+    compared_step(table, key, call.arguments[0], call.arguments[1], is_less, is_inclusive, parameters)
+}
+
+priv fn decided_step(
+    table: plan.TableSource,
+    key: ScanKey,
+    part: plan.Expression,
+    parameters: plan.ValueList,
+) -> Option<RowStep> from { part, parameters } {
+    let .Case { branches, otherwise, .. } = part else { return .None }
+    let .Some(is_less) = less_of_signs(branches, otherwise) else { return .None }
+    let .Call(call) = operand_of_case(part) else { return .None }
+    let .Some(body) = builtins.body_of(call.function.oid) else { return .None }
+    if !(key_comparison_of(body) is .Some(.Order)) || call.arguments.len() != 2 { return .None }
+    compared_step(table, key, call.arguments[0], call.arguments[1], is_less, false, parameters)
+}
+
+priv fn operand_of_case(part: plan.Expression) -> view plan.Expression from part {
+    let .Case { operand: .Some(operand), .. } = part else { return part }
+    operand
+}
+
+priv fn compared_step(
+    table: plan.TableSource,
+    key: ScanKey,
+    left: plan.Expression,
+    right: plan.Expression,
+    is_less: bool,
+    is_inclusive: bool,
+    parameters: plan.ValueList,
+) -> Option<RowStep> from { left, right, parameters } {
+    let is_turned = is_known_value(left)
+    let found = if is_turned { key_part_of(table, key, right) } else { key_part_of(table, key, left) }
+    let .Some(key_part) = found else { return .None }
+    let kind = key.reach.parts[key_part].kind
+    let known = if is_turned { known_key_value(kind, left, parameters) } else { known_key_value(kind, right, parameters) }
+    let .Some(value) = known else { return .None }
+    Option.Some(RowStep { key_part, value, goes_up: is_less == is_turned, is_inclusive })
+}
+
+priv fn less_of_signs(branches: Vec<plan.CaseBranch>, otherwise: plan.Expression) -> Option<bool> {
+    if branches.len() != 3 || !is_null_constant(otherwise) { return .None }
+    let is_by_sign = tests_sign(branches[0].condition, .Equal) && tests_sign(branches[1].condition, .Less)
+        && tests_sign(branches[2].condition, .Greater)
+    if !is_by_sign { return .None }
+    let .Known(when_less) = truth_of_expression(branches[1].result) else { return .None }
+    let .Known(when_greater) = truth_of_expression(branches[2].result) else { return .None }
+    if when_less == when_greater { .None } else { .Some(when_less) }
+}
+
+priv fn tests_sign(condition: plan.Expression, sign: builtins.Comparison) -> bool {
+    let .Call(call) = condition else { return false }
+    if call.arguments.len() != 2 || !(call.arguments[0] is .CaseTest { .. }) { return false }
+    let .Constant { stored: .Some(bytes), type, .. } = call.arguments[1] else { return false }
+    if type.oid != SIGN_TYPE || std.bytes.load_i32_be(bytes, 0) != 0 { return false }
+    builtins.comparison_of(call.function.oid) is .Some(found) && found == sign
+}

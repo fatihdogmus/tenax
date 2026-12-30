@@ -150,6 +150,9 @@ The command does not ask that every test passes. It fails if a [statement goes b
 with exit code 0 after `SIGTERM`. A run of a few tests is good for a quick look, but it can name statements that fail only because the tests before
 them did not run.
 
+After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>`.
+Any such line fails the run, and `--record` then writes nothing; a finding already seen after an earlier file is not printed again.
+
 ### The same tests under other settings
 
 [The answers must stay the same](../docs/testing.md#the-same-tests-under-other-settings) when Tenax takes another path to them. Only [`testkit serve`](#a-server-for-tests) has these settings:
@@ -837,7 +840,7 @@ The parts, each with its own lines in the result table:
 - **More than five seconds:** one transaction counts and sums all of `big` until it is older than 12 seconds, with the same answer each time,
   then inserts into another table and commits. The run shows how long it took and fails if it was shorter than 12 seconds.
 - **Read back:** `COPY big TO STDOUT` streams every row through one connection and checks each against its id, with no id missing or doubled.
-  A count with a condition on `bucket` must find them all too. Tenax reads no index in queries yet, so this does not check the index itself. This
+  A count with a condition on `bucket` must find them all too. It is answered from the index alone, so it fails if an entry is missing. This
   statement outlives its snapshot too.
 
 The load and the read back take most of the time on a full run. Waiting for a range to split can add up to two minutes, and the long transaction
@@ -1000,7 +1003,7 @@ A run creates `orders` (with its index `orders_customer`) and `confirmed` using 
 | Scale-in | `storage-1` and `storage-2` drop the `storage` role, are stopped, and the cluster stays available with `double` copies complete again |
 | Consistency | FoundationDB's `consistencycheck` runs to its end after scale-out and after scale-in and finds nothing |
 | Writers | Every SQLSTATE seen by writers is `40001`, no connection breaks, and every writer confirms writes in each of steps 4 to 6. The longest time without any confirmed write is shown as a note |
-| Data at the end | Every confirmed row of `confirmed` is read back once with its payload, no refused row is present, every row of `orders` matches its row number (and the shared row matches the confirmed updates), and a count with a condition on the indexed column finds them all. Tenax reads no index in queries yet, so this does not check the index itself |
+| Data at the end | Every confirmed row of `confirmed` is read back once with its payload, no refused row is present, every row of `orders` matches its row number (and the shared row matches the confirmed updates), and a count with a condition on the indexed column, which is answered from the index alone, finds them all |
 
 `--mistake` builds in a mistake, and the run must fail: `lost` deletes one confirmed row behind the writers' back before reading back, and `still` neither adds nor excludes storage servers.
 

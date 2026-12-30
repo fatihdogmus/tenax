@@ -209,6 +209,16 @@ priv fn current_relation(mut lent: SessionTransaction, oid: u32) -> catalog.Rela
     relation
 }
 
+priv fn current_indexes(mut lent: SessionTransaction, oid: u32) -> Vec<plan.FoundIndex>
+    needs { storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let found = lent.held.look_up(mut lent.t, { held, mut uses => binder.table_indexes(held, mut uses, oid) }) catch {
+        error => fail store_report(error),
+    }
+    found
+}
+
 priv fn alter_execute(
     mut b: Backend,
     mut lent: SessionTransaction,
@@ -234,10 +244,14 @@ priv fn finds_a_row(mut b: Backend, mut lent: SessionTransaction, query: plan.Qu
 priv fn run_rewrite(
     mut b: Backend,
     mut lent: SessionTransaction,
+    relation: catalog.Relation,
     update: plan.Update,
 ) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } fails { wire.Report } {
+    let indexes: Vec<plan.WrittenIndex> = []
+    for index in update.indexes { indexes.push(bound_for_writing(mut b, mut lent, relation, index)?) }
+    let bound = plan.Update { indexes, ..update.clone() }
     let operator = provide { StopWhenInterrupted } {
-        planner.plan_update(update, plan.ValueList.new(), mut b.context)?
+        planner.plan_update(bound, plan.ValueList.new(), mut b.context)?
     }
     let _ = alter_execute(mut b, mut lent, operator)?
 }
@@ -571,10 +585,11 @@ priv fn add_here(
         },
         .Some(expression) => {
             if is_volatile {
+                let indexed = binder.FoundTable { indexes: current_indexes(mut lent, oid)?, ..table.clone() }
                 let update = facts.with({ known =>
-                    binder.rewrite_added_column(table, relation, around, stored_column, expression, known)
+                    binder.rewrite_added_column(indexed, relation, around, stored_column, expression, known)
                 })
-                run_rewrite(mut b, mut lent, update)?
+                run_rewrite(mut b, mut lent, relation, update)?
                 let kept = catalog.NewColumn { has_missing: false, missing: .None, ..stored_column }
                 lent.held.add_column(mut lent.t, oids, command, oid, kept, true) catch {
                     error => fail change_report(error),
@@ -767,16 +782,18 @@ priv fn set_column_type_one(
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
-    let around = surroundings(b)?
-    around.schemas = schemas.clone()
     if relation.columns.any({ column => !column.is_dropped && column.name == name })
         && binder.checks_use_column(relation.checks, name)
     {
         fail unsupported("a column with a CHECK constraint")
     }
+    let rebuilt = drop_rebuilt_indexes(mut b, mut lent, command, target, relation, name)?
+    let around = surroundings(b)?
+    around.schemas = schemas.clone()
+    let indexed = binder.FoundTable { indexes: current_indexes(mut lent, target)?, ..found.clone() }
     let bound = match facts.with({ known =>
         try binder.bind_column_type(
-            table, found, relation, name, wanted_type, using, collation, around, known, at,
+            table, indexed, relation, name, wanted_type, using, collation, around, known, at,
         )
     }) {
         .Ok(type_bound) => type_bound,
@@ -796,12 +813,13 @@ priv fn set_column_type_one(
         .Ok(text) => text,
         .Err(report) => fail report.clone(),
     }
-    run_rewrite(mut b, mut lent, bound.update)?
+    run_rewrite(mut b, mut lent, relation, bound.update)?
     lent.held.change_column_type(
         mut lent.t, command, target, number, type_oid, modifier, chosen_collation, definition
     ) catch {
         error => fail change_report(error),
     }
+    create_rebuilt_indexes(mut b, mut lent, command, found, target, rebuilt)?
     if column.is_not_null {
         let updated = current_relation(mut lent, target)?
         let still_around = surroundings(b)?
@@ -811,6 +829,94 @@ priv fn set_column_type_one(
         if finds_a_row(mut b, mut lent, nulls)? {
             fail contained_nulls(found, column.name)
         }
+    }
+}
+
+priv struct RebuiltIndex {
+    name: str
+    definition: parser.CreateIndex
+    reloptions: Vec<str>
+}
+
+priv fn drop_rebuilt_indexes(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    target: u32,
+    relation: catalog.Relation,
+    name: str,
+) -> Vec<RebuiltIndex>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let rebuilt: Vec<RebuiltIndex> = []
+    let .Some(number) = (try binder.find_alter_column(relation, name)).ok() else { return rebuilt }
+    for index in current_indexes(mut lent, target)? {
+        if index.is_primary || index.is_constraint || !binder.is_rebuilt_for(index, number, name)? { continue }
+        let around = surroundings(b)?
+        let facts = Databases.built_ins()
+        defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+        let described = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+            facts.with({ known => try binder.index_definition(relation, index, around, known) })
+        }
+        let _ = declare_names(mut lent)?
+        let definition = match move described {
+            .Ok(found) => found,
+            .Err(report) => fail report,
+        }
+        let reloptions = current_relation(mut lent, index.oid)?.reloptions.clone()
+        let drop = catalog.Drop { class: .Relation, oids: [index.oid], behavior: .Restrict }
+        let _ = lent.held.drop(mut lent.t, command, drop) catch { error => fail change_report(error) }
+        rebuilt.push(RebuiltIndex { name: index.name.clone(), definition, reloptions })
+    }
+    rebuilt
+}
+
+priv fn create_rebuilt_indexes(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    target: u32,
+    rebuilt: Vec<RebuiltIndex>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if rebuilt.is_empty() { return }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    for one in rebuilt {
+        let relation = current_relation(mut lent, target)?
+        let around = surroundings(b)?
+        let facts = Databases.built_ins()
+        defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+        let bound_result = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+            facts.with({ known =>
+                try binder.bound_index_columns(relation, one.definition, around, known, [])
+            })
+        }
+        let _ = declare_names(mut lent)?
+        let bound = match move bound_result {
+            .Ok(columns) => columns,
+            .Err(report) => fail report,
+        }
+        let index = catalog.NewIndex {
+            table: target,
+            name: one.name.clone(),
+            columns: bound.columns.clone(),
+            included: bound.included.clone(),
+            is_unique: one.definition.is_unique,
+            nulls_not_distinct: one.definition.nulls_not_distinct,
+            reloptions: one.reloptions.clone(),
+            expressions: bound.expressions.clone(),
+            expression_names: bound.expression_names.clone(),
+            predicate: bound.predicate.clone(),
+            expression_columns: bound.expression_columns.clone(),
+            uses: bound.uses.clone(),
+        }
+        let table = binder.FoundTable { oid: target, relation: relation.clone(), ..found.clone() }
+        create_filled_index(mut b, mut lent, oids, command, table, index)?
     }
 }
 

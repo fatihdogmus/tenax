@@ -10,6 +10,7 @@ These are adapted copies of isolation test specs from PostgreSQL 18.6. They live
 - Where the original has its own BEGIN steps, they keep their names and places and none are added.
 - Steps keep their names and SQL on one line; ABORT becomes ROLLBACK, and SELECT * steps that can return several rows get an ORDER BY.
 - multiple-row-versions uses 1000 rows, replaces row numbers 1000000 and 500000 by 1000 and 500, and its final reads non-null txt ordered by id.
+- partial-index has 101 rows outside its index instead of 10001, and its final reads only the two ids that a step changes.
 - insert-conflict-do-nothing-2 uses the simple ints table and moves show after COMMIT to final.
 - insert-conflict-do-update-3 simplifies insert1; serializable-parallel puts SET debug_parallel_query in step s3set behind b3.
 - update-conflict-out writes each permutation on one line with its comments above.

@@ -1,12 +1,5 @@
 namespace planner
 
-@derive(Eq, Show)
-priv struct KeyRanges {
-    ranges: Vec<storage.Span>
-    filtering: Filtering
-    fixed: Vec<u64> = []
-}
-
 @derive(Copy)
 priv enum KeyValue {
     Held(types.Value)
@@ -16,50 +9,62 @@ priv enum KeyValue {
 
 priv enum KeyCheck {
     OneOf(Vec<types.Value>)
-    Bound { comparison: builtins.Comparison, value: KeyValue }
+    Bound { comparison: builtins.Comparison, value: KeyValue, later: Vec<types.Value> }
+    Begins(Vec<u8>)
 }
 
 priv struct KeyCondition {
     key_part: u64
     check: KeyCheck
+    is_exact: bool = true
 }
 
-priv fn key_ranges(
+priv struct KeyScan {
+    ranges: Vec<storage.Span>
+    used: Vec<u64>
+    fixed: Vec<u64>
+    leading: u64
+    has_range: bool
+    is_point: bool
+}
+
+priv fn scan_for_parts(
     table: plan.TableSource,
-    move filtering: Filtering,
+    key: ScanKey,
+    parts: Vec<plan.Expression>,
     parameters: plan.ValueList,
-    choices: plan.Choices,
-) -> KeyRanges {
-    let whole = whole_table_range(table.place)
-    if !choices.index_scans { return KeyRanges { ranges: [whole], filtering } }
-    let condition = match move filtering {
-        .Checks(condition) => condition,
-        other => return KeyRanges { ranges: [whole], filtering: other },
-    }
-    let condition_place = condition.place()
-    let parts: Vec<plan.Expression> = match move condition {
-        .And { parts, .. } => parts,
-        other => [other],
-    }
+) -> KeyScan {
     let found: Vec<Option<KeyCondition>> = Vec.with_capacity(parts.len())
-    for at in 0..parts.len() { found.push(key_condition(table, parts[at], parameters)) }
-    let walk = walk_key(table.layout.parts.len(), found, whole.begin.len())
-    let used = places_used(walk)
-    if used.any({ place => holds_for_nothing(found[place]) }) { return nothing_to_read() }
-    let ranges = spans_of_walk(walk, table, found)
-    if ranges.is_empty() { return nothing_to_read() }
-    let kept: Vec<plan.Expression> = Vec.with_capacity(parts.len())
-    let place: u64 = 0
-    for part in move parts {
-        if !used.contains(place) { kept.push(part) }
-        place += 1
+    for at in 0..parts.len() { found.push(key_condition(table, key, parts[at], parameters)) }
+    scan_along(table, key, found)
+}
+
+priv fn scan_along(table: plan.TableSource, key: ScanKey, found: Vec<Option<KeyCondition>>) -> KeyScan {
+    let walk = walk_key(key.reach.parts.len(), found, key_prefix_bytes(key, table))
+    let places = places_used(walk)
+    let is_nothing = places.any({ place => holds_for_nothing(found[place]) })
+    let ranges: Vec<storage.Span> = if is_nothing { [] } else { spans_of_walk(walk, table, key, found) }
+    KeyScan {
+        ranges,
+        used: [place for place in places if is_exact_condition(found[place])],
+        fixed: walk.fixed.clone(),
+        leading: walk.lists.len(),
+        has_range: !(walk.edge is .Open),
+        is_point: finds_one_row(walk, key, found),
     }
-    let rest: Filtering = if kept.is_empty() {
-        .KeepsAll
-    } else {
-        .Checks(junction_result(Junction { deciding: false, kept }, condition_place))
+}
+
+priv fn is_exact_condition(found: Option<KeyCondition>) -> bool {
+    if found is .Some(condition) { condition.is_exact } else { false }
+}
+
+priv fn finds_one_row(walk: KeyWalk, key: ScanKey, found: Vec<Option<KeyCondition>>) -> bool {
+    if !key.reach.is_unique { return false }
+    for at in 0..own_key_parts(key) {
+        if !walk.fixed.contains(at) { return false }
+        if !key.reach.nulls_not_distinct && holds_null(found, walk.lists[at]) { return false }
     }
-    KeyRanges { ranges, filtering: rest, fixed: walk.fixed.clone() }
+    true
 }
 
 priv fn whole_table_range(place: storage.RowPlace) -> storage.Span {
@@ -68,13 +73,12 @@ priv fn whole_table_range(place: storage.RowPlace) -> storage.Span {
     storage.prefix_span(prefix)
 }
 
-priv fn nothing_to_read() -> KeyRanges { KeyRanges { ranges: [], filtering: .KeepsNone } }
-
 priv fn holds_for_nothing(found: Option<KeyCondition>) -> bool {
     let .Some(condition) = found else { return false }
     match condition.check {
         .OneOf(values) => values.is_empty(),
-        .Bound { comparison, value } => match (comparison, value) {
+        .Begins(_) => false,
+        .Bound { comparison, value, .. } => match (comparison, value) {
             (_, .Held(_)) => false,
             (.Less, .AboveAll) | (.LessOrEqual, .AboveAll) => false,
             (.Greater, .BelowAll) | (.GreaterOrEqual, .BelowAll) => false,
@@ -85,44 +89,75 @@ priv fn holds_for_nothing(found: Option<KeyCondition>) -> bool {
 
 priv fn key_condition(
     table: plan.TableSource,
+    key: ScanKey,
     part: plan.Expression,
     parameters: plan.ValueList,
 ) -> Option<KeyCondition> from { part, parameters } {
-    if part is .InList(_) { return key_list(table, part, parameters) }
-    key_comparison(table, part, parameters)
+    match part {
+        .InList(_) => key_list(table, key, part, parameters),
+        .Call(_) => key_comparison(table, key, part, parameters),
+        .IsNull { .. } => key_null(table, key, part),
+        .Case { .. } => key_row_bound(table, key, part, parameters),
+        _ => .None,
+    }
 }
 
 priv fn key_comparison(
     table: plan.TableSource,
+    key: ScanKey,
     part: plan.Expression,
     parameters: plan.ValueList,
 ) -> Option<KeyCondition> from { part, parameters } {
     let .Call(call) = part else { return .None }
-    let .Some(comparison) = builtins.comparison_of(call.function.oid) else { return .None }
-    if comparison is .NotEqual { return .None }
+    if call.arguments.len() != 2 { return .None }
     let is_turned = is_known_value(call.arguments[0])
     let column_at: u64 = if is_turned { 1 } else { 0 }
-    let .Some(key_part) = key_part_of(table, call.arguments[column_at]) else { return .None }
-    let kind = table.layout.parts[key_part].kind
+    let .Some(key_part) = key_part_of(table, key, call.arguments[column_at]) else { return .None }
+    let .Some(body) = builtins.body_of(call.function.oid) else { return .None }
+    if !is_turned && starts_a_text(body) {
+        return key_beginning(key.reach.parts[key_part].kind, key_part, call.arguments[1], body is .Patterns(_), parameters)
+    }
+    let .Some(comparison) = key_comparison_of(body) else { return .None }
+    if !is_ordered_comparison(comparison) { return .None }
+    let kind = key.reach.parts[key_part].kind
     let .Some(value) = known_key_value(kind, call.arguments[1 - column_at], parameters) else { return .None }
     if comparison is .Equal {
         let values: Vec<types.Value> = []
         if value is .Held(held) && can_be_in_key(held) { values.push(held) }
         return .Some(KeyCondition { key_part, check: .OneOf(values) })
     }
-    let check: KeyCheck = .Bound { comparison: if is_turned { turned(comparison) } else { comparison }, value }
+    let check: KeyCheck = .Bound { comparison: if is_turned { turned(comparison) } else { comparison }, value, later: [] }
     Option.Some(KeyCondition { key_part, check })
+}
+
+priv fn key_comparison_of(body: builtins.Body) -> Option<builtins.Comparison> {
+    match body {
+        .Comparison(function) => .Some(function.comparison),
+        .DateTimeComparisons(.Compare(left, right, comparison)) => if left == right { .Some(comparison) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn is_ordered_comparison(comparison: builtins.Comparison) -> bool {
+    comparison is .Equal | .Less | .LessOrEqual | .Greater | .GreaterOrEqual
+}
+
+priv fn equates_key_values(function: u32) -> bool {
+    let .Some(body) = builtins.body_of(function) else { return false }
+    key_comparison_of(body) is .Some(.Equal)
 }
 
 priv fn key_list(
     table: plan.TableSource,
+    key: ScanKey,
     part: plan.Expression,
     parameters: plan.ValueList,
 ) -> Option<KeyCondition> from { part, parameters } {
     let .InList(list) = part else { return .None }
-    if list.is_negated || !(builtins.comparison_of(list.function.oid) is .Some(.Equal)) { return .None }
-    let .Some(key_part) = key_part_of(table, list.operand) else { return .None }
-    let storage.KeyPart { kind, order, .. } = table.layout.parts[key_part]
+    if list.is_negated { return .None }
+    let .Some(key_part) = key_part_of(table, key, list.operand) else { return .None }
+    if !equates_key_values(list.function.oid) { return .None }
+    let storage.KeyPart { kind, order, .. } = key.reach.parts[key_part]
     let values: Vec<types.Value> = Vec.with_capacity(list.items.len())
     for at in 0..list.items.len() {
         let .Some(value) = known_key_value(kind, list.items[at], parameters) else { return .None }
@@ -163,25 +198,6 @@ priv fn known_value(
     let .Constant { stored: .Some(stored), type, .. } = expression else { return .None }
     let value = plan.stored_value(type, stored) catch { types.Damaged { .. } => return .None }
     .Some(value)
-}
-
-priv fn key_part_of(table: plan.TableSource, value: plan.Expression) -> Option<u64> {
-    let bare = if value is .Relabel { operand, .. } | .Collate { operand, .. } { operand.clone() } else { value.clone() }
-    let .Column { number, type, .. } = bare else { return .None }
-    let .Some(place) = table.columns.find_index({ known => known.number == number }) else { return .None }
-    let source: storage.KeySource = .Column(table.columns[place].column)
-    let .Some(at) = table.layout.parts.find_index({ part => part.source == source }) else { return .None }
-    let kind = table.layout.parts[at].kind
-    if has_kind(type, kind) && has_kind(value.result_type(), kind) { .Some(at) } else { .None }
-}
-
-priv fn has_kind(type: plan.ColumnType, kind: types.Kind) -> bool {
-    match types.kind_of(type.oid, type.modifier) {
-        .Some(.Char { .. }) => kind is .Char { .. },
-        .Some(.Numeric { .. }) => kind is .Numeric { .. },
-        .Some(own) => own == kind,
-        .None => false,
-    }
 }
 
 priv fn key_value(kind: types.Kind, type: plan.ColumnType, value: types.Value) -> Option<KeyValue> {

@@ -245,6 +245,92 @@ priv fn overlap_release(move run: OverlapRun) {
     storage.Interrupts.release(move interrupts)
 }
 
+priv fn overlap_make_index(cache: catalog.Cache) -> Result<(u32, u32), str>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let oids = catalog.OidSource.new()
+    defer catalog.OidSource.release(move oids)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let made: Result<(u32, u32), str> = try {
+        let command = t.begin_command()
+        let table = c.create_table(mut t, oids, command, catalog.NewTable {
+            schema: catalog.PUBLIC_SCHEMA,
+            name: "t",
+            columns: [
+                catalog.NewColumn { name: "a", type_oid: 23 },
+                catalog.NewColumn { name: "b", type_oid: 23 },
+            ],
+            key: [1],
+        })?
+        let index = c.create_index(mut t, oids, command, catalog.NewIndex {
+            table,
+            name: "t_b_idx",
+            columns: [catalog.IndexColumn { column: 2 }],
+        })?
+        t.end_command(command)
+        .Ok((table, index))
+    } catch { error => .Err("the rival could not make the table and index: $error") }
+    c.close()
+    if !committed(move t) { return .Err("the rival could not commit the table and index") }
+    made
+}
+
+priv fn overlap_store_change(clears: Vec<Vec<u8>>, sets: Vec<storage.Entry>) -> bool needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+        .Ok(tx) => {
+            for key in clears { storage.KvStore.clear(tx, key) }
+            for entry in sets { storage.KvStore.set(tx, entry.key, entry.value) }
+            (try storage.KvStore.commit(move tx)).is_ok()
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn overlap_break_index(cache: catalog.Cache) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { storage.TooLarge }
+{
+    let (table, index) = match overlap_make_index(cache) {
+        .Ok(pair) => pair,
+        .Err(problem) => return [problem],
+    }
+    let database = cache.database
+    let row_layout = storage.RowLayout { parts: [storage.KeyPart { source: .Column(1), kind: .Int4 }] }
+    let row_key: Vec<u8> = []
+    let key_values: Vec<types.Value> = [.Int4(1)]
+    storage.push_row_key(mut row_key, .Table { database, table }, row_layout, key_values, storage.FormatLimits {})?
+    let row_value: Vec<u8> = []
+    let row_values: Vec<types.Value> = [.Int4(1), .Int4(10)]
+    storage.push_row(mut row_value, row_values)
+    let index_layout = storage.IndexLayout { parts: [storage.KeyPart { source: .Column(2), kind: .Int4 }] }
+    let index_key: Vec<u8> = []
+    let index_value: Vec<u8> = []
+    let index_columns: Vec<types.Value> = [.Int4(10)]
+    let included: Vec<types.Value> = []
+    let row_columns = storage.row_columns_of_key(row_key, .Table { database, table }).to_vec()
+    storage.push_index_entry(
+        mut index_key,
+        mut index_value,
+        storage.IndexPlace { database, table, index },
+        index_layout,
+        index_columns,
+        included,
+        row_columns,
+        storage.FormatLimits {},
+    )?
+    let sets: Vec<storage.Entry> = [
+        storage.Entry { key: row_key, value: row_value },
+        storage.Entry { key: index_key.clone(), value: index_value },
+    ]
+    if !overlap_store_change([], sets) { return ["the rival could not write the row and the index entry"] }
+    let clears: Vec<Vec<u8>> = [index_key]
+    if !overlap_store_change(clears, []) { return ["the rival could not clear the index entry"] }
+    []
+}
+
 priv fn run_overlap(setup: OverlapSetup, facts: std.sync.Shared<catalog.BuiltIns>) -> OverlapEnd
     needs { std.sys.Clock, std.tasks.Tasks, parser_ffi.SqlParser }
 {
@@ -278,8 +364,33 @@ priv fn run_overlap(setup: OverlapSetup, facts: std.sync.Shared<catalog.BuiltIns
     })
     std.sys.Clock.sleep(std.time.millis(OVERLAP_SETTLE_MS))
     overlap_check_nothing_left(run, setup, open)
-    provide { storage.SimKvStore(run.world, seats + 1) } { overlap_look() }
-    overlap_judge(run, setup, before)
+    let end = overlap_judge(run, setup, before)
+    provide { storage.SimKvStore(run.world, seats + 1) } {
+        overlap_look()
+        if setup.mistake is .ClearsIndex {
+            provide { ClusterRandom(1) } {
+                let broken: Result<Vec<str>, str> = try {
+                    .Ok(overlap_break_index(cache)?)
+                } catch {
+                    storage.TooLarge { .. } => .Err("the rival's index entry was too large"),
+                }
+                let broken_lines: Vec<str> = match move broken {
+                    .Ok(lines) => lines,
+                    .Err(problem) => [problem],
+                }
+                for line in broken_lines {
+                    end.problems.push(history.Problem { rule: .WholeDatabase, transaction: .None, text: line.clone() })
+                }
+            }
+        }
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let lines = provide { types.Zones.Drawn } { check_data_lines(cache, renewals, facts) }
+        for line in lines {
+            end.problems.push(history.Problem { rule: .WholeDatabase, transaction: .None, text: line.clone() })
+        }
+    }
+    end
 }
 
 priv fn overlap_show(mut tape: std.Tape, setup: OverlapSetup, notes: Vec<str>) {
@@ -338,6 +449,9 @@ priv fn overlap_finds(
         .KeepsLost => end.leaks.any({ leak => leak.ends_with(OVERLAP_LEFT_OPEN) }),
         .NewPerStatement => end.problems.any({ problem => problem.rule is .ExactlyOnce }),
         .DropsSent | .DropsKept => end.problems.any({ problem => problem.rule is .PlaceInOrder }),
+        .ClearsIndex => end.problems.any({ problem =>
+            problem.rule is .WholeDatabase && problem.text.contains("missing entry")
+        }),
         .Nothing => false,
     }
     if !is_found {
@@ -484,5 +598,21 @@ test "the simulation of sessions finds a lost client whose transaction stays ope
 test "the simulation of sessions finds a server that begins a new transaction for every statement" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         check_overlap_finds(OverlapScene { theme: .Rivals, variant: 2 }, .NewPerStatement, OVERLAP_NEW_SEED)?
+    }
+}
+
+@tag("simulation")
+test "the data checker finds an index entry that a rival cleared during overlapping sessions" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let facts = empty_facts()?
+        defer release_facts(move facts)
+        let tape = std.tape.fresh(OVERLAP_KEPT_SEED)
+        let setup = overlap_draw(mut tape, .Some(OverlapScene { theme: .Rivals, variant: 0 }), .ClearsIndex)
+        let end = provide { SimParser } { run_overlap(setup, facts) }
+        let found = end.problems.any({ problem =>
+            problem.rule is .WholeDatabase && problem.text.contains("missing entry")
+        })
+        std.test.assert_msg(found, history.text_of(end.problems))
+        assert end.leaks.is_empty()
     }
 }

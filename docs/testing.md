@@ -209,7 +209,7 @@ Records: [borrowed tests](choices.md#borrowed-tests), [ADR-0050](decisions/0050-
 A few SQL files come from other open projects, for cases that PostgreSQL's suite does not have. CockroachDB ([CockroachDB's code](choices.md#code-from-cockroachdb)) and YugabyteDB (Apache License 2.0, outside `managed/` and `troubleshoot/`) are the sources so far.
 
 * A file is taken only if it tests something the regression suite does not, and only after the owner has approved it. The [plan](plan/README.md) names the files.
-* Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
+* Only the statements are taken, without settings, hints and syntax that PostgreSQL lacks. Where a result depends on the order of rows that the statement does not fix, the conversion adds or completes an `ORDER BY`, with no more columns than that needs. The expected output is always recorded from PostgreSQL 18, never copied. Where the source expects something else, find out why: those are the interesting places.
 * Once recorded, the files are frozen like PostgreSQL's. Each names its source, and `NOTICE` lists them.
 * They count in no tier and have a row of their own on the scoreboard.
 * CockroachDB's wire scripts follow the same rules, and have a scoreboard of their own. [testkit/README.md](../testkit/README.md#wire-scripts) says how they work and what they do not compare.

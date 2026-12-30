@@ -1,0 +1,230 @@
+namespace binder
+
+priv const EXPRESSIONS_CLAUSE: str = "index expressions"
+priv const PREDICATE_CLAUSE: str = "index predicates"
+
+priv enum IndexKey {
+    Plain { column: catalog.Column, collation: u32 }
+    Computed { written: parser.Expression, value: plan.Expression, name: str }
+}
+
+priv fn bound_over_table(
+    relation: catalog.Relation,
+    written: parser.Expression,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+    is_predicate: bool,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if SYSTEM_COLUMNS.any({ name => expression_uses_column(written, name) }) {
+        fail binder_error("0A000", "index creation on system columns is not supported", .None)
+    }
+    let clause = if is_predicate { PREDICATE_CLAUSE } else { EXPRESSIONS_CLAUSE }
+    let b = new_binding(around, .NotAllowed)?
+    b.from = [check_entry(relation)]
+    b.columns = [
+        plan.TableColumn { number: column.column.to_u32(), ..column.clone() }
+        for column in live_plan_columns(relation, built_ins)
+    ]
+    b.last_number = relation.columns.len().to_u32()
+    b.forbids_set_returning = .Some(clause.clone())
+    b.forbids_subquery = .Some(if is_predicate { "index predicate" } else { "index expression" })
+    let previous = forbid_aggregates(mut b, clause)
+    let bound = bind_expression(mut b, built_ins, written)?
+    restore_aggregates(mut b, previous)
+    let fitted = if is_predicate { fitting_argument(mut b, built_ins, bound, BOOL.oid, "WHERE")? } else { bound }
+    let assigned = assign_collations(built_ins, move fitted)?
+    assigned.value
+}
+
+priv fn bound_index_key(
+    relation: catalog.Relation,
+    part: parser.IndexColumn,
+    around: Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> IndexKey needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .Some(written) = part.expression else {
+        return .Plain { column: index_column_in(relation.columns, part.name)?, collation: 0 }
+    }
+    let value = bound_over_table(relation, written, around, built_ins, false)?
+    if without_collations(value) is .Column { number, .. } {
+        let column = column_by_number(relation, number.to_u16())
+        let collation: u32 = if value is .Collate { type, .. } { type.collation } else { 0 }
+        return .Plain { column, collation }
+    }
+    let name = index_expression_name(written)
+    .Computed { written: written_without_collations(written), value, name }
+}
+
+priv fn without_collations(value: plan.Expression) -> plan.Expression {
+    match value {
+        .Collate { operand, .. } => without_collations(operand),
+        _ => value.clone(),
+    }
+}
+
+priv fn written_without_collations(written: parser.Expression) -> parser.Expression {
+    match written {
+        .Collate { value, .. } => written_without_collations(value),
+        _ => written.clone(),
+    }
+}
+
+priv fn index_expression_name(written: parser.Expression) -> str {
+    match figured_name(written) {
+        .Some((name, _)) => name.clone(),
+        .None => "expr",
+    }
+}
+
+priv fn figured_name(written: parser.Expression) -> Option<(str, bool)> {
+    match written {
+        .Column { names, .. } => .Some((names[names.len() - 1].clone(), true)),
+        .Call { name, .. } => .Some((name[name.len() - 1].clone(), true)),
+        .Keyword { name, .. } => .Some((name.clone(), true)),
+        .Coalesce { .. } => .Some(("coalesce", true)),
+        .Extreme { is_greatest, .. } => .Some((if is_greatest { "greatest" } else { "least" }, true)),
+        .NullIf { .. } => .Some(("nullif", true)),
+        .Collate { value, .. } => figured_name(value),
+        .Cast { value, type: wanted, .. } => {
+            let inner = figured_name(value)
+            if inner is .Some((_, true)) { return inner }
+            .Some((wanted.names[wanted.names.len() - 1].clone(), false))
+        },
+        .Case { otherwise, .. } => {
+            if otherwise is .Some(fallback) {
+                let inner = figured_name(fallback)
+                if inner is .Some((_, true)) { return inner }
+            }
+            .Some(("case", false))
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_immutable(value: plan.Expression) -> bool {
+    !value.any({ part => mutable_part(part) })
+}
+
+priv fn mutable_part(part: plan.Expression) -> bool {
+    match part {
+        .Call(call) => call.function.volatility != .Immutable,
+        .IsDistinct(call) => call.function.volatility != .Immutable,
+        .InList(list) => list.function.volatility != .Immutable,
+        .Extreme { function, .. } => function.volatility != .Immutable,
+        .ViaText { operand, type, .. } => has_stable_input(type.oid) || has_stable_output(operand.result_type().oid),
+        _ => false,
+    }
+}
+
+priv fn has_stable_output(type_oid: u32) -> bool {
+    type_oid is 24 | 790 | 1082 | 1114 | 1184 | 1186 | 2202 | 2203 | 2204 | 2205 | 2206 | 3734 | 3769 | 4089 | 4096 | 4191
+}
+
+priv fn has_stable_input(type_oid: u32) -> bool {
+    has_stable_output(type_oid) || type_oid is 142 | 1083 | 1266
+}
+
+priv fn written_collation(
+    part: parser.IndexColumn,
+    type_oid: u32,
+    built_ins: catalog.BuiltIns,
+    otherwise: u32,
+) -> u32 fails { wire.Report } {
+    if part.collation.is_empty() { return otherwise }
+    if own_collation(built_ins, type_oid) == 0 {
+        let label = type_label(built_ins, type_oid)
+        fail binder_error("42804", "collations are not supported by type $label", .None)
+    }
+    resolve_collation_at(built_ins, part.collation, .None)?
+}
+
+priv fn operator_class_for(
+    part: parser.IndexColumn,
+    type_oid: u32,
+    built_ins: catalog.BuiltIns,
+    user_classes: Vec<str>,
+) -> u32 fails { wire.Report } {
+    if part.operator_class.is_empty() {
+        if type_oid != builtins.RECORD_TYPE { ensure_type_order(type_oid, built_ins)? }
+        return 0
+    }
+    let parts = part.operator_class.len()
+    let shown = std.text.join(part.operator_class, ".")
+    let name = part.operator_class[parts - 1].clone()
+    let in_system = parts == 2 && part.operator_class[0] == SYSTEM_SCHEMA
+    let .Some((class, input)) = known_operator_class(part.operator_class) else {
+        if parts <= 2 && !in_system && user_classes.contains(name) {
+            fail unsupported("an index with a user-defined operator class", .None)
+        }
+        fail binder_error("42704", "operator class \"$shown\" does not exist for access method \"btree\"", .None)
+    }
+    let is_register = types.SqlType.of(type_oid) is .Some(.Reg(_))
+    let sorts_alike = type_oid == input || (input == 25 && type_oid == 1043) || (input == 26 && is_register)
+    if !sorts_alike {
+        let label = type_label(built_ins, type_oid)
+        let reads_alike = (input == 26 && type_oid == 23) || (input == 1042 && type_oid is 25 | 1043)
+        if reads_alike {
+            fail unsupported("an index with the operator class $shown on the type $label", .None)
+        }
+        fail binder_error("42804", "operator class \"$shown\" does not accept data type $label", .None)
+    }
+    if part.has_class_options {
+        fail binder_error("22023", "operator class $shown has no options", .None)
+    }
+    class
+}
+
+priv fn known_operator_class(names: Vec<str>) -> Option<(u32, u32)> {
+    let parts = names.len()
+    if parts == 1 || (parts == 2 && names[0] == SYSTEM_SCHEMA) { built_in_operator_class(names[parts - 1]) } else { .None }
+}
+
+priv fn built_in_operator_class(name: str) -> Option<(u32, u32)> {
+    match name {
+        "bool_ops" => .Some((10_003, 16)),
+        "bytea_ops" => .Some((10_006, 17)),
+        "char_ops" => .Some((10_007, 18)),
+        "name_ops" => .Some((10_028, 19)),
+        "int8_ops" => .Some((3_124, 20)),
+        "int2_ops" => .Some((1_979, 21)),
+        "int4_ops" => .Some((1_978, 23)),
+        "text_ops" => .Some((3_126, 25)),
+        "varchar_ops" => .Some((10_044, 25)),
+        "text_pattern_ops" => .Some((4_217, 25)),
+        "varchar_pattern_ops" => .Some((4_218, 25)),
+        "oid_ops" => .Some((1_981, 26)),
+        "float4_ops" => .Some((10_012, 700)),
+        "float8_ops" => .Some((3_123, 701)),
+        "bpchar_ops" => .Some((10_004, 1042)),
+        "bpchar_pattern_ops" => .Some((4_219, 1042)),
+        "date_ops" => .Some((3_122, 1082)),
+        "time_ops" => .Some((10_038, 1083)),
+        "timestamp_ops" => .Some((3_128, 1114)),
+        "timestamptz_ops" => .Some((3_127, 1184)),
+        "interval_ops" => .Some((10_022, 1186)),
+        "timetz_ops" => .Some((10_041, 1266)),
+        "numeric_ops" => .Some((3_125, 1700)),
+        "uuid_ops" => .Some((10_065, 2950)),
+        "array_ops" => .Some((0, 2277)),
+        "bit_ops" => .Some((0, 1560)),
+        "cidr_ops" => .Some((0, 869)),
+        "enum_ops" => .Some((0, 3500)),
+        "inet_ops" => .Some((0, 869)),
+        "jsonb_ops" => .Some((0, 3802)),
+        "macaddr_ops" => .Some((0, 829)),
+        "macaddr8_ops" => .Some((0, 774)),
+        "money_ops" => .Some((0, 790)),
+        "multirange_ops" => .Some((0, 4537)),
+        "oidvector_ops" => .Some((0, 30)),
+        "pg_lsn_ops" => .Some((0, 3220)),
+        "range_ops" => .Some((0, 3831)),
+        "record_image_ops" => .Some((0, 2249)),
+        "record_ops" => .Some((0, 2249)),
+        "tid_ops" => .Some((0, 27)),
+        "tsquery_ops" => .Some((0, 3615)),
+        "tsvector_ops" => .Some((0, 3614)),
+        "varbit_ops" => .Some((0, 1562)),
+        "xid8_ops" => .Some((0, 5069)),
+        _ => .None,
+    }
+}

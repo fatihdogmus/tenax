@@ -8,16 +8,74 @@ priv struct OpenedUpdate {
     pieces: u64
     moves_rows: bool
     may_meet_a_row_twice: bool
-    indexes: Vec<plan.WrittenIndex>
+    indexes: Vec<OpenedIndex>
+    old_indexes: Vec<OpenedIndex>
     checks: Vec<OpenedCheck>
     foreign_keys: Vec<plan.ForeignKeyCheck>
     references: Vec<plan.ReferencingKey>
 }
 
 priv struct UpdateIndex {
-    old: IndexEntryBytes
-    new: IndexEntryBytes
+    old: RowEntry
+    new: RowEntry
     needs_check: bool
+}
+
+priv fn index_change(
+    old_table: WrittenTable,
+    new_table: WrittenTable,
+    old_index: OpenedIndex,
+    index: OpenedIndex,
+    old_batch: plan.Batch,
+    new_batch: plan.Batch,
+    row: u64,
+    old_row_columns: [u8],
+    new_row_columns: [u8],
+    limits: storage.FormatLimits,
+    mut context: builtins.Context,
+) -> UpdateIndex needs { types.Zones, types.StopSign } {
+    let old = row_entry(old_table, old_index, old_batch, row, old_row_columns, limits, mut context)
+    let new = row_entry(new_table, index, new_batch, row, new_row_columns, limits, mut context)
+    let needs_check = if new is .Made(made) {
+        made.checks_unique && !(old is .Made(before) && std.bytes.eq(before.key, made.key))
+    } else {
+        false
+    }
+    UpdateIndex { old, new, needs_check }
+}
+
+priv fn failure_of_change(change: UpdateIndex) -> Option<wire.Report> {
+    if change.old is .Failed(report) { return .Some(report.clone()) }
+    if change.new is .Failed(report) { return .Some(report.clone()) }
+    .None
+}
+
+priv fn clear_replaced_entry(mut t: txn.ActiveTxn, command: u32, change: UpdateIndex)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let .Made(old) = change.old else { return }
+    if change.new is .Made(new) && std.bytes.eq(old.key, new.key) { return }
+    clear_index_entry(mut t, command, old.key)?
+}
+
+priv fn write_changed_entry(
+    into: WrittenTable,
+    index: plan.WrittenIndex,
+    change: UpdateIndex,
+    command: u32,
+    limits: storage.FormatLimits,
+    mut t: txn.ActiveTxn,
+) -> Option<wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let .Made(new) = change.new else { return .None }
+    if change.old is .Made(old) && std.bytes.eq(old.key, new.key) {
+        if std.bytes.eq(old.value, new.value) { return .None }
+        return write_index_entry(into, index, new, 1, command, limits, mut t)?
+    }
+    write_index_entry(into, index, new, 0, command, limits, mut t)?
 }
 
 priv struct PreparedUpdate {
@@ -63,6 +121,8 @@ priv fn open_update(update: plan.UpdateRows, mut run: Run, mut context: builtins
         key_order: [],
         width: update.width,
     }
+    let indexes = open_indexes(update.indexes, update.columns, mut context)?
+    let old_indexes = open_indexes(update.indexes, old_columns, mut context)?
     OpenedUpdate {
         below,
         into,
@@ -71,7 +131,8 @@ priv fn open_update(update: plan.UpdateRows, mut run: Run, mut context: builtins
         pieces: input.find_index({ number => number == update.stored_as.pieces }) ?? input.len(),
         moves_rows: update.moves_rows,
         may_meet_a_row_twice: update.may_meet_a_row_twice,
-        indexes: update.indexes.clone(),
+        indexes,
+        old_indexes,
         checks,
         foreign_keys: update.foreign_keys.clone(),
         references: update.references.clone(),
@@ -118,7 +179,7 @@ priv fn step_update(
             .None => (),
         }
         for index in indexes {
-            if index.needs_check { check_key(mut checks, mut t, index.new.key)? }
+            if index.needs_check && index.new is .Made(made) { check_key(mut checks, mut t, made.key)? }
         }
         updates.push(RowUpdate { row, moved_to, indexes })
     }
@@ -179,18 +240,11 @@ priv fn prepared_update(
         old_row_columns.clone()
     }
     let indexes: Vec<UpdateIndex> = []
-    for index in opened.indexes {
-        let old_made = match index_entry_of(opened.old, index, batch, row, old_row_columns, limits) {
-            .Err(error) => fail index_entry_too_large(opened.into, index, error),
-            .Ok(entry) => entry,
-        }
-        let new_made = match index_entry_of(opened.into, index, batch, row, new_row_columns, limits) {
-            .Err(error) => fail index_entry_too_large(opened.into, index, error),
-            .Ok(entry) => entry,
-        }
-        let key_changed = !std.bytes.eq(old_made.key, new_made.key)
-        let needs_check = key_changed && new_made.checks_unique
-        indexes.push(UpdateIndex { old: old_made, new: new_made, needs_check })
+    for at in 0..opened.indexes.len() {
+        indexes.push(index_change(
+            opened.old, opened.into, opened.old_indexes[at], opened.indexes[at], batch, batch, row,
+            old_row_columns, new_row_columns, limits, mut context,
+        ))
     }
     PreparedUpdate { new_key, indexes }
 }
@@ -225,22 +279,15 @@ priv fn write_update(
         }
     }
     for at in 0..update.indexes.len() {
-        let change = update.indexes[at].clone()
-        let index = opened.indexes[at].clone()
-        let same_key = std.bytes.eq(change.old.key, change.new.key)
-        if !same_key { clear_index_entry(mut t, command, change.old.key)? }
-        if change.needs_check && !is_key_free(mut checks, mut t)? {
-            return .Some(index_duplicate(opened.into, index, batch, update.row, context))
+        if failure_of_change(update.indexes[at]) is .Some(report) { return .Some(report) }
+        clear_replaced_entry(mut t, command, update.indexes[at])?
+        if update.indexes[at].needs_check && update.indexes[at].new is .Made(made) && !is_key_free(mut checks, mut t)? {
+            return .Some(index_duplicate(opened.into, opened.indexes[at].written, made, batch, update.row, context))
         }
-        if same_key {
-            if std.bytes.eq(change.old.value, change.new.value) { continue }
-            if write_index_entry(opened.into, index, change.new, 1, command, limits, mut t)? is .Some(report) {
-                return .Some(report)
-            }
-        } else {
-            if write_index_entry(opened.into, index, change.new, 0, command, limits, mut t)? is .Some(report) {
-                return .Some(report)
-            }
+        if write_changed_entry(
+            opened.into, opened.indexes[at].written, update.indexes[at], command, limits, mut t,
+        )? is .Some(report) {
+            return .Some(report)
         }
     }
     .None

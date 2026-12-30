@@ -1,0 +1,306 @@
+namespace server
+
+priv const DC_MOST_LINES: u64 = 20
+priv const DC_PAGE_ROWS: u64 = 1_000
+
+pub fn check_data(
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    built_ins: std.sync.Shared<catalog.BuiltIns>,
+) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones }
+    fails { catalog.Error, txn.Error }
+{
+    provide { types.NeverStopped } { dc_check_data(cache, renewals, built_ins)? }
+}
+
+priv fn dc_check_data(
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    built_ins: std.sync.Shared<catalog.BuiltIns>,
+) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones, types.StopSign }
+    fails { catalog.Error, txn.Error }
+{
+    let database = cache.database
+    let c = catalog.TxnCatalog.open(cache)
+    defer c.close()
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    c.refresh(mut t)?
+    let context = match dc_new_context() {
+        .Ok(found) => found,
+        .Err(line) => return [line],
+    }
+    let read = t.start_scan(storage.tables_span(database), false, .Latest)?
+    let lines: Vec<str> = []
+    let has_table = false
+    let current_table: u32 = 0
+    let entries: Vec<DcEntry> = []
+    loop {
+        let portion = t.next_rows(read, DC_PAGE_ROWS)?
+        let txn.Portion { rows, is_over } = move portion
+        for at in 0..rows.len() {
+            let key = rows.key(at)
+            let table_key = dc_read_table_key(key, database)
+            match table_key {
+                .None => {
+                    if has_table {
+                        lines.append_move(dc_check_table(
+                            c, database, current_table, entries, built_ins, mut context,
+                        ))
+                        entries.clear()
+                        has_table = false
+                    }
+                    lines.push("table ? (0): unreadable key ${std.enc.hex_str(key)}")
+                },
+                .Some(found_key) => {
+                    if !has_table || found_key.table != current_table {
+                        if has_table {
+                            lines.append_move(dc_check_table(
+                                c, database, current_table, entries, built_ins, mut context,
+                            ))
+                            entries.clear()
+                        }
+                        current_table = found_key.table
+                        has_table = true
+                    }
+                    entries.push(DcEntry {
+                        key: key.to_vec(),
+                        value: rows.value(at).to_vec(),
+                        table_key: found_key,
+                    })
+                },
+            }
+        }
+        if is_over { break }
+    }
+    t.stop_read(read)
+    if has_table {
+        lines.append_move(dc_check_table(
+            c, database, current_table, entries, built_ins, mut context,
+        ))
+    }
+    lines
+}
+
+priv fn dc_new_context() -> Result<builtins.Context, str> needs { types.Zones } {
+    let known = settings.Settings.new([]) catch {
+        wire.Report { sqlstate, message, .. } => {
+            return .Err(
+                "the data check could not read its settings: $sqlstate ${std.text.from_utf8_lossy(message)}",
+            )
+        },
+    }
+    let session = builtins.Session { user: "", database: "", process: 0, server_version: "" }
+    let context = builtins.Context.new(session, known, std.u64.MAX, 0)
+    context.styles.extra_float_digits = 1
+    context.styles.bytea_output = .Hex
+    .Ok(context)
+}
+
+priv fn dc_report_text(report: wire.Report) -> str {
+    "${report.sqlstate} ${std.text.from_utf8_lossy(report.message)}"
+}
+
+pub fn check_database(name: str) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones }
+    fails { catalog.Error, txn.Error }
+{
+    let settings = catalog.Settings {}
+    let .Some(found) = catalog.find_database(name, settings)? else {
+        return ["there is no database $name"]
+    }
+    let cache = catalog.Cache.open(found.oid, settings)?
+    defer catalog.Cache.release(move cache)
+    let loaded = catalog.BuiltIns.load(catalog.BOOT_TABLES) catch {
+        types.Damaged { reason } => return ["the built-in catalog is damaged: $reason"],
+    }
+    let built_ins = std.sync.Shared.new<catalog.BuiltIns>(loaded)
+    defer std.sync.Shared.release<catalog.BuiltIns>(move built_ins)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    check_data(cache, renewals, built_ins)?
+}
+
+pub fn check_data_lines(
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    built_ins: std.sync.Shared<catalog.BuiltIns>,
+) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones }
+{
+    try { check_data(cache, renewals, built_ins)? } catch {
+        txn.Error.Serialization => [dc_txn_failed_line(txn.Error.Serialization)],
+        txn.Error.TooBig(too_big) => [dc_txn_failed_line(txn.Error.TooBig(move too_big))],
+        txn.Error.CommitUnknown => [dc_txn_failed_line(txn.Error.CommitUnknown)],
+        txn.Error.Cancelled => [dc_txn_failed_line(txn.Error.Cancelled)],
+        txn.Error.Store(kv) => [dc_txn_failed_line(txn.Error.Store(kv))],
+        txn.Error.NoRandomBytes => [dc_txn_failed_line(txn.Error.NoRandomBytes)],
+        txn.Error.Damaged(damaged) => [dc_txn_failed_line(txn.Error.Damaged(move damaged))],
+        txn.Error.UnknownFormat(unknown) => [dc_txn_failed_line(txn.Error.UnknownFormat(move unknown))],
+        error => {
+            let code = error.sqlstate()
+            ["the data check failed: $code $error"]
+        },
+    }
+}
+
+priv fn dc_txn_failed_line(error: txn.Error) -> str {
+    let code = error.sqlstate()
+    "the data check failed: $code $error"
+}
+
+priv fn dc_read_table_key(key: [u8], database: u32) -> Option<storage.TableKey> {
+    try { .Some(storage.read_table_key(key, database)?) } catch { types.Damaged { .. } => .None }
+}
+
+priv struct DcEntry {
+    key: Vec<u8>
+    value: Vec<u8>
+    table_key: storage.TableKey
+}
+
+priv struct DcReport {
+    table_name: str
+    table_oid: u32
+    lines: Vec<str> = []
+    more: u64 = 0
+}
+
+priv struct DcExpected {
+    key: Vec<u8>
+    value: Vec<u8>
+    is_unique_key: bool
+}
+
+priv struct DcIndexCheck {
+    oid: u32
+    name: str
+    written: plan.WrittenIndex
+    expressions: Vec<builtins.Ready> = []
+    predicate: Option<builtins.Ready> = .None
+    problem: Option<str> = .None
+    failed_rows: Vec<Vec<u8>> = []
+    compared: bool = false
+    expected: Vec<DcExpected> = []
+}
+
+priv struct DcTableInfo {
+    name: str
+    layout: storage.RowLayout
+    columns: Vec<catalog.Column>
+    indexes: Vec<DcIndexCheck>
+}
+
+priv struct DcTableShape {
+    relation: catalog.Relation
+    layout: storage.RowLayout
+}
+
+priv fn dc_new_report(name: str, oid: u32) -> DcReport {
+    DcReport { table_name: name.clone(), table_oid: oid, lines: [], more: 0 }
+}
+
+priv fn dc_push(mut report: DcReport, line: str) {
+    if report.lines.len() < DC_MOST_LINES {
+        report.lines.push(line.clone())
+    } else {
+        report.more += 1
+    }
+}
+
+priv fn dc_push_table(mut report: DcReport, message: str) {
+    dc_push(mut report, "table ${report.table_name} (${report.table_oid}): $message")
+}
+
+priv fn dc_push_index(mut report: DcReport, index_name: str, index_oid: u32, message: str) {
+    dc_push(
+        mut report,
+        "table ${report.table_name} (${report.table_oid}) index $index_name ($index_oid): $message",
+    )
+}
+
+priv fn dc_finish_report(mut report: DcReport) -> Vec<str> {
+    if report.more > 0 {
+        report.lines.push("table ${report.table_name} (${report.table_oid}): ${report.more} more lines")
+    }
+    std.mem.take(mut report.lines)
+}
+
+priv fn dc_table_shape_of(object: catalog.ObjectVersion) -> Option<DcTableShape> {
+    if object.oid < catalog.FIRST_USER_OID { return .None }
+    let .Relation(relation) = object.content else { return .None }
+    let .Table { layout, is_shared } = relation.body.clone() else { return .None }
+    if is_shared { return .None }
+    .Some(DcTableShape { relation: relation.clone(), layout })
+}
+
+priv fn dc_index_check_of(
+    index_oid: u32,
+    table_oid: u32,
+    indexed: catalog.Relation,
+    database: u32,
+    object: catalog.ObjectVersion,
+    built_ins: catalog.BuiltIns,
+) -> Option<DcIndexCheck> needs { types.Zones, parser_ffi.SqlParser } {
+    let .Relation(relation) = object.content else { return .None }
+    let .Index { table, layout, is_primary, expressions, predicate, .. } = relation.body.clone() else {
+        return .None
+    }
+    if is_primary || table != table_oid { return .None }
+    let written = plan.WrittenIndex {
+        name: relation.name.clone(),
+        place: storage.IndexPlace { database, table: table_oid, index: index_oid },
+        layout,
+        texts: plan.IndexTexts { expressions, predicate },
+    }
+    let name = relation.name.clone()
+    if written.texts.is_plain() {
+        return .Some(DcIndexCheck { oid: index_oid, name, written })
+    }
+    let zone = types.Zone.gmt()
+    let around = dc_surroundings(database, zone)
+    let bound: Result<plan.WrittenIndex, wire.Report> = try binder.bind_written_index(
+        written, indexed, around, built_ins,
+    )
+    let check = DcIndexCheck { oid: index_oid, name, written }
+    match move bound {
+        .Ok(known) => check.written = known,
+        .Err(report) => check.problem = .Some("cannot bind the index: ${dc_report_text(report)}"),
+    }
+    .Some(check)
+}
+
+priv fn dc_table_info(
+    c: catalog.TxnCatalog,
+    database: u32,
+    table_oid: u32,
+    built_ins: std.sync.Shared<catalog.BuiltIns>,
+) -> Option<DcTableInfo> needs { types.Zones, parser_ffi.SqlParser } {
+    let uses = catalog.new_uses()
+    let .Some(version) = c.object(table_oid, mut uses) else { return .None }
+    let built = version.with({ object => dc_table_shape_of(object) })
+    std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    let .Some(DcTableShape { relation, layout }) = built else { return .None }
+    let indexes: Vec<DcIndexCheck> = []
+    for index_oid in c.indexes_of(table_oid, mut uses) {
+        let .Some(index_version) = c.object(index_oid, mut uses) else { continue }
+        let made = built_ins.with({ known =>
+            index_version.with({ object =>
+                dc_index_check_of(index_oid, table_oid, relation, database, object, known)
+            })
+        })
+        std.sync.Shared.release<catalog.ObjectVersion>(move index_version)
+        match made {
+            .Some(info) => indexes.push(info),
+            .None => (),
+        }
+    }
+    indexes.sort_by({ a, b => a.oid.cmp(b.oid) })
+    let columns = [
+        catalog.Column { is_not_null: catalog.holds_no_null(relation, column), ..column.clone() }
+        for column in relation.columns
+    ]
+    .Some(DcTableInfo { name: relation.name.clone(), layout, columns, indexes })
+}

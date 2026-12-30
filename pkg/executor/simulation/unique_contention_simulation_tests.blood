@@ -1,0 +1,831 @@
+namespace executor
+
+priv const UC_GOAL_SEED: u64 = 931_100
+priv const UC_DRAWN_SEED: u64 = 941_000
+priv const UC_REFUSED_SEED: u64 = 961_000
+priv const UC_GOAL_TRIALS: u64 = 1
+priv const UC_DRAWN_TRIALS: u64 = 4
+priv const UC_REFUSED_TRIALS: u64 = 1
+priv const UC_REQUEST_NS: u64 = 1_000_000
+priv const UC_RESOLVE_MS: u64 = 10_000
+priv const UC_SETTLE_MS: i64 = 15_000
+priv const UC_CUE_LOOK_NS: i64 = 100_000
+priv const UC_MOST_CUE_LOOKS: u64 = 20_000
+priv const UC_GOALS: [str; 8] = [
+    UC_GOAL_SAME_CONFLICT,
+    UC_GOAL_23505,
+    UC_GOAL_DIFFERENT,
+    UC_GOAL_FREED,
+    UC_GOAL_NULL,
+    UC_GOAL_PARTIAL,
+    UC_GOAL_DOUPDATE,
+    UC_GOAL_UNKNOWN,
+]
+
+@derive(Copy, Eq, Show)
+priv enum UcStoreFault {
+    NoFault
+    ForgetsIndexRead
+    WidensIndexRead
+}
+
+@derive(Copy, Eq, Show)
+priv enum UcAct {
+    Stmt(UcStmt)
+    Pause(u64)
+    Give(u64)
+    Await(u64)
+}
+
+@derive(Eq, Show)
+priv enum UcSessionAct {
+    Run(Vec<UcAct>)
+    Pause(u64)
+    Give(u64)
+    Await(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum UcScene {
+    SameValueRefused
+    RefusedBefore
+    DifferentValues
+    FreedByDelete
+    FreedByUpdate
+    BothNull
+    PartialOutside
+    DoUpdateAfterRival
+    DoNothingAfterRival
+    SkippedForARowThatGoes
+    UnknownSettled
+    ReplaceInOneTx
+    RefusedFault
+}
+
+@derive(Eq, Show)
+priv struct UcSetup {
+    schema: UcSchema
+    initial: Vec<UcRow>
+    plan: storage.SimPlan
+    settings: txn.Settings
+    nodes: u64
+    homes: Vec<u64>
+    sessions: Vec<Vec<UcSessionAct>>
+    schedule: u64
+}
+
+priv struct UcStory {
+    attempts: Vec<UcAttempt> = []
+    upkeep: Vec<u64> = []
+    cues: Vec<u64> = []
+}
+
+priv struct UcRun {
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>
+    log: std.sync.Shared<std.sync.Mutex<txn.SimulatedLog>>
+    story: std.sync.Shared<std.sync.Mutex<UcStory>>
+}
+
+priv struct UcExecuted {
+    rows: Vec<UcRow> = []
+    sqlstate: str = ""
+    constraint: str = ""
+    message: str = ""
+    tx_error: str = ""
+}
+
+priv layer UcRandom(seed: u64): std.sys.Random {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> {
+        let call = calls.with_mutex { mut count =>
+            count += 1
+            count
+        }
+        std.rand.stream_bytes(std.rand.splitmix_word(seed, call), n)
+    }
+}
+
+priv fn uc_plan_refuses(plan: storage.SimPlan, node: u64) -> bool {
+    plan.faults.any({ fault =>
+        match fault {
+            .FailedCommit { server, how, .. } => {
+                server == node && (how is .Refused(code) && code == UC_SNAPSHOT_CONFLICT)
+            },
+            .SlowRequest { .. } | .SlowAnswer { .. } | .Held { .. } | .SharedVersion { .. } | .Cut { .. }
+            | .Recovery { .. } | .SkewedClock { .. } => false,
+        }
+    })
+}
+
+priv layer UcStoreMistake(how: UcStoreFault): storage.KvStore needs { storage.KvStore } {
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if how is .NoFault {
+            storage.KvStore.add_conflict(tx, access, begin, end)
+            return
+        }
+        if access is .Read {
+            let inside = uc_index_span_containing(begin, end)
+            if inside is .Some(span) {
+                if how is .ForgetsIndexRead { return }
+                if how is .WidensIndexRead {
+                    storage.KvStore.add_conflict(tx, access, span.begin, span.end)
+                    return
+                }
+            }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    ..
+}
+
+priv fn uc_release(move run: UcRun) {
+    let UcRun { world, log, story } = move run
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move story)
+}
+
+priv fn uc_give(run: UcRun, cue: u64) {
+    run.story.with_mutex { mut held =>
+        if !held.cues.contains(cue) { held.cues.push(cue) }
+    }
+}
+
+priv fn uc_await(run: UcRun, cue: u64) needs { std.sys.Clock } {
+    for _ in 0..UC_MOST_CUE_LOOKS {
+        let seen = run.story.with_mutex({ mut held => held.cues.contains(cue) })
+        if seen { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: UC_CUE_LOOK_NS })
+    }
+}
+
+priv fn uc_pause(units: u64) needs { std.sys.Clock } {
+    if units > 0 { std.sys.Clock.sleep(std.time.millis(units.to_i64())) }
+}
+
+priv fn uc_cell_of_value(value: types.Value) -> UcCell {
+    match value {
+        .Null => UcCell.Null,
+        .Int4(number) => UcCell.Number(number),
+        _ => UcCell.Null,
+    }
+}
+
+priv fn uc_take_report(mut executed: UcExecuted, report: wire.Report) {
+    executed.sqlstate = report.sqlstate.clone()
+    executed.constraint = report.constraint.clone() ?? ""
+    executed.message = std.text.from_utf8_lossy(report.message.view_of())
+}
+
+priv fn uc_run_statement(schema: UcSchema, stmt: UcStmt, mut t: txn.ActiveTxn) -> UcExecuted
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let executed = UcExecuted {}
+    let operator = uc_statement_operator(schema, stmt)
+    let context = fresh_context() catch {
+        report => {
+            uc_take_report(mut executed, report)
+            return executed
+        },
+    }
+    let execution = Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context) catch {
+        report => {
+            uc_take_report(mut executed, report)
+            return executed
+        },
+    }
+    let ran: Result<(), txn.Error> = try {
+        loop {
+            let given = execution.next(mut t, mut context, 1_000)?
+            let .Some(batch) = given else { break }
+            if uc_stmt_is_insert(stmt) {
+                for row in 0..batch.count() {
+                    let cells: Vec<UcCell> = []
+                    for column in 0..batch.width() {
+                        cells.push(uc_cell_of_value(batch.value(row, column)))
+                    }
+                    if cells.len() == 7 { executed.rows.push(uc_row_from_cells(cells)) }
+                }
+            }
+            if batch.take_trouble() is .Some(report) {
+                uc_take_report(mut executed, report)
+            }
+        }
+        .Ok(())
+    } catch { error => .Err(error) }
+    execution.close(mut t)
+    match ran {
+        .Ok(_) => (),
+        .Err(error) => {
+            executed.tx_error = error.sqlstate()
+        },
+    }
+    executed
+}
+
+priv fn uc_run_transaction(run: UcRun, setup: UcSetup, renewals: txn.Renewals, session: u64, acts: Vec<UcAct>)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    run.log.with_mutex { mut held => held.sent[session] = [] }
+    let began = std.sys.Clock.now()
+    let script: Vec<UcStmt> = []
+    for at_act in 0..acts.len() {
+        if acts[at_act] is .Stmt(stmt) { script.push(stmt) }
+    }
+    let t = txn.ActiveTxn.begin(renewals, setup.settings)
+    let records: Vec<UcStatementRecord> = []
+    let failed = false
+    let failed_told = history.Told.Failed
+    let at = 0
+    while at < acts.len() && !failed {
+        let act = acts[at]
+        match act {
+            .Stmt(stmt) => {
+                let executed = uc_run_statement(setup.schema, stmt, mut t)
+                let sqlstate = executed.sqlstate.clone()
+                let constraint = executed.constraint.clone()
+                let tx_error = executed.tx_error.clone()
+                let message = executed.message.clone()
+                records.push(UcStatementRecord {
+                    stmt,
+                    sqlstate,
+                    constraint,
+                    tx_error,
+                    message,
+                    rows: executed.rows.clone(),
+                })
+                if executed.sqlstate != "" || executed.tx_error != "" {
+                    failed = true
+                    failed_told = if executed.tx_error == "40001" {
+                        history.Told.Conflict
+                    } else {
+                        history.Told.Failed
+                    }
+                }
+            },
+            .Pause(units) => uc_pause(units),
+            .Give(cue) => uc_give(run, cue),
+            .Await(cue) => uc_await(run, cue),
+        }
+        at += 1
+    }
+    let ending: txn.SimulatedEnding = if failed {
+        txn.simulated_abandon(move t, failed_told)
+    } else {
+        txn.simulated_commit(move t, run.log, setup.settings, UC_RESOLVE_MS, 0, session)
+    }
+    let ended = std.sys.Clock.now()
+    let resolving = run.log.with_mutex { mut held =>
+        let left = held.sent[session].clone()
+        held.sent[session] = []
+        left
+    }
+    let told = ending.told
+    let version = ending.version
+    let sent = ending.sent.clone()
+    let attempt = UcAttempt {
+        session,
+        began,
+        ended,
+        version,
+        told,
+        sent,
+        script,
+        statements: records,
+    }
+    run.story.with_mutex { mut held =>
+        for id in resolving { held.upkeep.push(id) }
+        held.attempts.push(attempt.clone())
+    }
+}
+
+priv fn uc_run_session(run: UcRun, setup: UcSetup, renewals: txn.Renewals, session: u64)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    for at in 0..setup.sessions[session].len() {
+        let act = setup.sessions[session][at].clone()
+        match act {
+            .Run(plays) => uc_run_transaction(run, setup, renewals, session, plays),
+            .Pause(units) => uc_pause(units),
+            .Give(cue) => uc_give(run, cue),
+            .Await(cue) => uc_await(run, cue),
+        }
+    }
+}
+
+priv fn uc_act(run: UcRun, setup: UcSetup, renewals: Vec<txn.Renewals>, mode: UcStoreFault, session: u64) -> bool
+    needs { std.sys.Clock }
+{
+    let node = setup.homes[session]
+    provide { storage.SimKvStore(run.world, node) } {
+        provide { UcStoreMistake(mode) } {
+            provide { txn.SimulatedRecorder(run.log, session, uc_plan_refuses(setup.plan, node)) } {
+                provide { UcRandom(setup.schedule * 100 + session), types.Zones.Drawn, types.NeverStopped } {
+                    uc_run_session(run, setup, renewals[node], session)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn uc_store_initial(schema: UcSchema, rows: Vec<UcRow>) -> bool needs { storage.KvStore } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+        .Ok(tx) => {
+            storage.KvStore.set(tx, storage.format_version_key(), storage.format_version_value())
+            for entry in uc_expected_table_entries(rows) {
+                storage.KvStore.set(tx, entry.key, entry.value)
+            }
+            for entry in uc_expected_index_entries(schema, rows) {
+                storage.KvStore.set(tx, entry.key, entry.value)
+            }
+            match (try storage.KvStore.commit(move tx)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn uc_entry_at(rows: storage.Rows, at: u64) -> storage.Entry {
+    storage.Entry { key: rows.key(at).to_vec(), value: rows.value(at).to_vec() }
+}
+
+priv fn uc_run_world(setup: UcSetup, mode: UcStoreFault, goals: [str]) -> UcEnd
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    std.tasks.fiber_seed(setup.schedule)
+    let sessions = setup.sessions.len()
+    let nothing_sent: Vec<u64> = []
+    let sent: Vec<Vec<u64>> = Vec.filled(sessions, nothing_sent)
+    let limits = storage.SimLimits {
+        request_ns: UC_REQUEST_NS,
+        answer_ns: UC_REQUEST_NS,
+        idle_batch_ns: UC_REQUEST_NS,
+    }
+    let run = UcRun {
+        world: storage.sim_world(limits, setup.plan),
+        log: std.sync.Shared.new_mutex<txn.SimulatedLog>(txn.SimulatedLog { sent }),
+        story: std.sync.Shared.new_mutex<UcStory>(UcStory {}),
+    }
+    defer uc_release(move run)
+    let world_start = std.sys.Clock.now()
+    let loaded = provide { storage.SimKvStore(run.world, setup.nodes) } {
+        uc_store_initial(setup.schema, setup.initial)
+    }
+    if !loaded {
+        return UcEnd {
+            reached: [],
+            problems: [history.Problem {
+                rule: .WholeDatabase,
+                transaction: .None,
+                text: "the initial rows were not stored",
+            }],
+        }
+    }
+    let before = run.world.with_mutex { mut w => w.landings().len() }
+    let renewals = Vec.new_linear<txn.Renewals>()
+    for _ in 0..setup.nodes { renewals.push_linear(txn.Renewals.new()) }
+    let _ = std.tasks.for_n_bounded(sessions, sessions, |session: u64| -> bool {
+        uc_act(run, setup, renewals, mode, session)
+    })
+    for one in move renewals { one.release() }
+    std.sys.Clock.sleep(std.time.millis(UC_SETTLE_MS))
+    provide { storage.SimKvStore(run.world, setup.nodes) } {
+        match (try storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })) {
+            .Ok(tx) => storage.KvStore.cancel(move tx),
+            .Err(_) => (),
+        }
+    }
+    let (landings, stored) = run.world.with_mutex { mut w => (w.landings(), w.contents()) }
+    let selected_landings: Vec<history.Landing> = []
+    for at in before..landings.len() {
+        selected_landings.push(history.Landing {
+            transaction: landings[at].transaction,
+            stamp: landings[at].commit.stamp,
+            at: world_start + landings[at].at_ns,
+        })
+    }
+    let notes = run.log.with_mutex { mut held => held.notes.clone() }
+    let attempts = run.story.with_mutex { mut held => held.attempts.clone() }
+    let upkeep = run.story.with_mutex { mut held => held.upkeep.clone() }
+    for at in 0..attempts.len() {
+        for note_at in 0..notes.len() {
+            let note = notes[note_at]
+            let is_ours = note.actor == attempts[at].session
+                && note.at >= attempts[at].began
+                && note.at <= attempts[at].ended
+            if is_ours { attempts[at].met.push(note.trouble) }
+        }
+    }
+    let actual_table: Vec<storage.Entry> = []
+    let actual_indexes: Vec<storage.Entry> = []
+    let table_span = uc_table_span()
+    for at in 0..stored.len() {
+        let entry = uc_entry_at(stored, at)
+        if uc_in_span(entry.key, table_span) {
+            actual_table.push(entry)
+        } else if uc_key_in_indexes(setup.schema, entry.key) {
+            actual_indexes.push(entry)
+        }
+    }
+    uc_judge(
+        setup.schema, setup.initial, attempts, selected_landings, upkeep, actual_table, actual_indexes, goals,
+    )
+}
+
+priv fn uc_overlap_scripts(first_stmt: UcStmt, second_stmt: UcStmt) -> Vec<Vec<UcSessionAct>> {
+    let first_acts: Vec<UcAct> = [.Stmt(first_stmt), .Give(1), .Await(2)]
+    let second_acts: Vec<UcAct> = [.Await(1), .Stmt(second_stmt), .Give(2)]
+    let first: Vec<UcSessionAct> = [.Run(first_acts)]
+    let second: Vec<UcSessionAct> = [.Run(second_acts)]
+    [first, second]
+}
+
+priv fn uc_then_scripts(first_stmt: UcStmt, second_stmt: UcStmt) -> Vec<Vec<UcSessionAct>> {
+    let first_acts: Vec<UcAct> = [.Stmt(first_stmt)]
+    let second_acts: Vec<UcAct> = [.Stmt(second_stmt)]
+    let first: Vec<UcSessionAct> = [.Run(first_acts), .Give(1)]
+    let second: Vec<UcSessionAct> = [.Await(1), .Run(second_acts)]
+    [first, second]
+}
+
+priv fn uc_scene_list() -> Vec<UcScene> {
+    [
+        .SameValueRefused,
+        .RefusedBefore,
+        .DifferentValues,
+        .FreedByDelete,
+        .FreedByUpdate,
+        .BothNull,
+        .PartialOutside,
+        .DoUpdateAfterRival,
+        .DoNothingAfterRival,
+        .SkippedForARowThatGoes,
+        .UnknownSettled,
+        .ReplaceInOneTx,
+        .RefusedFault,
+    ]
+}
+
+priv fn uc_scene_setup(scene: UcScene, mut tape: std.Tape) -> UcSetup {
+    let schema = uc_full_schema()
+    let initial: Vec<UcRow> = []
+    let sessions: Vec<Vec<UcSessionAct>> = []
+    let faults: Vec<storage.SimFault> = []
+    match scene {
+        .SameValueRefused => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 5, 2, 2, 2, 2, 2)
+            sessions = uc_overlap_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+        },
+        .RefusedBefore => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 5, 2, 2, 2, 2, 2)
+            sessions = uc_then_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+        },
+        .DifferentValues => {
+            let row1 = uc_all_row(1, 1, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 2, 2, 2, 2, 2, 2)
+            sessions = uc_overlap_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+            faults.push(.SlowRequest { server: 1, operation: 0, by_ns: 2_000_000 })
+        },
+        .FreedByDelete => {
+            initial.push(uc_all_row(1, 5, 5, 5, 5, 5, 5))
+            let taken = uc_all_row(2, 5, 6, 6, 6, 6, 6)
+            sessions = uc_then_scripts(UcStmt.Delete { id: 1 }, UcStmt.Insert { row: taken })
+        },
+        .FreedByUpdate => {
+            initial.push(uc_all_row(1, 5, 5, 5, 5, 5, 5))
+            let freed = uc_all_row(1, 6, 5, 5, 5, 5, 5)
+            let taken = uc_all_row(2, 5, 6, 6, 6, 6, 6)
+            sessions = uc_then_scripts(UcStmt.Update { id: 1, row: freed }, UcStmt.Insert { row: taken })
+        },
+        .BothNull => {
+            let row1 = uc_b_row(1, UcCell.Null, 1, 1, 1, 1, 1)
+            let row2 = uc_b_row(2, UcCell.Null, 2, 2, 2, 2, 2)
+            sessions = uc_overlap_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+        },
+        .PartialOutside => {
+            let row1 = uc_b_row(3, UcCell.Null, 3, 3, 3, 7, 3)
+            let row2 = uc_b_row(4, UcCell.Null, 4, 4, 4, 7, 4)
+            sessions = uc_overlap_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+        },
+        .DoUpdateAfterRival => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 5, 2, 2, 2, 2, 2)
+            sessions = uc_then_scripts(UcStmt.Insert { row: row1 }, UcStmt.InsertUpdate { row: row2 })
+        },
+        .DoNothingAfterRival => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 5, 2, 2, 2, 2, 2)
+            sessions = uc_then_scripts(UcStmt.Insert { row: row1 }, UcStmt.InsertNothing { row: row2 })
+        },
+        .SkippedForARowThatGoes => {
+            initial.push(uc_all_row(1, 5, 5, 5, 5, 5, 5))
+            let skipped = uc_all_row(2, 5, 6, 6, 6, 6, 6)
+            let other = uc_all_row(3, 7, 7, 7, 7, 7, 7)
+            let acts: Vec<UcAct> = [
+                .Stmt(UcStmt.InsertNothing { row: skipped }), .Give(1), .Await(2), .Stmt(UcStmt.Insert { row: other }),
+            ]
+            let first: Vec<UcSessionAct> = [.Run(acts)]
+            let second: Vec<UcSessionAct> = [.Await(1), .Run([.Stmt(UcStmt.Delete { id: 1 })]), .Give(2)]
+            sessions = [first, second]
+        },
+        .UnknownSettled => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 6, 2, 2, 2, 2, 2)
+            sessions = uc_then_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+            faults.push(.FailedCommit { server: 0, commit: 0, how: .UnknownButDone })
+        },
+        .ReplaceInOneTx => {
+            initial.push(uc_all_row(1, 5, 5, 5, 5, 5, 5))
+            let replaced = uc_all_row(2, 5, 5, 5, 5, 5, 5)
+            let acts: Vec<UcAct> = [.Stmt(UcStmt.Delete { id: 1 }), .Stmt(UcStmt.Insert { row: replaced })]
+            let taken = uc_all_row(3, 5, 6, 6, 6, 6, 6)
+            let first: Vec<UcSessionAct> = [.Run(acts), .Give(1)]
+            let second: Vec<UcSessionAct> = [.Await(1), .Run([.Stmt(UcStmt.Insert { row: taken })])]
+            sessions = [first, second]
+        },
+        .RefusedFault => {
+            let row1 = uc_all_row(1, 5, 1, 1, 1, 1, 1)
+            let row2 = uc_all_row(2, 6, 2, 2, 2, 2, 2)
+            sessions = uc_then_scripts(UcStmt.Insert { row: row1 }, UcStmt.Insert { row: row2 })
+            faults.push(.FailedCommit {
+                server: 0,
+                commit: 0,
+                how: .Refused(UC_SNAPSHOT_CONFLICT),
+            })
+        },
+    }
+    UcSetup {
+        schema,
+        initial,
+        plan: storage.SimPlan { faults },
+        settings: txn.Settings {},
+        nodes: 2,
+        homes: [0, 1],
+        sessions,
+        schedule: 1 + tape.pick(1_000),
+    }
+}
+
+priv fn uc_draw_cell(mut tape: std.Tape) -> UcCell {
+    if tape.pick(4) == 0 { UcCell.Null } else { UcCell.Number(1 + tape.pick(3).to_i32()) }
+}
+
+priv fn uc_draw_row_for(mut tape: std.Tape, a: i32) -> UcRow {
+    UcRow {
+        a,
+        b: uc_draw_cell(mut tape),
+        c: uc_draw_cell(mut tape),
+        d: uc_draw_cell(mut tape),
+        e: uc_draw_cell(mut tape),
+        p: uc_draw_cell(mut tape),
+        f: uc_draw_cell(mut tape),
+    }
+}
+
+priv fn uc_draw_row(mut tape: std.Tape) -> UcRow {
+    let a = 1 + tape.pick(4).to_i32()
+    uc_draw_row_for(mut tape, a)
+}
+
+priv fn uc_draw_initial(mut tape: std.Tape, schema: UcSchema) -> Vec<UcRow> {
+    let rows: Vec<UcRow> = []
+    for _ in 0..tape.pick(4) {
+        let candidate = uc_draw_row(mut tape)
+        let (next, outcome) = uc_apply_stmt(rows, schema, UcStmt.Insert { row: candidate })
+        if outcome is .Inserted { .. } { rows = next }
+    }
+    rows
+}
+
+priv fn uc_draw_tx(mut tape: std.Tape) -> Vec<UcAct> {
+    let acts: Vec<UcAct> = []
+    let count = 1 + tape.pick(3)
+    let at = 0
+    while at < count {
+        let kind = tape.pick(7)
+        if kind == 6 && at + 2 <= count {
+            let old_id = 1 + tape.pick(4).to_i32()
+            let template = uc_draw_row(mut tape)
+            let new_id = 1 + tape.pick(4).to_i32()
+            let reused = UcRow {
+                a: new_id,
+                b: template.b,
+                c: template.c,
+                d: template.d,
+                e: template.e,
+                p: template.p,
+                f: template.f,
+            }
+            acts.push(.Pause(tape.pick(5)))
+            acts.push(.Stmt(UcStmt.Delete { id: old_id }))
+            acts.push(.Pause(tape.pick(5)))
+            acts.push(.Stmt(UcStmt.Insert { row: reused }))
+            at += 2
+        } else {
+            let id = 1 + tape.pick(4).to_i32()
+            let stmt = match kind {
+                0 => UcStmt.Insert { row: uc_draw_row(mut tape) },
+                1 => UcStmt.InsertNothing { row: uc_draw_row(mut tape) },
+                2 => UcStmt.InsertUpdate { row: uc_draw_row(mut tape) },
+                3 => UcStmt.Update { id, row: uc_draw_row_for(mut tape, id) },
+                4 => UcStmt.Delete { id },
+                _ => UcStmt.Insert { row: uc_draw_row(mut tape) },
+            }
+            acts.push(.Pause(tape.pick(5)))
+            acts.push(.Stmt(stmt))
+            at += 1
+        }
+    }
+    acts
+}
+
+priv fn uc_draw_session(mut tape: std.Tape) -> Vec<UcSessionAct> {
+    let acts: Vec<UcSessionAct> = []
+    for _ in 0..(1 + tape.pick(2)) {
+        acts.push(.Run(uc_draw_tx(mut tape)))
+        acts.push(.Pause(tape.pick(5)))
+    }
+    acts
+}
+
+priv fn uc_draw_plan(mut tape: std.Tape, nodes: u64) -> storage.SimPlan {
+    let faults: Vec<storage.SimFault> = []
+    let count = 1 + tape.pick(3)
+    for _ in 0..count {
+        let server = tape.pick(nodes)
+        let kind = tape.pick(6)
+        if kind < 2 {
+            let operation = tape.pick(12)
+            let by_ns = (1 + tape.pick(5)) * 1_000_000
+            if kind == 0 {
+                faults.push(.SlowRequest { server, operation, by_ns })
+            } else {
+                faults.push(.SlowAnswer { server, operation, by_ns })
+            }
+        } else if kind < 4 {
+            let how: storage.SimCommitFault = match tape.pick(4) {
+                0 => .UnknownButDone,
+                1 => .UnknownAndLost,
+                2 => .TimedOutAndLost,
+                _ => .TimedOutThenDone((2 + tape.pick(10)) * 1_000_000),
+            }
+            faults.push(.FailedCommit { server, commit: 0, how })
+        } else {
+            faults.push(.FailedCommit {
+                server,
+                commit: 0,
+                how: .Refused(UC_SNAPSHOT_CONFLICT),
+            })
+        }
+    }
+    storage.SimPlan { faults }
+}
+
+priv fn uc_draw_setup(mut tape: std.Tape) -> UcSetup {
+    let schema = uc_draw_schema(mut tape)
+    let initial = uc_draw_initial(mut tape, schema)
+    let nodes = 2 + tape.pick(3)
+    let homes: Vec<u64> = []
+    let sessions: Vec<Vec<UcSessionAct>> = []
+    for node in 0..nodes {
+        let on_node = 1 + tape.pick(2)
+        for _ in 0..on_node {
+            homes.push(node)
+            sessions.push(uc_draw_session(mut tape))
+        }
+    }
+    UcSetup {
+        schema,
+        initial,
+        plan: uc_draw_plan(mut tape, nodes),
+        settings: txn.Settings {},
+        nodes,
+        homes,
+        sessions,
+        schedule: 1 + tape.pick(1_000),
+    }
+}
+
+priv fn uc_goals_hold(
+    mut tape: std.Tape,
+    goals: [str],
+    mut campaign: history.Campaign,
+    mut notes: Vec<str>,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let is_shown = !notes.is_empty()
+    for scene in uc_scene_list() {
+        let setup = uc_scene_setup(scene, mut tape)
+        if is_shown {
+            tape.show("scene", scene)
+            tape.show("setup", setup)
+        } else {
+            let end = uc_run_world(setup, .NoFault, goals)
+            campaign.add(end.reached, end.problems)
+            if !end.problems.is_empty() {
+                notes.push("scene ${scene}: ${history.text_of(end.problems)}")
+            }
+        }
+    }
+    if is_shown {
+        for note in notes { tape.show("note", note) }
+    }
+    notes.is_empty()
+}
+
+priv fn uc_check_goals(seed: u64, goals: [str])
+    needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+{
+    std.tasks.fiber_sleep(1)
+    std.test.assert_msg(std.tasks.fiber_now() > 0, "without fibers the sessions do not overlap, and this proves nothing")
+    let campaign = history.Campaign.new(goals)
+    let notes: Vec<str> = []
+    verify.property(
+        name: "unique contention goals", seed: seed, trials: UC_GOAL_TRIALS, shrink_replays: 0,
+    ) { mut tape =>
+        uc_goals_hold(mut tape, goals, mut campaign, mut notes)
+    }
+    std.test.assert_eq_str("campaign", campaign.failure(), "")
+}
+
+priv fn uc_drawn_hold(mut tape: std.Tape, mut campaign: history.Campaign, mut notes: Vec<str>) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let setup = uc_draw_setup(mut tape)
+    if !notes.is_empty() {
+        tape.show("setup", setup)
+        for note in notes { tape.show("note", note) }
+        return false
+    }
+    let end = uc_run_world(setup, .NoFault, [])
+    campaign.add(end.reached, end.problems)
+    if !end.problems.is_empty() { notes.push(history.text_of(end.problems)) }
+    end.problems.is_empty()
+}
+
+priv fn uc_check_drawn(seed: u64) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    std.tasks.fiber_sleep(1)
+    std.test.assert_msg(std.tasks.fiber_now() > 0, "without fibers the sessions do not overlap, and this proves nothing")
+    let campaign = history.Campaign.new([])
+    let notes: Vec<str> = []
+    verify.property(
+        name: "drawn unique contention", seed: seed, trials: UC_DRAWN_TRIALS, shrink_replays: 0,
+    ) { mut tape =>
+        uc_drawn_hold(mut tape, mut campaign, mut notes)
+    }
+    let failure = campaign.failure()
+    std.test.assert_msg(failure.is_empty(), failure)
+}
+
+priv fn uc_refusal_hold(mut tape: std.Tape, mut campaign: history.Campaign, mut notes: Vec<str>) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let setup = uc_scene_setup(.RefusedFault, mut tape)
+    if !notes.is_empty() {
+        tape.show("setup", setup)
+        for note in notes { tape.show("note", note) }
+        return false
+    }
+    let end = uc_run_world(setup, .NoFault, [UC_GOAL_REFUSED_FAULT])
+    campaign.add(end.reached, end.problems)
+    if !end.problems.is_empty() { notes.push(history.text_of(end.problems)) }
+    end.problems.is_empty()
+}
+
+priv fn uc_check_refusal(seed: u64) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    std.tasks.fiber_sleep(1)
+    std.test.assert_msg(std.tasks.fiber_now() > 0, "without fibers the sessions do not overlap, and this proves nothing")
+    let campaign = history.Campaign.new([UC_GOAL_REFUSED_FAULT])
+    let notes: Vec<str> = []
+    verify.property(
+        name: "refused commit fault", seed: seed, trials: UC_REFUSED_TRIALS, shrink_replays: 0,
+    ) { mut tape =>
+        uc_refusal_hold(mut tape, mut campaign, mut notes)
+    }
+    std.test.assert_eq_str("campaign", campaign.failure(), "")
+}
+
+@tag("simulation")
+test "overlapping unique-index transactions of several nodes reach every contention outcome without a needless conflict" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        uc_check_goals(UC_GOAL_SEED + seed, UC_GOALS)
+    }
+}
+
+@tag("simulation")
+test "drawn overlapping transactions of two to four nodes fit the commit order and raise no needless 40001" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        uc_check_drawn(UC_DRAWN_SEED + seed)
+    }
+}
+
+@tag("simulation")
+test "a commit refused by the store as a conflict is accepted only because the fault explains it" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        uc_check_refusal(UC_REFUSED_SEED)
+    }
+}

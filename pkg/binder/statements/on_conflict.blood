@@ -1,10 +1,41 @@
 namespace binder
 
+priv enum InferenceKey {
+    Column(u16)
+    Value(plan.Expression)
+}
+
+priv struct InferenceElement {
+    key: InferenceKey
+    collation: Option<u32>
+    operator_class: Option<u32>
+}
+
+priv struct Inference {
+    elements: Vec<InferenceElement>
+    condition: Vec<plan.Expression>
+}
+
+priv fn excluded_entries(wanted: Option<parser.OnConflict>, entry: FromTable) -> Vec<FromTable> {
+    if !(wanted is .Some(conflict) && conflict.action is .DoUpdate { .. }) { return [] }
+    let found = FoundTable {
+        oid: entry.found.oid,
+        schema: entry.found.schema.clone(),
+        relation: catalog.Relation { name: "excluded", ..entry.found.relation.clone() },
+        version: entry.found.version.clone(),
+        key_name: "",
+        indexes: [],
+        is_temporary: entry.found.is_temporary,
+    }
+    [FromTable { reference: "excluded", is_aliased: true, found, has_system_columns: false, source: 1 }]
+}
+
 priv fn bind_on_conflict(
     mut b: Binding,
     built_ins: catalog.BuiltIns,
     wanted: parser.OnConflict,
     entry: FromTable,
+    excluded: Vec<FromTable>,
     target_columns: Vec<plan.TableColumn>,
     defaults: Vec<plan.Expression>,
 ) -> plan.OnConflict needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
@@ -31,7 +62,14 @@ priv fn bind_on_conflict(
             }
         }
     } else {
-        let (primary, indexes) = find_arbiters(entry.found, wanted.target)?
+        let (primary, indexes): (bool, Vec<u32>) = match wanted.target {
+            .Elements { elements, filter, at } => {
+                let inference = bind_inference(mut b, built_ins, entry, excluded, elements, filter, at)?
+                inferred_arbiters(entry.found, inference)
+            },
+            .Constraint(name) => named_arbiter(entry.found, name)?,
+            .NoTarget => (false, []),
+        }
         if !primary && indexes.is_empty() {
             without_arbiter = .Some(if wanted.target is .Constraint(_) { .ConstraintWithoutIndex } else { .NoUniqueIndex })
         }
@@ -42,7 +80,7 @@ priv fn bind_on_conflict(
         .DoNothing => plan.ConflictAction.DoNothing,
         .DoUpdate { assignments, filter } => {
             let update = bind_conflict_update(
-                mut b, built_ins, entry.clone(), target_columns, defaults, assignments, filter,
+                mut b, built_ins, entry.clone(), excluded, target_columns, defaults, assignments, filter,
             )?
             plan.ConflictAction.DoUpdate(update)
         },
@@ -60,45 +98,163 @@ priv fn same_column_set(left: Vec<u16>, right: Vec<u16>) -> bool {
     true
 }
 
-priv fn find_arbiters(found: FoundTable, target: parser.ConflictTarget) -> (bool, Vec<u32>) fails { wire.Report } {
-    match target {
-        .NoTarget => (false, []),
-        .Constraint(name) => {
-            for check in found.relation.checks.clone() {
-                if check.name == name { return (false, []) }
-            }
-            for index in found.indexes.clone() {
-                if index.name != name { continue }
-                if !(index.is_primary || index.is_constraint) { continue }
-                if index.is_primary { return (true, []) }
-                return (false, [index.oid])
-            }
-            let message = "constraint \"$name\" for table \"${found.relation.name}\" does not exist"
-            fail binder_error("42704", message, .None)
-        },
-        .Columns { names, at } => {
-            let live = live_columns(found.relation)
-            let numbers: Vec<u16> = []
-            for name in names {
-                let .Some(place) = live.find_index({ column => !column.is_dropped && column.name == name }) else {
-                    fail binder_error("42703", "column \"$name\" does not exist", .Some(at))
-                }
-                let number = live[place].number
-                if !numbers.contains(number) { numbers.push(number) }
-            }
-            let primary = false
-            let indexes: Vec<u32> = []
-            for index in found.indexes.clone() {
-                if !(index.is_primary || index.layout.is_unique) { continue }
-                let key_columns: Vec<u16> = []
-                for part in index.layout.parts.clone() {
-                    if part.source is .Column(column) { key_columns.push(column) }
-                }
-                if !same_column_set(key_columns, numbers) { continue }
-                if index.is_primary { primary = true } else { indexes.push(index.oid) }
-            }
-            (primary, indexes)
-        },
+priv fn named_arbiter(found: FoundTable, name: str) -> (bool, Vec<u32>) fails { wire.Report } {
+    for check in found.relation.checks.clone() {
+        if check.name == name { return (false, []) }
+    }
+    for index in found.indexes.clone() {
+        if index.name != name { continue }
+        if !(index.is_primary || index.is_constraint) { continue }
+        if index.is_primary { return (true, []) }
+        return (false, [index.oid])
+    }
+    let message = "constraint \"$name\" for table \"${found.relation.name}\" does not exist"
+    fail binder_error("42704", message, .None)
+}
+
+priv fn bind_inference(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    entry: FromTable,
+    excluded: Vec<FromTable>,
+    elements: Vec<parser.IndexColumn>,
+    filter: Option<parser.Expression>,
+    at: u32,
+) -> Inference needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let earlier = forbid_aggregates(mut b, "index predicates")
+    let earlier_set = forbid_set_returning(mut b, "index predicates")
+    let earlier_sequence = forbid_sequence(mut b, "ON CONFLICT")
+    let earlier_subquery = b.forbids_subquery.clone()
+    b.forbids_subquery = .Some("index predicate")
+    b.behind = excluded.clone()
+    b.from = [FromTable { source: 0, ..entry.clone() }]
+    b.columns = [
+        plan.TableColumn { number: column.column.to_u32(), ..column.clone() }
+        for column in live_plan_columns(entry.found.relation, built_ins)
+    ]
+    let bound: Vec<InferenceElement> = []
+    for element in elements {
+        let key: InferenceKey = match element.expression {
+            .Some(written) => inference_key(bound_in_place(mut b, built_ins, written)?),
+            .None => .Column(named_column(b.from, b.behind, [element.name.clone()], b.database, at)?.column.number),
+        }
+        let collation: Option<u32> = if element.collation.is_empty() {
+            .None
+        } else {
+            .Some(resolve_collation_at(built_ins, element.collation, .Some(at))?)
+        }
+        let operator_class: Option<u32> = if element.operator_class.is_empty() {
+            .None
+        } else {
+            .Some(inferred_operator_class(element.operator_class)?)
+        }
+        bound.push(InferenceElement { key, collation, operator_class })
+    }
+    let condition: Vec<plan.Expression> = []
+    if filter is .Some(written) { condition.push(bound_in_place(mut b, built_ins, written)?) }
+    restore_aggregates(mut b, earlier)
+    restore_sequence(mut b, earlier_sequence)
+    restore_set_returning(mut b, earlier_set)
+    b.forbids_subquery = earlier_subquery
+    Inference { elements: bound, condition }
+}
+
+priv fn bound_in_place(mut b: Binding, built_ins: catalog.BuiltIns, written: parser.Expression) -> plan.Expression
+    needs { types.Zones, parser_ffi.SqlParser }
+    fails { wire.Report }
+{
+    let bound = bind_expression(mut b, built_ins, written)?
+    let assigned = assign_collations(built_ins, move bound)?
+    assigned.value
+}
+
+priv fn inference_key(value: plan.Expression) -> InferenceKey {
+    match value {
+        .Column { number, .. } => .Column(number.to_u16()),
+        _ => .Value(value.clone()),
+    }
+}
+
+priv fn inferred_operator_class(names: Vec<str>) -> u32 fails { wire.Report } {
+    let .Some((class, _)) = known_operator_class(names) else {
+        let shown = std.text.join(names, ".")
+        fail binder_error("42704", "operator class \"$shown\" does not exist for access method \"btree\"", .None)
+    }
+    class
+}
+
+priv fn inferred_arbiters(
+    found: FoundTable,
+    inference: Inference,
+) -> (bool, Vec<u32>) {
+    let numbers: Vec<u16> = []
+    for element in inference.elements {
+        if element.key is .Column(number) && !numbers.contains(number) { numbers.push(number) }
+    }
+    let primary = false
+    let indexes: Vec<u32> = []
+    for index in found.indexes {
+        if !(index.is_primary || index.layout.is_unique) { continue }
+        let key_columns: Vec<u16> = []
+        for part in index.layout.parts {
+            if part.source is .Column(column) { key_columns.push(column) }
+        }
+        if !same_column_set(key_columns, numbers) { continue }
+        if !are_elements_of(index, index.expressions, inference.elements) { continue }
+        match index.predicate.clone() {
+            .Some(predicate) => if !builtins.follows(inference.condition, predicate) { continue },
+            .None => (),
+        }
+        if index.is_primary { primary = true } else { indexes.push(index.oid) }
+    }
+    (primary, indexes)
+}
+
+priv fn are_elements_of(
+    index: plan.FoundIndex,
+    expressions: Vec<plan.Expression>,
+    elements: Vec<InferenceElement>,
+) -> bool {
+    for element in elements {
+        if element.collation.is_none() && element.operator_class.is_none() {
+            if element.key is .Value(value) && !expressions.any({ one => one.is_same_value(value) }) { return false }
+        } else if !is_part_of(index, expressions, element) {
+            return false
+        }
+    }
+    for expression in expressions {
+        let is_named = elements.any({ element =>
+            element.key is .Value(value) && value.is_same_value(expression)
+        })
+        if !is_named { return false }
+    }
+    true
+}
+
+priv fn is_part_of(index: plan.FoundIndex, expressions: Vec<plan.Expression>, element: InferenceElement) -> bool {
+    for at in 0..index.layout.parts.len() {
+        if element.operator_class is .Some(class)
+            && operator_family(class) != operator_family(index.operator_classes[at]) {
+            continue
+        }
+        let held = index.collations[at]
+        let collation = if held == 0 { DEFAULT_COLLATION } else { held }
+        if element.collation is .Some(wanted) && wanted != collation { continue }
+        let is_same: bool = match index.layout.parts[at].source {
+            .Column(column) => element.key is .Column(number) && number == column,
+            .Expression(number) => element.key is .Value(value) && value.is_same_value(expressions[number.to_u64() - 1]),
+            .RowId => false,
+        }
+        if is_same { return true }
+    }
+    false
+}
+
+priv fn operator_family(class: u32) -> u32 {
+    match class {
+        10_044 => 3_126,
+        4_218 => 4_217,
+        _ => class,
     }
 }
 
@@ -106,6 +262,7 @@ priv fn bind_conflict_update(
     mut b: Binding,
     built_ins: catalog.BuiltIns,
     entry: FromTable,
+    excluded: Vec<FromTable>,
     target_columns: Vec<plan.TableColumn>,
     defaults: Vec<plan.Expression>,
     assignments: Vec<parser.Assignment>,
@@ -116,29 +273,12 @@ priv fn bind_conflict_update(
     let earlier_sequence = forbid_sequence(mut b, "ON CONFLICT")
     let old_columns = every_column(mut b, built_ins, entry.clone())
     let excluded_columns: Vec<plan.TableColumn> = []
-    for column in target_columns.clone() {
-        let excluded = plan.TableColumn { source: 1, ..column.clone() }
-        excluded_columns.push(excluded)
-    }
+    for column in target_columns { excluded_columns.push(plan.TableColumn { source: 1, ..column.clone() }) }
     let columns = old_columns.clone()
     columns.append_move(excluded_columns)
-    let excluded_found = FoundTable {
-        oid: entry.found.oid,
-        schema: entry.found.schema.clone(),
-        relation: catalog.Relation { name: "excluded", ..entry.found.relation.clone() },
-        version: entry.found.version.clone(),
-        key_name: "",
-        indexes: [],
-        is_temporary: entry.found.is_temporary,
-    }
-    let excluded_entry = FromTable {
-        reference: "excluded",
-        is_aliased: true,
-        found: excluded_found,
-        source: 1,
-    }
     b.behind = []
-    b.from = [FromTable { source: 0, ..entry.clone() }, excluded_entry]
+    b.from = [FromTable { source: 0, ..entry.clone() }]
+    b.from.append_move(excluded.clone())
     b.columns = columns
     let live = live_columns(entry.found.relation)
     let values: Vec<Option<plan.Expression>> = []

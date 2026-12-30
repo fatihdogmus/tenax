@@ -1,0 +1,280 @@
+namespace planner
+
+priv struct WantedRows {
+    needed: Vec<u32> = []
+    needed_in_order: Vec<u32> = []
+    order: Vec<plan.OrderKey> = []
+    columns: Vec<plan.Computed> = []
+    is_limited: bool = false
+    rules: plan.Rules = plan.Rules {}
+}
+
+priv struct ScanLeg {
+    index: Option<plan.WrittenIndex> = .None
+    ranges: Vec<storage.Span>
+}
+
+priv struct ScanPath {
+    legs: Vec<ScanLeg>
+    direction: Option<bool> = .None
+}
+
+priv struct ChosenScan {
+    path: ScanPath
+    filtering: Filtering
+    rank: ScanRank
+}
+
+priv struct TableRows {
+    operator: plan.Operator
+    filtering: Filtering
+    is_ordered: bool
+}
+
+@derive(Copy)
+priv struct ScanRank {
+    is_primary_row: bool = false
+    is_point: bool = false
+    leading: u64 = 0
+    has_range: bool = false
+    gives_order: bool = false
+    is_alone: bool = false
+    is_partial: bool = false
+}
+
+priv struct ScanCandidate {
+    path: ScanPath
+    used: Vec<u64>
+    rank: ScanRank
+    is_in_row_order: bool
+}
+
+priv fn unsorted_rows(needed: Vec<u32>, rules: plan.Rules) -> WantedRows {
+    WantedRows { needed: needed.clone(), needed_in_order: needed.clone(), rules }
+}
+
+priv fn ScanRank.steps(rank: ScanRank) -> [u64; 7] {
+    [
+        step_of(rank.is_primary_row), step_of(rank.is_point), rank.leading, step_of(rank.has_range),
+        step_of(rank.gives_order), step_of(rank.is_alone), step_of(rank.is_partial),
+    ]
+}
+
+priv fn step_of(holds: bool) -> u64 { if holds { 1 } else { 0 } }
+
+priv fn beats(rank: ScanRank, other: ScanRank) -> bool {
+    let own = rank.steps()
+    let others = other.steps()
+    for at in 0..own.len() {
+        if own[at] != others[at] { return own[at] > others[at] }
+    }
+    false
+}
+
+priv fn read_table(
+    table: plan.TableSource,
+    wanted: WantedRows,
+    move filtering: Filtering,
+    parameters: plan.ValueList,
+    choices: plan.Choices,
+) -> TableRows {
+    let ChosenScan { path, filtering: rest, .. } = choose_scan(table, wanted, move filtering, parameters, choices)
+    let is_ordered = path.direction is .Some(_)
+    let needed = if is_ordered { wanted.needed_in_order.clone() } else { wanted.needed.clone() }
+    needed.append_move(filtering_columns(rest))
+    let operator = scan_operator(table, move path, scanned_columns(table, needed), choices)
+    TableRows { operator, filtering: rest, is_ordered }
+}
+
+priv fn scanned_columns(table: plan.TableSource, needed: Vec<u32>) -> Vec<plan.TableColumn> {
+    let columns = [column.clone() for column in table.columns if needed.contains(column.number)]
+    columns.sort_by({ a, b => a.column.cmp(b.column) })
+    columns
+}
+
+priv fn scan_operator(
+    table: plan.TableSource,
+    move path: ScanPath,
+    move columns: Vec<plan.TableColumn>,
+    choices: plan.Choices,
+) -> plan.Operator {
+    let ScanPath { legs: chosen, direction } = move path
+    let is_reverse = direction ?? false
+    if chosen.len() == 1 && chosen[0].index is .None {
+        return plan.Operator.Scan(plan.Scan {
+            place: table.place,
+            layout: table.layout.clone(),
+            ranges: std.mem.take(mut chosen[0].ranges),
+            columns,
+            is_reverse,
+            stored_as: table.stored_as,
+        })
+    }
+    let looks_up_rows = !chosen.any({ leg => leg.index is .Some(_) && reads_alone(table, leg.index, columns, choices) })
+    let legs: Vec<plan.IndexLeg> = []
+    for leg in move chosen {
+        let ScanLeg { index, ranges } = move leg
+        legs.push(match move index {
+            .Some(plan.WrittenIndex { place, layout, .. }) => plan.IndexLeg.Entries { place, layout, ranges },
+            .None => plan.IndexLeg.Rows { ranges },
+        })
+    }
+    plan.Operator.IndexScan(plan.IndexScan {
+        place: table.place,
+        layout: table.layout.clone(),
+        legs,
+        columns,
+        is_reverse,
+        looks_up_rows,
+        stored_as: table.stored_as,
+    })
+}
+
+priv fn reads_alone(
+    table: plan.TableSource,
+    index: Option<plan.WrittenIndex>,
+    columns: Vec<plan.TableColumn>,
+    choices: plan.Choices,
+) -> bool {
+    let .Some(found) = index else { return true }
+    choices.index_only_scans && table.stored_as is .None && plan.index_holds(found.layout, table.layout, columns)
+}
+
+priv fn choose_scan(
+    table: plan.TableSource,
+    wanted: WantedRows,
+    move filtering: Filtering,
+    parameters: plan.ValueList,
+    choices: plan.Choices,
+) -> ChosenScan {
+    if !choices.index_scans {
+        let path = ScanPath { legs: [ScanLeg { ranges: [whole_table_range(table.place)] }] }
+        return ChosenScan { path, filtering, rank: ScanRank {} }
+    }
+    let is_impossible = filtering is .KeepsNone
+    let condition_place: Option<u32> = if filtering is .Checks(condition) { condition.place() } else { .None }
+    let parts = condition_parts(move filtering)
+    let reads_rows = is_impossible || wanted.rules.is_plain
+    let keys: Vec<ScanKey> = if reads_rows { [row_scan_key(table)] } else { scan_keys(table, parts) }
+    let candidates: Vec<ScanCandidate> = []
+    let fixed_by_key: Vec<Vec<u64>> = []
+    for key in keys {
+        let scan = scan_for_parts(table, key, parts, parameters)
+        if scan.ranges.is_empty() { return nothing_to_read(table, wanted) }
+        fixed_by_key.push(scan.fixed.clone())
+        let candidate = own_candidate(table, key, move scan, parts, wanted, choices)
+        if is_welcome(candidate, key, keys.len(), wanted, choices) { candidates.push(candidate) }
+    }
+    for at in 0..parts.len() {
+        let .Or { parts: arms, .. } = parts[at] else { continue }
+        candidates.append_move(
+            candidates_of_arms(table, keys, fixed_by_key, parts, arms, wanted, parameters, choices)
+        )
+    }
+    let best: u64 = 0
+    for at in 1..candidates.len() {
+        if beats(candidates[at].rank, candidates[best].rank) { best = at }
+    }
+    let used = candidates[best].used.clone()
+    let rank = candidates[best].rank
+    let path = ScanPath {
+        legs: std.mem.take(mut candidates[best].path.legs),
+        direction: candidates[best].path.direction,
+    }
+    if is_impossible { return ChosenScan { path, filtering: .KeepsNone, rank } }
+    let kept: Vec<plan.Expression> = Vec.with_capacity(parts.len())
+    let place: u64 = 0
+    for part in move parts {
+        if !used.contains(place) { kept.push(part) }
+        place += 1
+    }
+    let rest: Filtering = if kept.is_empty() {
+        .KeepsAll
+    } else {
+        .Checks(junction_result(Junction { deciding: false, kept }, condition_place))
+    }
+    ChosenScan { path, filtering: rest, rank }
+}
+
+priv fn condition_parts(move filtering: Filtering) -> Vec<plan.Expression> {
+    match move filtering {
+        .Checks(condition) => match move condition {
+            .And { parts, .. } => parts,
+            other => [other],
+        },
+        .KeepsAll | .KeepsNone => [],
+    }
+}
+
+priv fn nothing_to_read(table: plan.TableSource, wanted: WantedRows) -> ChosenScan {
+    let direction = scan_direction(table, row_scan_key(table), wanted, [])
+    let path = ScanPath { legs: [ScanLeg { ranges: [] }], direction }
+    ChosenScan { path, filtering: .KeepsNone, rank: ScanRank { is_point: true } }
+}
+
+priv fn is_welcome(
+    candidate: ScanCandidate,
+    key: ScanKey,
+    keys: u64,
+    wanted: WantedRows,
+    choices: plan.Choices,
+) -> bool {
+    if wanted.rules.keeps_order && key.index is .None { return true }
+    if wanted.rules.keeps_order && !candidate.is_in_row_order { return false }
+    let gives_order = candidate.rank.gives_order && !wanted.order.is_empty()
+    let saves_the_sort = gives_order && (wanted.is_limited || candidate.rank.is_alone)
+    if candidate.rank.leading > 0 || candidate.rank.has_range || saves_the_sort { return true }
+    if candidate.rank.is_partial && candidate.rank.is_alone { return true }
+    if key.index is .None { choices.row_scans || keys == 1 } else { !choices.row_scans }
+}
+
+priv fn own_candidate(
+    table: plan.TableSource,
+    key: ScanKey,
+    move scan: KeyScan,
+    parts: Vec<plan.Expression>,
+    wanted: WantedRows,
+    choices: plan.Choices,
+) -> ScanCandidate {
+    let KeyScan { ranges, used, fixed, leading, has_range, is_point } = move scan
+    if key.predicate is .Some(predicate) { used.append_move(parts_that_follow(predicate, parts, used)) }
+    let direction = scan_direction(table, key, wanted, fixed)
+    let is_in_row_order = is_point || direction is .Some(_) || comes_in_row_order(table, key, fixed)
+    let columns = scanned_columns(table, needed_by(wanted, direction, parts, used))
+    let rank = ScanRank {
+        is_primary_row: is_point && key.index is .None,
+        is_point,
+        leading,
+        has_range,
+        gives_order: direction is .Some(_),
+        is_alone: reads_alone(table, key.index, columns, choices),
+        is_partial: key.predicate is .Some(_),
+    }
+    ScanCandidate {
+        path: ScanPath { legs: [ScanLeg { index: key.index.clone(), ranges }], direction },
+        used,
+        rank,
+        is_in_row_order,
+    }
+}
+
+priv fn parts_that_follow(predicate: plan.Expression, parts: Vec<plan.Expression>, used: Vec<u64>) -> Vec<u64> {
+    let known: Vec<plan.Expression> = [predicate.clone()]
+    [
+        at for at in 0..parts.len()
+        if !used.contains(at) && parts[at].is_safe() && builtins.follows(known, parts[at])
+    ]
+}
+
+priv fn needed_by(
+    wanted: WantedRows,
+    direction: Option<bool>,
+    parts: Vec<plan.Expression>,
+    used: Vec<u64>,
+) -> Vec<u32> {
+    let needed = if direction is .Some(_) { wanted.needed_in_order.clone() } else { wanted.needed.clone() }
+    for at in 0..parts.len() {
+        if !used.contains(at) { needed.append_move(parts[at].columns()) }
+    }
+    needed
+}

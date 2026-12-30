@@ -1,0 +1,588 @@
+namespace server
+
+priv const XIDX_DUPLICATE: str = "ERROR 23505 duplicate key value violates unique constraint"
+
+priv fn xidx_oid(cache: catalog.Cache, name: str) -> u32 needs { storage.KvStore, std.sys.Clock } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let found = try c.look_up(mut t, { held, mut uses => oid_of_table(held, mut uses, name) })
+    c.close()
+    txn.ActiveTxn.roll_back(move t)
+    let oid: u32 = if found is .Ok(known) { known } else { 0 }
+    assert oid > catalog.FIRST_USER_OID
+    oid
+}
+
+priv fn xidx_entries(cache: catalog.Cache, table: str, index: str) -> u64
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    idxe_count_index(cache.database, xidx_oid(cache, table), xidx_oid(cache, index), renewals)?
+}
+
+test "a unique expression index refuses equal values and follows every write" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE t (a int4 PRIMARY KEY, b text)", "CREATE TABLE | idle"),
+                ("INSERT INTO t VALUES (1, 'A'), (2, 'b')", "INSERT 0 2 | idle"),
+                ("CREATE UNIQUE INDEX t_low ON t (lower(b))", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX t_next ON t ((a + 1), (b || 'x'))", "CREATE INDEX | idle"),
+            ])
+            std.test.assert_eq("filled", xidx_entries(cache, "t", "t_low")?, 2)
+            expect_talk(mut client, [
+                ("INSERT INTO t VALUES (3, 'a')", "$XIDX_DUPLICATE \"t_low\" detail Key (lower(b))=(a) already exists. | idle"),
+                ("UPDATE t SET b = 'B' WHERE a = 1", "$XIDX_DUPLICATE \"t_low\" detail Key (lower(b))=(b) already exists. | idle"),
+                ("UPDATE t SET b = 'c' WHERE a = 1", "UPDATE 1 | idle"),
+                ("INSERT INTO t VALUES (3, 'a')", "INSERT 0 1 | idle"),
+                ("DELETE FROM t WHERE a = 2", "DELETE 1 | idle"),
+                ("INSERT INTO t VALUES (4, 'B')", "INSERT 0 1 | idle"),
+                ("BEGIN", "BEGIN | open"),
+                ("SAVEPOINT s", "SAVEPOINT | open"),
+                ("INSERT INTO t VALUES (5, 'e')", "INSERT 0 1 | open"),
+                ("DELETE FROM t WHERE a = 4", "DELETE 1 | open"),
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("INSERT INTO t VALUES (6, 'E')", "INSERT 0 1 | idle"),
+                ("INSERT INTO t VALUES (7, 'b')", "$XIDX_DUPLICATE \"t_low\" detail Key (lower(b))=(b) already exists. | idle"),
+            ])
+            std.test.assert_eq("lower entries", xidx_entries(cache, "t", "t_low")?, 4)
+            std.test.assert_eq("next entries", xidx_entries(cache, "t", "t_next")?, 4)
+            expect_talk(mut client, [("DELETE FROM t", "DELETE 4 | idle")])
+            std.test.assert_eq("emptied lower", xidx_entries(cache, "t", "t_low")?, 0)
+            std.test.assert_eq("emptied next", xidx_entries(cache, "t", "t_next")?, 0)
+        }
+    }
+}
+
+test "an UPDATE of a parent replaces the entries of a child with another order of columns" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE parent (a int4, b int4)", "CREATE TABLE | idle"),
+                ("CREATE TABLE child (b int4, extra int4, a int4)", "CREATE TABLE | idle"),
+                ("ALTER TABLE child INHERIT parent", "ALTER TABLE | idle"),
+                ("CREATE UNIQUE INDEX child_less ON child ((a - b))", "CREATE INDEX | idle"),
+                ("CREATE INDEX child_more ON child (extra) WHERE a > b", "CREATE INDEX | idle"),
+                ("INSERT INTO child VALUES (1, 0, 5)", "INSERT 0 1 | idle"),
+                ("UPDATE parent SET a = 6", "UPDATE 1 | idle"),
+            ])
+            std.test.assert_eq("entries of the expression", xidx_entries(cache, "child", "child_less")?, 1)
+            std.test.assert_eq("entries of the predicate", xidx_entries(cache, "child", "child_more")?, 1)
+            expect_talk(mut client, [
+                ("INSERT INTO child VALUES (1, 0, 5)", "INSERT 0 1 | idle"),
+                ("UPDATE parent SET a = 0 WHERE a = 6", "UPDATE 1 | idle"),
+            ])
+            std.test.assert_eq("entries of the predicate later", xidx_entries(cache, "child", "child_more")?, 1)
+            expect_talk(mut client, [("DELETE FROM parent", "DELETE 2 | idle")])
+            std.test.assert_eq("emptied expression", xidx_entries(cache, "child", "child_less")?, 0)
+            std.test.assert_eq("emptied predicate", xidx_entries(cache, "child", "child_more")?, 0)
+        }
+    }
+}
+
+test "a partial index holds entries only for the rows whose predicate is true" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE p (a int4 PRIMARY KEY, c int4, live bool)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX p_live ON p (c) WHERE live", "CREATE INDEX | idle"),
+                ("INSERT INTO p VALUES (1, 1, true), (2, 1, false), (3, 1, NULL), (4, 2, true)", "INSERT 0 4 | idle"),
+            ])
+            std.test.assert_eq("only the live", xidx_entries(cache, "p", "p_live")?, 2)
+            expect_talk(mut client, [
+                ("INSERT INTO p VALUES (5, 1, true)", "$XIDX_DUPLICATE \"p_live\" detail Key (c)=(1) already exists. | idle"),
+                ("UPDATE p SET live = true WHERE a = 2", "$XIDX_DUPLICATE \"p_live\" detail Key (c)=(1) already exists. | idle"),
+                ("UPDATE p SET live = false", "UPDATE 4 | idle"),
+            ])
+            std.test.assert_eq("all moved out", xidx_entries(cache, "p", "p_live")?, 0)
+            expect_talk(mut client, [("UPDATE p SET c = a, live = true", "UPDATE 4 | idle")])
+            std.test.assert_eq("all moved in", xidx_entries(cache, "p", "p_live")?, 4)
+            expect_talk(mut client, [
+                ("UPDATE p SET live = (a > 2), c = c + 10", "UPDATE 4 | idle"),
+                ("INSERT INTO p VALUES (6, 11, true)", "INSERT 0 1 | idle"),
+                ("INSERT INTO p VALUES (7, 13, true)", "$XIDX_DUPLICATE \"p_live\" detail Key (c)=(13) already exists. | idle"),
+                ("DELETE FROM p WHERE a < 4", "DELETE 3 | idle"),
+            ])
+            std.test.assert_eq("after delete", xidx_entries(cache, "p", "p_live")?, 2)
+        }
+    }
+}
+
+test "an expression that fails for a row fails the statement and writes nothing" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let by_zero = "ERROR 22012 division by zero"
+            expect_talk(mut client, [
+                ("CREATE TABLE z (a int4 PRIMARY KEY, c int4 NOT NULL, d int4 CHECK (d > 0))", "CREATE TABLE | idle"),
+                ("INSERT INTO z VALUES (1, 0, 1)", "INSERT 0 1 | idle"),
+                ("CREATE INDEX z_inv ON z ((1 / c))", "$by_zero | idle"),
+                ("CREATE INDEX z_pred ON z (c) WHERE 1 / c > 0", "$by_zero | idle"),
+                ("UPDATE z SET c = 1", "UPDATE 1 | idle"),
+                ("CREATE INDEX z_inv ON z ((1 / c))", "CREATE INDEX | idle"),
+                ("INSERT INTO z VALUES (2, 1, 1), (3, 0, 1)", "$by_zero | idle"),
+                ("UPDATE z SET c = 0", "$by_zero | idle"),
+                (
+                    "INSERT INTO z VALUES (1, 0, 1)",
+                    "$XIDX_DUPLICATE \"z_pkey\" detail Key (a)=(1) already exists. | idle",
+                ),
+                (
+                    "INSERT INTO z VALUES (4, NULL, 1)",
+                    "ERROR 23502 null value in column \"c\" of relation \"z\" violates not-null constraint detail Failing row contains (4, null, 1). | idle",
+                ),
+                (
+                    "INSERT INTO z VALUES (4, 0, 0)",
+                    "ERROR 23514 new row for relation \"z\" violates check constraint \"z_d_check\" detail Failing row contains (4, 0, 0). | idle",
+                ),
+                ("INSERT INTO z VALUES (1, 0, 1) ON CONFLICT (a) DO NOTHING", "INSERT 0 0 | idle"),
+            ])
+            std.test.assert_eq("one row's entry", xidx_entries(cache, "z", "z_inv")?, 1)
+        }
+    }
+}
+
+test "ON CONFLICT infers expression and partial indexes as PostgreSQL does" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let unmatched = "ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification | idle"
+            expect_talk(mut client, [
+                ("CREATE TABLE o (a int4 PRIMARY KEY, b text, c int4, live bool, hits int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX o_low ON o (lower(b))", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX o_big ON o (c) WHERE c > 10", "CREATE INDEX | idle"),
+                ("INSERT INTO o VALUES (1, 'A', 20, true, 0), (2, 'b', 5, true, 0)", "INSERT 0 2 | idle"),
+                ("INSERT INTO o VALUES (3, 'a', 1, true, 0) ON CONFLICT (lower(b)) DO NOTHING", "INSERT 0 0 | idle"),
+                (
+                    "INSERT INTO o VALUES (3, 'a', 1, true, 0) ON CONFLICT (lower(o.b)) DO UPDATE SET hits = o.hits + 1",
+                    "INSERT 0 1 | idle",
+                ),
+                ("INSERT INTO o VALUES (3, 'a', 1, true, 0) ON CONFLICT (lower(a::text)) DO NOTHING", unmatched.clone()),
+                ("INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) DO NOTHING", unmatched.clone()),
+                ("INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) WHERE c > 5 DO NOTHING", unmatched),
+                ("INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) WHERE c > 10 DO NOTHING", "INSERT 0 0 | idle"),
+                ("INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) WHERE c > 11 DO NOTHING", "INSERT 0 0 | idle"),
+                ("INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) WHERE c = 15 DO NOTHING", "INSERT 0 0 | idle"),
+                (
+                    "INSERT INTO o VALUES (3, 'x', 20, true, 0) ON CONFLICT (c) WHERE c > 10 DO UPDATE SET c = 3, b = 'moved'",
+                    "INSERT 0 1 | idle",
+                ),
+                ("INSERT INTO o VALUES (4, 'y', 20, true, 0) ON CONFLICT (c) WHERE c > 10 DO NOTHING", "INSERT 0 1 | idle"),
+                (
+                    "INSERT INTO o VALUES (5, 'MOVED', 30, true, 0) ON CONFLICT (lower(b)) DO UPDATE SET c = excluded.c",
+                    "INSERT 0 1 | idle",
+                ),
+                ("INSERT INTO o VALUES (6, 'q', 30, true, 0) ON CONFLICT (c) WHERE c > 10 DO NOTHING", "INSERT 0 0 | idle"),
+                ("INSERT INTO o VALUES (6, 'q', 30, true, 0) ON CONFLICT DO NOTHING", "INSERT 0 0 | idle"),
+                (
+                    "INSERT INTO o VALUES (6, 'q', 1, true, 0) ON CONFLICT ON CONSTRAINT o_low DO NOTHING",
+                    "ERROR 42704 constraint \"o_low\" for table \"o\" does not exist | idle",
+                ),
+            ])
+            std.test.assert_eq("lower entries", xidx_entries(cache, "o", "o_low")?, 3)
+            std.test.assert_eq("big entries", xidx_entries(cache, "o", "o_big")?, 2)
+        }
+    }
+}
+
+test "ON CONFLICT infers a partial index whose predicate is always true" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let unmatched = "ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification | idle"
+            expect_talk(mut client, [
+                ("CREATE TABLE u (a int4, b int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX u_equal ON u (b) WHERE 1 = 1", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX u_never ON u (a) WHERE 1 = 2", "CREATE INDEX | idle"),
+                ("INSERT INTO u VALUES (1, 1) ON CONFLICT (b) DO NOTHING", "INSERT 0 1 | idle"),
+                ("INSERT INTO u VALUES (2, 1) ON CONFLICT (b) DO NOTHING", "INSERT 0 0 | idle"),
+                ("INSERT INTO u VALUES (1, 2) ON CONFLICT (a) DO NOTHING", unmatched),
+                ("DROP INDEX u_never", "DROP INDEX | idle"),
+                ("CREATE UNIQUE INDEX u_true ON u (a) WHERE true", "CREATE INDEX | idle"),
+                (
+                    "INSERT INTO u VALUES (1, 2) ON CONFLICT (a) WHERE b < (CASE WHEN now() > '1980-01-01' THEN 0 ELSE 100 END) DO NOTHING",
+                    "INSERT 0 0 | idle",
+                ),
+            ])
+        }
+    }
+}
+
+test "changing the key of a row with a NULL or an included column keeps one entry" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE n (a int4 PRIMARY KEY, c int4, b int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX n_expr ON n ((c + 1)) INCLUDE (b)", "CREATE INDEX | idle"),
+                ("INSERT INTO n VALUES (1, NULL, 1)", "INSERT 0 1 | idle"),
+                ("UPDATE n SET a = 2", "UPDATE 1 | idle"),
+                ("UPDATE n SET a = 3", "UPDATE 1 | idle"),
+            ])
+            std.test.assert_eq("after two key changes", xidx_entries(cache, "n", "n_expr")?, 1)
+            expect_talk(mut client, [("UPDATE n SET b = 2", "UPDATE 1 | idle")])
+            std.test.assert_eq("after the included column", xidx_entries(cache, "n", "n_expr")?, 1)
+            expect_talk(mut client, [
+                ("UPDATE n SET c = 1", "UPDATE 1 | idle"),
+                ("UPDATE n SET b = 3", "UPDATE 1 | idle"),
+                ("INSERT INTO n VALUES (4, 1, 1)", "$XIDX_DUPLICATE \"n_expr\" detail Key ((c + 1))=(2) already exists. | idle"),
+                ("DELETE FROM n", "DELETE 1 | idle"),
+            ])
+            std.test.assert_eq("emptied", xidx_entries(cache, "n", "n_expr")?, 0)
+        }
+    }
+}
+
+test "keys of very different lengths and rows of several pieces are removed exactly" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE k (a int4 PRIMARY KEY, b text)", "CREATE TABLE | idle"),
+                ("CREATE INDEX k_twice ON k ((b || b)) WHERE b <> 'skip'", "CREATE INDEX | idle"),
+                ("CREATE INDEX k_length ON k (length(b))", "CREATE INDEX | idle"),
+                ("INSERT INTO k VALUES (1, 'a'), (2, repeat('b', 900)), (3, 'ccc'), (4, 'skip')", "INSERT 0 4 | idle"),
+                ("UPDATE k SET b = b || 'z'", "UPDATE 4 | idle"),
+            ])
+            std.test.assert_eq("lengthened", xidx_entries(cache, "k", "k_twice")?, 4)
+            std.test.assert_eq("lengths", xidx_entries(cache, "k", "k_length")?, 4)
+            expect_talk(mut client, [("DELETE FROM k", "DELETE 4 | idle")])
+            std.test.assert_eq("removed", xidx_entries(cache, "k", "k_twice")?, 0)
+            std.test.assert_eq("lengths removed", xidx_entries(cache, "k", "k_length")?, 0)
+            expect_talk(mut client, [
+                ("DROP INDEX k_twice", "DROP INDEX | idle"),
+                ("INSERT INTO k VALUES (5, repeat('x', 250000))", "INSERT 0 1 | idle"),
+                ("CREATE INDEX k_first ON k (substr(b, 1, 3))", "CREATE INDEX | idle"),
+            ])
+            std.test.assert_eq("a long row", xidx_entries(cache, "k", "k_first")?, 1)
+            expect_talk(mut client, [("UPDATE k SET b = 'y'", "UPDATE 1 | idle")])
+            std.test.assert_eq("a short row again", xidx_entries(cache, "k", "k_first")?, 1)
+            std.test.assert_eq("its length", xidx_entries(cache, "k", "k_length")?, 1)
+            expect_talk(mut client, [("DELETE FROM k", "DELETE 1 | idle")])
+            std.test.assert_eq("first removed", xidx_entries(cache, "k", "k_first")?, 0)
+        }
+    }
+}
+
+test "COPY, INSERT SELECT, inheritance and referential actions keep expression indexes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE pr (id int4 PRIMARY KEY)", "CREATE TABLE | idle"),
+                ("CREATE TABLE ch (a int4 PRIMARY KEY, p int4 REFERENCES pr ON DELETE CASCADE ON UPDATE CASCADE)", "CREATE TABLE | idle"),
+                ("CREATE INDEX ch_expr ON ch ((p * 2)) WHERE p > 1", "CREATE INDEX | idle"),
+                ("INSERT INTO pr SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", "INSERT 0 3 | idle"),
+                ("INSERT INTO ch SELECT id, id FROM pr", "INSERT 0 3 | idle"),
+            ])
+            std.test.assert_eq("selected in", xidx_entries(cache, "ch", "ch_expr")?, 2)
+            expect_talk(mut client, [("UPDATE pr SET id = 10 WHERE id = 1", "UPDATE 1 | idle")])
+            std.test.assert_eq("cascaded update", xidx_entries(cache, "ch", "ch_expr")?, 3)
+            expect_talk(mut client, [("DELETE FROM pr WHERE id = 2", "DELETE 1 | idle")])
+            std.test.assert_eq("cascaded delete", xidx_entries(cache, "ch", "ch_expr")?, 2)
+            expect_talk(mut client, [
+                ("CREATE TABLE top (a int4, b text)", "CREATE TABLE | idle"),
+                ("CREATE TABLE sub () INHERITS (top)", "CREATE TABLE | idle"),
+                ("CREATE INDEX sub_low ON sub (lower(b)) WHERE a > 0", "CREATE INDEX | idle"),
+                ("INSERT INTO sub VALUES (1, 'x'), (2, 'y'), (0, 'z')", "INSERT 0 3 | idle"),
+                ("UPDATE top SET a = a - 1", "UPDATE 3 | idle"),
+            ])
+            std.test.assert_eq("child updated", xidx_entries(cache, "sub", "sub_low")?, 1)
+            expect_talk(mut client, [("DELETE FROM top", "DELETE 3 | idle")])
+            std.test.assert_eq("child deleted", xidx_entries(cache, "sub", "sub_low")?, 0)
+        }
+    }
+}
+
+test "a partial or expression index cannot be the target of a foreign key" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let no_target = "ERROR 42830 there is no unique constraint matching given keys for referenced table \"p\" | idle"
+            expect_talk(mut client, [
+                ("CREATE TABLE p (a int4, b int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX p_a ON p (a) WHERE a > 0", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX p_b ON p ((b + 0))", "CREATE INDEX | idle"),
+                ("CREATE TABLE c1 (x int4 REFERENCES p (a))", no_target.clone()),
+                ("CREATE TABLE c2 (x int4 REFERENCES p (b))", no_target),
+            ])
+        }
+    }
+}
+
+test "dropping, renaming and retyping a column carry the indexes that use it in expressions" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE r (a int4 PRIMARY KEY, b text, c int4, d int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX r_low ON r (lower(b))", "CREATE INDEX | idle"),
+                ("CREATE UNIQUE INDEX r_c ON r ((c + 1))", "CREATE INDEX | idle"),
+                ("CREATE INDEX r_d ON r (a) WHERE d > 0", "CREATE INDEX | idle"),
+                ("INSERT INTO r VALUES (1, 'x', 1, 1)", "INSERT 0 1 | idle"),
+                ("ALTER TABLE r RENAME COLUMN b TO bee", "ALTER TABLE | idle"),
+                ("INSERT INTO r VALUES (2, 'X', 2, 1)", "$XIDX_DUPLICATE \"r_low\" detail Key (lower(bee))=(x) already exists. | idle"),
+                ("ALTER TABLE r ALTER COLUMN c TYPE int8", "ALTER TABLE | idle"),
+                ("INSERT INTO r VALUES (2, 'y', 1, 1)", "$XIDX_DUPLICATE \"r_c\" detail Key ((c + 1))=(2) already exists. | idle"),
+                ("INSERT INTO r VALUES (2, 'y', 5000000000, 1)", "INSERT 0 1 | idle"),
+            ])
+            std.test.assert_eq("rebuilt", xidx_entries(cache, "r", "r_c")?, 2)
+            expect_talk(mut client, [
+                ("ALTER TABLE r DROP COLUMN d", "ALTER TABLE | idle"),
+                ("ALTER TABLE r DROP COLUMN bee", "ALTER TABLE | idle"),
+                ("SELECT relname FROM pg_class WHERE relname IN ('r_low', 'r_d')", "(relname:19/64 with a table) | SELECT 0 | idle"),
+                ("INSERT INTO r VALUES (3, 7)", "INSERT 0 1 | idle"),
+            ])
+            std.test.assert_eq("still kept", xidx_entries(cache, "r", "r_c")?, 3)
+        }
+    }
+}
+
+test "an index written with the table's name keeps working after the table is renamed" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE q (a int4 PRIMARY KEY, b text)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX q_low ON q (lower(q.b)) WHERE q.a > 0", "CREATE INDEX | idle"),
+                ("ALTER TABLE q RENAME TO q2", "ALTER TABLE | idle"),
+                ("INSERT INTO q2 VALUES (1, 'x')", "INSERT 0 1 | idle"),
+                ("INSERT INTO q2 VALUES (2, 'X')", "$XIDX_DUPLICATE \"q_low\" detail Key (lower(b))=(x) already exists. | idle"),
+            ])
+        }
+    }
+}
+
+test "LIKE INCLUDING INDEXES keeps the predicate of a partial index on plain columns" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE w (a int4, c int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX w_live ON w (a) WHERE c > 0", "CREATE INDEX | idle"),
+                ("CREATE TABLE w2 (LIKE w INCLUDING INDEXES)", "CREATE TABLE | idle"),
+                ("INSERT INTO w2 VALUES (1, 0), (1, 0), (1, 1)", "INSERT 0 3 | idle"),
+                ("INSERT INTO w2 VALUES (1, 2)", "$XIDX_DUPLICATE \"w2_a_idx\" detail Key (a)=(1) already exists. | idle"),
+            ])
+        }
+    }
+}
+
+test "LIKE INCLUDING INDEXES and temporary tables take expression and partial indexes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE s (gone int4, b text, c int4)", "CREATE TABLE | idle"),
+                ("ALTER TABLE s DROP COLUMN gone", "ALTER TABLE | idle"),
+                ("CREATE UNIQUE INDEX s_low ON s (lower(b)) WHERE c > 0", "CREATE INDEX | idle"),
+                ("CREATE TABLE s2 (LIKE s INCLUDING INDEXES)", "CREATE TABLE | idle"),
+                ("INSERT INTO s2 VALUES ('a', 1), ('A', 0)", "INSERT 0 2 | idle"),
+                ("INSERT INTO s2 VALUES ('A', 1)", "$XIDX_DUPLICATE \"s2_lower_idx\" detail Key (lower(b))=(a) already exists. | idle"),
+                ("CREATE TEMPORARY TABLE tmp (a int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX tmp_half ON tmp ((a / 2)) WHERE a > 0", "CREATE INDEX | idle"),
+                ("INSERT INTO tmp VALUES (2), (4)", "INSERT 0 2 | idle"),
+                ("INSERT INTO tmp VALUES (3)", "$XIDX_DUPLICATE \"tmp_half\" detail Key ((a / 2))=(1) already exists. | idle"),
+                ("UPDATE tmp SET a = -a WHERE a = 2", "UPDATE 1 | idle"),
+                ("INSERT INTO tmp VALUES (3)", "INSERT 0 1 | idle"),
+            ])
+        }
+    }
+}
+
+test "a stored constant keeps its meaning when the session's date style changes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE d (a int4 PRIMARY KEY, at date)", "CREATE TABLE | idle"),
+                ("SET datestyle = 'German'", "SET | idle"),
+                ("CREATE UNIQUE INDEX d_new ON d (a) WHERE at > '02.01.2026'", "CREATE INDEX | idle"),
+                ("SET datestyle = 'SQL, MDY'", "SET | idle"),
+                ("INSERT INTO d VALUES (1, '01/03/2026'), (2, '01/01/2026')", "INSERT 0 2 | idle"),
+            ])
+            std.test.assert_eq("only the later day", xidx_entries(cache, "d", "d_new")?, 1)
+        }
+    }
+}
+
+test "a table that ALTER TABLE rewrites keeps the stored values in its new and old indexes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        xidx_on(cache, [
+            ("CREATE TABLE v (a int4 PRIMARY KEY, b int4)", "CREATE TABLE | idle"),
+            ("CREATE INDEX v_b ON v (b) INCLUDE (a)", "CREATE INDEX | idle"),
+            ("INSERT INTO v VALUES (1, 10), (2, 20), (3, NULL)", "INSERT 0 3 | idle"),
+            ("ALTER TABLE v ADD COLUMN u float8 DEFAULT random() UNIQUE", "ALTER TABLE | idle"),
+            ("ALTER TABLE v ADD COLUMN w int4 DEFAULT 7", "ALTER TABLE | idle"),
+            ("CREATE INDEX v_w ON v (w)", "CREATE INDEX | idle"),
+            ("ALTER TABLE v ALTER COLUMN w TYPE int8", "ALTER TABLE | idle"),
+        ])?
+        std.test.assert_eq("entries of the new column", xidx_entries(cache, "v", "v_u_key")?, 3)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let facts = wire_facts()?
+        defer release_facts(move facts)
+        let lines = check_data(cache, renewals, facts)?
+        std.test.assert_eq_str("what the data checker finds", std.text.join(lines, "\n"), "")
+    }
+}
+
+test "another server with a cached catalog keeps new, renamed and dropped expression indexes right" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let observer = catalog.Cache.open(cache.database, catalog.Settings {})?
+        defer catalog.Cache.release(move observer)
+        xidx_on(cache, [("CREATE TABLE m (a int4 PRIMARY KEY, b text)", "CREATE TABLE | idle")])?
+        xidx_on(observer, [("INSERT INTO m VALUES (1, 'a')", "INSERT 0 1 | idle")])?
+        xidx_on(cache, [("CREATE UNIQUE INDEX m_low ON m (lower(b))", "CREATE INDEX | idle")])?
+        xidx_on(observer, [
+            ("INSERT INTO m VALUES (2, 'B')", "INSERT 0 1 | idle"),
+            ("INSERT INTO m VALUES (3, 'A')", "$XIDX_DUPLICATE \"m_low\" detail Key (lower(b))=(a) already exists. | idle"),
+        ])?
+        std.test.assert_eq("both rows", xidx_entries(cache, "m", "m_low")?, 2)
+        xidx_on(cache, [
+            ("ALTER INDEX m_low RENAME TO m_lower", "ALTER INDEX | idle"),
+            ("ALTER TABLE m RENAME COLUMN b TO bee", "ALTER TABLE | idle"),
+        ])?
+        xidx_on(observer, [
+            ("INSERT INTO m VALUES (3, 'b')", "$XIDX_DUPLICATE \"m_lower\" detail Key (lower(bee))=(b) already exists. | idle"),
+        ])?
+        xidx_on(cache, [("DROP INDEX m_lower", "DROP INDEX | idle")])?
+        xidx_on(observer, [("INSERT INTO m VALUES (3, 'b')", "INSERT 0 1 | idle")])?
+    }
+}
+
+priv fn xidx_on(cache: catalog.Cache, cases: Vec<(str, str)>)
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption, std.test.Asserts }
+    fails { wire.Report, types.Damaged }
+{
+    provide { GivenCatalog(cache, wire_facts()?) } {
+        let client = select_client(cache.database)?
+        expect_talk(mut client, cases)
+    }
+}

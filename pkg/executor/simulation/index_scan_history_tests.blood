@@ -1,0 +1,611 @@
+namespace executor
+
+priv const NODE_COUNT: u64 = 3
+priv const NODE_TRANSACTIONS: u64 = 3
+priv const NODE_ROWS: i32 = 6
+priv const NODE_VALUES: i32 = 5
+priv const NODE_GOALS_SEED: u64 = 931_002
+priv const NODE_DRAWN_SEED: u64 = 940_000
+priv const NODE_TRIALS: u64 = 4
+priv const NODE_REQUEST_NS: u64 = 1_000_000
+priv const NODE_RENEW_AFTER_MS: u64 = 5
+priv const NODE_RENEWER_LOOK_MS: i64 = 2
+priv const NODE_RESOLVE_MS: u64 = 10_000
+priv const NODE_SETTLE_MS: i64 = 15_000
+priv const NODE_LIMITS: storage.FormatLimits = storage.FormatLimits { value_bytes: 24 }
+
+priv const NODE_REFUSED: str = "a transaction with an index scan got 40001"
+priv const NODE_SPARED: str = "a transaction with an index scan committed although a rival had committed beside it"
+priv const NODE_SPARED_BEHIND: str = "a transaction committed although a rival changed entries behind the end of its scan"
+priv const NODE_WENT_BACK: str = "a transaction went back to a savepoint, scanned and committed"
+priv const NODE_RENEWED: str = "a snapshot was renewed"
+priv const NODE_GOALS: [str; 5] = [NODE_REFUSED, NODE_SPARED, NODE_SPARED_BEHIND, NODE_WENT_BACK, NODE_RENEWED]
+
+@derive(Copy, Eq, Show)
+priv struct NodeLook {
+    low: i32
+    high: i32
+    is_reverse: bool
+    looks_up_rows: bool
+    most: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv enum NodeDeed {
+    Look(NodeLook)
+    Put { id: i32, value: i32, is_long: bool }
+    Remove(i32)
+    Savepoint
+    RollBack
+    Pause(u64)
+}
+
+@derive(Eq, Show)
+priv struct NodeSetup {
+    scripts: Vec<Vec<Vec<NodeDeed>>>
+    sizes: Sizes
+    page_bytes: u32
+    schedule: u64
+}
+
+priv struct NodeRow {
+    id: i32
+    value: i32
+    mark: str
+}
+
+priv struct NodeUnread {
+    span: storage.Span
+    seen_at: u64
+}
+
+priv struct NodeMemory {
+    steps: Vec<history.Step> = []
+    savepoints: Vec<u32> = []
+    unread: Vec<NodeUnread> = []
+}
+
+priv struct NodeStory {
+    transactions: Vec<history.Transaction> = []
+    unread: Vec<Vec<NodeUnread>> = []
+    broken_off: Vec<u64> = []
+    done: u64 = 0
+    renewed: u64 = 0
+}
+
+priv struct NodeRun {
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>
+    log: std.sync.Shared<std.sync.Mutex<txn.SimulatedLog>>
+    story: std.sync.Shared<std.sync.Mutex<NodeStory>>
+}
+
+priv struct NodeEnd {
+    reached: Vec<str>
+    problems: Vec<history.Problem>
+}
+
+priv layer NodeRandom(seed: u64): std.sys.Random {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> {
+        let call = calls.with_mutex { mut count =>
+            count += 1
+            count
+        }
+        std.rand.stream_bytes(std.rand.splitmix_word(seed, call), n)
+    }
+}
+
+priv fn node_index() -> plan.WrittenIndex { index_at(IDXP_PLACE, 201, 2, false) }
+
+priv fn node_columns(count: u64) -> Vec<plan.TableColumn> {
+    let types: [plan.ColumnType; 3] = [INT4_TYPE, INT4_TYPE, TEXT_TYPE]
+    [plan.TableColumn { number: at.to_u32() + 1, column: at.to_u16() + 1, type: types[at] } for at in 0..count]
+}
+
+priv fn node_row_key(id: i32) -> Vec<u8> {
+    let key: Vec<u8> = []
+    storage.push_row_prefix(mut key, IDXP_PLACE)
+    storage.push_key_column(mut key, .Int4(id), storage.KeyOrder {})
+    key
+}
+
+priv fn node_entry_key(row: NodeRow) -> Vec<u8> {
+    let key = index_edge(node_index(), row.value)
+    storage.push_key_column(mut key, .Int4(row.id), storage.KeyOrder {})
+    key
+}
+
+priv fn node_row_change(row: NodeRow, old_pieces: u16) -> storage.RowChange {
+    let mark = std.bytes.of_str(row.mark)
+    let columns: Vec<types.Value> = [.Int4(row.id), .Int4(row.value), .Text(mark.view_of())]
+    let bytes: Vec<u8> = []
+    storage.push_row(mut bytes, columns)
+    storage.write_row(node_row_key(row.id), old_pieces, bytes, NODE_LIMITS) catch {
+        storage.TooLarge { .. } => storage.RowChange {},
+    }
+}
+
+priv fn node_text_row(entry: storage.Entry) -> history.Row {
+    history.Row { key: std.text.to_hex(entry.key), value: std.text.to_hex(entry.value) }
+}
+
+priv fn node_row_step(id: i32, row: Option<NodeRow>) -> history.Step {
+    let span = storage.whole_row_span(node_row_key(id))
+    let rows: Vec<history.Row> = []
+    if row is .Some(found) {
+        for entry in node_row_change(found, 0).sets { rows.push(node_text_row(entry)) }
+    }
+    .Scan { low: std.text.to_hex(span.begin), high: std.text.to_hex(span.end), is_reverse: false, rows }
+}
+
+priv fn node_row_of(cells: Vec<IdxpCell>) -> NodeRow {
+    let row = NodeRow { id: 0, value: 0, mark: "" }
+    if cells[0] is .Number(id) { row.id = id }
+    if cells[1] is .Number(value) { row.value = value }
+    if cells.len() > 2 && cells[2] is .Text(mark) { row.mark = mark.clone() }
+    row
+}
+
+priv fn node_find_row(mut t: txn.ActiveTxn, mut memory: NodeMemory, id: i32) -> Option<NodeRow>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let ranges: Vec<storage.Span> = [storage.whole_row_span(node_row_key(id))]
+    let scan = plan.Scan { place: IDXP_PLACE, layout: table_layout(), ranges, columns: node_columns(3) }
+    let rows = rows_of_operator(.Scan(scan), Sizes {}, [1_000], mut t)?
+    let found: Option<NodeRow> = if rows.is_empty() { .None } else { .Some(node_row_of(rows[0])) }
+    memory.steps.push(node_row_step(id, found))
+    found
+}
+
+priv fn node_apply(mut t: txn.ActiveTxn, mut memory: NodeMemory, change: storage.RowChange)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let command = t.begin_command()
+    for entry in change.sets {
+        t.write(command, entry.key, .Set(entry.value.clone()))?
+        let row = node_text_row(entry)
+        memory.steps.push(.Write { key: row.key.clone(), value: .Some(row.value.clone()) })
+    }
+    for key in change.clears {
+        t.write(command, key, .Clear)?
+        memory.steps.push(.Write { key: std.text.to_hex(key), value: .None })
+    }
+    t.end_command(command)
+}
+
+priv fn node_put(mut t: txn.ActiveTxn, mut memory: NodeMemory, new: NodeRow)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let old = node_find_row(mut t, mut memory, new.id)?
+    let old_pieces: u16 = if old is .Some(row) { node_row_change(row, 0).sets.len().to_u16() } else { 0 }
+    let change = node_row_change(new, old_pieces)
+    let keeps_entry = old is .Some(row) && row.value == new.value
+    if !keeps_entry {
+        if old is .Some(row) { change.clears.push(node_entry_key(row)) }
+        change.sets.push(storage.Entry { key: node_entry_key(new), value: [] })
+    }
+    node_apply(mut t, mut memory, change)?
+}
+
+priv fn node_remove(mut t: txn.ActiveTxn, mut memory: NodeMemory, id: i32)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let .Some(row) = node_find_row(mut t, mut memory, id)? else { return }
+    let change = storage.delete_row(node_row_key(id), node_row_change(row, 0).sets.len().to_u16())
+    change.clears.push(node_entry_key(row))
+    node_apply(mut t, mut memory, change)?
+}
+
+priv fn node_look(mut t: txn.ActiveTxn, mut memory: NodeMemory, look: NodeLook, sizes: Sizes)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    let index = node_index()
+    let range = values_in_index(index, look.low, look.high)
+    let scan = plan.Operator.IndexScan(plan.IndexScan {
+        place: IDXP_PLACE,
+        layout: table_layout(),
+        legs: [entries_leg(index, [range.clone()])],
+        columns: node_columns(if look.looks_up_rows { 3 } else { 2 }),
+        is_reverse: look.is_reverse,
+        looks_up_rows: look.looks_up_rows,
+    })
+    let operator = if look.most is .Some(most) { limited(scan, most.to_i64()) } else { scan }
+    let cells = rows_of_operator(operator, sizes, [1_000], mut t)?
+    let found: Vec<NodeRow> = [node_row_of(row) for row in cells]
+    let rows: Vec<history.Row> = []
+    for row in found { rows.push(node_text_row(storage.Entry { key: node_entry_key(row), value: [] })) }
+    let read = range.clone()
+    if !found.is_empty() && look.most == .Some(found.len()) {
+        let last = node_entry_key(found[found.len() - 1])
+        let behind = last.clone()
+        behind.push(0)
+        let seen_at = std.sys.Clock.now()
+        if look.is_reverse {
+            memory.unread.push(NodeUnread { span: storage.Span { begin: range.begin, end: last.clone() }, seen_at })
+            read.begin = last
+        } else {
+            memory.unread.push(NodeUnread { span: storage.Span { begin: behind.clone(), end: range.end }, seen_at })
+            read.end = behind
+        }
+    }
+    memory.steps.push(.Scan {
+        low: std.text.to_hex(read.begin),
+        high: std.text.to_hex(read.end),
+        is_reverse: look.is_reverse,
+        rows,
+    })
+    if !look.looks_up_rows { return }
+    for row in found { memory.steps.push(node_row_step(row.id, .Some(row.clone()))) }
+}
+
+priv fn node_do(mut t: txn.ActiveTxn, mut memory: NodeMemory, deed: NodeDeed, mark: str, sizes: Sizes)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { wire.Report, txn.Error }
+{
+    match deed {
+        .Look(look) => node_look(mut t, mut memory, look, sizes)?,
+        .Put { id, value, is_long } => {
+            node_put(mut t, mut memory, NodeRow { id, value, mark: repeated(mark, if is_long { 9 } else { 1 }) })?
+        },
+        .Remove(id) => node_remove(mut t, mut memory, id)?,
+        .Savepoint => {
+            let savepoint = t.savepoint()
+            memory.savepoints.push(savepoint)
+            memory.steps.push(.Savepoint(savepoint))
+        },
+        .RollBack => {
+            if memory.savepoints.is_empty() { return }
+            let latest = memory.savepoints[memory.savepoints.len() - 1]
+            t.rollback_to(latest)
+            memory.steps.push(.RollBackTo(latest))
+        },
+        .Pause(ms) => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
+    }
+}
+
+priv fn node_settings(setup: NodeSetup) -> txn.Settings {
+    txn.Settings { renew_after_ms: NODE_RENEW_AFTER_MS, page_bytes: setup.page_bytes, ..txn.Settings {} }
+}
+
+priv fn node_transaction(run: NodeRun, setup: NodeSetup, renewals: txn.Renewals, node: u64, number: u64)
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let settings = node_settings(setup)
+    run.log.with_mutex { mut held => held.sent[node] = [] }
+    let began = std.sys.Clock.now()
+    let memory = NodeMemory {}
+    let t = txn.ActiveTxn.begin(renewals, settings)
+    let deeds = setup.scripts[node][number].clone()
+    let failed: Option<history.Told> = try {
+        for at in 0..deeds.len() {
+            node_do(mut t, mut memory, deeds[at], "${node}.${number}.${at} ", setup.sizes)?
+        }
+        Option<history.Told>.None
+    } catch {
+        wire.Report { .. } => .Some(history.Told.Failed),
+        error => .Some(if error is .Serialization { history.Told.Conflict } else { history.Told.Failed }),
+    }
+    let ending: txn.SimulatedEnding = if failed is .Some(told) {
+        txn.simulated_abandon(move t, told)
+    } else {
+        txn.simulated_commit(move t, run.log, settings, NODE_RESOLVE_MS, 0, node)
+    }
+    let ended = std.sys.Clock.now()
+    run.story.with_mutex { mut held =>
+        let who = held.transactions.len()
+        if failed == .Some(history.Told.Conflict) { held.broken_off.push(who) }
+        held.unread.push(memory.unread.clone())
+        held.transactions.push(history.Transaction {
+            session: node,
+            began,
+            ended,
+            version: ending.version,
+            steps: memory.steps.clone(),
+            sent: ending.sent.clone(),
+            told: ending.told,
+            is_renewal_refused: ending.is_refused,
+        })
+    }
+}
+
+priv fn node_renew(run: NodeRun, setup: NodeSetup, renewals: txn.Renewals)
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let settings = node_settings(setup)
+    while run.story.with_mutex({ mut held => held.done < NODE_COUNT }) {
+        let renewed = renewals.renew_due(settings)
+        run.story.with_mutex { mut held => held.renewed += renewed }
+        std.sys.Clock.sleep(std.time.millis(NODE_RENEWER_LOOK_MS))
+    }
+}
+
+priv fn node_act(run: NodeRun, setup: NodeSetup, renewals: Vec<txn.Renewals>, actor: u64) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let node = actor % NODE_COUNT
+    provide { storage.SimKvStore(run.world, node) } {
+        provide { txn.SimulatedRecorder(run.log, actor, false) } {
+            if actor < NODE_COUNT {
+                provide { NodeRandom(setup.schedule * 100 + node), types.Zones.Drawn, types.NeverStopped } {
+                    for number in 0..setup.scripts[node].len() {
+                        node_transaction(run, setup, renewals[node], node, number)
+                    }
+                }
+                run.story.with_mutex { mut held => held.done += 1 }
+            } else {
+                node_renew(run, setup, renewals[node])
+            }
+        }
+    }
+    true
+}
+
+priv fn node_first_rows() -> Vec<NodeRow> {
+    [NodeRow { id, value: id % NODE_VALUES, mark: "first" } for id: i32 in 0..NODE_ROWS - 2]
+}
+
+priv fn node_first_entries() -> Vec<storage.Entry> {
+    let entries: Vec<storage.Entry> = []
+    for row in node_first_rows() {
+        for entry in node_row_change(row, 0).sets { entries.push(entry.clone()) }
+        entries.push(storage.Entry { key: node_entry_key(row), value: [] })
+    }
+    entries.sort_by { one, other => std.bytes.cmp(one.key, other.key) }
+    entries
+}
+
+priv fn node_store(entries: Vec<storage.Entry>) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.set(tx, storage.format_version_key(), storage.format_version_value())
+    for entry in entries { storage.KvStore.set(tx, entry.key, entry.value) }
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn node_record(run: NodeRun, first: Vec<storage.Entry>, before: u64) -> history.History {
+    let (landings, stored) = run.world.with_mutex { mut w => (w.landings(), w.contents()) }
+    let landed: Vec<history.Landing> = []
+    for at in before..landings.len() {
+        landed.push(history.Landing {
+            transaction: landings[at].transaction,
+            stamp: landings[at].commit.stamp,
+            at: landings[at].at_ns,
+        })
+    }
+    let table = storage.table_span(IDXP_DATABASE, IDXP_TABLE)
+    let data: Vec<history.Row> = []
+    for at in 0..stored.len() {
+        let entry = entry_at(stored, at)
+        if entry.key >= table.begin && entry.key < table.end { data.push(node_text_row(entry)) }
+    }
+    let upkeep: Vec<u64> = []
+    run.log.with_mutex { mut held =>
+        for actor in NODE_COUNT..2 * NODE_COUNT {
+            for id in held.sent[actor] { upkeep.push(id) }
+        }
+    }
+    let transactions = run.story.with_mutex { mut held => held.transactions.clone() }
+    history.History { start: [node_text_row(entry) for entry in first], transactions, landings: landed, upkeep, data }
+}
+
+priv fn node_writes_in(transaction: history.Transaction, span: storage.Span) -> bool {
+    let low = std.text.to_hex(span.begin)
+    let high = std.text.to_hex(span.end)
+    for step in transaction.steps {
+        if step is .Write { key, .. } && !(key.cmp(low) is .Less) && key.cmp(high) is .Less { return true }
+    }
+    false
+}
+
+priv fn node_landed_at(record: history.History, who: u64) -> Option<u64> {
+    let at = record.landings.find_index({ landing => record.transactions[who].sent.contains(landing.transaction) })?
+    .Some(record.landings[at].at)
+}
+
+priv fn node_was_spared_behind(record: history.History, unread: Vec<NodeUnread>, who: u64) -> bool {
+    let .Some(own_landing) = node_landed_at(record, who) else { return false }
+    for rival in 0..record.transactions.len() {
+        if rival == who { continue }
+        let .Some(landing) = node_landed_at(record, rival) else { continue }
+        if landing >= own_landing { continue }
+        if unread.any({ left => landing > left.seen_at && node_writes_in(record.transactions[rival], left.span) }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_may_have_read_on(record: history.History, unread: Vec<NodeUnread>, who: u64) -> bool {
+    for rival in 0..record.transactions.len() {
+        if rival == who || node_landed_at(record, rival) is .None { continue }
+        if unread.any({ left => node_writes_in(record.transactions[rival], left.span) }) { return true }
+    }
+    false
+}
+
+priv fn node_has_scanned_after(steps: Vec<history.Step>) -> bool {
+    let .Some(at) = steps.find_index({ step => step is .RollBackTo(_) }) else { return false }
+    for place in at..steps.len() {
+        if steps[place] is .Scan { .. } { return true }
+    }
+    false
+}
+
+priv fn node_reached(record: history.History, unread: Vec<Vec<NodeUnread>>, renewed: u64) -> Vec<str> {
+    let reached: Vec<str> = []
+    if renewed > 0 { reached.push(NODE_RENEWED.clone()) }
+    for who in 0..record.transactions.len() {
+        let own = record.transactions[who].clone()
+        let is_committed = own.told is .Committed && !own.sent.is_empty()
+        if own.told is .Conflict && !own.steps.is_empty() { reached.push(NODE_REFUSED.clone()) }
+        if is_committed && node_has_scanned_after(own.steps) { reached.push(NODE_WENT_BACK.clone()) }
+        if is_committed && node_was_spared_behind(record, unread[who], who) { reached.push(NODE_SPARED_BEHIND.clone()) }
+        for rival in record.transactions {
+            let is_beside = rival.session != own.session && rival.ended > own.began && rival.ended < own.ended
+            if !is_committed || !is_beside || !(rival.told is .Committed) || rival.sent.is_empty() { continue }
+            reached.push(NODE_SPARED.clone())
+        }
+    }
+    reached
+}
+
+priv fn node_judge(run: NodeRun, first: Vec<storage.Entry>, before: u64) -> NodeEnd {
+    let record = node_record(run, first, before)
+    let (broken_off, unread, renewed) = run.story.with_mutex { mut held =>
+        (held.broken_off.clone(), held.unread.clone(), held.renewed)
+    }
+    let problems: Vec<history.Problem> = []
+    for problem in history.check(record) {
+        let has_unknown_read = problem.rule is .Cause && problem.transaction is .Some(who)
+            && (broken_off.contains(who) || node_may_have_read_on(record, unread[who], who))
+        if !has_unknown_read { problems.push(problem.clone()) }
+    }
+    NodeEnd { reached: node_reached(record, unread, renewed), problems }
+}
+
+priv fn node_release(move run: NodeRun) {
+    let NodeRun { world, log, story } = move run
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move story)
+}
+
+priv fn run_nodes(setup: NodeSetup) -> NodeEnd
+    needs { std.sys.Clock, std.tasks.Tasks }
+    fails { storage.KvError, storage.CommitError }
+{
+    std.tasks.fiber_seed(setup.schedule)
+    let actors = 2 * NODE_COUNT
+    let nothing_sent: Vec<u64> = []
+    let sent: Vec<Vec<u64>> = Vec.filled(actors, nothing_sent)
+    let limits = storage.SimLimits {
+        request_ns: NODE_REQUEST_NS, answer_ns: NODE_REQUEST_NS, idle_batch_ns: NODE_REQUEST_NS,
+    }
+    let run = NodeRun {
+        world: storage.sim_world(limits, storage.SimPlan { faults: [] }),
+        log: std.sync.Shared.new_mutex<txn.SimulatedLog>(txn.SimulatedLog { sent }),
+        story: std.sync.Shared.new_mutex<NodeStory>(NodeStory {}),
+    }
+    defer node_release(move run)
+    let first = node_first_entries()
+    provide { storage.SimKvStore(run.world, NODE_COUNT) } { node_store(first)? }
+    let before = run.world.with_mutex { mut w => w.landings().len() }
+    let renewals = Vec.new_linear<txn.Renewals>()
+    for _ in 0..NODE_COUNT { renewals.push_linear(txn.Renewals.new()) }
+    let _ = std.tasks.for_n_bounded(actors, actors, |actor: u64| -> bool { node_act(run, setup, renewals, actor) })
+    for one in move renewals { one.release() }
+    std.sys.Clock.sleep(std.time.millis(NODE_SETTLE_MS))
+    provide { storage.SimKvStore(run.world, NODE_COUNT) } {
+        let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+        storage.KvStore.cancel(move tx)
+    }
+    node_judge(run, first, before)
+}
+
+priv fn draw_node_look(mut tape: std.Tape) -> NodeLook {
+    let low = tape.pick(NODE_VALUES.to_u64()).to_i32()
+    let high = tape.int_span(low.to_i64() + 1, NODE_VALUES.to_i64()).to_i32()
+    NodeLook {
+        low,
+        high,
+        is_reverse: tape.bool(),
+        looks_up_rows: tape.pick(3) > 0,
+        most: if tape.bool() { .Some(1 + tape.pick(2)) } else { .None },
+    }
+}
+
+priv fn draw_node_change(mut tape: std.Tape) -> NodeDeed {
+    let id = tape.pick(NODE_ROWS.to_u64()).to_i32()
+    if tape.pick(4) == 0 { return .Remove(id) }
+    .Put { id, value: tape.pick(NODE_VALUES.to_u64()).to_i32(), is_long: tape.bool() }
+}
+
+priv fn draw_node_script(mut tape: std.Tape) -> Vec<NodeDeed> {
+    let deeds: Vec<NodeDeed> = [.Pause(tape.pick(6)), .Look(draw_node_look(mut tape))]
+    if tape.pick(3) == 0 {
+        deeds.append_move([.Savepoint, draw_node_change(mut tape), .RollBack, .Look(draw_node_look(mut tape))])
+    }
+    deeds.push(.Pause(tape.pick(6)))
+    deeds.push(draw_node_change(mut tape))
+    if tape.bool() { deeds.push(.Look(draw_node_look(mut tape))) }
+    deeds.push(.Pause(tape.pick(6)))
+    deeds
+}
+
+priv fn draw_node_setup(mut tape: std.Tape) -> NodeSetup {
+    let scripts: Vec<Vec<Vec<NodeDeed>>> = []
+    for _ in 0..NODE_COUNT { scripts.push([draw_node_script(mut tape) for _ in 0..NODE_TRANSACTIONS]) }
+    NodeSetup {
+        scripts,
+        sizes: draw_sizes(mut tape),
+        page_bytes: if tape.bool() { 1 } else { 80_000 },
+        schedule: 1 + tape.pick(1_000),
+    }
+}
+
+priv fn node_setup_that_reaches_every_goal(move drawn: NodeSetup) -> NodeSetup {
+    let setup = move drawn
+    let highest = NODE_VALUES - 1
+    let every_entry = NodeLook { low: 0, high: NODE_VALUES, is_reverse: false, looks_up_rows: true, most: .None }
+    let first_entry = NodeLook { most: .Some(1), ..every_entry }
+    let last_entries = NodeLook { low: highest, ..every_entry }
+    setup.scripts[0][0] = [.Look(first_entry), .Pause(250), .Put { id: NODE_ROWS - 1, value: 1, is_long: false }]
+    setup.scripts[1][0] = [
+        .Pause(50), .Savepoint, .Put { id: 4, value: 2, is_long: false }, .RollBack, .Look(last_entries),
+        .Put { id: 3, value: highest, is_long: false },
+    ]
+    setup.scripts[1][1] = [.Look(every_entry), .Pause(400), .Put { id: 4, value: 2, is_long: false }]
+    setup.scripts[2][0][0] = .Pause(800)
+    setup.page_bytes = 1
+    setup
+}
+
+priv fn nodes_hold(mut tape: std.Tape, is_staged: bool, mut campaign: history.Campaign, mut notes: Vec<str>) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let drawn = draw_node_setup(mut tape)
+    let setup = if is_staged { node_setup_that_reaches_every_goal(move drawn) } else { drawn }
+    if !notes.is_empty() {
+        tape.show("setup", setup)
+        for note in notes { tape.show("note", note) }
+        return false
+    }
+    let end: Option<NodeEnd> = try run_nodes(setup)
+    let .Some(found) = end else {
+        notes.push("the store refused the first rows")
+        return false
+    }
+    campaign.add(found.reached, found.problems)
+    if found.problems.is_empty() { return true }
+    notes.push(history.text_of(found.problems))
+    false
+}
+
+priv fn check_nodes(seed: u64, goals: [str]) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    std.tasks.fiber_sleep(1)
+    std.test.assert_msg(std.tasks.fiber_now() > 0, "without fibers the nodes do not overlap, and this proves nothing")
+    let campaign = history.Campaign.new(NODE_GOALS)
+    let notes: Vec<str> = []
+    verify.property(name: "index scans on several nodes", seed: seed, trials: NODE_TRIALS, shrink_replays: 0) { mut tape =>
+        nodes_hold(mut tape, !goals.is_empty(), mut campaign, mut notes)
+    }
+    for goal in goals { std.test.assert_msg(campaign.hits(goal) > 0, "never reached: ${goal}") }
+}
+
+@tag("simulation")
+test "index scans and writes of several nodes fit one order of commits, and both ends of an overlap occur" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_nodes(NODE_GOALS_SEED, NODE_GOALS)
+    }
+}
+
+@tag("simulation")
+test "index scans and writes of several nodes fit one order of commits" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        check_nodes(NODE_DRAWN_SEED + seed, [])
+    }
+}

@@ -1,0 +1,381 @@
+namespace executor
+
+priv const SEEN_KEY_BYTES: u64 = 32
+
+priv struct OpenedIndexScan {
+    table: OpenedScan
+    legs: Vec<OpenedLeg>
+    leg_of_range: Vec<u64>
+}
+
+priv enum OpenedLeg {
+    Rows
+    Lookups(OpenedEntries)
+    Entries { entries: OpenedEntries, cells: Vec<plan.EntryCell> }
+}
+
+priv struct OpenedEntries {
+    prefix: Vec<u8>
+    layout: storage.IndexLayout
+}
+
+priv struct IndexScanState {
+    scan: ScanState
+    lookup_reader: txn.QueueReader
+    lookups: Vec<Lookup> = []
+    seen: std.BTreeSet<Vec<u8>>
+    seen_bytes: u64 = 0
+    trouble: Option<wire.Report> = .None
+}
+
+priv struct Lookup {
+    read: u64
+    key: Vec<u8>
+}
+
+priv enum EntryStep {
+    Given
+    LookedUp
+    Repeated
+    MustWait
+    Over
+    Refused(wire.Report)
+}
+
+priv fn scan_over_legs(scan: plan.IndexScan) -> plan.Scan {
+    let ranges: Vec<storage.Span> = []
+    for leg in scan.legs { ranges.append_move(leg.ranges()) }
+    plan.Scan {
+        place: scan.place,
+        layout: scan.layout.clone(),
+        ranges,
+        columns: scan.columns.clone(),
+        is_reverse: scan.is_reverse,
+        stored_as: scan.stored_as,
+    }
+}
+
+priv fn open_index_scan(scan: plan.IndexScan, limit_above: Option<u64>, mut run: Run) -> OpenedIndexScan {
+    let over_ranges = scan_over_legs(scan)
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, scan.place)
+    let kinds = [plan.stored_kind(column.type) for column in scan.columns]
+    let queue = read_queue(run.command, run.sizes)
+    let ranges = ScanState {
+        reader: txn.QueueReader.new(queue),
+        is_in_row_order: are_in_row_order(scan.columns),
+    }
+    run.index_scans.push(IndexScanState {
+        scan: ranges,
+        lookup_reader: txn.QueueReader.new(queue),
+        seen: std.BTreeSet.new(),
+    })
+    let legs: Vec<OpenedLeg> = []
+    let leg_of_range: Vec<u64> = []
+    for at in 0..scan.legs.len() {
+        for _ in scan.legs[at].ranges() { leg_of_range.push(at) }
+        legs.push(opened_leg(scan, scan.legs[at]))
+    }
+    let state = run.index_scans.len() - 1
+    OpenedIndexScan { table: OpenedScan { scan: over_ranges, kinds, prefix, limit_above, state }, legs, leg_of_range }
+}
+
+priv fn opened_leg(scan: plan.IndexScan, leg: plan.IndexLeg) -> OpenedLeg {
+    let .Entries { place, layout, .. } = leg else { return .Rows }
+    let prefix: Vec<u8> = []
+    storage.push_index_prefix(mut prefix, place)
+    let entries = OpenedEntries { prefix, layout: layout.clone() }
+    if scan.looks_up_rows || scan.stored_as is .Some(_) { return .Lookups(entries) }
+    let cells: Vec<plan.EntryCell> = []
+    for column in scan.columns {
+        let .Some(cell) = plan.entry_cell(layout, scan.layout, column.column) else { return .Lookups(entries) }
+        cells.push(cell)
+    }
+    .Entries { entries, cells }
+}
+
+priv fn step_index_scan(
+    opened: OpenedIndexScan,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+    most: u64,
+) -> Option<plan.Batch>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let sizes = run.sizes
+    let sight = t.sight(run.command)
+    let at = opened.table.state
+    let batch = plan.Batch.new(opened.table.scan.output().len())
+    let needed: Option<u64> = if opened.table.limit_above is .Some(limit) {
+        .Some(rows_needed(run.limits[limit]))
+    } else {
+        .None
+    }
+    if run.index_scans[at].scan.begun_ranges > 0 { read_more_at_once(mut run.index_scans[at].scan, sizes) }
+    let is_over = false
+    let repeated: u64 = 0
+    while !is_over && takes_more(batch, most, sizes) && repeated < sizes.batch_rows {
+        let step = next_index_step(
+            opened, mut run.index_scans[at], mut t, sight, most, needed, sizes, context, mut batch,
+        )?
+        match move step {
+            .Over => { is_over = true },
+            .Repeated => { repeated += 1 },
+            .Refused(report) => stop_in_row(mut batch, report),
+            .Given | .LookedUp | .MustWait => (),
+        }
+    }
+    if is_over && batch.count() == 0 { return .None }
+    .Some(batch)
+}
+
+priv fn next_index_step(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    most: u64,
+    needed: Option<u64>,
+    sizes: Sizes,
+    context: builtins.Context,
+    mut batch: plan.Batch,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let pending = state.lookups.len()
+    let is_behind = pending < std.num.min(rows_to_take(batch, most, sizes), sizes.reads_at_once)
+    if is_behind && state.trouble is .None {
+        let demand = entry_demand(batch, pending, most, needed, sizes)
+        let step = take_entry(opened, mut state, mut t, sight, demand, sizes, context, mut batch) catch {
+            types.Damaged { reason } => EntryStep.Refused(damaged_data(reason)),
+            storage.UnknownFormat { place, version } => EntryStep.Refused(unknown_format(place, version)),
+            _ => ?,
+        }
+        match move step {
+            .Refused(report) => { state.trouble = .Some(report) },
+            .MustWait => (),
+            .Over => if pending == 0 { return .Over },
+            .Given => return .Given,
+            .LookedUp => return .LookedUp,
+            .Repeated => return .Repeated,
+        }
+    }
+    let .Some(first) = state.lookups.try_remove(0) else {
+        let trouble = std.mem.take(mut state.trouble)
+        return if move trouble is .Some(report) { EntryStep.Refused(report) } else { EntryStep.MustWait }
+    }
+    take_looked_up_row(opened, mut state, mut t, first, mut batch) catch {
+        types.Damaged { reason } => EntryStep.Refused(damaged_data(reason)),
+        txn.Error.Damaged(damaged) => EntryStep.Refused(damaged_data(damaged.reason)),
+        storage.UnknownFormat { place, version } => EntryStep.Refused(unknown_format(place, version)),
+        _ => ?,
+    }
+}
+
+priv fn take_entry(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    demand: EntryDemand,
+    sizes: Sizes,
+    context: builtins.Context,
+    mut batch: plan.Batch,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    if !reach_entry(opened.table, mut state.scan, mut t, sight, demand, sizes)? { return .Over }
+    let range = place_of_range(opened.table.scan, state.scan.begun_ranges - state.scan.ahead.len() - 1)
+    match opened.legs[opened.leg_of_range[range]] {
+        .Rows => take_table_row(opened, mut state, mut t, context, mut batch)?,
+        .Lookups(entries) => start_lookup(opened, entries, mut state, mut t, sight, context)?,
+        .Entries { entries, cells } => take_entry_row(opened, entries, cells, mut state, context, mut batch)?,
+    }
+}
+
+priv fn take_table_row(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+    mut batch: plan.Batch,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    if !state.lookups.is_empty() { return .MustWait }
+    if gives_rows_once(opened) {
+        push_reached_row(opened.table, mut state.scan, mut t, mut batch)?
+        return .Given
+    }
+    let row_columns = key_columns(opened.table, state.scan.entries.key(state.scan.passed))?
+    if state.seen.contains(row_columns) {
+        pass_table_row(opened.table, mut state.scan, mut t)?
+        return .Repeated
+    }
+    push_reached_row(opened.table, mut state.scan, mut t, mut batch)?
+    remember_row(mut state, move row_columns, context, .Given)
+}
+
+priv fn pass_table_row(table: OpenedScan, mut scan: ScanState, mut t: txn.ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let pieces = pieces_of_row(table, scan)?
+    if pieces == 1 {
+        scan.passed += 1
+    } else {
+        let _ = join_row(table, mut scan, mut t, pieces)?
+    }
+}
+
+priv fn start_lookup(
+    opened: OpenedIndexScan,
+    entries: OpenedEntries,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    context: builtins.Context,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let row_columns = reached_entry(opened, entries, state.scan)?.row_columns.to_vec()
+    if !gives_rows_once(opened) && state.seen.contains(row_columns) {
+        state.scan.passed += 1
+        return .Repeated
+    }
+    let key = opened.table.prefix.clone()
+    key.push_bytes(row_columns)
+    let offered = t.offer_scan(mut state.lookup_reader, storage.whole_row_span(key), false, sight, .None)?
+    let .Some(read) = offered else { return .MustWait }
+    state.lookups.push(Lookup { read, key })
+    state.scan.passed += 1
+    if gives_rows_once(opened) { return .LookedUp }
+    remember_row(mut state, move row_columns, context, .LookedUp)
+}
+
+priv fn take_entry_row(
+    opened: OpenedIndexScan,
+    entries: OpenedEntries,
+    cells: Vec<plan.EntryCell>,
+    mut state: IndexScanState,
+    context: builtins.Context,
+    mut batch: plan.Batch,
+) -> EntryStep fails { types.Damaged, storage.UnknownFormat } {
+    if !state.lookups.is_empty() { return .MustWait }
+    if gives_rows_once(opened) {
+        push_entry_cells(opened, entries, cells, reached_entry(opened, entries, state.scan)?, mut batch)?
+        batch.end_row()
+        state.scan.passed += 1
+        return .Given
+    }
+    let row_columns = reached_entry(opened, entries, state.scan)?.row_columns.to_vec()
+    if state.seen.contains(row_columns) {
+        state.scan.passed += 1
+        return .Repeated
+    }
+    push_entry_cells(opened, entries, cells, reached_entry(opened, entries, state.scan)?, mut batch)?
+    batch.end_row()
+    state.scan.passed += 1
+    remember_row(mut state, move row_columns, context, .Given)
+}
+
+priv fn gives_rows_once(opened: OpenedIndexScan) -> bool { opened.legs.len() == 1 }
+
+priv fn remember_row(
+    mut state: IndexScanState,
+    move row_columns: Vec<u8>,
+    context: builtins.Context,
+    move step: EntryStep,
+) -> EntryStep {
+    state.seen_bytes += row_columns.len() + SEEN_KEY_BYTES
+    let _ = state.seen.insert(move row_columns)
+    context.expect_room(state.seen_bytes) catch {
+        report => return .Refused(report),
+    }
+    step
+}
+
+priv fn reached_entry(opened: OpenedIndexScan, entries: OpenedEntries, scan: ScanState) -> storage.IndexEntry
+    fails { types.Damaged, storage.UnknownFormat }
+{
+    let at = scan.passed
+    storage.read_index_entry(
+        scan.entries.key(at), scan.entries.value(at), entries.prefix, entries.layout, opened.table.scan.layout,
+    )?
+}
+
+priv fn push_entry_cells(
+    opened: OpenedIndexScan,
+    entries: OpenedEntries,
+    cells: Vec<plan.EntryCell>,
+    entry: storage.IndexEntry,
+    mut batch: plan.Batch,
+) fails { types.Damaged } {
+    for at in 0..cells.len() {
+        match cells[at] {
+            .IndexKey(part) => push_key_cell(entry.index_columns, entries.layout.parts, part, mut batch)?,
+            .RowKey(part) => push_key_cell(entry.row_columns, opened.table.scan.layout.parts, part, mut batch)?,
+            .Included(place) => push_included_cell(opened.table.kinds[at], entry.included, place, mut batch)?,
+        }
+    }
+}
+
+priv fn push_key_cell(columns: [u8], parts: [storage.KeyPart], part: u64, mut batch: plan.Batch)
+    fails { types.Damaged }
+{
+    let start: u64 = 0
+    for at in 0..part { start = storage.skip_key_column(columns, start, parts[at].kind, parts[at].order)? }
+    let stored: Vec<u8> = []
+    let found = storage.read_key_column(columns, start, parts[part].kind, parts[part].order, mut stored)?
+    if found.is_null {
+        batch.values.push(.Null)
+    } else {
+        batch.values.push(types.Value.read(parts[part].kind, stored)?)
+    }
+}
+
+priv fn push_included_cell(kind: types.Kind, included: storage.Cells, place: u64, mut batch: plan.Batch)
+    fails { types.Damaged }
+{
+    let unread = included
+    for _ in 0..place { let _ = unread.next()? }
+    push_cell(kind, unread.next()? ?? .Null, mut batch)?
+}
+
+priv fn take_looked_up_row(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    lookup: Lookup,
+    mut batch: plan.Batch,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let .Some(row) = t.take_row(lookup.read, lookup.key)? else {
+        fail types.Damaged { reason: "an index entry names a missing row" }
+    }
+    let pieces = row.pieces.to_u64()
+    state.lookup_reader.saw(row.bytes.len() + pieces * (lookup.key.len() + ENTRY_ENDS_BYTES))
+    push_columns(row.bytes, opened.table.scan.columns, opened.table.kinds, state.scan.is_in_row_order, mut batch)?
+    push_stored_as(opened.table.scan, lookup.key, pieces, mut batch)
+    batch.end_row()
+    .Given
+}
+
+priv fn stop_index_scan(mut t: txn.ActiveTxn, state: IndexScanState) needs { storage.KvStore } {
+    stop_scan(mut t, state.scan)
+    for lookup in state.lookups { t.stop_read(lookup.read) }
+}
+
+priv fn held_by_index_scan(state: IndexScanState) -> u64 {
+    let held = entries_bytes(state.scan.entries) + state.seen_bytes
+    for lookup in state.lookups { held += lookup.key.len() }
+    held
+}
