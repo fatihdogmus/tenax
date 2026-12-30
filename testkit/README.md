@@ -591,7 +591,7 @@ testkit/out/testkit queries --tenax testkit/out/tenax --plain-tenax testkit/out/
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
-too much, without its names, numbers and values. The first case of each of the ten most frequent kinds is made smaller for up to a minute, as long as it still fails in the same way.
+too much, without its names, numbers and values. Of each of the ten most frequent kinds, the case with the fewest steps and the shortest text is made smaller for up to a minute, as long as it still fails in the same way.
 For each kind the command prints the script, what Tenax said, and the command that repeats it.
 
 | File in `testkit/out/queries/` (or `--out`) | Contents |
