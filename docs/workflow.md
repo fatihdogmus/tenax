@@ -36,8 +36,8 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 The files in `.github/workflows/` say what runs. These rules hold for them:
 
 * **Only GitHub-hosted runners.** The repository is public, so **never register a self-hosted runner on it**: pull requests from strangers could run code there.
-* **Everything runs on every push to a pull request or to `main`, in a small size:** type checks and lints, all Blood tests with fixed seeds, the milestone's regression tier, and the comparisons with real servers (PostgreSQL, FoundationDB, the drivers).
-* **Keep it short.** The slowest path decides how long a push takes. Put a new check into a short job, and what takes more than a minute into the nightly run, unless a decision record wants it on every push.
+* **Everything runs on every push to a pull request or to `main`,** as one run, CI: in a small size in its quick jobs, and in a large one in its [deep tests](#the-deep-tests). The quick jobs have type checks and lints, all Blood tests with fixed seeds, the milestone's regression tier, and the comparisons with real servers (PostgreSQL, FoundationDB, the drivers).
+* **Keep the quick jobs short,** so that a common mistake shows early. Put a new check into a short job, and what takes more than a minute into the deep tests, unless a decision record wants it in CI in its small size.
 * **No skipped tests.** CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([no skipped tests](choices.md#no-skipped-tests)).
 * **No statement goes backwards, and no change adds needless trips to FoundationDB** ([climbing with agents](testing.md#climbing-with-agents)). A change that makes statements pass also commits [their lists](../testkit/README.md#no-statement-goes-backwards).
 * **Builds:** `tenax` is built as it is shipped. `testkit` is a development build, because it mostly waits for servers and builds in less than half the time.
@@ -49,22 +49,21 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 
 **A piece goes through a pull request:**
 
-1. Push the branch `feature/NAME` and open the pull request as a draft as soon as the piece holds together. CI runs everything on it, simulations included, merged with `main`. If the branch conflicts with `main`, CI does not start at all: merge `main` into it first.
-2. If the change touches the store, transactions, the planner or a comparison with a real server, also start the large sizes: `gh workflow run nightly.yaml --ref feature/NAME`.
-3. Go on with the next work, and look at the results later. Repair a failure before anything else, with the one test that failed.
-4. When both runs pass, mark the pull request as ready. The main session reads the whole diff, and sends the piece back or merges it as one commit. Then the branch is deleted.
+1. Push the branch `feature/NAME` and open the pull request as a draft as soon as the piece holds together. CI runs everything on it, simulations and deep tests included, merged with `main`. If the branch conflicts with `main`, it does not start at all: merge `main` into it first. A later push cancels the older run and starts a new one, so push finished steps and not every small change.
+2. Go on with the next work, and look at the results later. Repair a failure before anything else, with the one test that failed.
+3. When the whole run passes, mark the pull request as ready. The main session reads the whole diff, and sends the piece back or merges it as one commit. Then the branch is deleted.
 
-A pull request that is based on another one names it, and is merged after it. A part counts as done, and is shown to the owner, only when CI and the nightly run pass on `main` with it.
+A pull request that is based on another one names it, and is merged after it. A part counts as done, and is shown to the owner, only when CI passes on `main` with it.
 
 A planted mistake that only a real server can show gets a branch and a draft of its own, which is closed and never merged.
 
-### The nightly run
+### The deep tests
 
-`.github/workflows/nightly.yaml` runs the large sizes every night on `main`, or by hand on any branch with `gh workflow run nightly.yaml --ref BRANCH`.
+`.github/workflows/deep.yaml` holds the large sizes. It is a part of every CI run, and starts once the programs are built.
 
-* The number of the run is the seed, so every night draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again.
-* All Blood tests run again [with new seeds](testing.md#new-seeds-every-night). If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
-* A failure found at night gets a regression test like any other bug. Do not start the run again until it passes.
+* The number of the run is the seed, so every run draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again. `gh workflow run ci.yaml --ref BRANCH` draws once more for the same commit.
+* All Blood tests run again [with new seeds](testing.md#new-seeds-in-every-run). If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
+* A failure may come from new input and not from the change that was pushed. It gets a regression test like any other bug. Do not start the run again until it passes.
 
 ### Before each milestone gate
 
