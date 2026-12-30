@@ -958,6 +958,9 @@ only one can have. Meanwhile one SQL client adds and drops a column, a unique in
 At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated,
 if any pause is longer than the default of `tenax.queue_timeout`, or if no commit of the whole run was left in doubt.
 
+A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The nightly run uploads them. They say what the cluster did
+during a long pause.
+
 ### The flood
 
 Many more clients than the servers can serve at once write and sleep, and then every process of FoundationDB stands still for some seconds. Nobody helps
