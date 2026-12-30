@@ -21,4 +21,4 @@
 * [x] The metamorphic planner properties of [5.1](milestone-5.1.md) hold for joins, grouping and subqueries too, and every kind of join gives the same rows for the same query.
 * [x] `std.Tape`-shrunk differential fuzzing extended to joins, aggregates, and subqueries runs clean against the oracle.
 * [x] No plan fails where the [plain plan](../execution.md#expressions-that-can-fail) of the same query succeeds for every order of its rows, for generated queries whose data holds values that cannot be converted. The [fixed cases](../testing.md#generated-sql) give PostgreSQL's answers. The check fails when a condition that can fail is moved below a join.
-* [ ] A join that finds many rows by an index waits in one task, and its trips to FoundationDB do not grow with each single row.
+* [x] A join that finds many rows by an index waits in one task, and its trips to FoundationDB do not grow with each single row.
