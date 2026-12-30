@@ -3,6 +3,7 @@ status: accepted
 date: 2026-12-24
 decision-makers: owner
 amends: ADR-0029 (which error a query reports when its plan decides)
+amended-by: ADR-0080
 ---
 
 # ADR-0073: The planner never causes an error that the query as written does not have

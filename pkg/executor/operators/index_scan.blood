@@ -26,6 +26,8 @@ priv struct IndexScanState {
     seen: std.BTreeSet<Vec<u8>>
     seen_bytes: u64 = 0
     trouble: Option<wire.Report> = .None
+    gathers_in_key_order: bool = false
+    has_gathered: bool = false
 }
 
 priv struct Lookup {
@@ -69,6 +71,7 @@ priv fn open_index_scan(scan: plan.IndexScan, limit_above: Option<u64>, mut run:
         scan: ranges,
         lookup_reader: txn.QueueReader.new(queue),
         seen: std.BTreeSet.new(),
+        gathers_in_key_order: scan.in_key_order,
     })
     let legs: Vec<OpenedLeg> = []
     let leg_of_range: Vec<u64> = []
@@ -85,7 +88,7 @@ priv fn opened_leg(scan: plan.IndexScan, leg: plan.IndexLeg) -> OpenedLeg {
     let prefix: Vec<u8> = []
     storage.push_index_prefix(mut prefix, place)
     let entries = OpenedEntries { prefix, layout: layout.clone() }
-    if scan.looks_up_rows || scan.stored_as is .Some(_) { return .Lookups(entries) }
+    if scan.in_key_order || scan.looks_up_rows || scan.stored_as is .Some(_) { return .Lookups(entries) }
     let cells: Vec<plan.EntryCell> = []
     for column in scan.columns {
         let .Some(cell) = plan.entry_cell(layout, scan.layout, column.column) else { return .Lookups(entries) }
@@ -149,7 +152,9 @@ priv fn next_index_step(
     let is_behind = pending < std.num.min(rows_to_take(batch, most, sizes), sizes.reads_at_once)
     if is_behind && state.trouble is .None {
         let demand = entry_demand(batch, pending, most, needed, sizes)
-        let step = take_entry(opened, mut state, mut t, sight, demand, sizes, context, mut batch) catch {
+        let step = take_next_entry(
+            opened, mut state, mut t, sight, demand, sizes, context, mut batch,
+        ) catch {
             types.Damaged { reason } => EntryStep.Refused(damaged_data(reason)),
             storage.UnknownFormat { place, version } => EntryStep.Refused(unknown_format(place, version)),
             _ => ?,
@@ -195,6 +200,128 @@ priv fn take_entry(
         .Lookups(entries) => start_lookup(opened, entries, mut state, mut t, sight, context)?,
         .Entries { entries, cells } => take_entry_row(opened, entries, cells, mut state, context, mut batch)?,
     }
+}
+
+priv fn take_next_entry(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    demand: EntryDemand,
+    sizes: Sizes,
+    context: builtins.Context,
+    mut batch: plan.Batch,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    if state.gathers_in_key_order {
+        next_key_ordered_step(opened, mut state, mut t, sight, demand, sizes, context)?
+    } else {
+        take_entry(opened, mut state, mut t, sight, demand, sizes, context, mut batch)?
+    }
+}
+
+priv fn next_key_ordered_step(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    demand: EntryDemand,
+    sizes: Sizes,
+    context: builtins.Context,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    if !state.has_gathered {
+        let gathered = gather_entry(opened, mut state, mut t, sight, demand, sizes, context)?
+        match move gathered {
+            .Over => {
+                state.has_gathered = true
+                state.scan.entries = storage.Rows {}
+            },
+            other => return other,
+        }
+    }
+    start_key_lookup(opened, mut state, mut t, sight)?
+}
+
+priv fn gather_entry(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+    demand: EntryDemand,
+    sizes: Sizes,
+    context: builtins.Context,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    if !reach_entry(opened.table, mut state.scan, mut t, sight, demand, sizes)? { return .Over }
+    let range = place_of_range(opened.table.scan, state.scan.begun_ranges - state.scan.ahead.len() - 1)
+    match opened.legs[opened.leg_of_range[range]] {
+        .Rows => gather_table_row(opened, mut state, mut t, context)?,
+        .Lookups(entries) => gather_index_entry(opened, entries, mut state, context)?,
+        .Entries { entries, .. } => gather_index_entry(opened, entries, mut state, context)?,
+    }
+}
+
+priv fn gather_table_row(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let row_columns = key_columns(opened.table, state.scan.entries.key(state.scan.passed))?
+    let step = keep_gathered_key(mut state, move row_columns, context)
+    if step is .Refused(_) { return step }
+    pass_table_row(opened.table, mut state.scan, mut t)?
+    step
+}
+
+priv fn gather_index_entry(
+    opened: OpenedIndexScan,
+    entries: OpenedEntries,
+    mut state: IndexScanState,
+    context: builtins.Context,
+) -> EntryStep fails { types.Damaged, storage.UnknownFormat } {
+    let row_columns = reached_entry(opened, entries, state.scan)?.row_columns.to_vec()
+    state.scan.passed += 1
+    keep_gathered_key(mut state, move row_columns, context)
+}
+
+priv fn keep_gathered_key(
+    mut state: IndexScanState,
+    move row_columns: Vec<u8>,
+    context: builtins.Context,
+) -> EntryStep {
+    if state.seen.contains(row_columns) { return .Repeated }
+    remember_row(mut state, move row_columns, context, .Repeated)
+}
+
+priv fn start_key_lookup(
+    opened: OpenedIndexScan,
+    mut state: IndexScanState,
+    mut t: txn.ActiveTxn,
+    sight: txn.Sight,
+) -> EntryStep
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let .Some(row_columns) = state.seen.first_cloned() else { return .Over }
+    let key = opened.table.prefix.clone()
+    key.push_bytes(row_columns)
+    let offered = t.offer_scan(mut state.lookup_reader, storage.whole_row_span(key), false, sight, .None)?
+    let .Some(read) = offered else { return .MustWait }
+    let _ = state.seen.pop_first()
+    state.seen_bytes -= row_columns.len() + SEEN_KEY_BYTES
+    state.lookups.push(Lookup { read, key })
+    .LookedUp
 }
 
 priv fn take_table_row(

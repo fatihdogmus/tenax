@@ -134,6 +134,7 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
 - [0053](docs/decisions/0053-bounded-statement-queue.md) Statements wait in one short queue before they touch the database
 - [0057](docs/decisions/0057-one-read-queue-per-statement.md) All reads of a statement go through one queue with a memory limit
 - [0073](docs/decisions/0073-the-planner-causes-no-errors.md) The planner never causes an error that the query as written does not have
+- [0080](docs/decisions/0080-no-row-order-without-order-by.md) Without `ORDER BY` a query promises no row order, so the planner may choose any
 
 **FoundationDB client**
 
