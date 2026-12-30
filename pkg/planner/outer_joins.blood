@@ -78,15 +78,31 @@ priv fn reduced_sources(
     mut context: builtins.Context,
 ) -> Vec<plan.Source> needs { types.Zones, types.StopSign } {
     if context.plan_rules.is_plain || !query_reaches_outer_join(query) { return query.sources.clone() }
-    let known = row_sources(query.sources, query.filter, query.subqueries, parameters, mut context)
+    let known = query_row_sources(query, parameters, mut context)
     let needed = columns_the_filter_needs(filtering, known)
     let keeps_order = context.plan_rules.keeps_order
     [with_fewer_outer_joins(source, needed, keeps_order, known, false) for source in query.sources]
 }
 
-priv fn has_outer_join_in_reach(query: plan.Query) -> bool {
-    query_reaches_outer_join(query)
-        || query.subqueries.any({ subquery => query_reaches_outer_join(subquery.query) })
+priv fn holds_outer_join(query: plan.Query) -> bool {
+    query.sources.any({ source => source_holds_outer_join(source) })
+        || query.subqueries.any({ subquery => holds_outer_join(subquery.query) })
+        || query.recursive_union.any({ recursive =>
+            holds_outer_join(recursive.first) || holds_outer_join(recursive.recursive)
+        })
+        || query.shared.any({ shared => shared.body is .Query(item) && holds_outer_join(item) })
+}
+
+priv fn source_holds_outer_join(source: plan.Source) -> bool {
+    match source {
+        .Join(join) => {
+            join.kind is .Left || join.kind is .Full || source_holds_outer_join(join.left)
+                || source_holds_outer_join(join.right)
+        },
+        .Query(nested) => holds_outer_join(nested.query),
+        .SetOperation(set) => holds_outer_join(set.left) || holds_outer_join(set.right),
+        .Table(_) | .Values(_) | .Function(_) | .Sequence(_) => false,
+    }
 }
 
 priv fn with_joined_parts(
@@ -94,18 +110,33 @@ priv fn with_joined_parts(
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> plan.Query needs { types.Zones, types.StopSign } {
-    let known = row_sources(query.sources, query.filter, query.subqueries, parameters, mut context)
+    let known = row_sources(
+        query.sources, query.filter, query.subqueries, parameters, mut context, query.joined_to
+    )
     let is_alone = reads_only_one_relation(query, known)
     let sources = [with_joined_queries(source, is_alone) for source in query.sources]
     let subqueries: Vec<plan.Subquery> = []
     for subquery in query.subqueries {
-        let reduced = if known.joined_members.contains(subquery.number) && is_simple_subquery(subquery.query) {
+        let reduced = if !known.joined_members.contains(subquery.number) {
+            subquery.clone()
+        } else if is_simple_subquery(subquery.query) {
             reduced_member(subquery, parameters, mut context)
         } else {
-            subquery.clone()
+            with_compared_parts_inside(subquery)
         }
         reduced.query.is_joined = known.joined_subqueries.contains(subquery.number)
             && (subquery.kind is .Exists || is_simple_subquery(subquery.query))
+        reduced.query.asker_columns = if subquery.kind is .Exists && !reduced.query.is_joined
+            && holds_outer_join(subquery.query) {
+            columns_read_from_asker(subquery, query)
+        } else {
+            []
+        }
+        reduced.query.joined_to = if subquery.kind is .Exists && reduced.query.is_joined {
+            .Some(known.joined_to(subquery.number))
+        } else {
+            .None
+        }
         subqueries.push(reduced)
     }
     plan.Query { sources, subqueries, ..query.clone() }
@@ -160,30 +191,34 @@ priv fn without_unread_full_join(
     let known = row_sources(query.sources, query.filter, query.subqueries, parameters, mut context)
     if !reads_only_one_relation(query, known) { return query.clone() }
     let sources: Vec<plan.Source> = []
-    for source in query.sources { sources.push(source_without_unread_full_join(source, parameters, mut context)?) }
+    for source in query.sources {
+        sources.push(source_without_unread_full_join(source, query.subqueries, parameters, mut context)?)
+    }
     plan.Query { sources, ..query.clone() }
 }
 
 priv fn source_without_unread_full_join(
     source: plan.Source,
+    subqueries: Vec<plan.Subquery>,
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> plan.Source needs { types.Zones, types.StopSign } fails { wire.Report } {
     match source {
         .Join(join) if join.kind is .Inner => plan.Source.Join(plan.JoinSource {
-            left: source_without_unread_full_join(join.left, parameters, mut context)?,
-            right: source_without_unread_full_join(join.right, parameters, mut context)?,
+            left: source_without_unread_full_join(join.left, subqueries, parameters, mut context)?,
+            right: source_without_unread_full_join(join.right, subqueries, parameters, mut context)?,
             ..join.clone()
         }),
         .Join(join) if join.kind is .Full => {
             let _ = with_simplified_conditions(source, parameters, mut context)?
+            if join.condition is .Some(on) { plan_clause_subqueries(on, subqueries, parameters, mut context)? }
             plan.Source.Join(plan.JoinSource { condition: .None, ..join.clone() })
         },
         .Query(nested) if is_simple_subquery(nested.query) => {
             let query = without_unread_full_join(nested.query, parameters, mut context)?
             plan.Source.Query(plan.QuerySource { query, ..nested.clone() })
         },
-        .Query(nested) if query_reaches_outer_join(nested.query) => {
+        .Query(nested) if !(nested.query.pull_up is .Materialized) && holds_outer_join(nested.query) => {
             plan.Source.Values(plan.ValuesSource { numbers: nested.numbers.clone(), rows: [] })
         },
         _ => source.clone(),
@@ -203,6 +238,19 @@ priv fn reduced_member(
     let reduced = with_fewer_outer_joins(source, needed, context.plan_rules.keeps_order, known, false)
     let .Query(nested) = reduced else { return subquery.clone() }
     plan.Subquery { query: nested.query.clone(), ..subquery.clone() }
+}
+
+priv fn with_compared_parts_inside(subquery: plan.Subquery) -> plan.Subquery {
+    let .Some(comparison) = subquery.comparison else { return subquery.clone() }
+    if !holds_outer_join(subquery.query) { return subquery.clone() }
+    let numbers = [target.number for target in subquery.query.targets if !target.is_hidden]
+    let member = subquery.clone()
+    member.query.tested.append_move([
+        part.clone() for part in top_parts(comparison)
+        if reads_only(part, numbers) && expression_subquery_numbers(part).is_empty()
+            && may_enter_query(part, subquery.query)
+    ])
+    member
 }
 
 priv fn with_weaker_kind(
@@ -248,6 +296,8 @@ priv struct RowSources {
     needed_in_on: Vec<NeededInOn> = []
     nullable_here: Vec<u32> = []
     nullable_in_pulled_up: Vec<u32> = []
+    tested: Vec<plan.Expression> = []
+    level: Vec<u32> = []
 }
 
 priv struct NeededInOn {
@@ -264,6 +314,7 @@ priv struct PulledUpColumn {
 priv struct JoinedExists {
     number: u32
     needed: Vec<u32>
+    reachable: Vec<u32>
 }
 
 priv struct JoinedSubqueries {
@@ -286,26 +337,52 @@ priv fn row_sources(
     subqueries: Vec<plan.Subquery>,
     parameters: plan.ValueList,
     mut context: builtins.Context,
+    joined_to: Option<plan.JoinedTo> = .None,
 ) -> RowSources needs { types.Zones, types.StopSign } {
     let known = RowSources { subqueries: subqueries.clone() }
-    if !has_outer_join_in_reach(plan.Query { sources: sources.clone(), subqueries: subqueries.clone() }) { return known }
+    if !holds_outer_join(plan.Query { sources: sources.clone(), subqueries: subqueries.clone() }) { return known }
     let scope: Vec<u32> = []
     for source in sources {
         add_relations(source, parameters, mut context, mut known)
         add_nullable_columns(source, false, mut known.nullable_here)
         scope.append_move(source_numbers(source))
     }
+    known.level = scope.clone()
+    if joined_to is .Some(above) { known.level.append_move(above.level.clone()) }
     let found = JoinedSubqueries {}
     if filter is .Some(written) {
-        add_joined_subqueries(written, scope, scope, known, parameters, mut context, mut found)
+        add_joined_subqueries(written, known.level, scope, known, parameters, mut context, mut found)
+        if joined_to is .Some(above) {
+            add_joined_subqueries(written, known.level, above.reachable, known, parameters, mut context, mut found)
+        }
+    }
+    known.needed_by_joined = found.needed(known)
+    for source in sources {
+        add_joined_subqueries_of_on(source, known.level, known, parameters, mut context, mut found)
     }
     known.joined_subqueries = found.numbers()
-    known.needed_by_joined = found.needed(known)
-    for source in sources { add_joined_subqueries_of_on(source, scope, known, parameters, mut context, mut found) }
     known.joined_exists = found.exists
     known.joined_members = found.members
     known.needed_in_on = found.in_on
     known
+}
+
+priv fn query_row_sources(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> RowSources needs { types.Zones, types.StopSign } {
+    let known = row_sources(
+        query.sources, query.filter, query.subqueries, parameters, mut context, query.joined_to
+    )
+    known.tested = conditions_on_rows(query, parameters, mut context)
+    known
+}
+
+priv fn RowSources.joined_to(known: RowSources, number: u32) -> plan.JoinedTo {
+    let place = known.joined_exists.find_index({ exists => exists.number == number })
+    let reachable: Vec<u32> = if place is .Some(at) { known.joined_exists[at].reachable.clone() } else { [] }
+    plan.JoinedTo { level: known.level.clone(), reachable }
 }
 
 priv fn JoinedSubqueries.needed(found: JoinedSubqueries, known: RowSources) -> Vec<u32> {
@@ -381,12 +458,7 @@ priv fn add_pulled_up_relations(
     if is_of_one_relation { known.leaves[first].append_move(nested.numbers.clone()) }
     for target in query.targets {
         if target.is_hidden { continue }
-        let held = context.held
-        let value = match try simplified(target.value, parameters, mut context) {
-            .Ok(found) => found.clone(),
-            .Err(_) => target.value.clone(),
-        }
-        context.held = held
+        let value = simplified_if_possible(target.value, parameters, mut context)
         known.pulled_up.push(PulledUpColumn { number: target.number, value, is_of_one_relation })
     }
 }
@@ -414,6 +486,7 @@ priv fn add_joined_subqueries_of_on(
     found.in_on.push(NeededInOn { right_side: source_numbers(join.right), needed: own.needed(seen) })
     found.exists.append_move(own.exists)
     found.members.append_move(own.members)
+    found.denied.append_move(own.denied)
 }
 
 priv fn add_joined_subqueries(
@@ -436,7 +509,9 @@ priv fn add_joined_subqueries(
             let subquery = known.subqueries[at]
             if subquery.kind is .Any && is_joined_member(subquery, scope, reachable) { found.members.push(number) }
             let needed = columns_a_joined_exists_needs(subquery, scope, reachable, known, parameters, mut context)
-            if needed is .Some(numbers) { found.exists.push(JoinedExists { number, needed: numbers.clone() }) }
+            if needed is .Some(numbers) {
+                found.exists.push(JoinedExists { number, needed: numbers.clone(), reachable: reachable.clone() })
+            }
         },
         .Not { operand: .Subquery { number, .. }, .. } => {
             let .Some(at) = known.subqueries.find_index({ subquery => subquery.number == number }) else { return }
@@ -512,11 +587,13 @@ priv fn numbers_outside(
 }
 
 priv fn columns_the_filter_needs(filtering: Filtering, known: RowSources) -> Vec<u32> {
-    match filtering {
+    let needed: Vec<u32> = match filtering {
         .KeepsAll => [],
-        .KeepsNone => known.needed_by_joined.clone(),
+        .KeepsNone => return known.needed_by_joined.clone(),
         .Checks(condition) => columns_that_reject_null(condition, known),
     }
+    for part in known.tested { needed.append_move(columns_that_reject_null(part, known)) }
+    needed
 }
 
 priv fn columns_that_reject_null(condition: plan.Expression, known: RowSources) -> Vec<u32> {

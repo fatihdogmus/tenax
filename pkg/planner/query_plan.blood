@@ -203,7 +203,7 @@ priv fn planned_below(
     }
     let before = context.plan_rules
     context.plan_rules = rules_within(query, before)
-    let planned = if !context.plan_rules.is_plain && has_outer_join_in_reach(query) {
+    let planned = if !context.plan_rules.is_plain && holds_outer_join(query) {
         try planned_rows(with_joined_parts(query, parameters, mut context), columns, parameters, mut context)
     } else {
         try planned_rows(query, columns, parameters, mut context)
@@ -219,7 +219,15 @@ priv fn planned_rows(
     mut context: builtins.Context,
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
     let calls = simplified_aggregates(query.aggregates, parameters, mut context)?
-    let filtering = where_filtering(query.filter, never_null_numbers(query.sources), parameters, mut context)?
+    let of_where = where_filtering(query.filter, never_null_numbers(query.sources), parameters, mut context)?
+    let is_rejected = !context.plan_rules.is_plain
+        && conditions_on_rows(query, parameters, mut context).any({ part => truth_of_expression(part) is .Known(false) })
+    if is_rejected && of_where is .Checks(condition) {
+        for subquery in selected_subqueries(condition, query.subqueries) {
+            let _ = planned_subquery_item(subquery, parameters, mut context)?
+        }
+    }
+    let filtering = if is_rejected { Filtering.KeepsNone } else { of_where }
     let offset = bound_expression(query.offset, parameters, mut context)?
     let count = bound_expression(query.limit, parameters, mut context)?
     if query.locking is .Some(locking) {
@@ -235,12 +243,18 @@ priv fn planned_rows(
         fail planner_unsupported("a subquery in LIMIT or OFFSET with row locking", .None)
     }
     let most = rows_needed(count, offset)
-    let below = if limit_subqueries.is_empty() && !(filtering is .KeepsNone) {
-        rows_below_sorting(query, columns, move calls, move filtering, parameters, mut context)?
+    let is_one_refused_group = is_rejected && !query.tested.is_empty() && query.groups.is_empty()
+        && !query.aggregates.is_empty()
+    let changed: Option<plan.Query> = if is_one_refused_group {
+        .Some(plan.Query { having: .Some(truth_expression(.Some(false), .None)), ..query.clone() })
     } else {
-        let read = if filtering is .KeepsNone { unread_query(query, parameters, mut context)? } else { query.clone() }
-        let reduced = plan.Query { subqueries: without_subqueries(read.subqueries, limit_subqueries), ..read }
-        rows_below_sorting(reduced, columns, move calls, move filtering, parameters, mut context)?
+        with_tested_sources(query, filtering, parameters, mut context)
+    }
+    let below = match changed {
+        .Some(tested) => rows_as_read(
+            tested, columns, move calls, move filtering, limit_subqueries, parameters, mut context
+        )?,
+        .None => rows_as_read(query, columns, move calls, move filtering, limit_subqueries, parameters, mut context)?,
     }
     if query.locking is .Some(locking) {
         return plan_locked(below, query, columns, locking, count, offset, most)
@@ -269,6 +283,23 @@ priv fn planned_rows(
     plan.Operator.Limit(plan.Limit { below: rows, count, offset })
 }
 
+priv fn rows_as_read(
+    query: plan.Query,
+    columns: Vec<plan.Computed>,
+    move calls: Vec<plan.AggregateCall>,
+    move filtering: Filtering,
+    limit_subqueries: Vec<plan.Subquery>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> RowsBelow needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if limit_subqueries.is_empty() && !(filtering is .KeepsNone) {
+        return rows_below_sorting(query, columns, move calls, move filtering, parameters, mut context)?
+    }
+    let read = if filtering is .KeepsNone { unread_query(query, parameters, mut context)? } else { query.clone() }
+    let reduced = plan.Query { subqueries: without_subqueries(read.subqueries, limit_subqueries), ..read }
+    rows_below_sorting(reduced, columns, move calls, move filtering, parameters, mut context)?
+}
+
 priv fn rows_below_sorting(
     query: plan.Query,
     columns: Vec<plan.Computed>,
@@ -281,7 +312,7 @@ priv fn rows_below_sorting(
     let having = simplified_having(query.having, parameters, mut context)?
     let is_grouped = !calls.is_empty() || !groups.is_empty()
     if !is_grouped && having is .Some(condition) {
-        return one_group_of_unread_rows(query, columns, condition, parameters, mut context)?
+        return one_group_of_unread_rows(query, columns, condition, move filtering, parameters, mut context)?
     }
     let is_plain = !is_grouped && !query.is_distinct && query.distinct_on.is_empty() && query.subqueries.is_empty()
     if is_plain && query.sources.len() == 1 && query.sources[0] is .Table(table) && table.children.is_empty() {
@@ -302,8 +333,7 @@ priv fn rows_below_sorting(
                 table_rows(table, move needed, move filtering, base_subqueries, parameters, mut context)?
             },
             .Join(_) => join_tree_plan(
-                query.sources[0], columns, groups, calls, query.filter, move filtering, base_subqueries,
-                query.subqueries, parameters, query.has_lateral, mut context
+                query, columns, groups, calls, move filtering, base_subqueries, parameters, mut context
             )?,
             _ => {
                 let sources = reduced_sources(query, filtering, parameters, mut context)
@@ -333,8 +363,30 @@ priv fn plan_unread_subqueries(
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let known = row_sources(
+        query.sources, query.filter, query.subqueries, parameters, mut context, query.joined_to
+    )
     for subquery in query.subqueries {
-        if subquery.query.is_joined && query_reaches_outer_join(subquery.query) {
+        let is_read = subquery.query.is_joined || known.joined_members.contains(subquery.number)
+        if is_read && holds_outer_join(subquery.query) {
+            let _ = planned_subquery_item(subquery, parameters, mut context)?
+        }
+    }
+    if query.filter is .Some(.And { parts, at: .None }) {
+        for clause in parts { plan_clause_subqueries(clause, query.subqueries, parameters, mut context)? }
+    }
+}
+
+priv fn plan_clause_subqueries(
+    clause: plan.Expression,
+    subqueries: Vec<plan.Subquery>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if expression_subquery_numbers(clause).is_empty() { return }
+    let kept = as_condition(simplified_if_possible(clause, parameters, mut context))
+    for subquery in selected_subqueries(kept, subqueries) {
+        if holds_outer_join(subquery.query) {
             let _ = planned_subquery_item(subquery, parameters, mut context)?
         }
     }
@@ -344,9 +396,14 @@ priv fn one_group_of_unread_rows(
     query: plan.Query,
     columns: Vec<plan.Computed>,
     having: plan.Expression,
+    move filtering: Filtering,
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> RowsBelow needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if holds_outer_join(query) {
+        let unread = plan.Query { having: .None, ..query.clone() }
+        let _ = rows_below_sorting(unread, [], [], move filtering, parameters, mut context)?
+    }
     let kept = Filtering.Checks(having.clone())
     let subqueries = subqueries_of_targets(query.subqueries, columns, kept)
     let one_row = plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] })
@@ -456,7 +513,7 @@ priv fn joined_rows(
     let never_null_above = if is_plain {
         []
     } else {
-        let known = row_sources(query.sources, query.filter, query.subqueries, parameters, mut context)
+        let known = query_row_sources(query, parameters, mut context)
         columns_the_filter_needs(filtering, known)
     }
     let parts: Vec<plan.Expression> = []

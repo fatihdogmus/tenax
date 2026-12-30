@@ -17,7 +17,7 @@
 
 ## Exit criteria
 
-* [ ] In the core files about joins, aggregates, subqueries, `WITH` and set operations, every core statement passes in order-aware mode that needs only features built by now, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
+* [x] In the core files about joins, aggregates, subqueries, `WITH` and set operations, every core statement passes in order-aware mode that needs only features built by now, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
 * [ ] The metamorphic planner properties of [5.1](milestone-5.1.md) hold for joins, grouping and subqueries too, and every kind of join gives the same rows for the same query.
 * [ ] `std.Tape`-shrunk differential fuzzing extended to joins, aggregates, and subqueries runs clean against the oracle.
 * [x] No plan fails where the [plain plan](../execution.md#expressions-that-can-fail) of the same query succeeds, for generated queries whose data holds values that cannot be converted. The [fixed cases](../testing.md#generated-sql) give PostgreSQL's answers. The check fails when a condition that can fail is moved below a join.
