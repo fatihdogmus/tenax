@@ -18,6 +18,10 @@ priv const INDEX_READS_NULLS: str = "a range of NULL gives rows"
 priv const INDEX_READS_INTERVAL: str = "a range between two values gives rows"
 priv const INDEX_READS_TAKEN_BACK: str = "a savepoint took back changes before the scan"
 priv const INDEX_READS_MIXED: str = "stored rows and rows of the transaction come together"
+priv const INDEX_READS_KEY_ORDER: str = "a scan in key order gives rows in another order than the index"
+priv const INDEX_READS_KEY_ORDER_REPEATED: str = "two legs reach the same row in key order"
+priv const INDEX_READS_KEY_ORDER_MANY: str = "a scan in key order gathers more rows than one batch or one read"
+priv const INDEX_READS_KEY_ORDER_ROWS: str = "a leg over the rows takes part in key order"
 
 priv struct RangeEdge {
     cell: IdxpCell
@@ -41,6 +45,7 @@ priv struct ReadLeg {
 priv struct IndexReading {
     legs: Vec<ReadLeg>
     columns: Vec<u16>
+    in_key_order: bool
     is_reverse: bool
     looks_up_rows: bool
 }
@@ -223,7 +228,9 @@ priv fn draw_index_reading(mut tape: std.Tape, table: IdxpTable) -> IndexReading
     let count = if tape.bool() { 1 } else { 2 + tape.pick(2) }
     let legs: Vec<ReadLeg> = [draw_read_leg(mut tape, table, count > 1) for _ in 0..count]
     let columns: Vec<u16> = [1 + tape.pick(3).to_u16() for _ in 0..1 + tape.pick(3)]
-    IndexReading { legs, columns, is_reverse: tape.bool(), looks_up_rows: tape.pick(3) == 0 }
+    let in_key_order = tape.pick(3) == 0
+    let is_reverse = if in_key_order { false } else { tape.bool() }
+    IndexReading { legs, columns, in_key_order, is_reverse, looks_up_rows: tape.pick(3) == 0 }
 }
 
 priv fn operator_of_reading(table: IdxpTable, reading: IndexReading) -> plan.Operator {
@@ -247,6 +254,7 @@ priv fn operator_of_reading(table: IdxpTable, reading: IndexReading) -> plan.Ope
         legs,
         columns,
         is_reverse: reading.is_reverse,
+        in_key_order: reading.in_key_order,
         looks_up_rows: reading.looks_up_rows,
     })
 }
@@ -311,6 +319,25 @@ priv fn each_once(rows: Vec<Vec<IdxpCell>>) -> Vec<Vec<IdxpCell>> {
     once
 }
 
+priv fn by_table_key(rows: Vec<Vec<IdxpCell>>) -> Vec<Vec<IdxpCell>> {
+    let parts = table_layout().parts.clone()
+    let ordered: Vec<Vec<IdxpCell>> = []
+    for row in rows { ordered.push(row.clone()) }
+    ordered.sort_by { one, other => compare_in_index(parts, one, other) }
+    ordered
+}
+
+priv fn two_legs_reach_row(reading: IndexReading, rows: Vec<Vec<IdxpCell>>) -> bool {
+    for row in rows {
+        let legs: u64 = 0
+        for leg in reading.legs {
+            if leg.ranges.any({ range => is_in_range(range, row) }) { legs += 1 }
+        }
+        if legs > 1 { return true }
+    }
+    false
+}
+
 priv fn columns_of_rows(rows: Vec<Vec<IdxpCell>>, columns: Vec<u16>) -> Vec<Vec<IdxpCell>> {
     let shown: Vec<Vec<IdxpCell>> = []
     for row in rows { shown.push([row[column.to_u64() - 1].clone() for column in columns]) }
@@ -359,9 +386,11 @@ priv fn note_index_goals(
     rows: Vec<Vec<IdxpCell>>,
     stored: Vec<Vec<IdxpCell>>,
     row_limits: storage.FormatLimits,
+    sizes: Sizes,
 ) {
     let found = rows_reached(reading, rows)
     let once = each_once(found)
+    let ordered = by_table_key(once)
     let columns: Vec<plan.TableColumn> = [
         plan.TableColumn { number: 1, column, type: INT4_TYPE } for column in reading.columns
     ]
@@ -380,6 +409,7 @@ priv fn note_index_goals(
         let _ = reached.sometimes(INDEX_READS_INTERVAL, has_both)
         let .Some(index) = leg.index else {
             let _ = reached.sometimes(INDEX_READS_OVER_ROWS, true)
+            let _ = reached.sometimes(INDEX_READS_KEY_ORDER_ROWS, reading.in_key_order)
             continue
         }
         let is_held = plan.index_holds(index.layout, table_layout(), columns)
@@ -405,6 +435,10 @@ priv fn note_index_goals(
     let _ = reached.sometimes(INDEX_READS_MIXED, old > 0 && old < once.len())
     let _ = reached.sometimes(INDEX_READS_REPEATED, once.len() < found.len())
     let _ = reached.sometimes(INDEX_READS_BACKWARDS, reading.is_reverse && once.len() > 1)
+    let _ = reached.sometimes(INDEX_READS_KEY_ORDER, reading.in_key_order && once.len() > 1 && ordered != once)
+    let _ = reached.sometimes(INDEX_READS_KEY_ORDER_REPEATED, reading.in_key_order && two_legs_reach_row(reading, once))
+    let _ = reached.sometimes(INDEX_READS_KEY_ORDER_MANY,
+        reading.in_key_order && (once.len() > sizes.batch_rows || once.len() > sizes.reads_at_once))
 }
 
 priv fn stored_first_rows(mut tape: std.Tape, table: IdxpTable, sizes: Sizes, renewals: txn.Renewals) -> Vec<Vec<IdxpCell>>
@@ -449,7 +483,9 @@ priv fn index_reads_trial(mut tape: std.Tape, mut reached: verify.ReachTracker) 
         }
         for _ in 0..INDEX_READS_PER_TRIAL {
             let reading = draw_index_reading(mut tape, table)
-            let wanted = columns_of_rows(each_once(rows_reached(reading, rows)), reading.columns)
+            let reached_rows = each_once(rows_reached(reading, rows))
+            let wanted_rows = if reading.in_key_order { by_table_key(reached_rows) } else { reached_rows }
+            let wanted = columns_of_rows(wanted_rows, reading.columns)
             let sizes = draw_sizes(mut tape)
             let given = rows_of_operator(operator_of_reading(table, reading), sizes, draw_splits(mut tape), mut t)?
             if given != wanted {
@@ -458,18 +494,19 @@ priv fn index_reads_trial(mut tape: std.Tape, mut reached: verify.ReachTracker) 
                 tape.show("given", given)
                 return false
             }
-            note_index_goals(mut reached, table, reading, rows, stored, written.row_limits)
+            note_index_goals(mut reached, table, reading, rows, stored, written.row_limits, sizes)
         }
         true
     }
 }
 
-test "an index scan gives the rows of its drawn ranges once each, in the order of the index, whatever the sizes are" {
+test "an index scan gives the rows of its drawn ranges once each, in index order or key order, whatever the sizes are" {
     let reached = verify.ReachTracker.new()
     for goal in [
         INDEX_READS_BACKWARDS, INDEX_READS_ALONE, INDEX_READS_INCLUDED, INDEX_READS_NOT_HELD, INDEX_READS_REPEATED,
         INDEX_READS_OVER_ROWS, INDEX_READS_PIECES, INDEX_READS_ZEROS, INDEX_READS_NULLS, INDEX_READS_INTERVAL,
-        INDEX_READS_TAKEN_BACK, INDEX_READS_MIXED,
+        INDEX_READS_TAKEN_BACK, INDEX_READS_MIXED, INDEX_READS_KEY_ORDER, INDEX_READS_KEY_ORDER_REPEATED,
+        INDEX_READS_KEY_ORDER_MANY, INDEX_READS_KEY_ORDER_ROWS,
     ] {
         reached.expect(.Sometimes, goal)
     }
