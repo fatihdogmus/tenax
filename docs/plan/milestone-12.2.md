@@ -3,7 +3,7 @@
 [Back to Milestone 12](milestone-12.md)
 
 * **Triggers** (`BEFORE`/`AFTER`, `ROW`/`STATEMENT`, `INSTEAD OF`, transition tables, constraint triggers) executing atomically inside the statement's write buffer. A row that a later command has changed gives `27000`, as [transactions.md](../transactions.md#writes-and-savepoints) says.
-* **Views that can be changed,** by themselves or through `INSTEAD OF`, with `CHECK OPTION`.
+* **Views that can be changed,** by themselves or through `INSTEAD OF`, with `CHECK OPTION`. Also views whose query locks rows with `FOR UPDATE`.
 * **Rules** (`CREATE RULE`), which 20 files of PostgreSQL's tests use.
 * **Materialized views** (`REFRESH MATERIALIZED VIEW`). A refresh writes everything at once, so above [the limit of one transaction](../transactions.md#limits-and-copy) it fails and changes nothing.
 * **Generated columns,** stored and virtual.

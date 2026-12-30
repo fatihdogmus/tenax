@@ -66,6 +66,10 @@ priv fn sequence_type_scope(
             }
         }
     }
+    let rows = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.row_types_named(held, mut uses, options, resolved)
+    }) catch { error => fail store_report(error) }
+    stored.append_move(rows)
     binder.SequenceTypeScope { known_schemas: known, search_schemas: search, stored_types: stored }
 }
 
@@ -80,7 +84,7 @@ priv fn make_sequence(
     let around = surroundings(b)?
     let name = wanted.name.names[wanted.name.names.len() - 1].clone()
     let place: binder.NewPlace = if wanted.if_not_exists {
-        found_place(mut lent, wanted.name, around, b.superuser, false)?
+        found_unplaced(mut lent, wanted.name, around, b.superuser, wanted.temporary)?
     } else {
         binder.NewPlace { schema: 0, is_taken: false }
     }
@@ -100,13 +104,13 @@ priv fn make_sequence(
     let chosen = if wanted.if_not_exists {
         place
     } else {
-        found_place(mut lent, wanted.name, around, b.superuser, false)?
+        found_unplaced(mut lent, wanted.name, around, b.superuser, wanted.temporary)?
     }
-    if chosen.is_temporary { fail unsupported("CREATE TEMPORARY SEQUENCE") }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
+    let schema = place_schema(mut lent, oids, command, chosen, around)?
     let oid = lent.held.create_sequence(mut lent.t, oids, command, catalog.NewSequence {
-        schema: chosen.schema,
+        schema,
         name: name.clone(),
         type_oid: bound.definition.type_oid,
         start: bound.definition.start,
@@ -115,13 +119,16 @@ priv fn make_sequence(
         min: bound.definition.min,
         cache: bound.definition.cache,
         cycle: bound.definition.cycle,
+        temporary: chosen.is_temporary,
     }) catch { error => fail change_report(error) }
-    let key = storage.sequence_key(b.database_oid, oid)
+    let temporary = temporary_place(around, chosen.is_temporary)
+    let state_place = txn.SequencePlace { database: b.database_oid, sequence: oid, temporary }
+    let key = state_place.state_key()
     let value = storage.sequence_state_value(bound.definition.start, false, 1)
     lent.t.write(command, key, .Set(value)) catch { error => fail store_report(catalog.Error.Txn(move error)) }
     if bound.owned_by.clone() is .Some(names) {
         let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
-            try binder.bind_owned_by(held, mut uses, names.clone(), chosen.schema, around)
+            try binder.bind_owned_by(held, mut uses, names.clone(), schema, around)
         }) catch { error => fail store_report(error) }
         let owner = match move looked {
             .Ok(found) => found,
@@ -136,6 +143,10 @@ priv fn make_sequence(
             .None => (),
         }
     }
+}
+
+priv fn temporary_place(around: binder.Surroundings, is_temporary: bool) -> Option<txn.TemporaryPlace> {
+    if is_temporary { .Some(txn.TemporaryPlace { server: around.server, session: around.session }) } else { .None }
 }
 
 priv fn alter_sequence_statement(
@@ -159,16 +170,35 @@ priv fn alter_sequence_statement(
         return
     }
     let .Some(found) = target.found else { fail server_error("XX001", "the sequence is missing") }
-    let oid = found.oid
-    let sequence_schema = found.relation.schema
-    let current = match found.relation.body.clone() {
+    alter_sequence_by_oid(mut b, mut lent, command, found.oid, wanted.options)?
+}
+
+priv fn alter_sequence_by_oid(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    options: Vec<parser.SequenceOption>,
+) needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        binder.altered_relation(held, mut uses, oid)
+    }) catch { error => fail store_report(error) }
+    let .Some(relation) = looked else { fail server_error("XX001", "the sequence is missing") }
+    let sequence_schema = relation.schema
+    let sequence_name = relation.name.clone()
+    let current = match relation.body.clone() {
         .Sequence(definition) => definition,
         _ => fail server_error("XX001", "the sequence is missing"),
     }
+    let temporary = temporary_place(around, lent.held.is_temporary_schema(sequence_schema))
+    let state_place = txn.SequencePlace { database: b.database_oid, sequence: oid, temporary }
     lent.t.renew_for_used_sequence(b.database_oid, oid) catch {
         error => fail store_report(catalog.Error.Txn(move error)),
     }
-    let key = storage.sequence_key(b.database_oid, oid)
+    let key = state_place.state_key()
     let read = lent.t.start_get(key, .Latest) catch { error => fail store_report(catalog.Error.Txn(move error)) }
     errdefer lent.t.stop_read(read)
     let stored = lent.t.take_value(read) catch { error => fail store_report(catalog.Error.Txn(move error)) }
@@ -177,47 +207,52 @@ priv fn alter_sequence_statement(
             reason: "the state of sequence $oid is missing",
         })))
     }
-    let state = storage.sequence_state_of(value) catch {
-        types.Damaged { reason } => fail store_report(catalog.Error.Txn(txn.Error.Damaged(types.Damaged {
-            reason: reason,
-        }))),
-        storage.UnknownFormat { place, version } => fail store_report(catalog.Error.UnknownFormat(
-            storage.UnknownFormat { place: place, version: version },
-        )),
+    let state = txn.sequence_state_of_bytes(value) catch {
+        error => fail store_report(catalog.Error.Txn(move error)),
     }
-    let scope = sequence_type_scope(mut lent, b.database_oid, wanted.options, around)?
+    let memory = lent.t.sequences()
+    defer txn.SequenceMemory.release(move memory)
+    let scope = sequence_type_scope(mut lent, b.database_oid, options, around)?
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let bound = match facts.with({ known =>
-        try binder.bind_sequence(
-            wanted.options.clone(),
-            .Some(current),
-            state.last_value,
-            state.is_called,
-            known,
-            scope.clone(),
-        )
-    }) {
-        .Ok(found) => found,
-        .Err(report) => fail report,
-    }
-    let owner_action = catalog.OwnerAction.Keep
-    if bound.owned_by.clone() is .Some(names) {
-        let owned = lent.held.look_up(mut lent.t, { held, mut uses =>
-            try binder.bind_owned_by(held, mut uses, names.clone(), sequence_schema, around)
-        }) catch { error => fail store_report(error) }
-        let owner = match move owned {
+    loop {
+        let given = memory.given(b.database_oid, oid, state).state
+        let bound = match facts.with({ known =>
+            try binder.bind_sequence(
+                options.clone(),
+                .Some(current),
+                given.last_value,
+                given.is_called,
+                known,
+                scope.clone(),
+            )
+        }) {
             .Ok(found) => found,
             .Err(report) => fail report,
         }
-        owner_action = match move owner {
-            .Some(one) => .Set(one),
-            .None => .Clear,
+        let owner_action = catalog.OwnerAction.Keep
+        if bound.owned_by.clone() is .Some(names) {
+            let owned = lent.held.look_up(mut lent.t, { held, mut uses =>
+                try binder.bind_owned_by(held, mut uses, names.clone(), sequence_schema, around)
+            }) catch { error => fail store_report(error) }
+            let owner = match move owned {
+                .Ok(found) => found,
+                .Err(report) => fail report,
+            }
+            owner_action = match move owner {
+                .Some(one) => .Set(one),
+                .None => .Clear,
+            }
         }
+        if bound.owned_by.clone() is .Some(_) {
+            refuse_identity_ownership(mut lent, oid, sequence_name)?
+        }
+        if !lent.t.withdraw_unused_numbers(b.database_oid, oid, state, given) { continue }
+        lent.held.alter_sequence(mut lent.t, command, oid, bound.definition.clone(), owner_action) catch {
+            error => fail change_report(error),
+        }
+        let next = storage.sequence_state_value(bound.last_value, bound.is_called, state.epoch + 1)
+        lent.t.write(command, key, .Set(next)) catch { error => fail store_report(catalog.Error.Txn(move error)) }
+        return
     }
-    lent.held.alter_sequence(mut lent.t, command, oid, bound.definition.clone(), owner_action) catch {
-        error => fail change_report(error),
-    }
-    let next = storage.sequence_state_value(bound.last_value, bound.is_called, state.epoch + 1)
-    lent.t.write(command, key, .Set(next)) catch { error => fail store_report(catalog.Error.Txn(move error)) }
 }

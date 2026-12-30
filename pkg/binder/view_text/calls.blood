@@ -1,0 +1,148 @@
+namespace binder
+
+priv fn read_view_call(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    expression: parser.Expression,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .Call { name, arguments, argument_names, is_star, is_distinct, order, filter, at } = expression else {
+        fail unknown_statement()
+    }
+    let read = read_view_values(mut r, built_ins, arguments)?
+    if parser.is_row_call_name(name) {
+        let fields: Vec<ViewValue> = []
+        for value in read { fields.push(as_view_argument(r, built_ins, value.clone(), ANY_TYPE)?) }
+        return ViewValue { type: RECORD, node: .Row(fields) }
+    }
+    let given: Vec<u32> = read.map({ value => value.type.oid })
+    let is_literal = read.len() == 1 && read[0].node is .Literal { .. }
+    let last = name[name.len() - 1].clone()
+    match choose_call(built_ins, [], last, given, argument_names, true, is_literal) {
+        .Cast(target) => with_view_type(r, built_ins, read[0].clone(), target, true)?,
+        .Function(.One(chosen)) => {
+            let .Some(facts) = built_ins.function(chosen.oid) else { fail unknown_statement() }
+            let takes = facts.argument_types.clone()
+            let converted: Vec<ViewValue> = []
+            for place in 0..read.len() {
+                let param = chosen.to_param[place].to_u64()
+                let wanted = if facts.variadic != 0 && param + 1 >= takes.len() { facts.variadic } else { takes[param] }
+                converted.push(as_view_argument(r, built_ins, read[place].clone(), wanted)?)
+            }
+            if facts.kind is .Aggregate {
+                let made = ViewAggregate { function: facts.oid, name: facts.name.clone(), is_star, is_distinct }
+                let result = view_result_type(built_ins, facts.result, takes, converted)?
+                return read_view_aggregate(mut r, built_ins, made, result, converted, order, filter)?
+            }
+            let form: ViewCallForm = if is_syntax_call(r, name, at) { .Syntax } else { .Plain }
+            let names: Vec<Option<str>> = []
+            for written in argument_names {
+                names.push(if written is .Some(named) { .Some(named.name.clone()) } else { .None })
+            }
+            ViewValue {
+                type: view_result_type(built_ins, facts.result, takes, converted)?,
+                node: .Call(ViewCall {
+                    function: facts.oid,
+                    name: facts.name.clone(),
+                    arguments: converted,
+                    argument_names: names,
+                    form,
+                }),
+            }
+        },
+        .Function(_) => fail unknown_statement(),
+    }
+}
+
+priv fn view_result_type(
+    built_ins: catalog.BuiltIns,
+    declared: u32,
+    takes: Vec<u32>,
+    arguments: Vec<ViewValue>,
+) -> plan.ColumnType fails { wire.Report } {
+    if !is_polymorphic(declared) { return own_type(built_ins, declared) }
+    for place in 0..std.num.min(takes.len(), arguments.len()) {
+        if takes[place] == declared { return own_type(built_ins, arguments[place].type.oid) }
+    }
+    fail unsupported("a function with a polymorphic result in the text of a view", .None)
+}
+
+priv fn is_syntax_call(r: ViewReader, name: Vec<str>, at: u32) -> bool {
+    if name.len() != 2 || name[0] != SYSTEM_SCHEMA { return false }
+    let start = view_text_from(r.query_text, at)
+    !start.starts_with(SYSTEM_SCHEMA) && !start.starts_with("\"")
+}
+
+priv fn view_text_from(text: str, at: u32) -> str {
+    let position: u32 = 1
+    let byte: u64 = 0
+    while byte < text.len() && position < at {
+        byte += 1
+        while byte < text.len() && !text.is_char_boundary(byte) { byte += 1 }
+        position += 1
+    }
+    let end = text.floor_char_boundary(std.num.min(text.len(), byte + SYSTEM_SCHEMA.len()))
+    std.text.ascii_lower_str(text[byte..end].clone())
+}
+
+priv fn read_view_aggregate(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    made: ViewAggregate,
+    type: plan.ColumnType,
+    arguments: Vec<ViewValue>,
+    order: Vec<parser.SortItem>,
+    filter: Option<parser.Expression>,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let targets: Vec<ViewTarget> = []
+    for argument in arguments { targets.push(ViewTarget { name: "", value: argument.clone() }) }
+    let sorts: Vec<ViewSort> = []
+    for item in order {
+        let value = read_view_value(mut r, built_ins, item.value)?
+        let place = view_target_place(value, mut targets)
+        add_view_sort(r, built_ins, item, place, mut targets, mut sorts)?
+    }
+    let condition = fitting_view_value(mut r, built_ins, filter, BOOL.oid)?
+    let aggregate = ViewAggregate { targets, order: sorts, filter: condition, ..made.clone() }
+    ViewValue { type, node: .Aggregate(aggregate) }
+}
+
+priv fn view_target_place(value: ViewValue, mut targets: Vec<ViewTarget>) -> u64 {
+    for place in 0..targets.len() {
+        if without_implicit_casts(targets[place].value) == value { return place }
+    }
+    targets.push(ViewTarget { name: "?column?", value: value.clone(), is_hidden: true })
+    targets.len() - 1
+}
+
+priv fn add_view_sort(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    item: parser.SortItem,
+    place: u64,
+    mut targets: Vec<ViewTarget>,
+    mut sorts: Vec<ViewSort>,
+) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    decide_view_target(r, built_ins, mut targets, place)?
+    if sorts.any({ known => known.target == place }) { return }
+    let is_descending = match item.direction {
+        .Ascending => false,
+        .Descending => true,
+        .Using { operator, .. } => operator[operator.len() - 1] == ">",
+    }
+    sorts.push(ViewSort {
+        target: place,
+        is_descending,
+        puts_nulls_first: item.puts_nulls_first ?? is_descending,
+    })
+}
+
+priv fn decide_view_target(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    mut targets: Vec<ViewTarget>,
+    place: u64,
+) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if targets[place].value.type.oid != UNKNOWN_TYPE { return }
+    let decided = decided_view_value(r, built_ins, targets[place].value.clone())?
+    targets[place].value = decided
+}

@@ -33,6 +33,7 @@ children key:      (db, "k", constraint_oid, referenced_cols...)                
 sequence:          (db, "s", sequence_oid)                                         -> (next_block_start, seq_epoch)
 temporary owner:   ("sys", "t", server, session)                                   -> format byte, u32 OID of the session's temporary schema
 temporary row:     ("sys", "t", server, session, table, 1, pk_cols...)             -> versioned row payload
+temporary sequence: ("sys", "t", server, session, sequence, 0)                     -> (next_block_start, seq_epoch)
 txn marker:        ("sys", "m", shard_byte, epoch_bucket, txn_id)                  -> 0x01 committed | 0x00 fenced (never committed)
 marker watermark:  ("sys", "m_gc_watermark")                                       -> u64 epoch_bucket
 renewal key:       ("sys", "renewal")                                              -> never stored, only used in conflict ranges
@@ -153,6 +154,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Session key | `"sys"`, `"s"`, `u32` database, `u16` server |
 | Temporary owner | `"sys"`, `"t"`, `u16` server, `u32` session |
 | Temporary row | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` 1, the key columns |
+| Temporary sequence | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` sequence, `u32` 0 |
 | Entry of an index of a temporary table | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` index, the index columns, and the key columns of the row under the unique rule |
 
 * A table without a primary key has one key column, the hidden row ID, written like a `uuid`. All 128 bits are random.

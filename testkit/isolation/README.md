@@ -13,6 +13,9 @@ These are adapted copies of isolation test specs from PostgreSQL 18.6. They live
 - partial-index has 101 rows outside its index instead of 10001, and its final reads only the two ids that a step changes.
 - insert-conflict-do-nothing-2 uses the simple ints table and moves show after COMMIT to final.
 - insert-conflict-do-update-3 simplifies insert1; serializable-parallel puts SET debug_parallel_query in step s3set behind b3.
+- alter-table-1 moves its second transaction to session s3 and adds b2 first in each permutation; both alter-table specs show the count of b for each a_id as its final, since 1000 rows are too many to print.
+- sequence-ddl adds b1 first in each permutation, keeps its repeated permutation, and its final reads last_value and is_called of seq1.
+- drop-index-concurrently-1 leaves out chkiso, explaini and explains, moves prepi and preps behind begin, forgets both statements in a teardown because the sessions go on to the next permutation, adds b2 first in its permutation, and its final shows the rows and count with data = 34 and whether test_dc_data exists.
 - update-conflict-out writes each permutation on one line with its comments above.
 - A session final shows all rows of all tables, ordered completely; several tables use one SELECT with a constant table column, UNION ALL, text casts, and ORDER BY column number.
 - Permutations are written out explicitly with BEGIN steps first and final last.

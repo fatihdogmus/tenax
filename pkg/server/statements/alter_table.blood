@@ -1,19 +1,19 @@
 namespace server
 
 @derive(Copy, Eq)
-priv enum AlterPass { Drop, Type, Add, Attributes, Misc }
+priv enum AlterPass { Drop, Type, Add, Attributes, Other, Misc }
 
 priv fn pass_of(change: parser.TableChange) -> AlterPass {
     match change {
-        .DropColumn { .. } | .DropNotNull { .. } | .DropConstraint { .. } => .Drop,
+        .DropColumn { .. } | .DropNotNull { .. } | .DropConstraint { .. } | .DropIdentity { .. } => .Drop,
         .SetDefault { value: .None, .. } => .Drop,
         .SetType { .. } => .Type,
         .AddColumn { .. } => .Add,
         .SetNotNull { .. } | .AddCheck { .. } | .AddNotNull { .. } | .AddUnique { .. }
         | .AddForeignKey { .. } => .Attributes,
-        .SetDefault { value: .Some(_), .. } => .Attributes,
+        .SetDefault { value: .Some(_), .. } | .AddIdentity { .. } => .Other,
         .AddInherit { .. } | .DropInherit { .. } | .ValidateConstraint { .. } | .AlterConstraint { .. }
-        | .SetStorageOptions { .. } | .ResetStorageOptions { .. } => .Misc,
+        | .SetStorageOptions { .. } | .ResetStorageOptions { .. } | .SetIdentity { .. } => .Misc,
     }
 }
 
@@ -26,6 +26,7 @@ priv fn alter_table(mut b: Backend, mut lent: SessionTransaction, wanted: parser
     let .Some(found) = altered_target(
         mut b, mut lent, wanted.table, wanted.is_missing_ok, what, false, edges,
     )? else { return }
+    refuse_view_alter(wanted, found)?
     if found.relation.body is .Sequence(_) {
         let action = alter_sequence_action(wanted.changes[0].clone())
         let detail = "This operation is not supported for sequences."
@@ -59,6 +60,9 @@ priv fn alter_sequence_action(change: parser.TableChange) -> str {
         .DropInherit { .. } => "NO INHERIT",
         .SetStorageOptions { .. } => "SET",
         .ResetStorageOptions { .. } => "RESET",
+        .AddIdentity { .. } => "ALTER COLUMN ... ADD IDENTITY",
+        .SetIdentity { .. } => "ALTER COLUMN ... SET",
+        .DropIdentity { .. } => "ALTER COLUMN ... DROP IDENTITY",
     }
 }
 
@@ -86,7 +90,7 @@ priv fn alter_table_passes(
     let typed: Set<str> = Set.new()
     let oid = found.oid
     let is_only = wanted.is_only
-    for pass in [AlterPass.Drop, AlterPass.Type, AlterPass.Add, AlterPass.Attributes, AlterPass.Misc] {
+    for pass in [AlterPass.Drop, AlterPass.Type, AlterPass.Add, AlterPass.Attributes, AlterPass.Other, AlterPass.Misc] {
         for change in wanted.changes {
             if pass_of(change) != pass { continue }
             if pass is .Type {
@@ -190,10 +194,19 @@ priv fn run_change(
             drop_inherit(b, mut lent, command, oid, parent)?
         },
         .SetStorageOptions { options } => {
-            set_storage_options(mut lent, command, oid, options, false)?
+            set_storage_options(b, mut lent, command, found, options)?
         },
         .ResetStorageOptions { options } => {
-            set_storage_options(mut lent, command, oid, options, true)?
+            reset_storage_options(mut lent, command, oid, options)?
+        },
+        .AddIdentity { column, kind, options, .. } => {
+            add_column_identity(mut b, mut lent, command, found, oid, column, kind, options)?
+        },
+        .SetIdentity { column, kind, options } => {
+            set_column_identity_change(mut b, mut lent, command, oid, column, kind, options)?
+        },
+        .DropIdentity { column, is_missing_ok } => {
+            drop_column_identity_statement(mut b, mut lent, command, oid, column, is_missing_ok)?
         },
     }
 }
@@ -283,6 +296,10 @@ priv fn set_column_default(
     for target in targets {
         let relation = current_relation(mut lent, target)?
         let number = binder.find_alter_column(relation, name)?
+        let current = relation.columns[number.to_u64() - 1].clone()
+        if current.identity is .Some(_) {
+            fail identity_column_refusal(current.name.clone(), relation.name.clone(), value.clone() is .None)
+        }
         let definition: Option<str> = .None
         let default_uses: Vec<catalog.ObjectUse> = []
         match value {
@@ -333,10 +350,13 @@ priv fn set_not_null(
     let number = binder.find_alter_column(relation, name)?
     let column = relation.columns[number.to_u64() - 1].clone()
     if !is_not_null {
+        if !column.is_not_null { return }
+        if column.identity is .Some(_) {
+            fail identity_column_refusal(column.name, relation.name, false)
+        }
         if binder.is_key_column(relation, number) {
             fail server_error("42P16", "column \"${column.name}\" is in a primary key")
         }
-        if !column.is_not_null { return }
         match catalog.not_null_on_column(relation, number) {
             .Some(constraint) => {
                 if constraint.inh_count > 0 {
@@ -431,12 +451,15 @@ priv fn add_column(
         fail server_error("42701", "$described already exists")
     }
     let foreign_keys = binder.column_foreign_keys(definition)
-    if is_only && !direct_children(oid, edges).is_empty() {
-        fail server_error("42P16", "column must be added to child tables too")
+    if !direct_children(oid, edges).is_empty() {
+        if is_only { fail server_error("42P16", "column must be added to child tables too") }
+        if binder.definition_identity_kind(definition) is .Some(_) {
+            fail server_error("42P16", "cannot recursively add identity column to table that has child tables")
+        }
     }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    add_here(mut b, mut lent, command, oids, found, found, relation, oid, definition, true, is_only, edges)?
+    add_here(mut b, mut lent, command, oids, found, found, relation, oid, definition, true, is_only, edges, .None)?
     for constraint in definition.constraints.clone() {
         match constraint {
             .Check { name, value, at, no_inherit, not_valid, is_enforced, .. } => {
@@ -474,6 +497,7 @@ priv fn add_column_to_one(
     definition: parser.ColumnDefinition,
     is_only: bool,
     edges: Vec<catalog.InheritEdge>,
+    inherited: Option<SerialColumnDefault>,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
@@ -482,7 +506,9 @@ priv fn add_column_to_one(
     let relation = table.relation.clone()
     let name = definition.name.clone()
     let .Some(existing) = live_named(relation, name) else {
-        add_here(mut b, mut lent, command, oids, found, table, relation, oid, definition, false, is_only, edges)?
+        add_here(
+            mut b, mut lent, command, oids, found, table, relation, oid, definition, false, is_only, edges, inherited,
+        )?
         return
     }
     let around = surroundings(b)?
@@ -537,6 +563,7 @@ priv fn add_here(
     is_target: bool,
     is_only: bool,
     edges: Vec<catalog.InheritEdge>,
+    inherited: Option<SerialColumnDefault>,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
@@ -564,11 +591,47 @@ priv fn add_here(
             fail answer
         },
     }
-    let binder.AddedColumn { column, value, is_volatile } = move added
+    let binder.AddedColumn { column, value, is_volatile, sequence } = move added
     let stored_column = catalog.NewColumn {
         is_local: is_target,
         inh_count: if is_target { 0 } else { 1 },
         ..column
+    }
+    let applied_identity: Option<AppliedIdentity> = .None
+    let applied_serial: Option<u32> = .None
+    match sequence {
+        .Some(request) => if is_target {
+            let applied = add_added_column_sequence(
+                mut lent, command, relation.name, relation.schema, temporary_place(around, table.is_temporary),
+                around, request, stored_column.clone(),
+            )?
+            stored_column = applied.column
+            value = applied.value
+            is_volatile = applied.is_volatile
+            applied_identity = applied.identity
+            applied_serial = applied.serial_sequence
+        } else {
+            match inherited.clone() {
+                .Some(shared) => {
+                    stored_column.default = shared.default.clone()
+                    stored_column.default_uses = shared.default_uses.clone()
+                    value = shared.value.clone()
+                    is_volatile = shared.is_volatile
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let carried: Option<SerialColumnDefault> = if applied_serial.is_some() {
+        .Some(SerialColumnDefault {
+            default: stored_column.default.clone(),
+            default_uses: stored_column.default_uses.clone(),
+            value: value.clone(),
+            is_volatile,
+        })
+    } else {
+        inherited.clone()
     }
     let is_not_null = stored_column.is_not_null
     match value {
@@ -640,10 +703,31 @@ priv fn add_here(
             }
         },
     }
+    if applied_identity.clone() is .Some(identity) {
+        let updated = current_relation(mut lent, oid)?
+        let .Some(added_column) = live_named(updated, name) else {
+            fail server_error("XX001", "the added identity column is missing")
+        }
+        lent.held.set_column_identity(
+            mut lent.t, command, oid, added_column.number, identity.kind, identity.sequence,
+        ) catch { error => fail change_report(error) }
+    }
+    match applied_serial {
+        .Some(sequence_oid) => {
+            let updated = current_relation(mut lent, oid)?
+            let .Some(added_column) = live_named(updated, name) else {
+                fail server_error("XX001", "the added serial column is missing")
+            }
+            lent.held.set_sequence_owner(mut lent.t, command, sequence_oid, catalog.OwnedBy {
+                table: oid, column: added_column.number,
+            }) catch { error => fail change_report(error) }
+        },
+        .None => (),
+    }
     if is_only { return }
     for child in direct_children(oid, edges) {
         add_column_to_one(
-            mut b, mut lent, command, oids, found, child, definition, is_only, edges
+            mut b, mut lent, command, oids, found, child, definition, is_only, edges, carried,
         )?
     }
 }
@@ -740,6 +824,9 @@ priv fn set_column_type(
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     for target in targets {
         if target == oid {
+            alter_identity_column_type(
+                mut b, mut lent, command, relation, name, wanted_type, facts,
+            )?
             set_column_type_one(
                 mut b, mut lent, command, target, table, found, relation, at, name, wanted_type, using,
                 collation, schemas, body, facts,
@@ -754,6 +841,9 @@ priv fn set_column_type(
                     "42P16", "cannot alter inherited column \"$name\" of relation \"${target_relation.name}\""
                 )
             }
+            alter_identity_column_type(
+                mut b, mut lent, command, target_relation, name, wanted_type, facts,
+            )?
             set_column_type_one(
                 mut b, mut lent, command, target, table, target_found, target_relation, at, name,
                 wanted_type, using, collation, schemas, body, facts,
@@ -813,9 +903,12 @@ priv fn set_column_type_one(
         .Ok(text) => text,
         .Err(report) => fail report.clone(),
     }
+    let path = lent.held.look_up(mut lent.t, { held, mut uses => binder.schemas_on_path(held, mut uses, around) }) catch {
+        error => fail store_report(error),
+    }
     run_rewrite(mut b, mut lent, relation, bound.update)?
     lent.held.change_column_type(
-        mut lent.t, command, target, number, type_oid, modifier, chosen_collation, definition
+        mut lent.t, command, target, number, type_oid, modifier, chosen_collation, definition, path
     ) catch {
         error => fail change_report(error),
     }
@@ -1068,7 +1161,10 @@ priv fn validate_constraint(
         )?
         return
     }
-    if relation.foreign_keys.any({ one => one.name == name }) { return }
+    if relation.foreign_keys.find_index({ one => one.name == name }) is .Some(at) {
+        validate_foreign_key_constraint(mut b, mut lent, command, oid, relation.foreign_keys[at].clone())?
+        return
+    }
     if catalog.not_null_named(relation, name) is .Some(constraint) {
         let column = relation.columns[constraint.column.to_u64() - 1].clone()
         let facts = Databases.built_ins()
@@ -1126,12 +1222,17 @@ priv fn drop_constraint(
         binder.find_constraint_index(held, mut uses, oid, name.clone())
     }) catch { error => fail store_report(error) }
     if found_index is .Some(index) {
-        if index.is_primary { fail unsupported("dropping a primary key") }
+        let around = surroundings(b)?
+        let path = lent.held.look_up(mut lent.t, { held, mut uses =>
+            binder.schemas_on_path(held, mut uses, around)
+        }) catch { error => fail store_report(error) }
+        if index.is_primary {
+            if !cascades {
+                lent.held.refuse_used_key(mut lent.t, index.oid, path) catch { error => fail change_report(error) }
+            }
+            fail unsupported("dropping a primary key")
+        }
         if index.is_constraint {
-            let around = surroundings(b)?
-            let path = lent.held.look_up(mut lent.t, { held, mut uses =>
-                binder.schemas_on_path(held, mut uses, around)
-            }) catch { error => fail store_report(error) }
             let drop = catalog.Drop {
                 class: .Relation,
                 oids: [index.oid],

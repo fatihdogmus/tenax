@@ -85,7 +85,7 @@ Records: [ADR-0070](decisions/0070-the-session-is-a-plain-function.md), [ADR-006
 `Session.handle` in `tenax-wire` takes one event and returns the actions that follow from it. The server around it obeys these rules:
 
 * **Order.** Do the actions in the order given. Give the session a message only while `wants_message()` is true, and the result of `Start` before the next message. A cancel, a shutdown and a lost connection may come at any time.
-* **Failures.** Work that fails while it runs, after its plan was finished, is reported as `FailedAfterPlanning`. PostgreSQL then leaves a dead portal behind, and the client can see it.
+* **Failures.** Work that fails while it runs, after its plan was finished, is reported as `FailedAfterPlanning`. PostgreSQL then leaves a dead portal behind, and the client can see it. A `Describe` of a statement that can no longer be planned is reported as `FailedAfterParameters`, because PostgreSQL sends the parameters before it plans again.
 * **Repeating.** Keep a copy of the session from the start of each answer, and the messages since then. After a conflict, if `Outbox.may_repeat()`, put the copy back, call `restart()` and give the messages again. `Settle` says that this answer can no longer be repeated, for example because a part of it has been committed. `Work.Parse` must not touch the storage, because it runs before `Settle`.
 * **The end.** On `Close`, send only what `Outbox.ready()` returns. PostgreSQL also drops replies that nothing has flushed when `Terminate` arrives.
 

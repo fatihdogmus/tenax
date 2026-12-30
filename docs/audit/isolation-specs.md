@@ -64,8 +64,9 @@ The question is the one `testkit` already asks for Hermitage: [could the committ
 `alter-table-1`, `alter-table-2`, `sequence-ddl` and `drop-index-concurrently-1` need only Phase 1. `alter-table-3`, `alter-table-4`, `create-trigger`,
 `ddl-dependency-locking`, `fk-partitioned-1`, `partition-concurrent-attach` and `detach-partition-concurrently-1` to `-4` need Phase 3.
 
-PostgreSQL makes one side wait. Tenax aborts the transactions that used the old table ([ADR-0024](../decisions/0024-schema-changes-abort-only-users.md)). The stories are good tests of that rule, but
-they need a rule of their own.
+PostgreSQL makes one side wait. Tenax aborts the transactions that used the old table ([ADR-0024](../decisions/0024-schema-changes-abort-only-users.md)): a
+transaction that wrote and used an object which another committed schema change altered in the meantime must have failed with `40001`. The copies of
+the four specs are in `testkit/isolation/`.
 
 ## Group 4: nothing about Tenax
 
@@ -85,7 +86,8 @@ A few of them would print the same text on Tenax, such as `serializable-parallel
 
 ## Decisions of the owner
 
-1. **The four groups** are as listed above. Group 3 still needs a rule.
+1. **The four groups** are as listed above. A group 3 transaction that wrote and used an object which another committed schema change altered must
+   have failed with `40001`.
 2. **For Tenax, the order must be the one in which the transactions committed.** Any order is right for PostgreSQL, but it lets a stale read pass. `isolationtester` runs one
    step at a time, so the order is known. A transaction that only read takes its place at its first statement, where its view of the data begins.
 3. **No needless conflicts:** for Tenax, a `40001` must follow a commit of another session that wrote after the failed transaction began.

@@ -1,0 +1,282 @@
+namespace server
+
+priv const COPIED_SEQUENCE_TYPE: u32 = 20
+
+pub struct AppliedIdentity {
+    pub column: str
+    pub kind: catalog.ColumnIdentity
+    pub sequence: u32
+}
+
+pub struct AppliedSerial {
+    pub column: str
+    pub sequence: u32
+}
+
+pub struct AppliedColumnSequences {
+    pub columns: Vec<catalog.NewColumn>
+    pub serial: Vec<AppliedSerial> = []
+    pub identities: Vec<AppliedIdentity> = []
+}
+
+pub struct SerialColumnDefault {
+    pub default: Option<str> = .None
+    pub default_uses: Vec<catalog.ObjectUse> = []
+    pub value: Option<plan.Expression> = .None
+    pub is_volatile: bool = false
+}
+
+pub struct AddedColumnSequence {
+    pub column: catalog.NewColumn
+    pub identity: Option<AppliedIdentity> = .None
+    pub serial_sequence: Option<u32> = .None
+    pub value: Option<plan.Expression> = .None
+    pub is_volatile: bool = false
+}
+
+pub fn required_by_report(object: catalog.ObjectRef, owner: catalog.ObjectRef) -> wire.Report {
+    let object_text = described_object(object)
+    let owner_text = described_object(owner)
+    let message = "cannot drop $object_text because $owner_text requires it"
+    let hint = "You can drop $owner_text instead."
+    wire.Report { hint: .Some(hint), ..server_error("2BP01", message) }
+}
+
+pub fn identity_column_refusal(name: str, relation: str, is_drop_default: bool) -> wire.Report {
+    let message = "column \"$name\" of relation \"$relation\" is an identity column"
+    if is_drop_default {
+        let hint = "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead."
+        return wire.Report { hint: .Some(hint), ..server_error("42601", message) }
+    }
+    server_error("42601", message)
+}
+
+pub fn refuse_identity_ownership(
+    mut lent: SessionTransaction,
+    oid: u32,
+    sequence_name: str,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let owner = catalog.sequence_owner(mut lent.t, lent.held.database(), oid) catch {
+        error => fail store_report(error),
+    }
+    if owner is .None {
+        owner = lent.held.temporary_sequence_owner(mut lent.t, oid) catch { error => fail store_report(error) }
+    }
+    let .Some(found) = owner else { return }
+    if !found.is_identity { return }
+    let detail = "Sequence \"$sequence_name\" is linked to table \"${found.table_name}\"."
+    fail wire.Report {
+        detail: .Some(detail),
+        ..server_error("0A000", "cannot change ownership of identity sequence")
+    }
+}
+
+priv fn create_requested_sequence(
+    mut lent: SessionTransaction,
+    command: u32,
+    table_name: str,
+    schema: u32,
+    temporary: Option<txn.TemporaryPlace>,
+    request: binder.ColumnSequenceRequest,
+) -> u32 needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let (definition, wanted_name): (catalog.SequenceDefinition, Option<Vec<str>>) = match request.kind.clone() {
+        .Serial { type_oid } => {
+            let bound = match facts.with({ known =>
+                try binder.bind_column_sequence([], type_oid, known)
+            }) {
+                .Ok(found) => found,
+                .Err(report) => fail report,
+            }
+            (bound.definition, .None)
+        },
+        .Identity { type_oid, options, .. } => {
+            let bound = match facts.with({ known =>
+                try binder.bind_column_sequence(options.clone(), type_oid, known)
+            }) {
+                .Ok(found) => found,
+                .Err(report) => fail report,
+            }
+            (bound.definition, bound.name.clone())
+        },
+        .CopiedIdentity { sequence, .. } => {
+            let found = lent.held.look_up(mut lent.t, { held, mut uses =>
+                binder.sequence_definition_of(held, mut uses, sequence)
+            }) catch { error => fail store_report(error) }
+            let .Some(copied) = found else { fail server_error("XX001", "the identity sequence is missing") }
+            (catalog.SequenceDefinition { type_oid: COPIED_SEQUENCE_TYPE, ..copied }, .None)
+        },
+    }
+    let (chosen_schema, chosen_name): (u32, str) = match wanted_name {
+        .Some(names) => {
+            if names.len() == 1 {
+                (schema, names[0].clone())
+            } else if names.len() == 2 {
+                let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+                    try binder.find_schema(held, mut uses, names[0].clone())
+                }) catch { error => fail store_report(error) }
+                let found = match move looked {
+                    .Ok(found) => found,
+                    .Err(report) => fail report,
+                }
+                (found, names[1].clone())
+            } else {
+                let whole = std.text.join(names, ".")
+                fail server_error("42601", "improper qualified name (too many dotted names): $whole")
+            }
+        },
+        .None => {
+            let chosen = lent.held.look_up(mut lent.t, { held, mut uses =>
+                binder.choose_column_sequence_name(held, mut uses, schema, table_name.clone(), request.column.clone())
+            }) catch { error => fail store_report(error) }
+            (schema, chosen)
+        },
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let oid = lent.held.create_sequence(mut lent.t, oids, command, catalog.NewSequence {
+        schema: chosen_schema,
+        name: chosen_name.clone(),
+        type_oid: definition.type_oid,
+        start: definition.start,
+        increment: definition.increment,
+        max: definition.max,
+        min: definition.min,
+        cache: definition.cache,
+        cycle: definition.cycle,
+        temporary: temporary is .Some(_),
+    }) catch { error => fail change_report(error) }
+    if chosen_schema != schema && wanted_name is .Some(names) {
+        fail lent.held.look_up(mut lent.t, { held, mut uses =>
+            binder.foreign_schema_refusal(held, mut uses, chosen_schema, names[0].clone(), table_name.clone())
+        }) catch { error => fail store_report(error) }
+    }
+    let key = txn.SequencePlace { database: lent.held.database(), sequence: oid, temporary }.state_key()
+    let value = storage.sequence_state_value(definition.start, false, 1)
+    lent.t.write(command, key, .Set(value)) catch {
+        error => fail store_report(catalog.Error.Txn(move error)),
+    }
+    oid
+}
+
+pub fn create_column_identity_sequence(
+    mut lent: SessionTransaction,
+    command: u32,
+    table_name: str,
+    schema: u32,
+    temporary: Option<txn.TemporaryPlace>,
+    column: str,
+    kind: parser.IdentityKind,
+    type_oid: u32,
+    options: Vec<parser.SequenceOption>,
+) -> u32 needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    create_requested_sequence(mut lent, command, table_name, schema, temporary, binder.ColumnSequenceRequest {
+        column: column.clone(),
+        kind: binder.ColumnSequenceKind.Identity { kind, type_oid, options: options.clone() },
+    })?
+}
+
+pub fn add_column_sequences(
+    mut lent: SessionTransaction,
+    command: u32,
+    table_name: str,
+    schema: u32,
+    temporary: Option<txn.TemporaryPlace>,
+    requests: Vec<binder.ColumnSequenceRequest>,
+    columns: Vec<catalog.NewColumn>,
+) -> AppliedColumnSequences needs { Databases, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let with_defaults = columns.clone()
+    let serial: Vec<AppliedSerial> = []
+    let identities: Vec<AppliedIdentity> = []
+    for request in requests {
+        let column_name = request.column.clone()
+        let kind = request.kind.clone()
+        let oid = create_requested_sequence(
+            mut lent, command, table_name, schema, temporary, request
+        )?
+        let .Some(at) = with_defaults.find_index({ column => column.name == column_name }) else {
+            fail server_error("XX001", "the column of a column sequence is missing")
+        }
+        match kind {
+            .Serial { .. } => {
+                with_defaults[at].default = .Some("nextval('$oid'::regclass)")
+                with_defaults[at].default_uses = [catalog.ObjectUse { class: .Relation, oid }]
+                serial.push(AppliedSerial { column: column_name, sequence: oid })
+            },
+            .Identity { kind, .. } => {
+                identities.push(AppliedIdentity {
+                    column: column_name,
+                    kind: binder.catalog_identity_kind(kind),
+                    sequence: oid,
+                })
+            },
+            .CopiedIdentity { kind, .. } => {
+                identities.push(AppliedIdentity { column: column_name, kind, sequence: oid })
+            },
+        }
+    }
+    AppliedColumnSequences { columns: with_defaults, serial, identities }
+}
+
+pub fn add_added_column_sequence(
+    mut lent: SessionTransaction,
+    command: u32,
+    table_name: str,
+    schema: u32,
+    temporary: Option<txn.TemporaryPlace>,
+    around: binder.Surroundings,
+    request: binder.ColumnSequenceRequest,
+    column: catalog.NewColumn,
+) -> AddedColumnSequence
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let kind = request.kind.clone()
+    let oid = create_requested_sequence(mut lent, command, table_name, schema, temporary, request)?
+    let stored = column.clone()
+    let identity: Option<AppliedIdentity> = .None
+    let serial_sequence: Option<u32> = .None
+    match kind {
+        .Serial { .. } => {
+            stored.default = .Some("nextval('$oid'::regclass)")
+            stored.default_uses = [catalog.ObjectUse { class: .Relation, oid }]
+            serial_sequence = .Some(oid)
+        },
+        .Identity { kind, .. } => {
+            identity = .Some(AppliedIdentity {
+                column: stored.name.clone(),
+                kind: binder.catalog_identity_kind(kind),
+                sequence: oid,
+            })
+        },
+        .CopiedIdentity { kind, .. } => {
+            identity = .Some(AppliedIdentity {
+                column: stored.name.clone(),
+                kind,
+                sequence: oid,
+            })
+        },
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let built = provide {
+        NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked)
+    } {
+        facts.with({ known =>
+            try binder.nextval_value_for_column(around.clone(), known, oid, stored.clone())
+        })
+    }
+    let _ = declare_names(mut lent)?
+    let value = match move built {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    AddedColumnSequence {
+        column: stored,
+        identity,
+        serial_sequence,
+        value: .Some(value),
+        is_volatile: true,
+    }
+}

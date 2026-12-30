@@ -1,0 +1,310 @@
+namespace binder
+
+priv fn read_view_value(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    expression: parser.Expression,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match expression {
+        .Null { at } => ViewValue { type: UNDECIDED, node: .Literal { text: .None, at } },
+        .Text { value, at } => ViewValue { type: UNDECIDED, node: .Literal { text: .Some(value.clone()), at } },
+        .Boolean { value, .. } => view_constant(BOOL, .Some(if value { "t" } else { "f" })),
+        .Integer { value, .. } => view_constant(INT4, .Some("$value")),
+        .Decimal { text, at } => {
+            let input = types.InputSettings { zone: r.output.zone, transaction_start: 0 }
+            view_constant_of(r, built_ins, number_constant(text, input, at)?)?
+        },
+        .Column { names, at } => read_view_column(mut r, names, at)?,
+        .Keyword { name, precision, at } => {
+            let type = bind_keyword(built_ins, name, precision, at)?.result_type()
+            ViewValue { type, node: .Keyword { name: name.clone(), precision } }
+        },
+        .Cast { value, type: wanted, .. } => read_view_cast(mut r, built_ins, value, wanted)?,
+        .Call { .. } => read_view_call(mut r, built_ins, expression)?,
+        .Operator { name, left, right, .. } => read_view_operator(mut r, built_ins, name, left, right)?,
+        .Prefix { name, operand, .. } => {
+            let read = read_view_value(mut r, built_ins, operand)?
+            view_prefix_operator(r, built_ins, name, read)?
+        },
+        .Junction { .. } | .Not { .. } | .IsNull { .. } | .TruthTest { .. } | .InList { .. } | .Between { .. }
+        | .Distinct { .. } => read_view_test(mut r, built_ins, expression)?,
+        .Case { operand, branches, otherwise, .. } => read_view_case(mut r, built_ins, operand, branches, otherwise)?,
+        .Coalesce { arguments, .. } => {
+            let (type, read) = read_view_choices(mut r, built_ins, arguments)?
+            ViewValue { type, node: .Coalesce(read) }
+        },
+        .Extreme { is_greatest, arguments, .. } => {
+            let (type, read) = read_view_choices(mut r, built_ins, arguments)?
+            ViewValue { type, node: .Extreme { is_greatest, arguments: read } }
+        },
+        .NullIf { left, right, .. } => {
+            let first = read_view_value(mut r, built_ins, left)?
+            let second = read_view_value(mut r, built_ins, right)?
+            let pair = view_operator_pair(r, built_ins, "=", first, second)?
+            ViewValue { type: pair.left.type, node: .NullIf([pair.left, pair.right]) }
+        },
+        .Collate { value, collation, .. } => {
+            let operand = read_view_value(mut r, built_ins, value)?
+            let chosen = resolve_collation_at(built_ins, collation, .None)?
+            let type = plan.ColumnType { collation: chosen, ..operand.type }
+            ViewValue { type, node: .Collate { operand, collation: chosen, name: collation_name_of(built_ins, chosen) } }
+        },
+        .SubLink { kind, tested, operator, query, at } => {
+            read_view_sublink(mut r, built_ins, kind, tested, operator, query, at)?
+        },
+        .Star { at, .. } => fail unsupported("* inside an expression in the text of a view", .Some(at)),
+        .Parameter { .. } => fail unknown_statement(),
+    }
+}
+
+priv struct ViewOperatorPair {
+    name: str
+    result: u32
+    left: ViewValue
+    right: ViewValue
+}
+
+priv fn view_operator_pair(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    name: str,
+    move left: ViewValue,
+    move right: ViewValue,
+) -> ViewOperatorPair needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .One(oid) = choose_operator(built_ins, name, left.type.oid, right.type.oid) else { fail unknown_statement() }
+    let .Some(facts) = built_ins.operator(oid) else { fail unknown_statement() }
+    let first = as_view_argument(r, built_ins, left, facts.left)?
+    let second = as_view_argument(r, built_ins, right, facts.right)?
+    ViewOperatorPair { name: facts.name.clone(), result: facts.result, left: first, right: second }
+}
+
+priv fn as_view_argument(r: ViewReader, built_ins: catalog.BuiltIns, move value: ViewValue, wanted: u32) -> ViewValue
+    needs { types.Zones, parser_ffi.SqlParser }
+    fails { wire.Report }
+{
+    if wanted == ANY_TYPE {
+        if value.node is .Literal { text, .. } { return view_constant(UNDECIDED, text) }
+        return value
+    }
+    if is_polymorphic(wanted) { return decided_view_value(r, built_ins, value)? }
+    with_view_type(r, built_ins, value, wanted)?
+}
+
+priv fn view_operator_value(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    move left: ViewValue,
+    move right: ViewValue,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let pair = view_operator_pair(r, built_ins, name[name.len() - 1], left, right)?
+    ViewValue {
+        type: own_type(built_ins, pair.result),
+        node: .Operator { name: pair.name.clone(), arguments: [pair.left, pair.right] },
+    }
+}
+
+priv fn view_prefix_operator(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    move operand: ViewValue,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let .One(oid) = choose_prefix_operator(built_ins, name[name.len() - 1], operand.type.oid) else {
+        fail unknown_statement()
+    }
+    let .Some(facts) = built_ins.operator(oid) else { fail unknown_statement() }
+    let argument = as_view_argument(r, built_ins, operand, facts.right)?
+    ViewValue {
+        type: own_type(built_ins, facts.result),
+        node: .Operator { name: facts.name.clone(), arguments: [argument] },
+    }
+}
+
+priv fn read_view_operator(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    left: parser.Expression,
+    right: parser.Expression,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    if written_row(left) is .Some(row) {
+        if written_row(right) is .Some(other) {
+            let first = read_view_values(mut r, built_ins, row.arguments)?
+            let second = read_view_values(mut r, built_ins, other.arguments)?
+            return view_row_comparison(r, built_ins, name, first, second)?
+        }
+        if right is .SubLink { kind: .Scalar, query, .. } {
+            let fields = read_view_values(mut r, built_ins, row.arguments)?
+            return read_tested_view_query(mut r, built_ins, .RowCompare, fields, name, query)?
+        }
+    }
+    let first = read_view_value(mut r, built_ins, left)?
+    let second = read_view_value(mut r, built_ins, right)?
+    view_operator_value(r, built_ins, name, first, second)?
+}
+
+priv fn read_view_values(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    expressions: Vec<parser.Expression>,
+) -> Vec<ViewValue> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let values: Vec<ViewValue> = []
+    for expression in expressions { values.push(read_view_value(mut r, built_ins, expression)?) }
+    values
+}
+
+priv fn view_row_comparison(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    name: Vec<str>,
+    left: Vec<ViewValue>,
+    right: Vec<ViewValue>,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let last = name[name.len() - 1].clone()
+    if left.len() == 1 || last == "=" || last == "<>" {
+        let parts: Vec<ViewValue> = []
+        for place in 0..left.len() {
+            parts.push(view_operator_value(r, built_ins, name, left[place].clone(), right[place].clone())?)
+        }
+        return joined_view_parts(parts, last == "<>")
+    }
+    let lefts: Vec<ViewValue> = []
+    let rights: Vec<ViewValue> = []
+    for place in 0..left.len() {
+        let pair = view_operator_pair(r, built_ins, last, left[place].clone(), right[place].clone())?
+        lefts.push(pair.left)
+        rights.push(pair.right)
+    }
+    ViewValue { type: BOOL, node: .RowCompare { name: last, left: lefts, right: rights } }
+}
+
+priv fn joined_view_parts(parts: Vec<ViewValue>, is_or: bool) -> ViewValue {
+    if parts.len() == 1 { return parts[0].clone() }
+    ViewValue { type: BOOL, node: .Junction { is_or, parts: parts.clone() } }
+}
+
+priv fn chained_view_parts(parts: Vec<ViewValue>, is_or: bool) -> ViewValue {
+    let chained = parts[0].clone()
+    for place in 1..parts.len() { chained = joined_view_parts([chained, parts[place].clone()], is_or) }
+    chained
+}
+
+priv fn read_view_case(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    operand: Option<parser.Expression>,
+    branches: Vec<parser.CaseBranch>,
+    otherwise: Option<parser.Expression>,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let compared: Option<ViewValue> = .None
+    let placeholder: Option<ViewValue> = .None
+    if operand is .Some(written) {
+        let read = read_view_value(mut r, built_ins, written)?
+        let decided = decided_view_value(r, built_ins, read)?
+        placeholder = .Some(ViewValue { type: decided.type, node: .CaseTest })
+        compared = .Some(decided)
+    }
+    let conditions: Vec<ViewValue> = []
+    let results: Vec<ViewValue> = []
+    for branch in branches {
+        let when = read_view_value(mut r, built_ins, branch.condition)?
+        if placeholder is .Some(tested) {
+            when = view_operator_value(r, built_ins, ["="], tested.clone(), when)?
+        }
+        conditions.push(with_view_type(r, built_ins, when, BOOL.oid)?)
+        results.push(read_view_value(mut r, built_ins, branch.result)?)
+    }
+    let fallback: ViewValue = if otherwise is .Some(written) {
+        read_view_value(mut r, built_ins, written)?
+    } else {
+        ViewValue { type: UNDECIDED, node: .Literal { text: .None, at: 0 } }
+    }
+    let values: Vec<ViewValue> = [fallback]
+    values.append_move(results)
+    let (type, chosen) = settled_view_choices(r, built_ins, values)?
+    let made: Vec<ViewBranch> = []
+    for place in 0..conditions.len() {
+        made.push(ViewBranch { condition: conditions[place].clone(), result: chosen[place + 1].clone() })
+    }
+    ViewValue { type, node: .Case { operand: compared, branches: made, otherwise: chosen[0].clone() } }
+}
+
+priv fn read_view_choices(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    arguments: Vec<parser.Expression>,
+) -> (plan.ColumnType, Vec<ViewValue>) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let values = read_view_values(mut r, built_ins, arguments)?
+    settled_view_choices(r, built_ins, values)?
+}
+
+priv fn settled_view_choices(
+    r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    values: Vec<ViewValue>,
+) -> (plan.ColumnType, Vec<ViewValue>) needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let common = common_view_type(built_ins, values.map({ value => value.type.oid }))?
+    let settled: Vec<ViewValue> = []
+    for value in values { settled.push(with_view_type(r, built_ins, value.clone(), common)?) }
+    let modifier = settled[0].type.modifier
+    if settled.any({ value => value.type.modifier != modifier }) { modifier = -1 }
+    (plan.ColumnType { modifier, ..own_type(built_ins, common) }, settled)
+}
+
+priv fn common_view_type(built_ins: catalog.BuiltIns, given: Vec<u32>) -> u32 fails { wire.Report } {
+    common_type(built_ins, given) catch { Mismatch { .. } => fail unknown_statement() }
+}
+
+priv fn read_view_sublink(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    kind: parser.SubLinkKind,
+    tested: Option<parser.Expression>,
+    operator: Vec<str>,
+    query: parser.StatementBody,
+    at: u32,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    match kind {
+        .Exists => {
+            let read = read_view_query(mut r, built_ins, query, true)?
+            ViewValue { type: BOOL, node: .SubLink(ViewSubLink { kind: .Exists, query: read }) }
+        },
+        .Scalar => {
+            let read = read_view_query(mut r, built_ins, query, true)?
+            r.scalar_names.push(ScalarName { at, name: read.columns[0].name.clone() })
+            ViewValue { type: read.columns[0].type, node: .SubLink(ViewSubLink { kind: .Scalar, query: read }) }
+        },
+        .Any | .All => {
+            let .Some(written) = tested else { fail unknown_statement() }
+            let fields: Vec<ViewValue> = if written_row(written) is .Some(row) {
+                read_view_values(mut r, built_ins, row.arguments)?
+            } else {
+                [read_view_value(mut r, built_ins, written)?]
+            }
+            let made: ViewSubLinkKind = if kind is .Any { .Any } else { .All }
+            read_tested_view_query(mut r, built_ins, made, fields, operator, query)?
+        },
+    }
+}
+
+priv fn read_tested_view_query(
+    mut r: ViewReader,
+    built_ins: catalog.BuiltIns,
+    kind: ViewSubLinkKind,
+    fields: Vec<ViewValue>,
+    operator: Vec<str>,
+    query: parser.StatementBody,
+) -> ViewValue needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let read = read_view_query(mut r, built_ins, query, true)?
+    if read.columns.len() != fields.len() { fail unknown_statement() }
+    let tested: Vec<ViewValue> = []
+    let name = ""
+    for place in 0..fields.len() {
+        let given = ViewValue { type: read.columns[place].type, node: .CaseTest }
+        let pair = view_operator_pair(r, built_ins, operator[operator.len() - 1], fields[place].clone(), given)?
+        name = pair.name.clone()
+        tested.push(pair.left)
+    }
+    ViewValue { type: BOOL, node: .SubLink(ViewSubLink { kind, tested, operator: name, query: read }) }
+}

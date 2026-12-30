@@ -69,6 +69,35 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
+    drop_wanted(mut c, mut t, command, wanted, true)?
+}
+
+pub fn TxnCatalog.refuse_used_key(mut c: TxnCatalog, mut t: txn.ActiveTxn, index: u32, path: Vec<u32>)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let root = Fallen { class: .Relation, oid: index, on: index, is_silent: false, target_is_constraint: true }
+    let walk = DropWalk { seen: Set.new(), silent: Set.new() }
+    collect_fallen(c, mut t, c.database(), root, mut walk)?
+    let stored = load_fallen_stored(c, mut t, walk.fallen)?
+    let plan = settled(c.look_up(mut t, { found, mut uses =>
+        try plan_drop(found, walk.fallen.clone(), path.clone(), [], stored, mut uses)
+    })?)?
+    let dependents = reported_dependents(plan, walk.silent, [index])
+    if dependents.is_empty() { return }
+    fail Error.HasDependents { object: plan.objects[plan.objects.len() - 1].target_shown.clone(), dependents }
+}
+
+priv fn drop_wanted(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    command: u32,
+    wanted: Drop,
+    keeps_identity_sequences: bool,
+) -> Vec<Dependent>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
     if wanted.oids.is_empty() { return [] }
     settled(c.look_up(mut t, { found, mut uses => try check_droppable(found, wanted, mut uses) })?)?
     let root_class: FallenClass = match wanted.class {
@@ -85,7 +114,7 @@ pub fn TxnCatalog.drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, wa
             target_is_constraint: wanted.is_constraint,
         })
     }
-    run_drop(mut c, mut t, command, roots, wanted.behavior, wanted.path)?
+    run_drop(mut c, mut t, command, roots, wanted.behavior, wanted.path, keeps_identity_sequences)?
 }
 
 priv fn run_drop(
@@ -95,6 +124,7 @@ priv fn run_drop(
     roots: Vec<Fallen>,
     behavior: DropBehavior,
     path: Vec<u32>,
+    keeps_identity_sequences: bool,
 ) -> Vec<Dependent>
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
@@ -103,7 +133,7 @@ priv fn run_drop(
     for root in roots { targets.push(root.oid) }
     let walk = DropWalk { seen: Set.new(), silent: Set.new() }
     for root in roots {
-        collect_fallen(mut t, c.database(), root, mut walk)?
+        collect_fallen(c, mut t, c.database(), root, mut walk)?
         if root.class is .Relation { add_temporary_indexes(c, root.oid, mut walk) }
     }
     let whole_inherits = txn_rows(mut t, c.database(), PG_INHERITS, [])?
@@ -124,10 +154,11 @@ priv fn run_drop(
         let remains = inherits.any({ other => other.parent == parent && !fallen.contains(other.child) })
         if !remains { cleared_tables.push(parent) }
     }
-    let stored = load_drop_stored(mut t, c.database(), walk.fallen)?
+    let stored = load_fallen_stored(c, mut t, walk.fallen)?
     let plan = settled(c.look_up(mut t, { found, mut uses =>
         try plan_drop(found, walk.fallen.clone(), path.clone(), cleared_tables.clone(), stored, mut uses)
     })?)?
+    if keeps_identity_sequences { refuse_identity_sequences(mut c, mut t, plan, targets, fallen, path)? }
     let dependents = reported_dependents(plan, walk.silent, targets)
     if behavior is .Restrict && !dependents.is_empty() {
         let object: Option<ObjectRef> = if roots.len() == 1 {
@@ -185,10 +216,72 @@ priv fn run_drop(
         change_object(mut c, mut t, writer, table, .Relation(relation))?
     }
     for object in plan.objects {
-        if is_part_of_table(object.content) { remove_object(mut c, mut t, writer_of(c, command), object)? }
+        if !is_part_of_table(object.content) { continue }
+        let writer = writer_of_temp(c, command, is_temporary_content(c, object.content))
+        remove_object(mut c, mut t, writer, object)?
     }
     if touches_ordinary { stamp_metadata(mut t, writer_of(c, command))? }
     dependents
+}
+
+priv fn load_fallen_stored(c: TxnCatalog, mut t: txn.ActiveTxn, fallen: Vec<Fallen>) -> DropStored
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let session: Map<u32, DefaultDrop> = Map.new()
+    for (table, row) in session_rows(c) {
+        if row.class != PG_ATTRDEF { continue }
+        session.insert(row.object, DefaultDrop { relation: table, number: row.part.to_u16(), is_temporary: true })
+    }
+    let unstored = fallen.clone().filter({ one => one.class != .Default || session.lookup(one.oid) is .None })
+    let stored = load_drop_stored(mut t, c.database(), unstored)?
+    for (oid, dropped) in session.entries() { stored.defaults.insert(oid, dropped) }
+    stored
+}
+
+priv fn refuse_identity_sequences(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    plan: DropPlan,
+    targets: Vec<u32>,
+    fallen: Set<u32>,
+    path: Vec<u32>,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    for object in plan.objects {
+        let .Relation(relation) = object.content else { continue }
+        if !(relation.body is .Sequence(_)) || !targets.contains(object.fallen.oid) { continue }
+        for owner in identity_dependencies_of(c, mut t, object.fallen.oid, relation)? {
+            if fallen.contains(owner.on_object) { continue }
+            let column = settled(c.look_up(mut t, { found, mut uses =>
+                try owning_column_ref(found, owner.on_object, owner.on_part.to_u16(), path.clone(), mut uses)
+            })?)?
+            fail Error.RequiredBy { object: object.shown.clone(), owner: column }
+        }
+    }
+}
+
+priv fn identity_dependencies_of(c: TxnCatalog, mut t: txn.ActiveTxn, sequence: u32, relation: Relation) -> Vec<DependRow>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if is_temporary_relation(c, relation) {
+        return relation.session_dependencies.clone().filter({ row => is_internal_on_column(row) })
+    }
+    let owners: Vec<DependRow> = []
+    for found in txn_rows(mut t, c.database(), PG_DEPEND, [PG_CLASS, sequence])? {
+        let entry = read_depend(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if entry.object == sequence && is_internal_on_column(entry) { owners.push(entry) }
+    }
+    owners
+}
+
+priv fn owning_column_ref(c: TxnCatalog, table: u32, number: u16, path: Vec<u32>, mut uses: Uses) -> ObjectRef
+    fails { Error }
+{
+    let relation = held_relation(c, table, mut uses)?
+    let column = column_at(relation, number)?
+    let shown = shown_relation(c, relation, path, mut uses)?
+    ObjectRef { kind: .Column, schema: shown.schema.clone(), name: column.name.clone(), table: shown.name.clone() }
 }
 
 priv fn is_part_of_table(content: DropContent) -> bool { content is .Default(_) | .Check(_) }
@@ -217,21 +310,21 @@ priv fn check_droppable(c: TxnCatalog, wanted: Drop, mut uses: Uses) fails { Err
     }
 }
 
-priv fn collect_fallen(mut t: txn.ActiveTxn, database: u32, at: Fallen, mut walk: DropWalk)
+priv fn collect_fallen(c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, at: Fallen, mut walk: DropWalk)
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
     if at.is_silent { let _ = walk.silent.insert(at.oid) }
     if !walk.seen.insert(at.oid) { return }
     if !at.is_constraint {
-        for dependent in dependents_of(mut t, database, at)? {
-            collect_fallen(mut t, database, dependent, mut walk)?
+        for dependent in dependents_of(c, mut t, database, at)? {
+            collect_fallen(c, mut t, database, dependent, mut walk)?
         }
     }
     walk.fallen.push(at.clone())
 }
 
-priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fallen>
+priv fn dependents_of(c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fallen>
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
 {
@@ -241,6 +334,10 @@ priv fn dependents_of(mut t: txn.ActiveTxn, database: u32, at: Fallen) -> Vec<Fa
         let is_part = entry.class == PG_REWRITE && entry.kind == INTERNAL_DEPENDENCY
         let is_known = entries.any({ other => other.object == entry.object && other.kind == entry.kind })
         if !is_part && !is_known { entries.push(entry) }
+    }
+    for entry in session_dependents(c, catalog_table_of(at.class), at.oid) {
+        let is_known = entries.any({ other => other.object == entry.object && other.kind == entry.kind })
+        if !is_known { entries.push(entry) }
     }
     entries.sort_by({ a, b => b.object.cmp(a.object) })
     let dependents: Vec<Fallen> = []
@@ -386,8 +483,8 @@ priv fn plan_drop(
                 .Relation(relation) => {
                     let index_name = relation.name.clone()
                     match relation.body {
-                        .Index { table, is_constraint, .. } => {
-                            if is_constraint {
+                        .Index { table, is_constraint, is_primary, .. } => {
+                            if is_constraint || is_primary {
                                 let owner = held_relation(c, table, mut uses)?
                                 let owner_shown = if is_visible(c, owner, path, mut uses) {
                                     ObjectRef { kind: .Table, schema: "", name: owner.name.clone(), detail: "", table: "" }
@@ -528,7 +625,8 @@ priv fn fallen_ref(c: TxnCatalog, content: DropContent, path: Vec<u32>, mut uses
             } else {
                 held_schema(c, relation.schema, mut uses)?
             }
-            ObjectRef { kind: .Default, schema, name: column, detail: "", table: relation.name.clone() }
+            let is_of_view = relation.body is .View { .. }
+            ObjectRef { kind: .Default, schema, name: column, table: relation.name.clone(), is_of_view }
         },
         .Check(one) => {
             let relation = held_relation(c, one.relation, mut uses)?
@@ -576,7 +674,8 @@ priv fn reported_dependents(plan: DropPlan, silent: Set<u32>, targets: Vec<u32>)
         if targets.contains(fallen.oid) || silent.contains(fallen.oid) { continue }
         for other in plan.objects {
             if other.fallen.oid == fallen.on {
-                dependents.push(Dependent { object: plan.objects[at].shown.clone(), on: other.shown.clone() })
+                let on = if other.target_shown is .Some(constraint) { constraint.clone() } else { other.shown.clone() }
+                dependents.push(Dependent { object: plan.objects[at].shown.clone(), on })
             }
         }
     }
@@ -610,7 +709,10 @@ priv fn clear_rows(mut t: txn.ActiveTxn, writer: RowWriter, object: FallenObject
                 storage.prefix_span(prefix)
             },
             .View { .. } => return,
-            .Sequence(_) => return,
+            .Sequence(_) => {
+                clear_sequence_state(mut t, writer, oid)?
+                return
+            },
         }
         t.clear_range(writer.command, span) catch { error => fail Error.Txn(move error) }
         return
@@ -625,12 +727,24 @@ priv fn clear_rows(mut t: txn.ActiveTxn, writer: RowWriter, object: FallenObject
         },
         .View { .. } => return,
         .Sequence(_) => {
-            let key = storage.sequence_key(writer.database, oid)
-            t.write(writer.command, key, .Clear) catch { error => fail Error.Txn(move error) }
+            clear_sequence_state(mut t, writer, oid)?
             return
         },
     }
     t.clear_range(writer.command, span) catch { error => fail Error.Txn(move error) }
+}
+
+priv fn clear_sequence_state(mut t: txn.ActiveTxn, writer: RowWriter, oid: u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let temporary: Option<txn.TemporaryPlace> = if writer.is_temporary {
+        .Some(txn.TemporaryPlace { server: writer.server, session: writer.session })
+    } else {
+        .None
+    }
+    let place = txn.SequencePlace { database: writer.database, sequence: oid, temporary }
+    t.write(writer.command, place.state_key(), .Clear) catch { error => fail Error.Txn(move error) }
 }
 
 priv fn remove_defaults(mut t: txn.ActiveTxn, writer: RowWriter, relation: u32)
@@ -705,7 +819,9 @@ priv fn remove_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, writer: RowWriter
             let _ = c.drop_check(mut t, writer.command, dropped.relation, dropped.name)?
         },
         .Default(drop) => {
-            if !writer.is_temporary {
+            if writer.is_temporary {
+                remove_session_default(mut c, mut t, writer, oid, drop.relation, drop.number)?
+            } else {
                 remove_dependencies(mut t, writer, PG_ATTRDEF, oid)?
                 for found in txn_rows(mut t, writer.database, PG_ATTRDEF, [drop.relation])? {
                     let stored = read_default(found.row) catch {
@@ -723,18 +839,39 @@ priv fn remove_object(mut c: TxnCatalog, mut t: txn.ActiveTxn, writer: RowWriter
                 let relation = settled(c.look_up(mut t, { held, mut uses =>
                     try held_relation(held, drop.relation, mut uses)
                 })?)?
-                let kept_columns: Vec<Column> = Vec.with_capacity(relation.columns.len())
-                for column in relation.columns.clone() {
-                    if column.number == drop.number {
-                        kept_columns.push(Column { default: .None, ..column.clone() })
-                    } else {
-                        kept_columns.push(column.clone())
-                    }
-                }
-                change_object(mut c, mut t, writer, drop.relation, .Relation(Relation {
-                    columns: kept_columns, ..relation
-                }))?
+                let columns = columns_without_default(relation.columns, drop.number)
+                change_object(mut c, mut t, writer, drop.relation, .Relation(Relation { columns, ..relation }))?
             }
         },
     }
+}
+
+priv fn remove_session_default(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    writer: RowWriter,
+    default_oid: u32,
+    table: u32,
+    number: u16,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let relation = settled(c.look_up(mut t, { held, mut uses => try held_relation(held, table, mut uses) })?)?
+    let columns = columns_without_default(relation.columns, number)
+    let kept = relation.session_dependencies.clone().filter({ row =>
+        row.class != PG_ATTRDEF || row.object != default_oid
+    })
+    change_object(mut c, mut t, writer, table, .Relation(Relation {
+        columns, session_dependencies: kept, ..relation
+    }))?
+}
+
+priv fn columns_without_default(columns: Vec<Column>, number: u16) -> Vec<Column> {
+    let kept: Vec<Column> = Vec.with_capacity(columns.len())
+    for column in columns {
+        if column.number == number {
+            kept.push(Column { default: .None, ..column.clone() })
+        } else {
+            kept.push(column.clone())
+        }
+    }
+    kept
 }

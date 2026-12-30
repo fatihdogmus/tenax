@@ -58,9 +58,20 @@ priv fn open_sequence_calls(
     OpenedSequenceCalls { below, calls: opened, width }
 }
 
-priv fn read_only_report(context: builtins.Context, word: str) -> Option<wire.Report> {
+priv fn sequence_place(sequence: plan.Sequence, context: builtins.Context) -> txn.SequencePlace {
+    let temporary: Option<txn.TemporaryPlace> = if sequence.is_temporary {
+        let (server, session): (u16, u32) = wire.process_parts(context.session.process)
+        .Some(txn.TemporaryPlace { server, session })
+    } else {
+        .None
+    }
+    txn.SequencePlace { database: sequence.database, sequence: sequence.oid, temporary }
+}
+
+priv fn read_only_report(context: builtins.Context, word: str, is_temporary: bool) -> Option<wire.Report> {
     let is_read_only = context.is_read_only() catch { report => return .Some(report) }
     if !is_read_only { return .None }
+    if is_temporary { return .None }
     .Some(executor_error("25006", "cannot execute $word() in a read-only transaction"))
 }
 
@@ -69,8 +80,9 @@ priv fn last_value_used(mut t: txn.ActiveTxn, command: u32, context: builtins.Co
     fails { txn.Error }
 {
     let .Some(sequence) = context.sequence_values.last_used() else { return .None }
+    let place = sequence_place(sequence, context)
     let sight = t.sight(command)
-    let read = t.start_get(storage.sequence_key(sequence.database, sequence.oid), sight)?
+    let read = t.start_get(place.state_key(), sight)?
     if t.take_value_declaring(read, { _ => [] })? is .None { return .None }
     context.sequence_values.currval(sequence.oid)
 }
@@ -88,11 +100,12 @@ priv fn next_sequence_call(
     mut t: txn.ActiveTxn,
     command: u32,
     sequence: plan.Sequence,
+    place: txn.SequencePlace,
     wanted: u64,
 ) -> SequenceOutcome needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
-    let key = storage.sequence_key(sequence.database, sequence.oid)
+    let key = place.state_key()
     let rule = sequence_rule(sequence)
-    if t.latest_command(key) is .Some(_) {
+    if t.latest_command(key) is .Some(written_by) {
         let read = t.start_get(key, .Latest)?
         let stored = t.take_value(read)?
         let state = txn.sequence_state_at(stored, sequence.oid)?
@@ -101,26 +114,26 @@ priv fn next_sequence_call(
                 let value = storage.sequence_state_value(
                     answer.state.last_value, answer.state.is_called, answer.state.epoch
                 )
-                t.write(command, key, .Set(value))?
+                t.write(written_by, key, .Set(value))?
                 return SequenceOutcome.Value(answer.block.next)
             },
             .AtLimit(limit) => return SequenceOutcome.Report(limit_report(sequence, limit)),
         }
     }
-    let first = t.first_sequence_read(sequence.database, sequence.oid)?
+    let first = t.first_sequence_read(place.database, place.sequence)?
     if first {
         let sight = t.sight(command)
         let read = t.start_get(key, sight)?
         let stored = t.take_value_declaring(read, { _ => [] })?
         let state = txn.sequence_state_at(stored, sequence.oid)?
-        memory.note_epoch(sequence.database, sequence.oid, state.epoch)
+        memory.note_epoch(place.database, place.sequence, state.epoch)
     }
     let tries: u64 = 0
     while tries < 100 {
-        let taken = memory.take(sequence.database, sequence.oid, 1)
+        let taken = memory.take(place.database, place.sequence, rule, 1)
         if taken.len() == 1 { return SequenceOutcome.Value(taken[0]) }
         let reserved = txn.reserve_sequence(
-            memory, sequence.database, sequence.oid, rule, sequence.cache, wanted, t.given_settings()
+            memory, place, rule, sequence.cache, wanted, t.given_settings()
         )?
         match reserved {
             .AtLimit(limit) => return SequenceOutcome.Report(limit_report(sequence, limit)),
@@ -135,6 +148,7 @@ priv fn set_sequence_call(
     mut t: txn.ActiveTxn,
     command: u32,
     sequence: plan.Sequence,
+    place: txn.SequencePlace,
     value: i64,
     is_called: bool,
     mut context: builtins.Context,
@@ -143,22 +157,22 @@ priv fn set_sequence_call(
         let message = "setval: value $value is out of bounds for sequence \"${sequence.name}\" (${sequence.min}..${sequence.max})"
         return SequenceOutcome.Report(executor_error("22003", message))
     }
-    let key = storage.sequence_key(sequence.database, sequence.oid)
+    let key = place.state_key()
     let rule = sequence_rule(sequence)
-    if t.latest_command(key) is .Some(_) {
+    if t.latest_command(key) is .Some(written_by) {
         let read = t.start_get(key, .Latest)?
         let stored = t.take_value(read)?
         let state = txn.sequence_state_at(stored, sequence.oid)?
         let next = txn.set_state(state, value, is_called)
         let encoded = storage.sequence_state_value(next.last_value, next.is_called, next.epoch)
-        t.write(command, key, .Set(encoded))?
+        t.write(written_by, key, .Set(encoded))?
         context.sequence_values.record_setval(sequence.oid, value, is_called)
         return SequenceOutcome.Value(value)
     }
     txn.set_sequence_value(
-        memory, sequence.database, sequence.oid, rule, value, is_called, t.given_settings()
+        memory, place, rule, value, is_called, t.given_settings()
     )?
-    t.note_sequence_set(sequence.database, sequence.oid)
+    t.note_sequence_set(place.database, place.sequence)
     context.sequence_values.record_setval(sequence.oid, value, is_called)
     SequenceOutcome.Value(value)
 }
@@ -192,12 +206,14 @@ priv fn evaluate_sequence_call(
     defer txn.SequenceMemory.release(move memory)
     match call {
         .Next { sequence } => {
-            match read_only_report(context, "nextval") {
+            if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
+            match read_only_report(context, "nextval", sequence.is_temporary) {
                 .Some(report) => return SequenceValueResult.Report(report),
                 .None => (),
             }
             let wanted = counts.get_cloned(sequence.oid) ?? 1
-            let outcome = next_sequence_call(memory, mut t, run.command, sequence, wanted)?
+            let place = sequence_place(sequence, context)
+            let outcome = next_sequence_call(memory, mut t, run.command, sequence, place, wanted)?
             match outcome {
                 .Value(number) => {
                     context.sequence_values.record_nextval(sequence, number)
@@ -207,6 +223,7 @@ priv fn evaluate_sequence_call(
             }
         },
         .Current { sequence } => {
+            if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
             match context.sequence_values.currval(sequence.oid) {
                 .Some(number) => SequenceValueResult.Value(types.Value.Int8(number)),
                 .None => {
@@ -222,9 +239,8 @@ priv fn evaluate_sequence_call(
             }
         },
         .Set { sequence, value, is_called } => {
-            match read_only_report(context, "setval") {
-                .Some(report) => return SequenceValueResult.Report(report),
-                .None => (),
+            if sequence.refusal is .Some(refusal) && refusal.is_of_argument {
+                return .Report(builtins.type_report(refusal.error, .None))
             }
             let value_out = plan.ValueList.new()
             let value_failed: Option<wire.Report> = try {
@@ -243,10 +259,16 @@ priv fn evaluate_sequence_call(
             if given is .Null || called is .Null {
                 SequenceValueResult.Value(types.Value.Null)
             } else {
+                if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
+                match read_only_report(context, "setval", sequence.is_temporary) {
+                    .Some(report) => return SequenceValueResult.Report(report),
+                    .None => (),
+                }
                 let number = sequence_integer(given)
                 let flag = sequence_boolean(called)
+                let place = sequence_place(sequence, context)
                 let outcome = set_sequence_call(
-                    memory, mut t, run.command, sequence, number, flag, mut context
+                    memory, mut t, run.command, sequence, place, number, flag, mut context
                 )?
                 match outcome {
                     .Value(shown) => SequenceValueResult.Value(types.Value.Int8(shown)),
@@ -343,41 +365,33 @@ priv fn step_sequence_state(
     fails { txn.Error }
 {
     let _ = most
-    let _ = context
     if run.sequence_states[opened.state] { return .None }
     run.sequence_states[opened.state] = true
     let memory = t.sequences()
     defer txn.SequenceMemory.release(move memory)
     let sequence = opened.sequence.clone()
-    let key = storage.sequence_key(sequence.database, sequence.oid)
+    let place = sequence_place(sequence, context)
+    let key = place.state_key()
     let state = if t.latest_command(key) is .Some(_) {
         let read = t.start_get(key, .Latest)?
         let stored = t.take_value(read)?
         txn.sequence_state_at(stored, sequence.oid)?
     } else {
-        let first = t.first_sequence_read(sequence.database, sequence.oid)?
+        let first = t.first_sequence_read(place.database, place.sequence)?
         let sight = t.sight(run.command)
         let read = t.start_get(key, sight)?
         let stored = t.take_value_declaring(read, { _ => [] })?
         let seen = txn.sequence_state_at(stored, sequence.oid)?
-        if first { memory.note_epoch(sequence.database, sequence.oid, seen.epoch) }
-        txn.latest_sequence_state(sequence.database, sequence.oid, t.given_settings())? ?? seen
+        if first { memory.note_epoch(place.database, place.sequence, seen.epoch) }
+        txn.latest_sequence_state(place, t.given_settings())? ?? seen
     }
-    let handed = memory.handed_out(sequence.database, sequence.oid, state.epoch)
-    let last_value = match handed {
-        .Some(last) => last,
-        .None => state.last_value,
-    }
-    let is_called = match handed {
-        .Some(_) => true,
-        .None => state.is_called,
-    }
+    let given = memory.given(sequence.database, sequence.oid, state)
     let batch = plan.Batch.new(opened.width)
     for column in opened.columns {
         match column.kind {
-            .LastValue => batch.values.push(.Int8(last_value)),
-            .LogCnt => batch.values.push(.Int8(0)),
-            .IsCalled => batch.values.push(.Bool(is_called)),
+            .LastValue => batch.values.push(.Int8(given.state.last_value)),
+            .LogCnt => batch.values.push(.Int8(given.unused_numbers().to_i64())),
+            .IsCalled => batch.values.push(.Bool(given.state.is_called)),
         }
     }
     batch.end_row()

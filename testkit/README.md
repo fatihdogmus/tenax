@@ -182,7 +182,7 @@ testkit/out/testkit run --tenax testkit/out/testkit --tier-a --retry-once --out 
 
 - With the smallest sizes, `subselect` and `join` need `--timeout 3000`, and more than half an hour. On a computer that has too much to do, a statement can
   fail with `transaction_timed_out`, because a [wait ends after ten seconds](../docs/transactions.md#renewing-the-snapshot).
-- With `--retry-once`, statements that show numbers from a sequence are reported, because a retry leaves gaps. The scripts `sequence` and `constraints` have some.
+- With `--retry-once`, a retry leaves gaps in a sequence, so statements that show its numbers may differ. `testkit/repeated_numbers.toml` names those statements; `run --tenax` leaves them out, and reports a named one that still passes.
 
 ### What to fix next
 
@@ -259,6 +259,8 @@ For Tenax only one order counts, [that of the commits](../docs/decisions/0060-ju
    run, and only one that agrees with PostgreSQL's own answer counts.
 4. Every conflict needs a reason: after the first statement of the failed transaction and before the failure, another session has committed a write.
    Otherwise the answer is `needless conflict`.
+5. A transaction that wrote and used an object which another session's committed schema change altered in the meantime must have failed with a conflict;
+   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object.
 
 `isolation` is different: the specs in `tenax_isolation.toml` must print PostgreSQL's text byte for byte. The list also says what the others wait for.
 
@@ -274,7 +276,8 @@ With `--tenax testkit/out/testkit`, which is [a server for tests](#a-server-for-
 
 - `--causes`: FoundationDB names what each conflict hit. The run fails if clients saw more conflicts than were named, if no commit explains one, or if there
   was no conflict at all.
-- `--mistake stale-read`, `needless-conflict` or `lost-range`: the server makes this mistake on purpose, and the run succeeds only if the rule finds it.
+- `--mistake stale-read`, `needless-conflict`, `lost-range` or `lost-schema-range` (with `--suite adapted`): the server makes this mistake on purpose,
+  and the run succeeds only if the rule finds it.
 
 ## No statement goes backwards
 
@@ -688,6 +691,7 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--mistake stale-read` | After a commit of user rows, one new transaction does not see it |
 | `--mistake needless-conflict` | Every third commit of user rows fails with a conflict that nothing caused |
 | `--mistake lost-range` | FoundationDB never hears which rows and index entries of user tables were read |
+| `--mistake lost-schema-range` | FoundationDB never hears which versions and names of the catalog a transaction used |
 | `--mistake wide-range` | A read of one row conflicts with every write to its table, and a read of an index entry with every write to its index |
 | `--mistake lost-write` | Now and then a commit is acknowledged without one row that it wrote to a user table |
 | `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
@@ -1329,8 +1333,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - Row order is only ignored if the output of a statement is exactly one table in psql's default format, and the number of rows
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
-  that is not fed by an ordered query; rows of `COPY table TO` and `COPY (query) TO` without `ORDER BY` count too. `EXPLAIN`,
-  `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  that is not fed by an ordered query; rows of `COPY table TO`, `COPY (query) TO` and `\copy` to stdout without `ORDER BY` count too.
+  `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much

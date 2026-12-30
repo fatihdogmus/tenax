@@ -44,6 +44,13 @@ A conflict range on the single global key would abort every running write transa
 * Dependencies count as uses: a statement on a table also depends on that table's indexes, constraints, and any views, types or functions it was bound through.
 * **A schema change that is refused because of dependents reads them from FDB,** not from the cache, with a read-conflict range on the `pg_depend` entries of its object. Otherwise a `CREATE VIEW` that commits just before a `DROP TABLE` would leave a view without its table. The same holds for "is this table empty" and "does this schema contain anything".
 
+## Views
+
+* **A view is stored as the text of its query,** in `pg_rewrite.ev_action`, with a [version](decisions/0048-stored-format-versions.md). Beside the text stand the OID, schema, name and columns that each table of the query had when the view was made. Each statement binds the text again against exactly these, so a view follows its tables when they or their columns are renamed or moved, and never sees columns that were added later.
+* **Constants whose meaning depends on the session,** such as `'today'::date` or `'t'::regclass`, are stored with the value that they had when the view was made, as in PostgreSQL.
+* **`pg_get_viewdef` writes the query from its meaning, not from the stored text.** It shows the names that hold now.
+* The columns that a view uses are in `pg_depend`, under its rule in `pg_rewrite`, as in PostgreSQL. `DROP` and `ALTER TABLE` read them there.
+
 ## Creating a cluster and a database
 
 * **The cluster** is started in one transaction: the format version, the counter for OIDs and the shared catalog tables. Two servers may try it at once, and starting again changes nothing.

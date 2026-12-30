@@ -27,6 +27,9 @@ pub struct NewView {
     pub columns: Vec<NewColumn>
     pub definition: str
     pub uses: Vec<ViewUse> = []
+    pub temporary: bool = false
+    pub reloptions: Vec<str> = []
+    pub object_uses: Vec<ObjectUse> = []
 }
 
 pub fn TxnCatalog.create_schema(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource, command: u32, name: str) -> u32
@@ -89,6 +92,13 @@ pub fn TxnCatalog.create_table(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: Oi
     }
     let oid = oids.take(settings_of(c))?
     let writer = writer_of_temp(c, command, table.temporary)
+    if table.temporary {
+        for column in relation.columns.clone() {
+            if column.default is .None { continue }
+            let uses = table.columns[column.number.to_u64() - 1].default_uses.clone()
+            relation.session_dependencies.append_copy(default_session_rows(mut c, mut t, oids, column.number, uses)?)
+        }
+    }
     put_relation(mut t, writer, oid, relation, attributes)?
     put_row(mut t, writer, TENAX_LAYOUT, 0, layout_row(LayoutRow { relation: oid, layout: stored }))?
     if !table.temporary {
@@ -213,28 +223,172 @@ pub fn TxnCatalog.create_view(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: Oid
     settled(c.look_up(mut t, { found, mut uses => try check_new_view(found, wanted, mut uses) })?)?
     let oid = oids.take(settings_of(c))?
     let rule = oids.take(settings_of(c))?
-    let body: RelationBody = .View { definition: wanted.definition.clone(), rule, uses: unpinned_uses(wanted.uses) }
-    let relation = Relation { name: wanted.name.clone(), schema: wanted.schema, columns, body }
-    let writer = writer_of(c, command)
+    let body: RelationBody = .View { definition: wanted.definition.clone(), rule, uses: view_uses(wanted) }
+    let reloptions = wanted.reloptions.clone()
+    let relation = Relation { name: wanted.name.clone(), schema: wanted.schema, columns, body, reloptions }
+    if wanted.temporary {
+        relation.session_dependencies = view_session_rows(mut c, mut t, rule, wanted)?
+    }
+    let writer = writer_of_temp(c, command, wanted.temporary)
     put_relation(mut t, writer, oid, relation, attributes)?
     put_row(mut t, writer, PG_REWRITE, 0, rule_row(RuleRow { oid: rule, view_oid: oid, definition: wanted.definition.clone() }))?
     put_schema_dependency(mut t, writer, oid, wanted.schema)?
-    put_depend(mut t, writer, DependRow {
-        class: PG_REWRITE, object: rule, part: 0, on_class: PG_CLASS, on_object: oid, on_part: 0, kind: INTERNAL_DEPENDENCY,
-    })?
-    for (used, column) in used_columns(wanted.uses) {
-        put_depend(mut t, writer, DependRow {
-            class: PG_REWRITE,
-            object: rule,
-            part: 0,
-            on_class: PG_CLASS,
-            on_object: used,
-            on_part: column.to_i32(),
-            kind: NORMAL_DEPENDENCY,
-        })?
-    }
+    put_rule_dependencies(mut c, mut t, writer, oid, rule, wanted)?
     bind_object(mut c, mut t, writer, oid, .Relation(relation))?
     oid
+}
+
+pub fn TxnCatalog.replace_view(mut c: TxnCatalog, mut t: txn.ActiveTxn, command: u32, view: u32, wanted: NewView)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    check_width(wanted.columns.len(), MOST_RELATION_COLUMNS)?
+    check_distinct([column.name.clone() for column in wanted.columns])?
+    let before = settled(c.look_up(mut t, { found, mut uses =>
+        try check_replaced_view(found, view, wanted, mut uses)
+    })?)?
+    let .View { rule, .. } = before.body else { fail damaged("view $view has no rule") }
+    let columns = numbered_columns([NewColumn { default: .None, ..column.clone() } for column in wanted.columns], [])
+    let existing = attributes_of(mut t, c.database(), view, before.columns)?
+    let attributes = attributes_of(mut t, c.database(), view, columns)?
+    check_same_columns(existing, attributes)?
+    let kept = before.columns.clone()
+    for at in existing.len()..columns.len() { kept.push(columns[at].clone()) }
+    let body: RelationBody = .View { definition: wanted.definition.clone(), rule, uses: view_uses(wanted) }
+    let relation = Relation { columns: kept, body, reloptions: wanted.reloptions.clone(), ..before.clone() }
+    if is_temporary_relation(c, before) {
+        let defaults = before.session_dependencies.filter({ row => row.class == PG_ATTRDEF })
+        relation.session_dependencies = view_session_rows(mut c, mut t, rule, wanted)?
+        relation.session_dependencies.append_copy(defaults)
+        change_temporary(mut c, mut t, command, view, relation)?
+        return
+    }
+    let writer = writer_of(c, command)
+    put_view_class(mut t, writer, view, relation)?
+    for at in existing.len()..attributes.len() {
+        put_row(mut t, writer, PG_ATTRIBUTE, 0, attribute_row(attributes[at].clone()))?
+    }
+    let rules = txn_rows(mut t, writer.database, PG_REWRITE, [view])?
+    if rules.is_empty() { fail damaged("view $view has no row in pg_rewrite") }
+    let row = rule_row(RuleRow { oid: rule, view_oid: view, definition: wanted.definition.clone() })
+    put_row(mut t, writer, PG_REWRITE, rules[0].pieces, row)?
+    remove_dependencies(mut t, writer, PG_REWRITE, rule)?
+    put_rule_dependencies(mut c, mut t, writer, view, rule, wanted)?
+    change_object(mut c, mut t, writer, view, .Relation(relation))?
+}
+
+priv fn check_same_columns(existing: Vec<AttributeRow>, wanted: Vec<AttributeRow>) fails { Error } {
+    if wanted.len() < existing.len() { fail damaged("a view cannot lose columns") }
+    for at in 0..existing.len() {
+        let before = existing[at].clone()
+        let after = wanted[at].clone()
+        let is_same = before.number == after.number && before.name == after.name && before.facts.oid == after.facts.oid
+            && before.modifier == after.modifier && before.facts.collation == after.facts.collation
+        if !is_same { fail damaged("column ${before.name} of a view cannot change") }
+    }
+}
+
+priv fn put_view_class(mut t: txn.ActiveTxn, writer: RowWriter, view: u32, relation: Relation)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let found = class_row_of(mut t, writer.database, view)?
+    let row = found.row.clone()
+    let stored: Vec<u8> = []
+    let value = types.Value.Int2(relation.columns.len().to_u16().to_i16())
+    value.write(mut stored)
+    row.cells[18] = .Some(stored)
+    put_class_reloptions(mut row, relation.reloptions)
+    put_row(mut t, writer, PG_CLASS, found.pieces, row)?
+}
+
+priv fn put_rule_dependencies(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    writer: RowWriter,
+    view: u32,
+    rule: u32,
+    wanted: NewView,
+) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    put_depend(mut t, writer, DependRow {
+        class: PG_REWRITE, object: rule, part: 0, on_class: PG_CLASS, on_object: view, on_part: 0, kind: INTERNAL_DEPENDENCY,
+    })?
+    for (used, column) in used_columns(wanted.uses) {
+        put_depend(mut t, writer, column_use_row(rule, used, column))?
+    }
+    put_object_uses(mut c, mut t, writer, PG_REWRITE, rule, wanted.object_uses)?
+}
+
+priv fn column_use_row(rule: u32, used: u32, column: u16) -> DependRow {
+    DependRow {
+        class: PG_REWRITE,
+        object: rule,
+        part: 0,
+        on_class: PG_CLASS,
+        on_object: used,
+        on_part: column.to_i32(),
+        kind: NORMAL_DEPENDENCY,
+    }
+}
+
+priv fn view_session_rows(mut c: TxnCatalog, mut t: txn.ActiveTxn, rule: u32, wanted: NewView) -> Vec<DependRow>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let rows: Vec<DependRow> = []
+    for (used, column) in used_columns(wanted.uses) { rows.push(column_use_row(rule, used, column)) }
+    rows.append_copy(session_uses(mut c, mut t, PG_REWRITE, rule, 0, wanted.object_uses)?)
+    rows
+}
+
+priv fn session_uses(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    class: u32,
+    object: u32,
+    part: i32,
+    uses: Vec<ObjectUse>,
+) -> Vec<DependRow> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    if uses.is_empty() { return [] }
+    let used = c.look_up(mut t, { found, mut seen => droppable_uses(found, uses, mut seen) })?
+    let rows: Vec<DependRow> = []
+    for one in used {
+        rows.push(DependRow {
+            class, object, part, on_class: one.class.oid(), on_object: one.oid, on_part: 0, kind: NORMAL_DEPENDENCY,
+        })
+    }
+    rows
+}
+
+priv fn default_session_rows(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    number: u16,
+    uses: Vec<ObjectUse>,
+) -> Vec<DependRow> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    if uses.is_empty() { return [] }
+    let default_oid = oids.take(settings_of(c))?
+    session_uses(mut c, mut t, PG_ATTRDEF, default_oid, number.to_i32(), uses)?
+}
+
+priv fn view_uses(wanted: NewView) -> Vec<u32> {
+    let relations = unpinned_uses(wanted.uses)
+    for one in wanted.object_uses {
+        if one.class is .Relation && !is_pinned(.Relation, one.oid) && !relations.contains(one.oid) {
+            relations.push(one.oid)
+        }
+    }
+    relations.sort()
+    relations
+}
+
+priv fn check_replaced_view(c: TxnCatalog, view: u32, wanted: NewView, mut uses: Uses) -> Relation fails { Error } {
+    let relation = held_relation(c, view, mut uses)?
+    if view < FIRST_USER_OID { fail Error.SystemRelation(relation.name.clone()) }
+    if !(relation.body is .View { .. }) { fail Error.WrongKind(relation_ref(c, relation, mut uses)?) }
+    check_view_uses(c, wanted, mut uses)?
+    relation
 }
 
 priv fn check_key(table: NewTable) fails { Error } {
@@ -257,12 +411,16 @@ priv fn key_layout(columns: Vec<Column>, key: Vec<u16>) -> storage.RowLayout fai
 }
 
 priv fn check_new_view(c: TxnCatalog, wanted: NewView, mut uses: Uses) fails { Error } {
+    check_view_uses(c, wanted, mut uses)?
+    check_new_relation(c, wanted.schema, wanted.name, mut uses)?
+}
+
+priv fn check_view_uses(c: TxnCatalog, wanted: NewView, mut uses: Uses) fails { Error } {
     for used in wanted.uses {
         let relation = held_relation(c, used.relation, mut uses)?
         if relation.body is .Index { .. } { fail Error.WrongKind(relation_ref(c, relation, mut uses)?) }
         for number in used.columns { let _ = column_numbered(relation, number)? }
     }
-    check_new_relation(c, wanted.schema, wanted.name, mut uses)?
 }
 
 priv fn used_columns(uses: Vec<ViewUse>) -> Vec<(u32, u16)> {
