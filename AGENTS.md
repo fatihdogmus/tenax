@@ -222,7 +222,7 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
   and in every subagent that touches Blood code.
 - Blood is pre-alpha and changes often. Trust the skill, `blood guide <topic>` and
   `blood map --sig '<pattern>'` over what you remember about the language.
-- After editing, run `blood test`. Before you finish, run `blood check` and `blood lint`, which must find nothing, not even advice.
+- After editing, run the test files that belong to the change with `blood test FILE...`. Before you finish, run `blood check` and `blood lint`, which must find nothing, not even advice.
 - **When Blood blocks you** ([Blood's gaps](docs/choices.md#bloods-gaps)), work around it (a small C shim inside an
   existing FFI package is fine), and add the problem and the workaround to
   [docs/blood-problems.md](docs/blood-problems.md) as it says there. **Report nothing upstream without the owner's permission.** Blood takes no outside pull requests, and we do not maintain a fork. If there is no
@@ -251,7 +251,9 @@ installed locally and ignored by Git, like its data in `.smk/`. A checkout or wo
 
 ## Working in this repository
 
-- Only the main session commits and pushes, after checking the change. Orchestrators and workers never commit.
+- Each orchestrator pushes its work to a branch `feature/NAME` and opens a pull request, where CI runs all tests. Only the main session merges into
+  `main`, after checking the change. Workers never commit. [How](docs/workflow.md#checking-a-change)
+- Run only the tests that your change touches, by name. Never run whole suites on the development machine.
 - Never add a line that credits an AI or a tool to a commit, issue, comment or file.
 - Move and rename tracked files with `git mv`.
 - Work stops for the owner's approval only at the [gates](docs/plan/README.md#when-the-owner-approves), not after every part.

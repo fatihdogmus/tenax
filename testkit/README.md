@@ -285,8 +285,9 @@ With `--tenax testkit/out/testkit`, which is [a server for tests](#a-server-for-
 a statement starts in PostgreSQL's script. A statement on a list must go on passing, also if other statements begin to pass.
 
 `run --tenax` compares each statement with the lists. When statements begin to pass that are not listed, it fails too, because nothing protects
-them yet. Run all tests again with `--record`, and commit the lists with your change. `--record` only adds lines. Two changes that add lines to the
-same list merge without a conflict.
+them yet. `--record` in a run of all tests adds them, and only adds lines. CI does that for you: when its job "Regression tests" finds new ones, the artifact
+`scoreboard-regression` holds `tenax-regress/passed.patch`. Apply it with `git apply`, and commit the lists with your change. Two changes that add lines to
+the same list merge without a conflict.
 
 Some statements pass by accident: a query that should find no rows also finds none if the `INSERT` before it was refused. Such a statement is not put
 on a list, because later progress could make it fail. It counts as an accident if something it uses is broken and its answer has only what missing data
@@ -951,7 +952,7 @@ round, and `--rounds` makes the run longer. The [flood](#the-flood) comes last. 
 
 The writers use `tenax-txn` directly, and the SQL clients write through HAProxy. Both do the errands of `history/errand.blood`, as the
 [simulation of whole servers](../docs/testing.md#the-simulation-of-whole-servers) does: they move money between accounts, append to lists and claim slots that
-only one can have. Meanwhile one SQL client adds and drops a column, a unique index and a table. More SQL clients, the visitors, only ask for values.
+only one can have. Now and then an SQL client leaves right after it sent `COMMIT`, so it never learns how its transaction ended. Meanwhile one SQL client adds and drops a column, a unique index and a table. More SQL clients, the visitors, only ask for values.
 
 | What is checked | What must hold |
 |---|---|
@@ -967,7 +968,7 @@ only one can have. Meanwhile one SQL client adds and drops a column, a unique in
 | FoundationDB | Its own `consistencycheck` comes to its end after each schedule and finds nothing |
 
 At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated,
-if any pause is longer than the default of `tenax.queue_timeout`, or if no commit of the whole run was left in doubt.
+if any pause is longer than the default of `tenax.queue_timeout`, or if too few commits of the whole run were left in doubt.
 
 A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The nightly run uploads them. They say what the cluster did
 during a long pause.
