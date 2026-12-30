@@ -11,6 +11,6 @@
 
 ## Exit criteria
 
-* [ ] Full-stack `fdbserver` 8.0 Buggify simulation runs cleanly in CI (fixed seed pack) and nightly soak runs with zero strict-serializability, marker-safety, or online-DDL consistency failures.
+* [ ] Full-stack `fdbserver` 8.0 Buggify simulation runs cleanly in CI (fixed seed pack) and in the deep tests with zero strict-serializability, marker-safety, or online-DDL consistency failures.
 * [ ] Each seed gives the same `Unseed` and the same hash of events twice, and the run counts how many unknown commits and conflicts reached Tenax. A seed pack without any fails.
 * [ ] The simulation finds a missing fence and a lost write when each is built in on purpose.
