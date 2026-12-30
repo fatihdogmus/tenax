@@ -14,7 +14,7 @@ The same promises are tested twice: in simulation, which finds rare orders and r
 
 ## Exit criteria
 
-* [x] Multi-node Blood DST partition gate passes across the fixed CI seed suite (plus an extended nightly randomized seed budget) with zero strict-serializability violations.
+* [x] Multi-node Blood DST partition gate passes across the fixed CI seed suite (plus an extended randomized seed budget in the deep tests) with zero strict-serializability violations.
 * [x] Real-cluster Jepsen-style partition and fault schedule holds all invariants across minority/majority splits, asymmetric blackholes, and process kills.
 * [x] The harness finds a lost write and a write applied twice when each is built in on purpose.
 * [x] After each fault run, FoundationDB's own consistency check (the `consistencycheck` role of `fdbserver`) runs to the end and finds nothing. So a wrong result can be blamed on the right program.
