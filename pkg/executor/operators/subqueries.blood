@@ -2,7 +2,6 @@ namespace executor
 
 priv const SUBQUERY_CACHE_ENTRIES: u64 = 1_000
 priv const SUBQUERY_ROW_WORK: u64 = 1_024
-priv const SUBQUERY_CACHE_ENTRY_BYTES: u64 = 32
 
 priv struct OpenedSubqueries {
     below: Opened
@@ -13,12 +12,19 @@ priv struct OpenedSubqueries {
     state: u64
 }
 
+priv struct OpenedHashKey {
+    outer: builtins.Ready
+    inner_place: u64
+}
+
 priv struct OpenedSubquery {
     kind: plan.SubqueryKind
     query: plan.Operator
     comparison: Option<builtins.Ready>
     outer: Vec<u64>
     columns: u64
+    hash_key: Option<OpenedHashKey>
+    repeats_for_each_row: bool
 }
 
 priv enum SubqueryOutcome {
@@ -26,10 +32,48 @@ priv enum SubqueryOutcome {
     Failed(wire.Report)
 }
 
+@derive(Copy, Eq)
+priv enum HashedInStage {
+    First
+    Build
+    Hashed
+    Fallback
+}
+
+priv struct HashedInRun {
+    stage: HashedInStage = .First
+    keys: std.SecureMap<Vec<u8>, ()>
+    bytes: u64 = 0
+    has_any_row: bool = false
+    has_null: bool = false
+}
+
+priv enum BuildHashedIn {
+    Ready
+    Fallback
+    Stopped(wire.Report)
+}
+
 priv fn only_value(value: types.Value) -> SubqueryOutcome {
     let kept = plan.ValueList.new()
     kept.push(value)
     SubqueryOutcome.Value(kept)
+}
+
+priv fn empty_cache_map() -> std.SecureMap<Vec<u8>, u64> {
+    let map: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    map
+}
+
+priv fn empty_in_set() -> std.SecureMap<Vec<u8>, ()> {
+    let map: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    map
+}
+
+priv fn empty_hashed_in() -> HashedInRun { HashedInRun { keys: empty_in_set() } }
+
+priv fn empty_subquery_item_run() -> SubqueryItemRun {
+    SubqueryItemRun { cache_map: empty_cache_map(), hashed_in: empty_hashed_in() }
 }
 
 priv struct SubqueryCacheEntry {
@@ -39,9 +83,12 @@ priv struct SubqueryCacheEntry {
 
 priv struct SubqueryItemRun {
     entries: Vec<SubqueryCacheEntry> = []
+    cache_map: std.SecureMap<Vec<u8>, u64>
+    cache_salted: bool = false
     evict_at: u64 = 0
     bytes: u64 = 0
     kept: Vec<KeptRowsRun> = []
+    hashed_in: HashedInRun
 }
 
 priv struct SubqueriesRun {
@@ -63,6 +110,47 @@ priv enum ConflictSubqueries {
     Failed(wire.Report)
 }
 
+priv fn open_subquery_item(
+    item: plan.SubqueryItem,
+    below_numbers: Vec<u32>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedSubquery needs { types.StopSign } fails { wire.Report } {
+    let width = below_numbers.len()
+    let inner_output = item.query.output()
+    let numbers = below_numbers.clone()
+    for number in inner_output { numbers.push(number) }
+    let comparison: Option<builtins.Ready> = match item.comparison {
+        .Some(written) => .Some(open_expression(written, numbers, mut run, mut context)?),
+        .None => .None,
+    }
+    let outer: Vec<u64> = []
+    for place in 0..width {
+        if item.outer.contains(below_numbers[place]) { outer.push(place) }
+    }
+    let hash_key: Option<OpenedHashKey> = match item.hash_key {
+        .Some(key) => {
+            if inner_output.find_index({ number => number == key.inner }) is .Some(inner_place) {
+                let ready = open_expression(key.outer, below_numbers, mut run, mut context)?
+                .Some(OpenedHashKey { outer: ready, inner_place })
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let columns = 1 + item.more.len()
+    OpenedSubquery {
+        kind: item.kind,
+        query: item.query.clone(),
+        comparison,
+        outer,
+        columns,
+        hash_key,
+        repeats_for_each_row: item.repeats_for_each_row,
+    }
+}
+
 priv fn open_conflict_subqueries(
     items_plan: Vec<plan.SubqueryItem>,
     base_numbers: Vec<u32>,
@@ -79,19 +167,8 @@ priv fn open_conflict_subqueries(
     let items: Vec<OpenedSubquery> = []
     let states: Vec<SubqueryItemRun> = []
     for item in items_plan {
-        let numbers = below_numbers.clone()
-        for number in item.query.output() { numbers.push(number) }
-        let comparison: Option<builtins.Ready> = match item.comparison {
-            .Some(written) => .Some(open_expression(written, numbers, mut run, mut context)?),
-            .None => .None,
-        }
-        let outer: Vec<u64> = []
-        for place in 0..width {
-            if item.outer.contains(below_numbers[place]) { outer.push(place) }
-        }
-        let columns = 1 + item.more.len()
-        items.push(OpenedSubquery { kind: item.kind, query: item.query.clone(), comparison, outer, columns })
-        states.push(SubqueryItemRun {})
+        items.push(open_subquery_item(item, below_numbers, mut run, mut context)?)
+        states.push(empty_subquery_item_run())
     }
     run.subqueries.push(SubqueriesRun {
         items: states,
@@ -183,20 +260,10 @@ priv fn open_subqueries(
     let states: Vec<SubqueryItemRun> = []
     let item_columns: u64 = 0
     for item in subqueries.items {
-        let numbers = below_numbers.clone()
-        for number in item.query.output() { numbers.push(number) }
-        let comparison: Option<builtins.Ready> = match item.comparison {
-            .Some(written) => .Some(open_expression(written, numbers, mut run, mut context)?),
-            .None => .None,
-        }
-        let outer: Vec<u64> = []
-        for place in 0..width {
-            if item.outer.contains(below_numbers[place]) { outer.push(place) }
-        }
-        let columns = 1 + item.more.len()
-        items.push(OpenedSubquery { kind: item.kind, query: item.query.clone(), comparison, outer, columns })
-        item_columns += columns
-        states.push(SubqueryItemRun {})
+        let opened = open_subquery_item(item, below_numbers, mut run, mut context)?
+        item_columns += opened.columns
+        items.push(opened)
+        states.push(empty_subquery_item_run())
     }
     run.subqueries.push(SubqueriesRun {
         items: states,
@@ -225,7 +292,7 @@ priv fn step_subqueries(
     if run.subqueries[opened.state].is_done { return .None }
     let pulled = next_batch(opened.below, mut run, mut t, mut context, most)?
     let .Some(input) = pulled else {
-        run.subqueries[opened.state].is_done = true
+        close_subqueries(mut run.subqueries[opened.state])
         return .None
     }
     let out_width = opened.width + opened.item_columns
@@ -276,6 +343,48 @@ priv fn step_subqueries(
     .Some(batch)
 }
 
+priv fn is_stop_report(report: wire.Report) -> bool { report.sqlstate == "57014" }
+
+priv fn is_uncached_failure(outcome: SubqueryOutcome) -> bool {
+    match outcome {
+        .Failed(report) => is_stop_report(report) || report.sqlstate == "53200",
+        .Value(_) => false,
+    }
+}
+
+priv fn cache_lookup(item: SubqueryItemRun, key: [u8]) -> Option<SubqueryOutcome> {
+    if !item.cache_salted { return .None }
+    if item.cache_map.index_of_slice_opt(key) is .Some(entry) {
+        let places = item.cache_map.values_view()
+        let place = places[entry]
+        return .Some(item.entries[place].outcome.clone())
+    }
+    Option.None
+}
+
+priv fn cache_entry_bytes(key_len: u64, outcome: SubqueryOutcome) -> u64 {
+    key_len * 2 + outcome_bytes(outcome) + std.mem.size_of<SubqueryCacheEntry>() + secure_map_entry_bytes<u64>()
+}
+
+priv fn remember_cache_entry(mut item: SubqueryItemRun, move key: Vec<u8>, outcome: SubqueryOutcome) {
+    let entry_bytes = cache_entry_bytes(key.len(), outcome)
+    let entries_count = item.entries.len()
+    if entries_count < SUBQUERY_CACHE_ENTRIES {
+        item.entries.push(SubqueryCacheEntry { key: key.clone(), outcome: outcome.clone() })
+        item.cache_map.insert(move key, entries_count)
+        item.bytes += entry_bytes
+    } else {
+        let place = item.evict_at
+        let entry = SubqueryCacheEntry { key: key.clone(), outcome: outcome.clone() }
+        let old = std.mem.replace(mut item.entries[place], move entry)
+        let old_bytes = cache_entry_bytes(old.key.len(), old.outcome)
+        let _ = item.cache_map.remove(old.key)
+        item.cache_map.insert(move key, place)
+        item.bytes = item.bytes - old_bytes + entry_bytes
+        item.evict_at = (place + 1) % SUBQUERY_CACHE_ENTRIES
+    }
+}
+
 priv fn subquery_outcome(
     numbers: Vec<u32>,
     mut state: SubqueriesRun,
@@ -297,32 +406,279 @@ priv fn subquery_outcome(
         }
         append_value_key(mut key, input.value(row, place))
     }
-    for entry in state.items[item_at].entries {
-        if std.bytes.eq(entry.key.view_of(), key.view_of()) { return entry.outcome.clone() }
+    if cache_lookup(state.items[item_at], key.view_of()) is .Some(cached) { return cached }
+    let outcome = compute_subquery_outcome(
+        numbers, mut state, item_at, item, input, row, mut run, mut t, mut context,
+    )?
+    if item.repeats_for_each_row || is_uncached_failure(outcome) { return outcome }
+    if state.items[item_at].hashed_in.stage is .Hashed { return outcome }
+    if !state.items[item_at].cache_salted {
+        if random_map_key() is .Some(sip_key) {
+            state.items[item_at].cache_map = std.SecureMap.with_key(sip_key)
+            state.items[item_at].cache_salted = true
+        }
     }
-    let outcome = evaluate_and_run(numbers, mut state, item_at, item, input, row, mut run, mut t, mut context)?
-    let entry_bytes = key.len() + outcome_bytes(outcome) + SUBQUERY_CACHE_ENTRY_BYTES
-    let entries_count = state.items[item_at].entries.len()
-    if entries_count < SUBQUERY_CACHE_ENTRIES {
-        state.items[item_at].entries.push(SubqueryCacheEntry { key, outcome: outcome.clone() })
-        state.items[item_at].bytes += entry_bytes
-    } else {
-        let place = state.items[item_at].evict_at
-        let entry = SubqueryCacheEntry { key, outcome: outcome.clone() }
-        let old = std.mem.replace(mut state.items[item_at].entries[place], move entry)
-        let old_bytes = old.key.len() + outcome_bytes(old.outcome) + SUBQUERY_CACHE_ENTRY_BYTES
-        state.items[item_at].bytes = state.items[item_at].bytes - old_bytes + entry_bytes
-        state.items[item_at].evict_at = (place + 1) % SUBQUERY_CACHE_ENTRIES
-    }
-    context.expect_room(kept_by_subqueries(state)) catch {
-        report => {
-            if !drop_subquery_kept(mut state) { return SubqueryOutcome.Failed(report) }
-            context.expect_room(kept_by_subqueries(state)) catch {
-                report => return SubqueryOutcome.Failed(report),
-            }
-        },
+    if state.items[item_at].cache_salted {
+        remember_cache_entry(mut state.items[item_at], move key, outcome)
+        let others = run.kept_base + bytes_held_by(run)
+        if make_subquery_room(mut state, others, context) is .Some(report) { return SubqueryOutcome.Failed(report) }
     }
     outcome
+}
+
+priv fn make_subquery_room(
+    mut state: SubqueriesRun,
+    others: u64,
+    context: builtins.Context,
+) -> Option<wire.Report> {
+    loop {
+        let refused: Option<wire.Report> = try {
+            context.expect_room(others + kept_by_subqueries(state))?
+            Option.None
+        } catch { report => .Some(report) }
+        if refused is .None { return .None }
+        if !drop_subquery_answers(mut state) && !drop_subquery_kept(mut state) { return refused }
+    }
+}
+
+priv fn drop_subquery_answers(mut state: SubqueriesRun) -> bool {
+    let freed = false
+    for at in 0..state.items.len() {
+        if state.items[at].entries.len() <= 1 { continue }
+        state.items[at].entries = []
+        state.items[at].cache_map = empty_cache_map()
+        state.items[at].cache_salted = false
+        state.items[at].evict_at = 0
+        state.items[at].bytes = 0
+        freed = true
+    }
+    freed
+}
+
+priv fn compute_subquery_outcome(
+    numbers: Vec<u32>,
+    mut state: SubqueriesRun,
+    item_at: u64,
+    item: OpenedSubquery,
+    input: plan.Batch,
+    row: u64,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SubqueryOutcome
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(hash_key) = item.hash_key else {
+        return evaluate_and_run(numbers, mut state, item_at, item, input, row, mut run, mut t, mut context)?
+    }
+    match state.items[item_at].hashed_in.stage {
+        .First => {
+            state.items[item_at].hashed_in.stage = .Build
+            evaluate_and_run(numbers, mut state, item_at, item, input, row, mut run, mut t, mut context)?
+        },
+        .Build => {
+            let built = build_hashed_in(mut state, item_at, item, hash_key, mut run, mut t, mut context)?
+            match move built {
+                .Ready => lookup_hashed_in(
+                    state.items[item_at].hashed_in, hash_key, input, row, run.parameters, mut context,
+                ),
+                .Fallback => evaluate_and_run(
+                    numbers, mut state, item_at, item, input, row, mut run, mut t, mut context,
+                )?,
+                .Stopped(report) => SubqueryOutcome.Failed(report),
+            }
+        },
+        .Hashed => lookup_hashed_in(
+            state.items[item_at].hashed_in, hash_key, input, row, run.parameters, mut context,
+        ),
+        .Fallback => evaluate_and_run(numbers, mut state, item_at, item, input, row, mut run, mut t, mut context)?,
+    }
+}
+
+priv fn insert_hashed_in_key(mut hashed: HashedInRun, value: types.Value, mut key: Vec<u8>) {
+    hashed.has_any_row = true
+    if value is .Null {
+        hashed.has_null = true
+        return
+    }
+    key.clear()
+    append_value_key(mut key, value)
+    if hashed.keys.index_of_slice_opt(key.view_of()) is .None {
+        hashed.keys.insert(key.clone(), ())
+        hashed.bytes += key.len() + secure_map_entry_bytes<()>()
+    }
+}
+
+priv fn abandon_hashed_in(mut hashed: HashedInRun) {
+    hashed.keys = empty_in_set()
+    hashed.bytes = 0
+    hashed.has_any_row = false
+    hashed.has_null = false
+    hashed.stage = .Fallback
+}
+
+priv fn drop_hashed_in(mut hashed: HashedInRun) -> bool {
+    if hashed.bytes == 0 { return false }
+    abandon_hashed_in(mut hashed)
+    true
+}
+
+priv fn build_hashed_in(
+    mut state: SubqueriesRun,
+    item_at: u64,
+    item: OpenedSubquery,
+    hash_key: OpenedHashKey,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> BuildHashedIn
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(sip_key) = random_map_key() else {
+        abandon_hashed_in(mut state.items[item_at].hashed_in)
+        return .Fallback
+    }
+    state.items[item_at].hashed_in.keys = std.SecureMap.with_key(sip_key)
+    state.items[item_at].hashed_in.bytes = 0
+    state.items[item_at].hashed_in.has_any_row = false
+    state.items[item_at].hashed_in.has_null = false
+    let sizes = run.sizes
+    let command = run.command
+    let parameters = run.parameters.clone()
+    let lent = std.mem.replace(mut state.items[item_at].kept, [])
+    let child = Run {
+        sizes,
+        command,
+        parameters,
+        subqueries: [],
+        kept_rows: lent,
+    }
+    lend_to_child(mut run, mut child)
+    let parent_held = run.kept_base + run_other_bytes(run)
+    child.kept_base = parent_held + kept_by_subqueries(state)
+    let opened_inner = open_operator(item.query, .None, mut child, mut context) catch {
+        report => {
+            take_back_from_child(mut run, mut child)
+            close_child_run(mut child, mut t)
+            state.items[item_at].kept = clean_child_kept(mut child)
+            abandon_hashed_in(mut state.items[item_at].hashed_in)
+            if is_stop_report(report) { return .Stopped(report) }
+            return .Fallback
+        },
+    }
+    if child.uses_random {
+        let bytes = std.sys.Random.bytes(16) catch {
+            std.os.Errno { .. } => {
+                take_back_from_child(mut run, mut child)
+                close_child_run(mut child, mut t)
+                state.items[item_at].kept = clean_child_kept(mut child)
+                abandon_hashed_in(mut state.items[item_at].hashed_in)
+                fail txn.Error.NoRandomBytes
+            },
+        }
+        context.begin_random(bytes)
+    }
+    let key: Vec<u8> = []
+    let result = loop {
+        let pulled = next_batch(opened_inner, mut child, mut t, mut context, sizes.batch_rows) catch {
+            error => {
+                take_back_from_child(mut run, mut child)
+                close_child_run(mut child, mut t)
+                state.items[item_at].kept = clean_child_kept(mut child)
+                abandon_hashed_in(mut state.items[item_at].hashed_in)
+                fail error
+            },
+        }
+        let .Some(batch) = pulled else { break BuildHashedIn.Ready }
+        if batch.has_trouble() {
+            let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+            if is_stop_report(report) { break BuildHashedIn.Stopped(report) }
+            break BuildHashedIn.Fallback
+        }
+        let ended: Option<BuildHashedIn> = .None
+        for inner_row in 0..batch.count() {
+            state.effort.spend(SUBQUERY_ROW_WORK) catch {
+                error => {
+                    ended = .Some(.Stopped(builtins.type_report(error, .None)))
+                    break
+                },
+            }
+            if batch.has_cell_troubles() {
+                if batch.trouble_at(inner_row, hash_key.inner_place) is .Some(report) {
+                    ended = .Some(if is_stop_report(report) { .Stopped(report) } else { .Fallback })
+                    break
+                }
+            }
+            insert_hashed_in_key(
+                mut state.items[item_at].hashed_in, batch.value(inner_row, hash_key.inner_place), mut key,
+            )
+        }
+        if move ended is .Some(outcome) { break outcome }
+        child.kept_base = parent_held + kept_by_subqueries(state)
+        let total = child.kept_base + bytes_held_by(child)
+        let fits = try {
+            context.expect_room(total)?
+            true
+        } catch { wire.Report { .. } => false }
+        if !fits { break BuildHashedIn.Fallback }
+    }
+    take_back_from_child(mut run, mut child)
+    close_child_run(mut child, mut t)
+    state.items[item_at].kept = clean_child_kept(mut child)
+    match move result {
+        .Ready => {
+            state.items[item_at].hashed_in.stage = .Hashed
+            BuildHashedIn.Ready
+        },
+        .Fallback => {
+            abandon_hashed_in(mut state.items[item_at].hashed_in)
+            BuildHashedIn.Fallback
+        },
+        .Stopped(report) => {
+            abandon_hashed_in(mut state.items[item_at].hashed_in)
+            BuildHashedIn.Stopped(report)
+        },
+    }
+}
+
+priv fn lookup_hashed_in(
+    hashed: HashedInRun,
+    hash_key: OpenedHashKey,
+    input: plan.Batch,
+    row: u64,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> SubqueryOutcome needs { types.Zones, types.StopSign, std.sys.Clock } {
+    if !hashed.has_any_row { return only_value(.Bool(false)) }
+    let values = plan.ValueList.new()
+    if hash_key.outer.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+    hash_key.outer.evaluate(parameters, input, row, mut values, mut context) catch {
+        report => return SubqueryOutcome.Failed(report),
+    }
+    let value = values.at(0)
+    if value is .Null { return only_value(.Null) }
+    let encoded: Vec<u8> = []
+    append_value_key(mut encoded, value)
+    if hashed.keys.index_of_slice_opt(encoded.view_of()) is .Some(_) {
+        return only_value(.Bool(true))
+    }
+    if hashed.has_null { return only_value(.Null) }
+    only_value(.Bool(false))
+}
+
+priv fn run_other_bytes(run: Run) -> u64 { bytes_held_by(run) - run.parameters.held_bytes() }
+
+priv fn check_child_room(
+    parent_held: u64,
+    mut state: SubqueriesRun,
+    mut child: Run,
+    context: builtins.Context,
+) -> Option<wire.Report> {
+    let refused = make_subquery_room(mut state, parent_held + bytes_held_by(child), context)
+    child.kept_base = parent_held + kept_by_subqueries(state)
+    refused
 }
 
 priv fn report_bytes(report: wire.Report) -> u64 {
@@ -387,10 +743,12 @@ priv fn run_subquery_operator(
         kept_rows: lent,
     }
     lend_to_child(mut run, mut child)
-    child.kept_base = run.kept_base + run_kept_bytes(run) + kept_by_subqueries(state)
+    let parent_held = run.kept_base + run_other_bytes(run)
+    child.kept_base = parent_held + kept_by_subqueries(state)
     let opened_inner = open_operator(operator, .None, mut child, mut context) catch {
         report => {
             take_back_from_child(mut run, mut child)
+            close_child_run(mut child, mut t)
             state.items[item_at].kept = clean_child_kept(mut child)
             return SubqueryOutcome.Failed(report)
         },
@@ -399,6 +757,7 @@ priv fn run_subquery_operator(
         let bytes = std.sys.Random.bytes(16) catch {
             std.os.Errno { .. } => {
                 take_back_from_child(mut run, mut child)
+                close_child_run(mut child, mut t)
                 state.items[item_at].kept = clean_child_kept(mut child)
                 fail txn.Error.NoRandomBytes
             }
@@ -406,7 +765,7 @@ priv fn run_subquery_operator(
         context.begin_random(bytes)
     }
     let answer = run_inner_operator(
-        opened_inner, item, outer, outer_row, mut child, mut t, mut context
+        opened_inner, item, outer, outer_row, parent_held, mut state, mut child, mut t, mut context,
     ) catch {
         error => {
             take_back_from_child(mut run, mut child)
@@ -430,6 +789,8 @@ priv fn run_inner_operator(
     item: OpenedSubquery,
     outer: plan.Batch,
     outer_row: u64,
+    parent_held: u64,
+    mut state: SubqueriesRun,
     mut child: Run,
     mut t: txn.ActiveTxn,
     mut context: builtins.Context,
@@ -447,6 +808,9 @@ priv fn run_inner_operator(
                 let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
                 return SubqueryOutcome.Failed(report)
             }
+            if check_child_room(parent_held, mut state, mut child, context) is .Some(report) {
+                return SubqueryOutcome.Failed(report)
+            }
             if batch.count() > 0 { return only_value(.Bool(true)) }
         }
     }
@@ -462,6 +826,9 @@ priv fn run_inner_operator(
             }
             if batch.has_trouble() {
                 let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+                return SubqueryOutcome.Failed(report)
+            }
+            if check_child_room(parent_held, mut state, mut child, context) is .Some(report) {
                 return SubqueryOutcome.Failed(report)
             }
             for row in 0..batch.count() {
@@ -486,6 +853,9 @@ priv fn run_inner_operator(
         }
         if batch.has_trouble() {
             let report = batch.take_trouble() ?? executor_error("XX000", "the subquery row has no error")
+            return SubqueryOutcome.Failed(report)
+        }
+        if check_child_room(parent_held, mut state, mut child, context) is .Some(report) {
             return SubqueryOutcome.Failed(report)
         }
         for row in 0..batch.count() {
@@ -542,7 +912,7 @@ priv fn close_subqueries(mut state: SubqueriesRun) {
 priv fn kept_by_subqueries(state: SubqueriesRun) -> u64 {
     let held: u64 = 0
     for item in state.items {
-        held += item.bytes
+        held += item.bytes + item.hashed_in.bytes
         for kept in item.kept { held += kept_by_kept_rows(kept) }
     }
     held
@@ -551,6 +921,7 @@ priv fn kept_by_subqueries(state: SubqueriesRun) -> u64 {
 priv fn drop_subquery_kept(mut state: SubqueriesRun) -> bool {
     let freed = false
     for at in 0..state.items.len() {
+        if drop_hashed_in(mut state.items[at].hashed_in) { freed = true }
         for kept_at in 0..state.items[at].kept.len() {
             if drop_kept_rows(mut state.items[at].kept[kept_at]) { freed = true }
         }
@@ -698,7 +1069,7 @@ priv fn replace_outer_operator(
                     value: replace_outer_expression(key.value, outer, outer_row, numbers),
                 })
             }
-            plan.Operator.KeptRows(plan.KeptRows { below, keys })
+            plan.Operator.KeptRows(plan.KeptRows { below, keys, ..rows.clone() })
         },
         .Subqueries(subqueries) => {
             let below = replace_outer_operator(subqueries.below, outer, outer_row, numbers)
@@ -706,7 +1077,14 @@ priv fn replace_outer_operator(
             for item in subqueries.items.clone() {
                 let query = replace_outer_operator(item.query, outer, outer_row, numbers)
                 let comparison = replace_outer_optional(item.comparison, outer, outer_row, numbers)
-                items.push(plan.SubqueryItem { query, comparison, ..item.clone() })
+                let hash_key: Option<plan.SubqueryHashKey> = match item.hash_key {
+                    .Some(key) => .Some(plan.SubqueryHashKey {
+                        outer: replace_outer_expression(key.outer, outer, outer_row, numbers),
+                        inner: key.inner,
+                    }),
+                    .None => .None,
+                }
+                items.push(plan.SubqueryItem { query, comparison, hash_key, ..item.clone() })
             }
             plan.Operator.Subqueries(plan.Subqueries { below, items })
         },
@@ -859,10 +1237,10 @@ priv fn replace_outer_expression(
                 at,
             }
         },
-        .Coalesce { choices, type, at } => {
+        .Coalesce { choices, type, at, is_truth_test } => {
             let replaced: Vec<plan.Expression> = []
             for choice in choices { replaced.push(replace_outer_expression(choice, outer, outer_row, numbers)) }
-            .Coalesce { choices: replaced, type, at }
+            .Coalesce { choices: replaced, type, at, is_truth_test }
         },
         .Extreme { is_greatest, arguments, function, type, at, collation_indeterminate } => {
             let replaced: Vec<plan.Expression> = []

@@ -48,7 +48,7 @@ priv fn plan_recursive_union(
     let again = plan_query(recursive.recursive, parameters, mut context)?
     plan.Operator.RecursiveUnion(plan.RecursiveUnion {
         first,
-        recursive: again,
+        recursive: keep_inner_rows(again),
         work_table: recursive.work_table,
         keeps_duplicates: recursive.keeps_duplicates,
     })
@@ -203,7 +203,11 @@ priv fn planned_below(
     }
     let before = context.plan_rules
     context.plan_rules = rules_within(query, before)
-    let planned = try planned_rows(query, columns, parameters, mut context)
+    let planned = if !context.plan_rules.is_plain && has_outer_join_in_reach(query) {
+        try planned_rows(with_joined_parts(query, parameters, mut context), columns, parameters, mut context)
+    } else {
+        try planned_rows(query, columns, parameters, mut context)
+    }
     context.plan_rules = before
     planned?
 }
@@ -218,10 +222,33 @@ priv fn planned_rows(
     let filtering = where_filtering(query.filter, never_null_numbers(query.sources), parameters, mut context)?
     let offset = bound_expression(query.offset, parameters, mut context)?
     let count = bound_expression(query.limit, parameters, mut context)?
+    if query.locking is .Some(locking) {
+        refuse_nullable_locks(query, locking, filtering, parameters, mut context)?
+    }
+    let limit_numbers = limit_subquery_numbers(count, offset)
+    let limit_subqueries: Vec<plan.Subquery> = if limit_numbers.is_empty() {
+        []
+    } else {
+        select_subqueries(query.subqueries, limit_numbers)
+    }
+    if !limit_subqueries.is_empty() && query.locking is .Some(_) {
+        fail planner_unsupported("a subquery in LIMIT or OFFSET with row locking", .None)
+    }
     let most = rows_needed(count, offset)
-    let below = rows_below_sorting(query, columns, move calls, move filtering, parameters, mut context)?
+    let below = if limit_subqueries.is_empty() && !(filtering is .KeepsNone) {
+        rows_below_sorting(query, columns, move calls, move filtering, parameters, mut context)?
+    } else {
+        let read = if filtering is .KeepsNone { unread_query(query, parameters, mut context)? } else { query.clone() }
+        let reduced = plan.Query { subqueries: without_subqueries(read.subqueries, limit_subqueries), ..read }
+        rows_below_sorting(reduced, columns, move calls, move filtering, parameters, mut context)?
+    }
     if query.locking is .Some(locking) {
         return plan_locked(below, query, columns, locking, count, offset, most)
+    }
+    let shown = if limit_subqueries.is_empty() {
+        []
+    } else {
+        [passed_on(column) for column in visible_columns(query, columns)]
     }
     let rows = if query.is_distinct {
         distinct_rows(query, columns, below.operator, most)
@@ -232,6 +259,11 @@ priv fn planned_rows(
         srf_project(below.operator, shown, query)
     } else {
         computed_rows(below.operator, query, columns, most)
+    }
+    if !limit_subqueries.is_empty() {
+        return plan_limit_lateral(
+            move rows, count, offset, limit_subqueries, move shown, parameters, mut context
+        )?
     }
     if count is .None && offset is .None { return rows }
     plan.Operator.Limit(plan.Limit { below: rows, count, offset })
@@ -270,11 +302,12 @@ priv fn rows_below_sorting(
                 table_rows(table, move needed, move filtering, base_subqueries, parameters, mut context)?
             },
             .Join(_) => join_tree_plan(
-                query.sources[0], columns, groups, calls, move filtering, base_subqueries, parameters,
-                query.has_lateral, mut context
+                query.sources[0], columns, groups, calls, query.filter, move filtering, base_subqueries,
+                query.subqueries, parameters, query.has_lateral, mut context
             )?,
             _ => {
-                let given = source_rows(query.sources[0], parameters, mut context)?
+                let sources = reduced_sources(query, filtering, parameters, mut context)
+                let given = source_rows(sources[0], parameters, mut context)?
                 filtered_subqueries(given, base_subqueries, move filtering, parameters, mut context)?
             },
         }
@@ -283,6 +316,27 @@ priv fn rows_below_sorting(
         operator: with_aggregates(
             below, move groups, move calls, having, query, above_subqueries, parameters, mut context
         )?,
+    }
+}
+
+priv fn unread_query(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Query needs { types.Zones, types.StopSign } fails { wire.Report } {
+    plan_unread_subqueries(query, parameters, mut context)?
+    without_unread_full_join(query, parameters, mut context)?
+}
+
+priv fn plan_unread_subqueries(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    for subquery in query.subqueries {
+        if subquery.query.is_joined && query_reaches_outer_join(subquery.query) {
+            let _ = planned_subquery_item(subquery, parameters, mut context)?
+        }
     }
 }
 
@@ -399,7 +453,12 @@ priv fn joined_rows(
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
     let impossible = filtering is .KeepsNone
     let is_plain = context.plan_rules.is_plain
-    let never_null_above = if is_plain { [] } else { columns_the_filter_needs(filtering) }
+    let never_null_above = if is_plain {
+        []
+    } else {
+        let known = row_sources(query.sources, query.filter, query.subqueries, parameters, mut context)
+        columns_the_filter_needs(filtering, known)
+    }
     let parts: Vec<plan.Expression> = []
     match move filtering {
         .KeepsNone | .KeepsAll => (),
@@ -416,7 +475,8 @@ priv fn joined_rows(
     let joining: Vec<plan.Expression> = []
     let above: Vec<plan.Expression> = []
     for part in move parts {
-        if is_plain || part.columns().is_empty() || !may_move(part) {
+        if is_plain || part_dependencies(part, query.subqueries).is_empty()
+            || !may_move(part, query.subqueries) {
             above.push(part)
         } else if single_source_of(part, query.sources) is .Some(at) {
             source_parts[at].push(part)
@@ -424,6 +484,7 @@ priv fn joined_rows(
             joining.push(part)
         }
     }
+    let checked_above = [part.clone() for part in above if !is_plain && equated_values(part) is .Some(_)]
     let top_filtering = if impossible { Filtering.KeepsNone } else { parts_filtering(move above) }
     let base_needed = join_base_needed(columns, groups, calls, top_filtering)
     for part in joining { base_needed.append_move(part.columns()) }
@@ -445,7 +506,9 @@ priv fn joined_rows(
     let order: Vec<u64> = if is_plain || context.plan_rules.keeps_order {
         [at for at in 0..count]
     } else {
-        join_order(join_items(query.sources, source_parts, planned, parameters, context.choices), joining)
+        let equated = joining.clone()
+        equated.append_move(checked_above.clone())
+        join_order(join_items(query.sources, source_parts, planned, parameters, context.choices), equated)
     }
     let joined = planned[order[0]].clone()
     for place in 1..count {
@@ -468,7 +531,7 @@ priv fn joined_rows(
                 condition: parts_condition(here),
             })
         } else {
-            joined_operator(joined, inner, .Inner, here, context.plan_rules, context.choices)
+            joined_operator(joined, inner, .Inner, here, context.plan_rules, context.choices, checked_above)
         }
     }
     filtered_subqueries(joined, subqueries, move top_filtering, parameters, mut context)?
@@ -650,8 +713,12 @@ priv fn join_source_plan(
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
-    let source = ready_join_tree(query.sources[at], never_null_above, parameters, mut context)?
-    join_tree_source_plan(source, base_needed, move own, parameters, query.has_lateral, mut context)?
+    let source = ready_join_tree(
+        query.sources[at], never_null_above, parameters, mut context, query.subqueries
+    )?
+    join_tree_source_plan(
+        source, base_needed, move own, parameters, query.has_lateral, query.subqueries, mut context
+    )?
 }
 
 priv fn function_rows_of(

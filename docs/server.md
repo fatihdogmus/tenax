@@ -296,7 +296,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | A statement that sleeps in `pg_sleep` | All it had reserved |
 
 * **Memory is reserved in portions of 64 KiB,** and each session is rounded down. So small statements never ask, and an idle session can hold up to 64 KiB that nobody counts.
-* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts.
+* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts or a subquery keeps rows while it runs.
 * **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
 * **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the values of settings, also those that a savepoint can bring back, and the catalog.

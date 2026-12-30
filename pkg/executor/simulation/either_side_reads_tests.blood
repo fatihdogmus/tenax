@@ -1,0 +1,263 @@
+namespace executor
+
+priv const EITHER_READS_SEED: u64 = 7_031
+priv const EITHER_READS_TRIALS: u64 = 1_500
+priv const EITHER_TIGHT_SEED: u64 = 7_032
+priv const EITHER_TIGHT_TRIALS: u64 = 600
+
+priv const EITHER_READS_REFUSED_OUTER: str = "a change to the outer side refused the commit"
+priv const EITHER_READS_REFUSED_INNER: str = "a change to the inner side refused the commit"
+priv const EITHER_READS_REFUSED_GAP: str = "a new row in one of the sides refused the commit"
+priv const EITHER_READS_REFUSED_EARLY: str = "a change to rows already read stopped the join"
+priv const EITHER_READS_SPARED: str = "a change outside of both sides spared the commit"
+priv const EITHER_READS_SEEN: str = "after a renewal the join read a row that changed before it"
+priv const EITHER_READS_RENEWED: str = "the snapshot was renewed within the join"
+priv const EITHER_READS_AGAIN: str = "a side was given up, read again, and a change to it refused the commit"
+priv const EITHER_READS_KEPT_OUTER: str = "the outer side was kept"
+priv const EITHER_READS_KEPT_INNER: str = "the inner side was kept"
+
+priv struct EitherReads {
+    c: DrawnCase
+    changed: Vec<TableRow>
+    changed_id: i32
+    middle: i32
+    behind: i32
+    changes_at: u64
+    renews_at: Option<u64>
+}
+
+priv struct EitherReadsSeen {
+    rows: Vec<str> = []
+    has_trouble: bool = false
+    was_changed_late: bool = false
+    was_renewed: bool = false
+    was_renewed_after_the_change: bool = false
+    gave_up: bool = false
+    kept: Option<u64> = .None
+}
+
+priv fn one_cell_row(id: i32, key: i32) -> TableRow { TableRow { id, cells: [.Some(key)] } }
+
+@derive(Copy)
+priv struct EitherReadsPlaces {
+    count: u64
+    middle: u64
+    memory_limit: u64
+    keeps_either_side: bool = true
+}
+
+priv fn draw_any_places(mut t: std.Tape) -> EitherReadsPlaces {
+    let count = 2 + t.pick(20)
+    let middle = t.pick(count + 1)
+    let keeps_either_side = t.pick(4) != 3
+    let memory_limit: u64 = if t.bool() { 400 + t.pick(3_000) } else { 1_048_576 }
+    EitherReadsPlaces { count, middle, memory_limit, keeps_either_side }
+}
+
+priv fn draw_places_without_room(mut t: std.Tape) -> EitherReadsPlaces {
+    let middle = 6 + t.pick(6)
+    let outer_bytes = middle * 2 * EITHER_CELL_BYTES
+    EitherReadsPlaces { count: 3 * middle, middle, memory_limit: outer_bytes + 200 + t.pick(outer_bytes) }
+}
+
+priv fn draw_either_reads(mut t: std.Tape, given: EitherReadsPlaces) -> EitherReads {
+    let places = given.count
+    let middle = given.middle
+    let table: Vec<TableRow> = []
+    for at in 0..places {
+        if t.pick(6) != 5 { table.push(one_cell_row(id_at(at), t.pick(4).to_i32())) }
+    }
+    let changed_id = id_at(t.pick(places + 2))
+    let changed = [row.clone() for row in table if row.id < changed_id]
+    let is_removed = table.any({ row => row.id == changed_id }) && t.bool()
+    if !is_removed { changed.push(one_cell_row(changed_id, 1 + t.pick(3).to_i32())) }
+    for row in table {
+        if row.id > changed_id { changed.push(row.clone()) }
+    }
+    let operator = plan.Operator.HashJoin(plan.HashJoin {
+        outer: scan_with(1, 0, middle),
+        inner: scan_with(21, middle, places),
+        keys: [plan.JoinKey { outer: 1, inner: 21 }],
+        keeps_either_side: given.keeps_either_side,
+    })
+    let sizes = Sizes { batch_rows: 1 + t.pick(4) }
+    let memory_limit = given.memory_limit
+    EitherReads {
+        c: DrawnCase { operator, table, sizes, memory_limit, page_bytes: if t.bool() { 1 } else { 80_000 }, splits: [1 + t.pick(4)] },
+        changed,
+        changed_id,
+        middle: id_at(middle),
+        behind: id_at(places),
+        changes_at: 1 + t.pick(12),
+        renews_at: if t.bool() { .Some(1 + t.pick(12)) } else { .None },
+    }
+}
+
+priv fn change_the_row(drawn: EitherReads)
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError, storage.TooLarge }
+{
+    let entries: Vec<storage.Entry> = []
+    for row in drawn.changed {
+        if row.id == drawn.changed_id { entries.append_move(row_entries(row, drawn.c.value_bytes)?) }
+    }
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.clear(tx, table_key(drawn.changed_id))
+    for entry in entries { storage.KvStore.set(tx, entry.key, entry.value) }
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn join_beside_a_change(mut t: txn.ActiveTxn, drawn: EitherReads, renewals: txn.Renewals) -> EitherReadsSeen
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { wire.Report, txn.Error, storage.KvError, storage.CommitError, storage.TooLarge }
+{
+    let context = fresh_context_with(drawn.c.memory_limit)?
+    let execution = Execution.open(drawn.c.operator, plan.ValueList.new(), drawn.c.sizes, mut t, mut context)?
+    let seen = EitherReadsSeen {}
+    let was_changed = false
+    for call in 0..MOST_CALLS {
+        if call == drawn.changes_at {
+            change_the_row(drawn)?
+            was_changed = true
+        }
+        if drawn.renews_at == .Some(call) && renewals.renew_due(txn.Settings { renew_after_ms: 0, ..txn.Settings {} }) == 1 {
+            seen.was_renewed = true
+            seen.was_renewed_after_the_change = was_changed
+        }
+        let given = execution.next(mut t, mut context, drawn.c.splits[0])?
+        note_kept_side(mut seen, execution)
+        let .Some(batch) = given else { break }
+        for row in 0..batch.count() {
+            let cells: Vec<str> = [shown_plain(plain_of(batch.value(row, column))) for column in 0..batch.width()]
+            seen.rows.push(std.text.join(cells, ","))
+        }
+        if batch.has_trouble() {
+            seen.has_trouble = true
+            break
+        }
+    }
+    execution.close(mut t)
+    if !was_changed {
+        change_the_row(drawn)?
+        seen.was_changed_late = true
+    }
+    let command = t.begin_command()
+    t.write(command, b"elsewhere", .Set([1]))?
+    t.end_command(command)
+    seen
+}
+
+priv fn note_kept_side(mut seen: EitherReadsSeen, execution: Execution) {
+    if execution.run.hash_joins.is_empty() { return }
+    let either = execution.run.hash_joins[0].either
+    if either.sides.is_empty() { return }
+    if either.phase is .Pairing { seen.kept = .Some(either.kept) }
+    if either.sides.any({ side => side.did_not_fit }) { seen.gave_up = true }
+}
+
+priv fn joined_text(operator: plan.Operator, table: Vec<TableRow>) -> str {
+    let rows: Vec<str> = []
+    for row in plain_run(operator, table).rows {
+        rows.push(std.text.join([shown_plain(cell) for cell in row], ","))
+    }
+    rows.sort()
+    std.text.join(rows, " ")
+}
+
+priv fn either_reads_hold(
+    mut t: std.Tape,
+    drawn: EitherReads,
+    seen: EitherReadsSeen,
+    end: str,
+    mut reached: verify.ReachTracker,
+) -> bool {
+    let is_outside = drawn.changed_id >= drawn.behind
+    let is_outer = drawn.changed_id < drawn.middle
+    let is_refused = end == "40001"
+    let _ = reached.sometimes(EITHER_READS_REFUSED_OUTER, is_refused && is_outer)
+    let _ = reached.sometimes(EITHER_READS_REFUSED_INNER, is_refused && !is_outer)
+    let is_new = !drawn.c.table.any({ row => row.id == drawn.changed_id })
+    let _ = reached.sometimes(EITHER_READS_REFUSED_GAP, is_refused && is_new)
+    let _ = reached.sometimes(EITHER_READS_SPARED, end == "committed" && is_outside)
+    let _ = reached.sometimes(EITHER_READS_RENEWED, seen.was_renewed)
+    let _ = reached.sometimes(EITHER_READS_AGAIN, is_refused && seen.gave_up)
+    let _ = reached.sometimes(EITHER_READS_KEPT_OUTER, seen.kept == .Some(OUTER))
+    let _ = reached.sometimes(EITHER_READS_KEPT_INNER, seen.kept == .Some(INNER))
+    if is_outside { return end == "committed" }
+    let before = joined_text(drawn.c.operator, drawn.c.table)
+    let after = joined_text(drawn.c.operator, drawn.changed)
+    let rows = seen.rows.clone()
+    rows.sort()
+    let given = std.text.join(rows, " ")
+    let has_both = drawn.c.table.any({ row => row.id < drawn.middle }) && drawn.c.table.any({ row => row.id >= drawn.middle })
+    let _ = reached.sometimes(
+        EITHER_READS_SEEN, end == "committed" && seen.was_renewed_after_the_change && before != after && given == after
+    )
+    t.show("before", before)
+    t.show("after", after)
+    t.show("given", given)
+    if seen.was_changed_late && has_both { return is_refused }
+    is_refused || (end == "committed" && given == after)
+}
+
+priv fn either_reads_case(mut t: std.Tape, given: EitherReadsPlaces, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+    fails { wire.Report, txn.Error, storage.KvError, storage.CommitError, storage.TooLarge }
+{
+    let drawn = draw_either_reads(mut t, given)
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        store_table(drawn.c)?
+        let running = txn.ActiveTxn.begin(renewals, txn.Settings { page_bytes: drawn.c.page_bytes, ..txn.Settings {} })
+        let was_stopped = false
+        let seen = join_beside_a_change(mut running, drawn, renewals) catch {
+            txn.Error.Serialization => {
+                was_stopped = true
+                EitherReadsSeen {}
+            },
+            error => {
+                running.roll_back()
+                fail error
+            },
+        }
+        if was_stopped {
+            running.roll_back()
+            let _ = reached.sometimes(EITHER_READS_REFUSED_EARLY, true)
+            return drawn.changed_id < drawn.behind
+        }
+        let end = commit_word(move running)
+        t.show("end", end)
+        if seen.has_trouble { return true }
+        either_reads_hold(mut t, drawn, seen, end, mut reached)
+    }
+}
+
+@tag("simulation")
+test "what a join read of either side counts for the commit and for renewals, also a side that it gave up" {
+    let reached = verify.ReachTracker.new()
+    for goal in [
+        EITHER_READS_REFUSED_OUTER, EITHER_READS_REFUSED_INNER, EITHER_READS_REFUSED_GAP, EITHER_READS_REFUSED_EARLY,
+        EITHER_READS_SPARED, EITHER_READS_SEEN, EITHER_READS_RENEWED, EITHER_READS_AGAIN, EITHER_READS_KEPT_OUTER,
+        EITHER_READS_KEPT_INNER,
+    ] {
+        reached.expect(.Sometimes, goal)
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        verify.property(name: "either side reads", seed: EITHER_READS_SEED, trials: EITHER_READS_TRIALS) { mut t =>
+            let given = draw_any_places(mut t)
+            let ran: Option<bool> = try either_reads_case(mut t, given, mut reached)
+            if ran is .None { t.show("problem", "the case ends with an error") }
+            ran == .Some(true)
+        }
+        verify.property(name: "either side reads without room", seed: EITHER_TIGHT_SEED, trials: EITHER_TIGHT_TRIALS) { mut t =>
+            let given = draw_places_without_room(mut t)
+            let ran: Option<bool> = try either_reads_case(mut t, given, mut reached)
+            if ran is .None { t.show("problem", "the case ends with an error") }
+            ran == .Some(true)
+        }
+    }
+    reached.assert_all()
+}

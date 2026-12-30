@@ -3,6 +3,10 @@
 [Back to Milestone 5](milestone-5.md)
 
 * **Joins:** nested loop, index nested loop that looks up many rows at once through the [read queue](../execution.md#the-read-queue), hash join and merge join; inner, outer, semi and anti joins, `LATERAL`, and the order of joins by [fixed rules](../decisions/0027-rules-before-costs.md).
+* **The side that ends first is kept:** an inner join whose row order is free reads both sides in turn and hashes the one that ends first, so a small table joins a large one wherever it is written.
+* **Outer joins keep the smaller side too:** when the side whose rows must all appear is the one kept, the join remembers which of its rows found a match, and gives the others, filled with NULLs, at the end. `LEFT`, `RIGHT` and `FULL`, unless the order of the rows is needed. `EXISTS`, `IN` and `NOT EXISTS` the same way, and the first two stop reading once every kept row has a match. `NOT IN` is no join and still has to hold the rows of its subquery.
+* **Conditions that reach a `FULL JOIN` where they do in PostgreSQL,** also from a `HAVING`, and through `DISTINCT`, `ORDER BY`, `GROUP BY`, `UNION` and `INTERSECT` in a subquery. One difference stays: a condition that PostgreSQL derives from two others, as `s.x = 1` from `s.x = c.id AND c.id = 1`, does not reach it. Tenax then refuses the join and never gives wrong rows.
+* **Values known only while the statement runs:** the value of a subquery that does not depend on the row around it becomes a key range, and `IN` and `NOT IN` over a computed column find their rows by key.
 * **`UPDATE ... FROM` and `DELETE ... USING`,** which Keycloak sends, also with subqueries. `UPDATE ... SET (a, b) = (SELECT ...)`, and `RETURNING` with `old` and `new`.
 * **Grouping:** `GROUP BY`, aggregates, `HAVING`, `DISTINCT` and `DISTINCT ON`.
 * **Set operations:** `UNION`, `INTERSECT` and `EXCEPT`, with the types that PostgreSQL gives their columns.
@@ -10,11 +14,6 @@
 * **CTEs:** `WITH` and `WITH RECURSIVE`, also with `INSERT`, `UPDATE` and `DELETE` inside. All parts of one `WITH` share [one command number](../transactions.md#writes-and-savepoints).
 * **Memory:** sorts, hash tables and materialized results count towards the budget of the statement, and end it with `53200` instead of ending the server.
 * **Tests to adopt:** CockroachDB's `lookup_join`, `union` and `decimal`.
-
-## To decide with the owner
-
-* Choose between joins with FoundationDB's estimate of a range's size.
-* Turn outer joins into inner joins only with a small table of proven rules.
 
 ## Exit criteria
 

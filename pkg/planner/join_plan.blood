@@ -41,7 +41,11 @@ priv fn source_contains_number(source: plan.Source, number: u32) -> bool {
     }
 }
 
-priv fn split_where(source: plan.Source, move filtering: Filtering) -> SplitWhere {
+priv fn split_where(
+    source: plan.Source,
+    move filtering: Filtering,
+    subqueries: Vec<plan.Subquery>,
+) -> SplitWhere {
     match move filtering {
         .KeepsAll => SplitWhere { pushed: [], top: Filtering.KeepsAll },
         .KeepsNone => SplitWhere { pushed: [], top: Filtering.KeepsNone },
@@ -49,7 +53,11 @@ priv fn split_where(source: plan.Source, move filtering: Filtering) -> SplitWher
             let pushed: Vec<plan.Expression> = []
             let kept: Vec<plan.Expression> = []
             for part in top_parts(condition) {
-                if may_enter(source, part) { pushed.push(part.clone()) } else { kept.push(part.clone()) }
+                if may_enter(source, part, subqueries) {
+                    pushed.push(part.clone())
+                } else {
+                    kept.push(part.clone())
+                }
             }
             SplitWhere { pushed, top: parts_filtering(kept) }
         },
@@ -74,18 +82,23 @@ priv fn join_tree_plan(
     columns: Vec<plan.Computed>,
     groups: Vec<plan.GroupKey>,
     calls: Vec<plan.AggregateCall>,
+    filter: Option<plan.Expression>,
     move filtering: Filtering,
     base_subqueries: Vec<plan.Subquery>,
+    subqueries: Vec<plan.Subquery>,
     parameters: plan.ValueList,
     has_lateral: bool,
     mut context: builtins.Context,
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
     let is_plain = context.plan_rules.is_plain
-    let tree = ready_join_tree(source, columns_the_filter_needs(filtering), parameters, mut context)?
+    let known = row_sources([source.clone()], filter, subqueries, parameters, mut context)
+    let tree = ready_join_tree(
+        source, columns_the_filter_needs(filtering, known), parameters, mut context, subqueries
+    )?
     let SplitWhere { pushed, top } = if is_plain {
         SplitWhere { pushed: [], top: filtering }
     } else {
-        split_where(tree, move filtering)
+        split_where(tree, move filtering, subqueries)
     }
     let needed = needed_numbers(columns, .KeepsNone)
     needed.append_move(aggregate_numbers(groups, calls, .KeepsNone))
@@ -98,7 +111,9 @@ priv fn join_tree_plan(
             if !needed.contains(number) { needed.push(number) }
         }
     }
-    let below = join_tree_source_plan(tree, needed, pushed, parameters, has_lateral, mut context)?
+    let below = join_tree_source_plan(
+        tree, needed, pushed, parameters, has_lateral, subqueries, mut context
+    )?
     filtered_subqueries(below, base_subqueries, top, parameters, mut context)?
 }
 
@@ -107,10 +122,13 @@ priv fn ready_join_tree(
     never_null_above: Vec<u32>,
     parameters: plan.ValueList,
     mut context: builtins.Context,
+    subqueries: Vec<plan.Subquery>,
 ) -> plan.Source needs { types.Zones, types.StopSign } fails { wire.Report } {
     let tree = with_simplified_conditions(source, parameters, mut context)?
     if context.plan_rules.is_plain { return tree }
-    with_fewer_outer_joins(tree, never_null_above, context.plan_rules.keeps_order)
+    if !reaches_outer_join(tree) { return tree }
+    let known = row_sources([source.clone()], .None, subqueries, parameters, mut context)
+    with_fewer_outer_joins(tree, never_null_above, context.plan_rules.keeps_order, known)
 }
 
 priv fn with_simplified_conditions(
@@ -137,10 +155,13 @@ priv fn join_tree_source_plan(
     move pushed: Vec<plan.Expression>,
     parameters: plan.ValueList,
     has_lateral: bool,
+    subqueries: Vec<plan.Subquery>,
     mut context: builtins.Context,
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
     match source {
-        .Join(join) => plan_join_node(join, needed, pushed, parameters, has_lateral, mut context)?,
+        .Join(join) => plan_join_node(
+            join, needed, pushed, parameters, has_lateral, subqueries, mut context
+        )?,
         .Table(table) => plan_table_leaf(table, needed, parts_filtering(move pushed), parameters, context),
         .Values(_) | .Function(_) | .Query(_) | .SetOperation(_) | .Sequence(_) => {
             let given = source_rows(source, parameters, mut context)?
@@ -169,6 +190,7 @@ priv fn plan_join_node(
     pushed: Vec<plan.Expression>,
     parameters: plan.ValueList,
     has_lateral: bool,
+    subqueries: Vec<plan.Subquery>,
     mut context: builtins.Context,
 ) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
     let left_numbers = source_numbers(join.left)
@@ -179,19 +201,68 @@ priv fn plan_join_node(
     let own: Vec<plan.Expression> = []
     if on is .Some(condition) {
         own = top_parts(condition)
-        if join.kind is .Full && !condition.columns().is_empty()
-            && !own.any({ part => equated_columns(part, left_numbers, right_numbers) is .Some(_) }) {
+        if join.kind is .Full && !full_join_runs(own, left_numbers, right_numbers, subqueries) {
             fail full_join_condition()
         }
     }
+    let is_inner = join.kind is .Inner
+    let is_left = join.kind is .Left
+    let is_full = join.kind is .Full
+    let own_has_subquery = own.any({ part => has_subquery(part, subqueries) })
+    let placed_own: Vec<plan.Expression> = []
+    let above_own: Vec<plan.Expression> = []
+    if is_inner && own_has_subquery {
+        for part in own {
+            if has_subquery(part, subqueries) || !part.is_safe() {
+                above_own.push(part.clone())
+            } else {
+                placed_own.push(part.clone())
+            }
+        }
+    } else {
+        placed_own = own.clone()
+    }
+    let own_subqueries = selected_for_parts(own, subqueries)
+    let left_subqueries: Vec<plan.Subquery> = []
+    let right_subqueries: Vec<plan.Subquery> = []
+    let both_sides = false
+    if is_left || is_full {
+        for subquery in own_subqueries.clone() {
+            match subquery_side(subquery, subqueries, left_numbers, right_numbers) {
+                .Both => {
+                    if is_full {
+                        fail planner_unsupported("a subquery over both sides of a FULL JOIN condition", .None)
+                    }
+                    both_sides = true
+                },
+                .Left => left_subqueries.push(subquery.clone()),
+                .Right => right_subqueries.push(subquery.clone()),
+            }
+        }
+    }
+    if both_sides {
+        return plan_lateral_left_join(
+            join, needed, pushed, own, own_subqueries, parameters, has_lateral, subqueries, mut context
+        )?
+    }
     let PlacedParts { left, right, here, above } = placed_parts(
-        join.kind, left_numbers, right_numbers, pushed, own, context.plan_rules.is_plain
+        join.kind, left_numbers, right_numbers, pushed, placed_own, context.plan_rules.is_plain, subqueries
     )
     let child_needed = needed.clone()
-    for part in here { child_needed.append_move(part.columns()) }
-    for part in above { child_needed.append_move(part.columns()) }
-    let left_plan = join_tree_source_plan(join.left, child_needed, left, parameters, has_lateral, mut context)?
-    let right_plan = join_tree_source_plan(join.right, child_needed, right, parameters, has_lateral, mut context)?
+    append_part_dependencies(mut child_needed, here, subqueries)
+    append_part_dependencies(mut child_needed, above, subqueries)
+    append_part_dependencies(mut child_needed, above_own, subqueries)
+    append_subquery_dependencies(mut child_needed, own_subqueries)
+    append_subquery_dependencies(mut child_needed, left_subqueries)
+    append_subquery_dependencies(mut child_needed, right_subqueries)
+    let left_below = join_tree_source_plan(
+        join.left, child_needed, left, parameters, has_lateral, subqueries, mut context
+    )?
+    let left_plan = planned_subqueries(left_below, left_subqueries, parameters, mut context)?
+    let right_below = join_tree_source_plan(
+        join.right, child_needed, right, parameters, has_lateral, subqueries, mut context
+    )?
+    let right_plan = planned_subqueries(right_below, right_subqueries, parameters, mut context)?
     let joined = if has_lateral && source_uses_outer_from(join.right, join.left) {
         plan.Operator.LateralJoin(plan.LateralJoin {
             outer: left_plan,
@@ -202,6 +273,57 @@ priv fn plan_join_node(
     } else {
         joined_operator(left_plan, right_plan, join.kind, here, context.plan_rules, context.choices)
     }
+    if is_inner && !above_own.is_empty() {
+        let selected = selected_for_parts(above_own, subqueries)
+        let filtered = filtered_subqueries(
+            joined, selected, parts_filtering(above_own.clone()), parameters, mut context
+        )?
+        return filtered_operator(filtered, parts_filtering(above))
+    }
+    filtered_operator(joined, parts_filtering(above))
+}
+
+priv fn plan_lateral_left_join(
+    join: plan.JoinSource,
+    needed: Vec<u32>,
+    pushed: Vec<plan.Expression>,
+    own: Vec<plan.Expression>,
+    own_subqueries: Vec<plan.Subquery>,
+    parameters: plan.ValueList,
+    has_lateral: bool,
+    subqueries: Vec<plan.Subquery>,
+    mut context: builtins.Context,
+) -> plan.Operator needs { types.Zones, types.StopSign } fails { wire.Report } {
+    let left_numbers = source_numbers(join.left)
+    let right_numbers = source_numbers(join.right)
+    let PlacedParts { left, right: _, here: _, above } = placed_parts(
+        join.kind, left_numbers, right_numbers, pushed, [], context.plan_rules.is_plain, subqueries
+    )
+    let child_needed = needed.clone()
+    append_part_dependencies(mut child_needed, above, subqueries)
+    append_part_dependencies(mut child_needed, own, subqueries)
+    append_subquery_dependencies(mut child_needed, own_subqueries)
+    let left_plan = join_tree_source_plan(
+        join.left, child_needed, left, parameters, has_lateral, subqueries, mut context
+    )?
+    let right_plan = join_tree_source_plan(
+        join.right, child_needed, [], parameters, has_lateral, subqueries, mut context
+    )?
+    let rewritten_own: Vec<plan.Expression> = []
+    for part in own { rewritten_own.push(left_columns_as_outer(part, left_numbers)) }
+    let rewritten_subqueries: Vec<plan.Subquery> = []
+    for subquery in own_subqueries {
+        rewritten_subqueries.push(left_columns_subquery(subquery, left_numbers))
+    }
+    let inner = filtered_subqueries(
+        right_plan, rewritten_subqueries, parts_filtering(rewritten_own), parameters, mut context
+    )?
+    let joined = plan.Operator.LateralJoin(plan.LateralJoin {
+        outer: left_plan,
+        inner: keep_inner_rows(inner),
+        kind: .Left,
+        condition: .None,
+    })
     filtered_operator(joined, parts_filtering(above))
 }
 
@@ -212,15 +334,5 @@ priv fn open_join_condition(condition: Option<plan.Expression>, never_null: Vec<
         .Known(true) => .None,
         .Known(false) | .Unknown => .Some(known),
         .Open => .Some(safe_parts_first(known)),
-    }
-}
-
-priv fn full_join_condition() -> wire.Report {
-    wire.Report {
-        severity: "ERROR",
-        sqlstate: "0A000",
-        message: std.bytes.of_str(
-            "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"
-        ),
     }
 }

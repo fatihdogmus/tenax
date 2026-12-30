@@ -1,0 +1,774 @@
+namespace executor
+
+priv const SQ_HASHED_IN_SEED: u64 = 9_252
+priv const SQ_HASHED_IN_TRIALS: u64 = 240
+
+@derive(Eq, Show)
+priv struct SqAnswer {
+    rows: Vec<str>
+    trouble: Option<str>
+    held: u64
+    peak_held: u64
+    reads: u64
+    entries: u64
+}
+
+priv layer SqStopAfter(limit: u64): types.StopSign {
+    let seen: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn obey() fails { types.TypeError } {
+        let stop = seen.with_mutex { mut count =>
+            count += 1
+            count >= limit
+        }
+        if stop { fail types.TypeError { sqlstate: "57014", message: "canceling statement due to user request" } }
+    }
+}
+
+priv fn sq_shown(value: types.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(is_true) => if is_true { "t" } else { "f" },
+        .Int2(number) => "${number.to_i64()}",
+        .Int4(number) => "$number",
+        .Int8(number) => "$number",
+        .Text(bytes) | .Char(bytes) => std.text.from_utf8_lossy(bytes),
+        _ => "?",
+    }
+}
+
+priv fn sq_complaint(report: wire.Report) -> str {
+    "${report.sqlstate} ${std.text.from_utf8_lossy(report.message)}"
+}
+
+priv fn sq_run(
+    operator: plan.Operator,
+    move table: Vec<TableRow>,
+    sizes: Sizes,
+    memory_limit: u64,
+    splits: Vec<u64>,
+) -> SqAnswer
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report, storage.KvError, storage.CommitError, storage.TooLarge }
+{
+    store_table(DrawnCase { operator: operator.clone(), table })?
+    let uses = std.sync.Shared.new_mutex<StoreUse>(StoreUse {})
+    defer std.sync.Shared.release_mutex(move uses)
+    provide { CountedStore(uses) } {
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let context = fresh_context_with(memory_limit)?
+        let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+        errdefer txn.ActiveTxn.roll_back(move t)
+        let execution = Execution.open(operator, plan.ValueList.new(), sizes, mut t, mut context)?
+        let rows: Vec<str> = []
+        let trouble: Option<str> = .None
+        let peak_held = execution.held_bytes()
+        let calls: u64 = 0
+        loop {
+            let most = splits[calls % splits.len()]
+            calls += 1
+            if calls > 2_000 {
+                trouble = .Some("the rows never end")
+                break
+            }
+            let given = execution.next(mut t, mut context, most)?
+            peak_held = std.num.max(peak_held, execution.held_bytes())
+            let .Some(batch) = given else { break }
+            for row in 0..batch.count() {
+                if row_cell_trouble(batch, row) is .Some(report) {
+                    trouble = .Some(sq_complaint(report))
+                    break
+                }
+                let cells: Vec<str> = [sq_shown(batch.value(row, column)) for column in 0..batch.width()]
+                rows.push(std.text.join(cells, ","))
+            }
+            if trouble is .Some(_) { break }
+            if batch.take_trouble() is .Some(report) {
+                trouble = .Some(sq_complaint(report))
+                break
+            }
+        }
+        execution.close(mut t)
+        let held = execution.held_bytes()
+        txn.ActiveTxn.roll_back(move t)
+        let (reads, entries) = uses.with_mutex { mut found => (found.reads, found.entries) }
+        SqAnswer { rows, trouble, held, peak_held, reads, entries }
+    }
+}
+
+priv fn sq_in_plan(
+    move outer: plan.Operator,
+    move inner: plan.Operator,
+    move outer_expr: plan.Expression,
+    eq_oid: u32,
+    inner_number: u32,
+    inner_type: plan.ColumnType,
+    move outer_numbers: Vec<u32>,
+    is_hashed: bool,
+) -> plan.Operator {
+    let inner_col = plan.Expression.Column { number: inner_number, type: inner_type, at: .None }
+    let comparison = call_of(eq_oid, [outer_expr.clone(), inner_col], BOOL_TYPE)
+    let hash_key: Option<plan.SubqueryHashKey> = if is_hashed {
+        .Some(plan.SubqueryHashKey { outer: outer_expr, inner: inner_number })
+    } else {
+        .None
+    }
+    let subqueries = plan.Operator.Subqueries(plan.Subqueries {
+        below: outer,
+        items: [plan.SubqueryItem {
+            number: 2,
+            kind: .Any,
+            query: inner,
+            comparison: .Some(comparison),
+            outer: outer_numbers,
+            hash_key,
+        }],
+    })
+    plan.Operator.Project(plan.Project {
+        below: subqueries,
+        columns: [plan.Computed { number: 3, value: plan.Expression.Subquery { number: 2, type: BOOL_TYPE, at: .None } }],
+    })
+}
+
+priv fn sq_scan_inner(number: u32) -> plan.Operator {
+    scan_over([whole_table()], [plan.TableColumn { number, column: 1, type: INT4_TYPE }])
+}
+
+priv fn sq_expr_rows(values: Vec<plan.Expression>, number: u32) -> plan.Operator {
+    let rows: Vec<Vec<plan.Expression>> = [[value.clone()] for value in values]
+    plan.Operator.Rows(plan.Rows { numbers: [number], rows })
+}
+
+priv fn sq_opt_int_rows(values: Vec<Option<i32>>, number: u32) -> plan.Operator {
+    let expressions: Vec<plan.Expression> = []
+    for value in values {
+        match value {
+            .Some(n) => expressions.push(number_of(n)),
+            .None => expressions.push(null_of(INT4_TYPE)),
+        }
+    }
+    sq_expr_rows(expressions, number)
+}
+
+test "a hashed IN reads the subquery once for one key and at most twice for many distinct keys" {
+    let table: Vec<TableRow> = [TableRow { id: at } for at in 1i32..=20]
+    for (label, count, is_hashed, wanted_reads, wanted_matches) in [
+        ("one key hashed", 1i32, true, 1u64, 1u64),
+        ("two keys hashed", 2, true, 2, 2),
+        ("fifty keys hashed", 50, true, 2, 20),
+        ("ten keys plain", 10, false, 10, 10),
+    ] {
+        let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+        defer std.sync.Shared.release_mutex(move world)
+        provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+            let outer_values: Vec<Option<i32>> = [.Some(at) for at in 1i32..=count]
+            let plan_op = sq_in_plan(
+                sq_opt_int_rows(outer_values, 1),
+                sq_scan_inner(10),
+                column_of(1),
+                EQUALS,
+                10,
+                INT4_TYPE,
+                [1],
+                is_hashed,
+            )
+            let answer = sq_run(plan_op, table.clone(), Sizes {}, 1_048_576, [1_000])?
+            std.test.assert_eq("$label trouble", answer.trouble, .None)
+            std.test.assert_eq("$label reads", answer.reads, wanted_reads)
+            let matches: u64 = 0
+            for row in answer.rows {
+                if row == "t" { matches += 1 }
+            }
+            std.test.assert_eq("$label matches", matches, wanted_matches)
+            std.test.assert_eq("$label held", answer.held, 0)
+            if is_hashed && count >= 2 { std.test.assert_msg(answer.peak_held > 0, "$label peak") }
+        }
+    }
+}
+
+test "a hashed IN obeys all five NULL rules after building its set" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let cases: Vec<(str, Vec<Option<i32>>, Vec<Option<i32>>, Vec<str>)> = [
+            ("empty set with NULL outer", [], [.Some(1), .None, .Some(2)], ["f", "f", "f"]),
+            ("non-empty set without NULLs", [.Some(1), .Some(2)], [.Some(1), .None, .Some(3), .Some(2)], ["t", "null", "f", "t"]),
+            ("set with only NULL", [.None], [.Some(1), .None, .Some(2)], ["null", "null", "null"]),
+            ("set with values and NULL", [.Some(1), .None, .Some(2)], [.Some(9), .Some(1), .Some(3), .Some(2), .None], ["null", "t", "null", "t", "null"]),
+        ]
+        for (label, inner_vals, outer_vals, wanted) in cases {
+            let hashed = sq_in_plan(
+                sq_opt_int_rows(outer_vals, 1),
+                sq_opt_int_rows(inner_vals, 10),
+                column_of(1),
+                EQUALS,
+                10,
+                INT4_TYPE,
+                [1],
+                true,
+            )
+            let plain = sq_in_plan(
+                sq_opt_int_rows(outer_vals, 1),
+                sq_opt_int_rows(inner_vals, 10),
+                column_of(1),
+                EQUALS,
+                10,
+                INT4_TYPE,
+                [1],
+                false,
+            )
+            let left = sq_run(hashed, [], Sizes { batch_rows: 2 }, 1_048_576, [2])?
+            let right = sq_run(plain, [], Sizes { batch_rows: 2 }, 1_048_576, [2])?
+            std.test.assert_eq("$label trouble", left.trouble, .None)
+            std.test.assert_eq("$label rows", left.rows, wanted)
+            std.test.assert_eq("$label matches plain", left.rows, right.rows)
+            std.test.assert_eq("$label held", left.held, 0)
+        }
+    }
+}
+
+test "a hashed IN falls back on a late error in building, reports errors in x, and never swallows 57014" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let late_error_inner = sq_expr_rows([number_of(1), call_of(DIVIDE, [number_of(10), number_of(0)], INT4_TYPE)], 10)
+        let two_outer_same_x = plan.Operator.Rows(plan.Rows {
+            numbers: [1, 5],
+            rows: [[number_of(1), number_of(1)], [number_of(2), number_of(1)]],
+        })
+        let matching_all = sq_in_plan(
+            two_outer_same_x,
+            late_error_inner.clone(),
+            column_of(5),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1, 5],
+            true,
+        )
+        let ok = sq_run(matching_all, [], Sizes { batch_rows: 1 }, 1_048_576, [10])?
+        std.test.assert_eq("late error skipped when row 1 matches", ok.trouble, .None)
+        std.test.assert_eq("rows", ok.rows, ["t", "t"])
+        std.test.assert_eq("held", ok.held, 0)
+
+        let missing_outer = plan.Operator.Rows(plan.Rows {
+            numbers: [1, 5],
+            rows: [[number_of(1), number_of(1)], [number_of(2), number_of(1)], [number_of(3), number_of(9)]],
+        })
+        let hits_error = sq_in_plan(
+            missing_outer,
+            late_error_inner,
+            column_of(5),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1, 5],
+            true,
+        )
+        let failed = sq_run(hits_error, [], Sizes { batch_rows: 1 }, 1_048_576, [10])?
+        std.test.assert_eq("rows before error", failed.rows, ["t", "t"])
+        std.test.assert_eq("late error reached after fallback", failed.trouble, .Some("22012 division by zero"))
+        std.test.assert_eq("held on error", failed.held, 0)
+
+        let cell_trouble_inner = plan.Operator.Subqueries(plan.Subqueries {
+            below: sq_opt_int_rows([.Some(1), .Some(0)], 11),
+            items: [plan.SubqueryItem {
+                number: 10,
+                kind: .Scalar,
+                query: sq_expr_rows([call_of(DIVIDE, [number_of(1), plan.Expression.Outer { number: 11, type: INT4_TYPE, at: .None }], INT4_TYPE)], 12),
+                comparison: .None,
+                outer: [11],
+            }],
+        })
+        let cell_outer = plan.Operator.Rows(plan.Rows {
+            numbers: [1, 5],
+            rows: [[number_of(1), number_of(1)], [number_of(2), number_of(1)]],
+        })
+        let cell_plan = sq_in_plan(
+            cell_outer,
+            cell_trouble_inner,
+            column_of(5),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1, 5],
+            true,
+        )
+        let cell_ok = sq_run(cell_plan, [], Sizes { batch_rows: 1 }, 1_048_576, [10])?
+        std.test.assert_eq("cell trouble fallback", cell_ok.trouble, .None)
+        std.test.assert_eq("cell trouble rows", cell_ok.rows, ["t", "t"])
+
+        let bad_x = call_of(DIVIDE, [number_of(10), column_of(1)], INT4_TYPE)
+        let x_non_empty = sq_in_plan(
+            sq_opt_int_rows([.Some(2), .Some(0)], 1),
+            sq_opt_int_rows([.Some(5)], 10),
+            bad_x.clone(),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            true,
+        )
+        let x_failed = sq_run(x_non_empty, [], Sizes {}, 1_048_576, [10])?
+        std.test.assert_eq("error in x on non-empty set", x_failed.trouble, .Some("22012 division by zero"))
+
+        let x_empty = sq_in_plan(
+            sq_opt_int_rows([.Some(2), .Some(0)], 1),
+            sq_opt_int_rows([], 10),
+            bad_x,
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            true,
+        )
+        let x_empty_ok = sq_run(x_empty, [], Sizes {}, 1_048_576, [10])?
+        std.test.assert_eq("empty set skips x error", x_empty_ok.trouble, .None)
+        std.test.assert_eq("empty set rows", x_empty_ok.rows, ["f", "f"])
+    }
+
+    let stop_world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move stop_world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, SqStopAfter(1), storage.SimKvStore(stop_world, 0) } {
+        let many_inner = sq_opt_int_rows([.Some(at) for at in 1i32..=400], 10)
+        let stopped_plan = sq_in_plan(
+            sq_opt_int_rows([.Some(1), .Some(2)], 1),
+            many_inner,
+            column_of(1),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            true,
+        )
+        let stopped = sq_run(stopped_plan, [], Sizes { batch_rows: 64 }, 1_048_576, [10])?
+        std.test.assert_eq("57014 never swallowed", stopped.trouble, .Some("57014 canceling statement due to user request"))
+        std.test.assert_eq("held after cancel", stopped.held, 0)
+    }
+}
+
+test "a hashed IN falls back cleanly without room in memory or without random bytes" {
+    let table: Vec<TableRow> = [TableRow { id: at } for at in 1i32..=40]
+    let outer_vals: Vec<Option<i32>> = [.Some(at) for at in 1i32..=10]
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let hashed = sq_in_plan(
+            sq_opt_int_rows(outer_vals, 1),
+            sq_scan_inner(10),
+            column_of(1),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            true,
+        )
+        let plain = sq_in_plan(
+            sq_opt_int_rows(outer_vals, 1),
+            sq_scan_inner(10),
+            column_of(1),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            false,
+        )
+        let tight = sq_run(hashed, table.clone(), Sizes { batch_rows: 8 }, 2_000, [10])?
+        let ref_world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+        defer std.sync.Shared.release_mutex(move ref_world)
+        let plain_answer = provide { storage.SimKvStore(ref_world, 0) } {
+            sq_run(plain, table.clone(), Sizes { batch_rows: 8 }, 2_000, [10])?
+        }
+        std.test.assert_eq("tight trouble", tight.trouble, .None)
+        std.test.assert_eq("tight matches plain", tight.rows, plain_answer.rows)
+        std.test.assert_msg(tight.reads > 2, "expected fallback reads > 2, got ${tight.reads}")
+        std.test.assert_eq("tight held", tight.held, 0)
+    }
+
+    let no_rand_world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move no_rand_world)
+    provide { std.sys.Clock.Test, ExecutorNoRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(no_rand_world, 0) } {
+        let hashed = sq_in_plan(
+            sq_opt_int_rows(outer_vals, 1),
+            sq_scan_inner(10),
+            column_of(1),
+            EQUALS,
+            10,
+            INT4_TYPE,
+            [1],
+            true,
+        )
+        let answer = sq_run(hashed, table, Sizes { batch_rows: 8 }, 1_048_576, [10])?
+        std.test.assert_eq("no random trouble", answer.trouble, .None)
+        std.test.assert_eq("no random rows", answer.rows.len(), 10)
+        std.test.assert_eq("no random reads", answer.reads, 10)
+        std.test.assert_eq("no random held", answer.held, 0)
+    }
+}
+
+test "the subquery cache keeps at most 1000 entries, evicts round-robin and drops replaced keys from its map" {
+    let table: Vec<TableRow> = [TableRow { id: 1 }, TableRow { id: 2 }, TableRow { id: 3 }]
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let keys: Vec<Option<i32>> = [.Some(at) for at in 0i32..1_020]
+        keys.push(.Some(500))
+        keys.push(.Some(0))
+        keys.push(.Some(1_019))
+        keys.push(.Some(20))
+        let inner = plan.Operator.Filter(plan.Filter {
+            below: sq_scan_inner(10),
+            condition: call_of(EQUALS, [column_of(10), plan.Expression.Outer { number: 1, type: INT4_TYPE, at: .None }], BOOL_TYPE),
+        })
+        let subqueries = plan.Operator.Subqueries(plan.Subqueries {
+            below: sq_opt_int_rows(keys, 1),
+            items: [plan.SubqueryItem {
+                number: 2,
+                kind: .Exists,
+                query: inner,
+                comparison: .None,
+                outer: [1],
+            }],
+        })
+        let operator = plan.Operator.Project(plan.Project {
+            below: subqueries,
+            columns: [
+                plan.Computed { number: 3, value: column_of(1) },
+                plan.Computed { number: 4, value: plan.Expression.Subquery { number: 2, type: BOOL_TYPE, at: .None } },
+            ],
+        })
+        let answer = sq_run(operator, table, Sizes { batch_rows: 128 }, 1_048_576, [128])?
+        std.test.assert_eq("trouble", answer.trouble, .None)
+        std.test.assert_eq("row count", answer.rows.len(), 1_024)
+        std.test.assert_eq_str("key 0", answer.rows[0], "0,f")
+        std.test.assert_eq_str("key 1", answer.rows[1], "1,t")
+        std.test.assert_eq_str("key 500 again", answer.rows[1_020], "500,f")
+        std.test.assert_eq_str("evicted key 0 again", answer.rows[1_021], "0,f")
+        std.test.assert_eq_str("key 1019 again", answer.rows[1_022], "1019,f")
+        std.test.assert_eq_str("evicted key 20 again", answer.rows[1_023], "20,f")
+        std.test.assert_eq("reads prove 500 and 1019 hit while 0 and 20 were evicted", answer.reads, 1_022)
+        std.test.assert_eq("held", answer.held, 0)
+    }
+}
+
+test "a subquery whose sort or hash join overflows memory together with the statement ends with 53200" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let outer_hash = plan.Operator.HashJoin(plan.HashJoin {
+            outer: sq_opt_int_rows([.Some(1)], 1),
+            inner: sq_opt_int_rows([.Some(at) for at in 1i32..=20], 2),
+            keys: [plan.JoinKey { outer: 1, inner: 2 }],
+            kind: .Inner,
+        })
+        let inner_sort = plan.Operator.Sort(plan.Sort {
+            below: sq_opt_int_rows([.Some(at) for at in 1i32..=30], 10),
+            keys: [plan.OrderKey { number: 10 }],
+            most: .None,
+        })
+        let with_sort = plan.Operator.Project(plan.Project {
+            below: plan.Operator.Subqueries(plan.Subqueries {
+                below: outer_hash.clone(),
+                items: [plan.SubqueryItem {
+                    number: 20,
+                    kind: .Exists,
+                    query: inner_sort.clone(),
+                    comparison: .None,
+                    outer: [],
+                }],
+            }),
+            columns: [plan.Computed { number: 21, value: plan.Expression.Subquery { number: 20, type: BOOL_TYPE, at: .None } }],
+        })
+        let sort_alone = plan.Operator.Project(plan.Project {
+            below: plan.Operator.Subqueries(plan.Subqueries {
+                below: sq_opt_int_rows([.Some(1)], 1),
+                items: [plan.SubqueryItem {
+                    number: 20,
+                    kind: .Exists,
+                    query: inner_sort,
+                    comparison: .None,
+                    outer: [],
+                }],
+            }),
+            columns: [plan.Computed { number: 21, value: plan.Expression.Subquery { number: 20, type: BOOL_TYPE, at: .None } }],
+        })
+        let alone_ok = sq_run(sort_alone, [], Sizes { batch_rows: 10 }, 2_400, [10])?
+        std.test.assert_eq("sort alone fits in 2400", alone_ok.trouble, .None)
+        let combined_sort = sq_run(with_sort, [], Sizes { batch_rows: 10 }, 2_400, [10])?
+        std.test.assert_eq(
+            "parent hash join plus subquery sort exceeds 2400",
+            combined_sort.trouble,
+            .Some("53200 out of memory"),
+        )
+        std.test.assert_eq("held after sort 53200", combined_sort.held, 0)
+
+        let inner_join = plan.Operator.HashJoin(plan.HashJoin {
+            outer: sq_opt_int_rows([.Some(1)], 10),
+            inner: sq_opt_int_rows([.Some(at) for at in 1i32..=25], 11),
+            keys: [plan.JoinKey { outer: 10, inner: 11 }],
+            kind: .Inner,
+        })
+        let with_join = plan.Operator.Project(plan.Project {
+            below: plan.Operator.Subqueries(plan.Subqueries {
+                below: outer_hash,
+                items: [plan.SubqueryItem {
+                    number: 20,
+                    kind: .Exists,
+                    query: inner_join,
+                    comparison: .None,
+                    outer: [],
+                }],
+            }),
+            columns: [plan.Computed { number: 21, value: plan.Expression.Subquery { number: 20, type: BOOL_TYPE, at: .None } }],
+        })
+        let combined_join = sq_run(with_join, [], Sizes { batch_rows: 10 }, 2_400, [10])?
+        std.test.assert_eq(
+            "parent hash join plus subquery hash join exceeds 2400",
+            combined_join.trouble,
+            .Some("53200 out of memory"),
+        )
+        std.test.assert_eq("held after join 53200", combined_join.held, 0)
+
+        let droppable_in = plan.SubqueryItem {
+            number: 20,
+            kind: .Any,
+            query: sq_opt_int_rows([.Some(at) for at in 1i32..=25], 12),
+            comparison: .Some(call_of(EQUALS, [column_of(1), column_of(12)], BOOL_TYPE)),
+            outer: [1],
+            hash_key: .Some(plan.SubqueryHashKey { outer: column_of(1), inner: 12 }),
+        }
+        let sorted_second = plan.SubqueryItem {
+            number: 21,
+            kind: .Exists,
+            query: plan.Operator.Sort(plan.Sort {
+                below: sq_opt_int_rows([.Some(at) for at in 1i32..=30], 13),
+                keys: [plan.OrderKey { number: 13 }],
+                most: .None,
+            }),
+            comparison: .None,
+            outer: [1],
+        }
+        let saved_by_drop = plan.Operator.Project(plan.Project {
+            below: plan.Operator.Subqueries(plan.Subqueries {
+                below: sq_opt_int_rows([.Some(1), .Some(2)], 1),
+                items: [droppable_in, sorted_second],
+            }),
+            columns: [
+                plan.Computed { number: 30, value: plan.Expression.Subquery { number: 20, type: BOOL_TYPE, at: .None } },
+                plan.Computed { number: 31, value: plan.Expression.Subquery { number: 21, type: BOOL_TYPE, at: .None } },
+            ],
+        })
+        let dropped_ok = sq_run(saved_by_drop, [], Sizes { batch_rows: 10 }, 2_400, [10])?
+        std.test.assert_eq("dropping hashed IN set lets sibling sort fit", dropped_ok.trouble, .None)
+        std.test.assert_eq("saved rows", dropped_ok.rows, ["t,t", "t,t"])
+        std.test.assert_eq("saved held", dropped_ok.held, 0)
+    }
+}
+
+priv struct SqTypeDraw {
+    label: str
+    outer_type: plan.ColumnType
+    inner_type: plan.ColumnType
+    eq_oid: u32
+    outer: Vec<plan.Expression>
+    inner: Vec<plan.Expression>
+}
+
+priv fn sq_draw_typed_cell(mut t: std.Tape, kind: u64, is_outer: bool) -> (plan.Expression, bool) {
+    let text_type = plan.ColumnType { oid: 25 }
+    let bpchar_type = plan.ColumnType { oid: 1042, modifier: 7 }
+    let date_type = plan.ColumnType { oid: 1082 }
+    let ts_type = plan.ColumnType { oid: 1114 }
+    let time_type = plan.ColumnType { oid: 1083 }
+    let interval_type = plan.ColumnType { oid: 1186 }
+    if t.pick(5) == 0 {
+        let null_type: plan.ColumnType = match kind {
+            0 => if is_outer { JOIN_INT2_TYPE } else { INT8_TYPE },
+            1 => text_type,
+            2 => bpchar_type,
+            3 => SET_NUMERIC_TYPE,
+            4 => FLOAT8_TYPE,
+            5 => date_type,
+            6 => ts_type,
+            7 => time_type,
+            _ => interval_type,
+        }
+        return (null_of(null_type), true)
+    }
+    let choice = t.pick(4)
+    let expr: plan.Expression = match kind {
+        0 => {
+            let n = t.int_span(-1, 2)
+            if is_outer { constant_of(.Int2(n.to_i16()), JOIN_INT2_TYPE) } else { constant_of(.Int8(n), INT8_TYPE) }
+        },
+        1 => match choice {
+            0 => constant_of(.Text(b""), text_type),
+            1 => constant_of(.Text(b"a"), text_type),
+            2 => constant_of(.Text(b"a "), text_type),
+            _ => constant_of(.Text(b"b"), text_type),
+        },
+        2 => match choice {
+            0 => padded_of(b"a"),
+            1 => padded_of(b"a  "),
+            2 => padded_of(b"b "),
+            _ => padded_of(b"ab"),
+        },
+        3 => match choice {
+            0 => set_numeric_one(0),
+            1 => set_numeric_one(2),
+            2 => set_numeric_zero(if is_outer { 0 } else { 3 }),
+            _ => numeric_not_a_number(),
+        },
+        4 => match choice {
+            0 => float8_of(0.0),
+            1 => float8_of(std.f64.from_bits(0x8000000000000000)),
+            2 => float8_of(if is_outer { std.f64.from_bits(0x7ff8000000000000) } else { std.f64.from_bits(0xfff8000000000001) }),
+            _ => float8_of(1.5),
+        },
+        5 => constant_of(.Date(choice.to_i32() - 1), date_type),
+        6 => constant_of(.Timestamp(choice.to_i64() * 1_000), ts_type),
+        7 => constant_of(.Time(choice.to_i64() * 1_000_000), time_type),
+        _ => match choice {
+            0 => interval_of(0, 0, 1),
+            1 => interval_of(0, 30, 0),
+            2 => interval_of(86_400_000_000, 0, 0),
+            _ => interval_of(0, 1, 0),
+        },
+    }
+    (expr, false)
+}
+
+priv fn sq_draw_list(mut t: std.Tape, kind: u64, is_outer: bool) -> (Vec<plan.Expression>, bool) {
+    let count: u64 = match t.pick(6) {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2 + t.pick(2),
+        _ => 3 + t.pick(4),
+    }
+    let out: Vec<plan.Expression> = []
+    let has_null = false
+    for _ in 0..count {
+        let (cell, is_null) = sq_draw_typed_cell(mut t, kind, is_outer)
+        if is_null { has_null = true }
+        out.push(cell)
+    }
+    (out, has_null)
+}
+
+priv fn sq_draw_case(mut t: std.Tape) -> (SqTypeDraw, bool, bool) {
+    let kind = t.pick(9)
+    let (label, outer_type, inner_type, eq_oid): (str, plan.ColumnType, plan.ColumnType, u32) = match kind {
+        0 => ("int2=int8", JOIN_INT2_TYPE, INT8_TYPE, 1850),
+        1 => ("text", plan.ColumnType { oid: 25 }, plan.ColumnType { oid: 25 }, 67),
+        2 => ("bpchar", plan.ColumnType { oid: 1042, modifier: 7 }, plan.ColumnType { oid: 1042, modifier: 7 }, 1048),
+        3 => ("numeric", SET_NUMERIC_TYPE, SET_NUMERIC_TYPE, 1718),
+        4 => ("float8", FLOAT8_TYPE, FLOAT8_TYPE, 293),
+        5 => ("date", plan.ColumnType { oid: 1082 }, plan.ColumnType { oid: 1082 }, 1086),
+        6 => ("timestamp", plan.ColumnType { oid: 1114 }, plan.ColumnType { oid: 1114 }, 2052),
+        7 => ("time", plan.ColumnType { oid: 1083 }, plan.ColumnType { oid: 1083 }, 1145),
+        _ => ("interval", plan.ColumnType { oid: 1186 }, plan.ColumnType { oid: 1186 }, 1162),
+    }
+    let (outer, outer_null) = sq_draw_list(mut t, kind, true)
+    let (inner, inner_null) = sq_draw_list(mut t, kind, false)
+    (SqTypeDraw { label, outer_type, inner_type, eq_oid, outer, inner }, outer_null, inner_null)
+}
+
+priv fn sq_hashed_property(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report, storage.KvError, storage.CommitError, storage.TooLarge }
+{
+    let (drawn, outer_null, inner_null) = sq_draw_case(mut t)
+    let batch_rows: u64 = match t.pick(3) {
+        0 => 1,
+        1 => 2,
+        _ => 16,
+    }
+    let memory_limit: u64 = match t.pick(5) {
+        0 => 200,
+        1 => 450,
+        2 => 900,
+        _ => 1_048_576,
+    }
+    let outer_expr = plan.Expression.Column { number: 1, type: drawn.outer_type, at: .None }
+    let hashed = sq_in_plan(
+        sq_expr_rows(drawn.outer, 1),
+        sq_expr_rows(drawn.inner, 10),
+        outer_expr.clone(),
+        drawn.eq_oid,
+        10,
+        drawn.inner_type,
+        [1],
+        true,
+    )
+    let plain = sq_in_plan(
+        sq_expr_rows(drawn.outer, 1),
+        sq_expr_rows(drawn.inner, 10),
+        outer_expr,
+        drawn.eq_oid,
+        10,
+        drawn.inner_type,
+        [1],
+        false,
+    )
+    let sizes = Sizes { batch_rows }
+    let split = 1 + t.pick(4)
+    let left = sq_run(hashed, [], sizes, memory_limit, [split])?
+    let right = sq_run(plain, [], sizes, memory_limit, [split])?
+    let _ = reached.sometimes("int2=int8", drawn.label == "int2=int8")
+    let _ = reached.sometimes("text", drawn.label == "text")
+    let _ = reached.sometimes("bpchar", drawn.label == "bpchar")
+    let _ = reached.sometimes("numeric", drawn.label == "numeric")
+    let _ = reached.sometimes("float8", drawn.label == "float8")
+    let _ = reached.sometimes("date", drawn.label == "date")
+    let _ = reached.sometimes("timestamp", drawn.label == "timestamp")
+    let _ = reached.sometimes("time", drawn.label == "time")
+    let _ = reached.sometimes("interval", drawn.label == "interval")
+    let _ = reached.sometimes("empty outer", drawn.outer.is_empty())
+    let _ = reached.sometimes("empty inner", drawn.inner.is_empty())
+    let _ = reached.sometimes("outer NULL", outer_null)
+    let _ = reached.sometimes("inner NULL", inner_null)
+    let _ = reached.sometimes("tight memory", memory_limit <= 450)
+    let _ = reached.sometimes("reached true", left.rows.any({ r => r == "t" }))
+    let _ = reached.sometimes("reached false", left.rows.any({ r => r == "f" }))
+    let _ = reached.sometimes("reached null", left.rows.any({ r => r == "null" }))
+    let no_room: Option<str> = .Some("53200 out of memory")
+    let has_no_room = memory_limit < 1_000 && (left.trouble == no_room || right.trouble == no_room)
+    let _ = reached.sometimes("a set without room", memory_limit < 1_000 && left.trouble is .None)
+    let is_same = left.rows == right.rows && left.trouble == right.trouble
+    let ok = (is_same || has_no_room) && left.held == 0 && right.held == 0
+    if !ok {
+        t.show("type", drawn.label)
+        t.show("hashed", left)
+        t.show("plain", right)
+    }
+    ok
+}
+
+test "a hashed IN matches plain IN across key types, NULLs, duplicates and tight memory limits" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let reached = verify.ReachTracker.new()
+        verify.property(name: "hashed in reference", seed: SQ_HASHED_IN_SEED, trials: SQ_HASHED_IN_TRIALS) { mut t =>
+            let ok = try {
+                sq_hashed_property(mut t, mut reached)?
+            } catch {
+                wire.Report { sqlstate, .. } => {
+                    t.show("complaint", sqlstate)
+                    false
+                },
+                txn.Error.Serialization | txn.Error.TooBig(_) | txn.Error.CommitUnknown | txn.Error.Cancelled
+                | txn.Error.Store(_) | txn.Error.NoRandomBytes | txn.Error.Damaged(_) | txn.Error.UnknownFormat(_) => {
+                    t.show("complaint", "txn failed")
+                    false
+                },
+                storage.KvError { .. } | storage.CommitError { .. } | storage.TooLarge { .. } => {
+                    t.show("complaint", "storage failed")
+                    false
+                },
+            }
+            ok
+        }
+        reached.assert_all()
+    }
+}

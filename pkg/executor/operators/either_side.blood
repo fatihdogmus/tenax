@@ -1,0 +1,226 @@
+namespace executor
+
+priv const OUTER: u64 = 0
+priv const INNER: u64 = 1
+
+@derive(Copy, Eq, Show)
+priv enum EitherPhase {
+    Choosing
+    Keeping
+    Pairing
+}
+
+priv struct EitherRun {
+    phase: EitherPhase = .Choosing
+    kept: u64 = INNER
+    sides: Vec<JoinInput> = []
+}
+
+priv struct JoinInput {
+    open: Option<OpenInput> = .None
+    waiting: Vec<plan.Batch> = []
+    waiting_bytes: u64 = 0
+    is_over: bool = false
+    did_not_fit: bool = false
+}
+
+priv struct OpenInput {
+    run: Run
+    operator: Opened
+}
+
+priv fn both_inputs() -> EitherRun { EitherRun { sides: [JoinInput {}, JoinInput {}] } }
+
+priv fn other_side(side: u64) -> u64 { if side == OUTER { INNER } else { OUTER } }
+
+priv fn waiting_in(either: EitherRun) -> u64 {
+    let held: u64 = 0
+    for side in either.sides { held += side.waiting_bytes }
+    held
+}
+
+priv fn held_by_inputs(either: EitherRun) -> u64 {
+    let held: u64 = 0
+    for side in either.sides {
+        if side.open is .Some(open) { held += bytes_held_by(open.run) }
+    }
+    held
+}
+
+priv fn close_input(mut input: JoinInput, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    if std.mem.take(mut input.open) is .Some(open) {
+        let run = open.run
+        stop_run_scans(mut run, mut t)
+    }
+    input = JoinInput { did_not_fit: input.did_not_fit }
+}
+
+priv fn close_inputs(mut either: EitherRun, mut t: txn.ActiveTxn) needs { storage.KvStore } {
+    for at in 0..either.sides.len() { close_input(mut either.sides[at], mut t) }
+}
+
+priv fn read_input(
+    operator: plan.Operator,
+    mut input: JoinInput,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if input.open is .None {
+        let own = run_without_parameters(run.sizes, run.command)
+        let opened = open_operator(operator, .None, mut own, mut context) catch {
+            report => return .Some(refused_batch(operator.output().len(), move report)),
+        }
+        input.open = .Some(OpenInput { run: own, operator: opened })
+    }
+    let .Some(open) = std.mem.take(mut input.open) else { return .None }
+    open.run.parameters = std.mem.replace(mut run.parameters, plan.ValueList.new())
+    let pulled = try next_batch(open.operator, mut open.run, mut t, mut context, run.sizes.batch_rows)
+    run.parameters = std.mem.replace(mut open.run.parameters, plan.ValueList.new())
+    input.open = .Some(open)
+    pulled?
+}
+
+priv fn next_of_input(
+    operator: plan.Operator,
+    mut input: JoinInput,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if input.waiting.try_remove(0) is .Some(batch) {
+        input.waiting_bytes -= batch.held_bytes()
+        return .Some(batch)
+    }
+    if input.is_over { return .None }
+    read_input(operator, mut input, mut run, mut t, mut context)?
+}
+
+priv fn feed_either(
+    opened: OpenedHashJoin,
+    plans: Vec<plan.Operator>,
+    mut state: HashJoinRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> JoinFeed
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if state.join.outer_batch is .Some(_) { return .Pairs }
+    let phase = state.either.phase
+    let side = match phase {
+        .Choosing => side_to_read(state.either),
+        .Keeping => state.either.kept,
+        .Pairing => other_side(state.either.kept),
+    }
+    let pulled = if phase is .Choosing {
+        read_input(plans[side], mut state.either.sides[side], mut run, mut t, mut context)?
+    } else {
+        next_of_input(plans[side], mut state.either.sides[side], mut run, mut t, mut context)?
+    }
+    let trouble: Option<wire.Report> = if move pulled is .Some(input) {
+        let trouble = input.take_trouble()
+        if trouble is .None && input.count() > 0 {
+            match phase {
+                .Choosing => keep_waiting(opened.shape, mut state, side, move input, mut t, context),
+                .Keeping => {
+                    trouble = remember_rows(opened, mut state, input, run.parameters, mut context)
+                    if trouble is .None { trouble = make_room(opened.shape, mut state, mut t, context) }
+                },
+                .Pairing => {
+                    state.join.outer_batch = .Some(input)
+                    state.join.outer_row = 0
+                    return .Pairs
+                },
+            }
+        }
+        trouble
+    } else {
+        if end_side(opened.shape, mut state, side, mut t) { return .Answer(.None) }
+        .None
+    }
+    if move trouble is .Some(report) {
+        state.join.is_done = true
+        return .Answer(.Some(refused_batch(opened.shape.width, move report)))
+    }
+    .Answer(.Some(plan.Batch.new(opened.shape.width)))
+}
+
+priv fn side_to_read(either: EitherRun) -> u64 {
+    if either.sides[OUTER].waiting_bytes > either.sides[INNER].waiting_bytes { INNER } else { OUTER }
+}
+
+priv fn end_side(shape: JoinShape, mut state: HashJoinRun, side: u64, mut t: txn.ActiveTxn) -> bool
+    needs { storage.KvStore }
+{
+    match state.either.phase {
+        .Choosing => {
+            state.join.is_done = state.either.sides[side].waiting.is_empty()
+            state.either.sides[side].is_over = true
+            start_keeping(mut state, shape, side)
+        },
+        .Keeping => {
+            close_input(mut state.either.sides[side], mut t)
+            state.join.is_done = state.join.kept.count() == 0
+            state.either.phase = .Pairing
+        },
+        .Pairing => state.join.is_done = true,
+    }
+    state.join.is_done
+}
+
+priv fn keep_waiting(
+    shape: JoinShape,
+    mut state: HashJoinRun,
+    side: u64,
+    move input: plan.Batch,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+) needs { storage.KvStore } {
+    state.either.sides[side].waiting_bytes += input.held_bytes()
+    state.either.sides[side].waiting.push(input)
+    if room_failure(state, context) is .Some(_) {
+        close_input(mut state.either.sides[OUTER], mut t)
+        start_keeping(mut state, shape, INNER)
+    }
+}
+
+priv fn start_keeping(mut state: HashJoinRun, shape: JoinShape, side: u64) {
+    state.either.phase = .Keeping
+    state.either.kept = side
+    state.join.kept = plan.Batch.new(if side == OUTER { shape.outer_width } else { shape.inner_width })
+    state.key_map = empty_key_map()
+    state.key_map_bytes = 0
+    state.keys_are_salted = false
+    state.unkeyed = []
+}
+
+priv fn room_failure(state: HashJoinRun, context: builtins.Context) -> Option<wire.Report> {
+    context.expect_room(kept_by_hash_join(state)) catch { report => return .Some(report) }
+    .None
+}
+
+priv fn make_room(
+    shape: JoinShape,
+    mut state: HashJoinRun,
+    mut t: txn.ActiveTxn,
+    context: builtins.Context,
+) -> Option<wire.Report> needs { storage.KvStore } {
+    if room_failure(state, context) is .None { return .None }
+    let side = state.either.kept
+    let other = other_side(side)
+    close_input(mut state.either.sides[other], mut t)
+    let failure = room_failure(state, context)
+    if failure is .None || state.either.sides[other].did_not_fit { return failure }
+    close_input(mut state.either.sides[side], mut t)
+    state.either.sides[side].did_not_fit = true
+    start_keeping(mut state, shape, other)
+    .None
+}

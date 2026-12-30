@@ -1,0 +1,258 @@
+namespace server
+
+test "uncorrelated NOT IN and OR-ed IN read the inner table at most twice for many outer rows, and a joined IN once" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            let outer_rows: Vec<str> = ["(${at})" for at in 1..=50]
+            let inner_rows: Vec<str> = ["(${at})" for at in 1..=100]
+            expect_talk(mut client, [
+                ("CREATE TABLE outer_t (k int)", "CREATE TABLE | idle"),
+                ("CREATE TABLE inner_t (k int PRIMARY KEY)", "CREATE TABLE | idle"),
+                ("INSERT INTO outer_t VALUES ${std.text.join(outer_rows, ", ")}", "INSERT 0 50 | idle"),
+                ("INSERT INTO inner_t VALUES ${std.text.join(inner_rows, ", ")}", "INSERT 0 100 | idle"),
+            ])
+            let found = keyed_found(mut client.backend, "inner_t")?
+            let prefix = keyed_prefix(cache.database, found)
+            let counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move counts)
+            provide { KeyedReads(prefix, counts) } {
+                let select = "SELECT count(*) FROM outer_t"
+                let cases: Vec<(str, str, str, str, str)> = [
+                    ("k NOT IN (SELECT k FROM inner_t)", "0", "0", "0", "1/100 2/200 2/200"),
+                    ("k IN (SELECT k FROM inner_t) OR k < 0", "1", "2", "50", "1/100 2/200 2/200"),
+                    ("(k + 1) = ANY (SELECT k FROM inner_t) OR k < 0", "1", "2", "50", "1/100 2/200 2/200"),
+                    ("(k + 1) = ANY (SELECT k FROM inner_t)", "1", "2", "50", "1/100 1/100 1/100"),
+                ]
+                for (condition, one_n, two_n, many_n, wanted) in cases {
+                    let one = keyed_asked(
+                        mut client, counts, "$select WHERE k = 1 AND ($condition)", "(count:20/8) | [$one_n] | SELECT 1",
+                    )
+                    let two = keyed_asked(
+                        mut client, counts, "$select WHERE k <= 2 AND ($condition)", "(count:20/8) | [$two_n] | SELECT 1",
+                    )
+                    let many = keyed_asked(
+                        mut client, counts, "$select WHERE $condition", "(count:20/8) | [$many_n] | SELECT 1",
+                    )
+                    std.test.assert_eq_str(
+                        condition,
+                        "${one.0}/${one.1.len()} ${two.0}/${two.1.len()} ${many.0}/${many.1.len()}",
+                        wanted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+test "hashed IN and NOT IN follow all NULL rules and match every key type including interval" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                (
+                    "SELECT a, a IN (SELECT b FROM (VALUES (1)) u(b) WHERE false) AS r_in, a NOT IN (SELECT b FROM (VALUES (1)) u(b) WHERE false) AS r_not FROM (VALUES (1), (NULL), (2)) t(a)",
+                    "(a:23/4,r_in:16/1,r_not:16/1) | [1,f,t] | [NULL,f,t] | [2,f,t] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT a, a IN (SELECT b FROM (VALUES (1), (2)) u(b)) AS r_in, a NOT IN (SELECT b FROM (VALUES (1), (2)) u(b)) AS r_not FROM (VALUES (1), (NULL), (3), (2)) t(a)",
+                    "(a:23/4,r_in:16/1,r_not:16/1) | [1,t,f] | [NULL,NULL,NULL] | [3,f,t] | [2,t,f] | SELECT 4 | idle",
+                ),
+                (
+                    "SELECT a, a = ANY (SELECT b FROM (VALUES (1), (NULL), (2)) u(b)) AS r_in, a NOT IN (SELECT b FROM (VALUES (1), (NULL), (2)) u(b)) AS r_not FROM (VALUES (9), (1), (NULL), (3), (2)) t(a)",
+                    "(a:23/4,r_in:16/1,r_not:16/1) | [9,NULL,NULL] | [1,t,f] | [NULL,NULL,NULL] | [3,NULL,NULL] | [2,t,f] | SELECT 5 | idle",
+                ),
+                (
+                    "SELECT a, a IN (SELECT NULL::int FROM (VALUES (1), (2)) u(b)) AS r_in FROM (VALUES (1), (NULL), (2)) t(a)",
+                    "(a:23/4,r_in:16/1) | [1,NULL] | [NULL,NULL] | [2,NULL] | SELECT 3 | idle",
+                ),
+            ])
+            let typed_cases: Vec<(str, str, str, u64, u64)> = [
+                ("numeric", "('1.0'), ('0.0'), ('NaN'), ('2.5')", "('1.00'), ('0.000'), ('NaN'), ('9')", 4, 3),
+                ("float8", "('-0.0'), ('NaN'), ('1.5'), ('2.5')", "('0.0'), ('NaN'), ('2.5'), ('9')", 4, 3),
+                ("float4", "('-0.0'), ('NaN'), ('1.5'), ('2.5')", "('0.0'), ('NaN'), ('2.5'), ('9')", 4, 3),
+                ("char(4)", "('a'), ('ab  '), ('c'), ('d')", "('a   '), ('ab'), ('z')", 3, 2),
+                ("text", "('a'), ('a '), ('b'), ('c')", "('a'), ('b'), ('d')", 3, 2),
+                ("date", "('2024-01-02'), ('infinity'), ('2020-02-02'), ('2021-01-01')", "('January 2, 2024'), ('infinity'), ('2019-01-01')", 3, 2),
+                ("timestamp", "('2024-01-02 00:00:00'), ('-infinity'), ('2020-02-02'), ('2021-01-01')", "('2024-01-02'), ('-infinity'), ('2019-01-01')", 3, 2),
+                ("time", "('01:02:03'), ('04:05:06'), ('07:08:09'), ('10:11:12')", "('01:02:03'), ('07:08:09'), ('23:59:59')", 3, 2),
+                ("timetz", "('10:00+01'), ('10:00+00'), ('11:00+00'), ('12:00+00')", "('09:00+00'), ('10:00+0'), ('11:00Z')", 3, 2),
+                ("interval", "('1 month'), ('1 day'), ('29 days'), ('2 hours')", "('30 days'), ('24 hours'), ('1 month -1 day'), ('3 hours')", 4, 3),
+                ("bytea", "('a'), ('b'), ('c'), ('d')", "('a'), ('c'), ('z')", 3, 2),
+                ("uuid", "('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000002'), ('00000000-0000-0000-0000-000000000003'), ('00000000-0000-0000-0000-000000000004')", "('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000003'), ('00000000-0000-0000-0000-000000000009')", 3, 2),
+            ]
+            for (type, ones, others, other_count, matches) in typed_cases {
+                let not_matches = 4 - matches
+                expect_talk(mut client, [
+                    ("CREATE TABLE ht_one (x $type)", "CREATE TABLE | idle"),
+                    ("CREATE TABLE ht_other (x $type)", "CREATE TABLE | idle"),
+                    ("INSERT INTO ht_one VALUES $ones", "INSERT 0 4 | idle"),
+                    ("INSERT INTO ht_other VALUES $others", "INSERT 0 $other_count | idle"),
+                    (
+                        "SELECT count(*) FROM ht_one WHERE x NOT IN (SELECT x FROM ht_other)",
+                        "(count:20/8) | [$not_matches] | SELECT 1 | idle",
+                    ),
+                    (
+                        "SELECT count(*) FROM ht_one WHERE x IN (SELECT x FROM ht_other) OR false",
+                        "(count:20/8) | [$matches] | SELECT 1 | idle",
+                    ),
+                    ("DROP TABLE ht_one, ht_other", "DROP TABLE | idle"),
+                ])
+            }
+            expect_talk(mut client, [
+                (
+                    "SELECT count(*) FROM (VALUES (1::int2), (2::int2), (3::int2)) t(a) WHERE a NOT IN (SELECT b FROM (VALUES (2::int8), (4::int8)) u(b))",
+                    "(count:20/8) | [2] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT a, a IN (SELECT b COLLATE \"C\" FROM (VALUES ('a'), ('b')) u(b)) FROM (VALUES ('a'), ('b'), ('c')) t(a)",
+                    "(a:25/-1,?column?:16/1) | [a,t] | [b,t] | [c,f] | SELECT 3 | idle",
+                ),
+                ("CREATE TABLE hin_cf (a text COLLATE \"C\", b text COLLATE \"POSIX\")", "CREATE TABLE | idle"),
+                ("INSERT INTO hin_cf VALUES ('a', 'a'), ('b', 'b')", "INSERT 0 2 | idle"),
+                (
+                    "SELECT a, a IN (SELECT b FROM hin_cf) FROM hin_cf",
+                    "(a:25/-1 with a table,?column?:16/1) | ERROR 42P22 could not determine which collation to use for string comparison hint Use the COLLATE clause to set the collation explicitly. | idle",
+                ),
+            ])
+        }
+    }
+}
+
+test "a volatile subquery runs once if it reads no outer column, and once for each row if it does" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            for name in ["vs1", "vs2", "vs4", "vs5"] {
+                std.test.assert_eq_str(name, client.ask("CREATE SEQUENCE $name"), "CREATE SEQUENCE | idle")
+            }
+            expect_talk(mut client, [
+                ("CREATE TABLE three (v int)", "CREATE TABLE | idle"),
+                ("INSERT INTO three VALUES (1), (2), (3)", "INSERT 0 3 | idle"),
+                (
+                    "SELECT a, a NOT IN (SELECT nextval('vs1') FROM three) FROM (VALUES (1), (1), (2), (4)) t(a)",
+                    "(a:23/4,?column?:16/1) | [1,f] | [1,f] | [2,f] | [4,t] | SELECT 4 | idle",
+                ),
+                ("SELECT nextval('vs1')", "(nextval:20/8) | [4] | SELECT 1 | idle"),
+                (
+                    "SELECT a, a > ANY (SELECT nextval('vs2') FROM three) FROM (VALUES (0), (0), (5)) t(a)",
+                    "(a:23/4,?column?:16/1) | [0,f] | [0,f] | [5,t] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT count(*) BETWEEN 1 AND 199 FROM generate_series(1, 200) g WHERE (random() < 0.5) = ANY (SELECT true)",
+                    "(?column?:16/1) | [t] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT a, (SELECT nextval('vs4') WHERE a IS NOT NULL) FROM (VALUES (1), (1), (2)) t(a)",
+                    "(a:23/4,nextval:20/8) | [1,1] | [1,2] | [2,3] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT a, (SELECT nextval('vs5')) FROM (VALUES (1), (1), (2)) t(a)",
+                    "(a:23/4,nextval:20/8) | [1,1] | [1,1] | [2,1] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT count(*) FROM generate_series(1, 100) g WHERE g NOT IN (SELECT h FROM generate_series(1, 100) h ORDER BY random() LIMIT 10)",
+                    "(count:20/8) | [90] | SELECT 1 | idle",
+                ),
+            ])
+        }
+    }
+}
+
+test "non-hashed IN forms, late errors, >1000 cached keys and subquery memory limits behave as PostgreSQL does" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                (
+                    "SELECT a, b FROM (VALUES (1, 10), (2, 20), (3, 30)) t(a, b) WHERE (a, b) NOT IN (SELECT c, d FROM (VALUES (2, 20), (4, 40)) u(c, d)) ORDER BY a",
+                    "(a:23/4,b:23/4) | [1,10] | [3,30] | SELECT 2 | idle",
+                ),
+                (
+                    "SELECT a FROM (VALUES (1), (2), (3)) t(a) WHERE a < ANY (SELECT b FROM (VALUES (2), (3)) u(b)) ORDER BY a",
+                    "(a:23/4) | [1] | [2] | SELECT 2 | idle",
+                ),
+                (
+                    "SELECT a FROM (VALUES (1), (2), (3)) t(a) WHERE a = ALL (SELECT b FROM (VALUES (2), (2)) u(b))",
+                    "(a:23/4) | [2] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT a, a NOT IN (SELECT b FROM (VALUES (1, 10), (2, 20)) u(k, b) WHERE u.k = t.a) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a",
+                    "(a:23/4,?column?:16/1) | [1,t] | [2,t] | [3,t] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT a, (a + floor(random())::int) IN (SELECT b FROM (VALUES (1), (3)) u(b)) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a",
+                    "(a:23/4,?column?:16/1) | [1,t] | [2,f] | [3,t] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT a, x IN (SELECT 10 / (1500 - g) FROM generate_series(1, 1500) g) FROM (VALUES (1, 0), (2, 0)) t(a, x)",
+                    "(a:23/4,?column?:16/1) | [1,t] | [2,t] | SELECT 2 | idle",
+                ),
+                (
+                    "SELECT a, x IN (SELECT 10 / (1500 - g) FROM generate_series(1, 1500) g) FROM (VALUES (1, 0), (2, 0), (3, 99)) t(a, x)",
+                    "(a:23/4,?column?:16/1) | [1,t] | [2,t] | ERROR 22012 division by zero | idle",
+                ),
+                (
+                    "SELECT (10 / a) IN (SELECT b FROM (VALUES (5)) u(b)) FROM (VALUES (2), (0)) t(a)",
+                    "(?column?:16/1) | [t] | ERROR 22012 division by zero | idle",
+                ),
+                (
+                    "SELECT (10 / a) IN (SELECT b FROM (VALUES (5)) u(b) WHERE false) FROM (VALUES (2), (0)) t(a)",
+                    "(?column?:16/1) | [f] | [f] | SELECT 2 | idle",
+                ),
+                (
+                    "SELECT count(*) FROM generate_series(1, 1100) g WHERE g NOT IN (SELECT h FROM generate_series(1, 50) h)",
+                    "(count:20/8) | [1050] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT count(*) FROM (SELECT g % 1050 AS k FROM generate_series(1, 2100) g) t WHERE EXISTS (SELECT 1 FROM (VALUES (1), (500), (1049)) u(b) WHERE u.b = t.k)",
+                    "(count:20/8) | [6] | SELECT 1 | idle",
+                ),
+            ])
+
+            let before_limit = client.backend.context.memory_limit
+            client.backend.context.memory_limit = 80_000
+            let sort_alone = client.ask(
+                "SELECT (SELECT length(s) FROM (SELECT h, repeat('y', 1000) AS s FROM generate_series(1, 35) h ORDER BY s DESC, h DESC OFFSET 34) u)",
+            )
+            std.test.assert_eq_str("sort alone fits", sort_alone, "(length:23/4) | [1000] | SELECT 1 | idle")
+            let join_alone = client.ask(
+                "SELECT count(length(b.pad)) FROM generate_series(1, 1500) a(k) LEFT JOIN (SELECT g, repeat('x', 1000) AS pad FROM generate_series(1, 35) g) b ON b.g = a.k",
+            )
+            std.test.assert_eq_str("join alone fits", join_alone, "(count:20/8) | [35] | SELECT 1 | idle")
+            let too_big = client.ask(
+                "SELECT a.k, length(b.pad), (SELECT length(s) FROM (SELECT h, repeat('y', 1000) AS s FROM generate_series(1, 35) h ORDER BY s DESC, h DESC OFFSET 34) u) FROM generate_series(1, 1500) a(k) LEFT JOIN (SELECT g, repeat('x', 1000) AS pad FROM generate_series(1, 35) g) b ON b.g = a.k",
+            )
+            client.backend.context.memory_limit = before_limit
+            std.test.assert_msg(too_big.contains("ERROR 53200 out of memory"), too_big)
+        }
+    }
+}
