@@ -47,7 +47,7 @@ docker compose build oracle
 2. Build both programs. Build `testkit` without `--dev` here, or the client is slower than what it measures.
 
    ```sh
-   blood build server.main -o testkit/out/tenax
+   blood build tenax.main -o testkit/out/tenax
    blood build testkit.main -o testkit/out/testkit-bench
    ```
 

@@ -3,8 +3,8 @@
 Rules about the structure of a [Blood](https://github.com/anomalyco/blood) project, checked by an ordinary test, like
 [ArchUnit](https://www.archunit.org) for Java.
 
-Blood does not check the `deps` of the packages in a workspace: a package can use another one that its `package.blood` does
-not list, and two packages can use each other. BloodArch finds this.
+Blood refuses a package that uses another one without listing it in its `package.blood`. BloodArch checks what Blood does not:
+which packages may use each other, which names only some code may use, and dependencies that nothing uses.
 
 ## Use
 
@@ -126,7 +126,7 @@ The test reads it with `let left = bloodarch.without_recorded(problems, std.sys.
 
 ## Limits
 
-Tried with Blood 0.0.25.
+Tried with Blood 0.0.28.
 
 - Operations of a service cannot be named, only the service: a rule names `std.sys.Fs`, not
   `std.sys.Fs.read_text`.

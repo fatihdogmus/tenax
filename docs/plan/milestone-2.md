@@ -17,7 +17,7 @@
 * Between `tenax-txn` and the catalog, in this order:
   1. Let the property tests of `blood test` draw new input in the [nightly run](../workflow.md#the-nightly-run). A push keeps the fixed seeds.
   2. Move the packages into `pkg/`, with subfolders by topic in the large ones. `testkit/` stays beside it.
-  3. Build **BloodArch**, a small library for rules about the structure of a Blood project, like ArchUnit for Java. It checks the boundaries between packages, folders and definitions: it compares what each package and definition really uses (`blood --json map --names` and `blood --json show --callers`) with what it may use and with the `deps` and `test_deps` of its `package.blood`, because [Blood does not check it](../blood-problems.md#reported). It is a package of its own that depends on nothing of Tenax and knows nothing about it, so that it can move into its own repository later. Tenax only writes down its rules, and CI checks them on every push.
+  3. Build **BloodArch**, a small library for rules about the structure of a Blood project, like ArchUnit for Java. It checks the boundaries between packages, folders and definitions: it compares what each package and definition really uses (`blood --json map --names` and `blood --json show --callers`) with what it may use and with the `deps` and `test_deps` of its `package.blood`. It is a package of its own that depends on nothing of Tenax and knows nothing about it, so that it can move into its own repository later. Tenax only writes down its rules, and CI checks them on every push.
 
 ## Exit criteria
 

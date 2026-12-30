@@ -43,5 +43,5 @@ tar --extract --gzip --file libpg_query-18.1.0.tar.gz --directory libpg_query --
 make --directory libpg_query --jobs="$(nproc)" build
 ```
 
-It uses the library's own Makefile, because Blood cannot pass `-fwrapv`, which the code needs
+It uses the library's own Makefile, which sets `-fwrapv`, a flag that the code needs
 ([ADR-0002](../../docs/decisions/0002-parser-linking.md)). Git ignores the result.

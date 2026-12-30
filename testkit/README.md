@@ -7,7 +7,7 @@ against it. It also runs tests of overlapping transactions: PostgreSQL's isolati
 
 ## Set up
 
-You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.25, Clang 16 or newer, `make`,
+You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16 or newer, `make`,
 `curl`, `diff`, `setpriv` (in util-linux) and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [pkg/parser-ffi/README.md](../pkg/parser-ffi/README.md) says.
@@ -131,7 +131,7 @@ When you are done: `docker compose down --volumes`
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress
 testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress test_setup boolean
@@ -350,7 +350,7 @@ So after a change that makes more steps pass, take the new number from the failu
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax
 testkit/out/testkit wire --tenax testkit/out/tenax --out testkit/out/wire-tenax simple copy
 ```
@@ -547,7 +547,7 @@ PostgreSQL's goes on with `, column ` where Tenax's does not.
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit passwords --tenax testkit/out/tenax
 testkit/out/testkit passwords --seed 7 --passwords 500
@@ -580,7 +580,7 @@ rises and this rate does not, Tenax is being fitted to the tests.
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
@@ -643,7 +643,7 @@ transactions one after the other in the order of their commits.
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 testkit/out/testkit replay --tenax testkit/out/tenax
 testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
@@ -696,7 +696,7 @@ conflicted, with its place in words and the `commits_of_this_server` that wrote 
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle
 testkit/out/testkit timeouts --tenax testkit/out/tenax
 testkit/out/testkit timeouts --tenax testkit/out/tenax --seed 7 --cases 2000
@@ -729,7 +729,7 @@ Each does the same list of things and prints what its driver gave it. The comman
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 docker compose up --build --detach --wait oracle psql
 docker compose build drivers
 testkit/out/testkit drivers --tenax testkit/out/tenax
@@ -768,7 +768,7 @@ The load test shows how `tenax` behaves with far too many clients, and with clie
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit load --tenax testkit/out/tenax
 testkit/out/testkit load --tenax testkit/out/tenax --small
 testkit/out/testkit load --tenax testkit/out/tenax --only slow
@@ -806,7 +806,7 @@ FoundationDB split a range on the way, and reads everything back unchanged. It i
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit large --tenax testkit/out/tenax
 testkit/out/testkit large --tenax testkit/out/tenax --small
 testkit/out/testkit large --tenax testkit/out/tenax --gigabytes 5 --engine ssd
@@ -854,7 +854,7 @@ A cancel request may arrive at another server than the one of its session. That 
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit cluster --tenax testkit/out/tenax
 ```
 
@@ -882,7 +882,7 @@ Clients reach all servers at [one address](../docs/architecture.md#how-clients-r
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit one-address
 testkit/out/testkit one-address --only restart --seed 7
 ```
@@ -913,7 +913,7 @@ HAProxy, three writers and a container of SQL clients. It then disturbs them whi
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit faults
 testkit/out/testkit faults --seed 7 --only 3
 testkit/out/testkit faults --rounds 5
@@ -986,7 +986,7 @@ afterwards.
 
 ```
 blood build testkit.main -o testkit/out/testkit
-blood build server.main -o testkit/out/tenax
+blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit moving
 testkit/out/testkit moving --small --seed 7
 testkit/out/testkit moving --small --mistake lost
