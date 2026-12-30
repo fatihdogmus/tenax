@@ -25,9 +25,9 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | Milestone | What it builds | State |
 |---|---|---|
 | **Phase 0: Prototype** | | |
-| P | A throwaway slice from `psql` to FoundationDB that answers the riskiest questions | Done ([old text](https://github.com/fatihdogmus/tenax/blob/3289b66/docs/PLAN.md#phase-0-prototype)) |
+| P | A throwaway slice from `psql` to FoundationDB that answers the riskiest questions | Done ([old text](https://github.com/tenax-db/tenax/blob/3289b66/docs/PLAN.md#phase-0-prototype)) |
 | **Phase 1: MVP** | **Passes all of Tier A. Needs nothing of Tier B except what [`test_setup`](../audit/tier-a-dependencies.md#what-test_setup-needs) and real applications need** | |
-| 0 | Workspace, regression runner, audit of the tests | Done ([old text](https://github.com/fatihdogmus/tenax/blob/3289b66/docs/PLAN.md#milestone-0-workspace-oracle-harness--dependency-audit)) |
+| 0 | Workspace, regression runner, audit of the tests | Done ([old text](https://github.com/tenax-db/tenax/blob/3289b66/docs/PLAN.md#milestone-0-workspace-oracle-harness--dependency-audit)) |
 | [1](milestone-1.md) | Wire protocol, sessions, the server | Done, except one criterion that needs Milestone 5 |
 | [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | Done |
 | [**3**](milestone-3.md) | **Core SQL** | |
