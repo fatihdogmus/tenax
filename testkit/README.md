@@ -584,7 +584,7 @@ It creates the database `tenax_passwords` (or `--database`) as `order` creates i
 
 What it cannot see:
 
-- Without `--every`, which runs only at night, a wrong entry of a SASLprep table is found only if a drawn password holds that code point.
+- Without `--every`, which runs only in the deep tests, a wrong entry of a SASLprep table is found only if a drawn password holds that code point.
 - A mistake that needs a longer or rarer combination than the drawn ones.
 - How other clients than `psql` prepare a password.
 
@@ -621,7 +621,7 @@ It succeeds only if every case agrees, every piece was drawn and both `tenax` se
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own.
 The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
-`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
+`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as the deep tests do.
 
 To keep a failure as a wire script, copy it to `testkit/wire/` under a new name and run `record-wire` on it, because the database there has another name.
 
@@ -826,8 +826,8 @@ testkit/out/testkit large --tenax testkit/out/tenax --gigabytes 5 --engine ssd
 
 It needs [Set up](#set-up) steps 1 to 4 (the parser library, FoundationDB's client and server, and the Blood packages), and no PostgreSQL. It starts one `fdbserver` with the
 `ssd-rocksdb-v1` storage engine by default (`--engine` takes another, such as `ssd`) and one `tenax` server, and stops both at the end, also after a
-failure, removing their files below `testkit/out`. Only FoundationDB's logs of the last run stay, in `testkit/out/large-fdb-logs`. The nightly run
-uploads them if this test fails.
+failure, removing their files below `testkit/out`. Only FoundationDB's logs of the last run stay, in `testkit/out/large-fdb-logs`. The deep tests
+upload them if this test fails.
 
 Before it starts it checks that `testkit/out` has four times the free disk the load needs: 12 GB for the default 3 GB, and 1.2 GB with `--small`
 (300 MB). The load size follows `--gigabytes`, and the seed of the generated rows follows `--seed`.
@@ -970,7 +970,7 @@ only one can have. Now and then an SQL client leaves right after it sent `COMMIT
 At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated,
 if any pause is longer than the default of `tenax.queue_timeout`, or if too few commits of the whole run were left in doubt.
 
-A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The nightly run uploads them. They say what the cluster did
+A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The deep tests upload them. They say what the cluster did
 during a long pause.
 
 ### The flood
@@ -1099,15 +1099,15 @@ The judge demands:
 
 ## New seeds
 
-`blood test` runs every property test with the seed in its file. This command runs them with [other seeds](../docs/testing.md#new-seeds-every-night), and needs no server:
+`blood test` runs every property test with the seed in its file. This command runs them with [other seeds](../docs/testing.md#new-seeds-in-every-run), and needs no server:
 
 ```
-testkit/out/testkit night --seed 7
-testkit/out/testkit night --seed 7 pkg/txn/simulation/simulation_tests.blood
-testkit/out/testkit night --seed 7 --share 5
+testkit/out/testkit reseed --seed 7
+testkit/out/testkit reseed --seed 7 pkg/txn/simulation/simulation_tests.blood
+testkit/out/testkit reseed --seed 7 --share 5
 ```
 
-- The same number and the same files give the same seeds, so a failure of the nightly run is repeated with the number from its log, on the same commit.
+- The same number and the same files give the same seeds, so a failure of the deep tests is repeated with the number from its log, on the same commit.
 - `--share 5` runs a fifth of the trials. Tests that compare a count with a fixed number then fail too, which means nothing.
 - The command writes the seeds into the test files and puts the files back at the end, also after Ctrl-C. Do not edit test files while it runs. If it was killed, the next run refuses to start and names the files that still hold such seeds, and so does `blood test`.
 
