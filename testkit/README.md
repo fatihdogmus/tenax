@@ -28,11 +28,27 @@ You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#
    Git ignores the result. Only `testkit` uses it: Tenax [never ships FoundationDB's server](../docs/decisions/0078-deployed-and-scaled-separately.md).
 4. Download the Blood packages in `package.lock`: `blood pkg fetch`
 5. Build the runner: `blood build testkit.main -o testkit/out/testkit`
-6. Start PostgreSQL and psql: `docker compose up --build --detach --wait oracle psql`
+6. Build the image of PostgreSQL and psql: `docker compose build oracle`. Do it again after a change in `testkit/oracle/`,
+   `third_party/postgres-regress/` or `third_party/postgres-isolation/`
+
+## PostgreSQL
+
+The commands that ask PostgreSQL bring their own: each run starts PostgreSQL and psql from `compose.yaml` as the project `tenax-oracle-<process number>`,
+on a free port, and removes both at the end with all their data. So you start nothing first, and several runs can go at the same time, also from several
+checkouts. If a run was killed or crashed, the next one removes what it left. If a run fails, the log of its PostgreSQL is in `testkit/out/oracle.log`.
+
+To use a server that is already running, give its `--port`, and `--host` if it is on another computer. `run` takes the container with psql instead. Runs on
+one server disturb each other, because their databases have the same names. To keep a server open for statements of your own:
+
+```
+docker compose up --detach --wait oracle psql
+testkit/out/testkit order --port 15418
+testkit/out/testkit run --container tenax-psql-1 test_setup boolean
+docker compose down --volumes
+```
 
 PostgreSQL trusts every user, except `scram_user` and `scram_nobody`, which must prove a password with SCRAM. `scram_user` has the password
-`correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created, so after a change to it run
-`docker compose rm --stop --force --volumes oracle` first.
+`correct horse`, `scram_nobody` does not exist. `oracle/scram.sh` sets this up when the database cluster is created.
 The script stores a fixed verifier, so that salt and keys are the same in every copy of the oracle, and puts its lines at the top of `pg_hba.conf`, because the first line that matches a connection decides.
 
 ## A cluster for Tenax
@@ -91,21 +107,20 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 
 `run` succeeds if every test passes in order-aware mode, or with `--strict` if every byte is the same. To
 test another server, use `--host`, `--port` and `--user`; the address is as seen from the `psql`
-container. It drops and creates the database `regression` on that server, or `isolation_regression` for the
+container, which is [started with a PostgreSQL](#postgresql) unless `--container` names one. It drops and creates the database `regression` on that server, or `isolation_regression` for the
 other two suites. For those, the server needs the function `pg_isolation_test_session_is_blocked`, which `isolationtester` calls to
 find out who waits, and it must allow 3 prepared transactions.
 
-Do not start two of these runs at the same time: they share a directory in the `psql` container, and one deletes the files of the other.
+With `--container`, do not start two of these runs at the same time: they share a directory in that container, and one deletes the files of the other.
 
 A run of the regression tests also counts the [core statements](../docs/testing.md#the-core-statements): in the core files of `tiers.toml`, the statements
-that need only Tier A, as the [audit](#why-it-works-this-way) sorts them. So it asks the oracle for the signatures of PostgreSQL's functions, in the
-container that `--container` names, whatever server it tests. A run of all tests fails if the audit finds another number of core statements than
+that need only Tier A, as the [audit](#why-it-works-this-way) sorts them. So it asks the oracle for the signatures of PostgreSQL's functions, whatever
+server it tests. A run of all tests fails if the audit finds another number of core statements than
 `core_statements` says. A core statement passes if it passes in order-aware mode. One that was not scored counts as not passed. PostgreSQL itself
 misses two for that reason: `create_table` hides them with `\set ECHO none`.
 
-After a run that was interrupted, or whose server crashed, start with an empty server: run
-`docker compose down --volumes` and step 6 again. Roles and tablespaces are not part of a database, so they stay behind
-and make the next run fail.
+If a run on a server of your own was interrupted, or that server crashed, go on with an empty one. Roles and tablespaces are not part of a
+database, so they stay behind and make the next run fail.
 
 The results are in `testkit/out/` (or where `--out` says):
 
@@ -120,6 +135,7 @@ The results are in `testkit/out/` (or where `--out` says):
 To compare with PostgreSQL's own runner of the isolation tests:
 
 ```
+docker compose up --detach --wait oracle psql
 docker exec --workdir /regress-build tenax-psql-1 /regress-lib/pg_isolation_regress --host=oracle --user=postgres \
   --bindir= --inputdir=/isolation --outputdir=/regress-build/pg_isolation --dbname=isolation_regression \
   --schedule=/isolation/isolation_schedule prepared-transactions prepared-transactions-cic
@@ -132,13 +148,12 @@ When you are done: `docker compose down --volumes`
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress
 testkit/out/testkit run --tenax testkit/out/tenax --out testkit/out/tenax-regress test_setup boolean
 ```
 
 The command starts the program on a free port of `127.0.0.1`, with [a cluster of its own](#a-cluster-for-tenax), and psql in a container of its own on
-this computer's network, so that two such runs do not disturb each other. The oracle is only asked for the signatures: no test runs on it. The program
+this computer's network. The oracle is only asked for the signatures: no test runs on it. The program
 starts with `--login trust`, the databases `regression`, `postgres` and `template1`, the superuser `postgres`, the version of PostgreSQL 18.6 and the
 settings that `pg_regress` gives its database. The runner does not drop or create the database, because Tenax cannot.
 
@@ -321,7 +336,7 @@ login a
 | `testkit/out/testkit record-wire testkit/wire/cancel.wire` | Writes the replies into a script. Only PostgreSQL 18.6 may answer |
 | `testkit/out/testkit session-scripts` | Writes the scripts of the [session model](#scripts-from-the-session-model), without replies |
 
-A run drops and creates the database `wire` before each script, so do not start two at the same time. The results are in
+A run drops and creates the database `wire` before each script. The results are in
 `testkit/out/wire/`: the two scoreboards, which count steps, and `wire.diffs` with the first wrong reply of each script.
 
 The scripts are in two places:
@@ -332,7 +347,7 @@ The scripts are in two places:
   (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
-**To write a script,** write everything except the lines that start with `<`, start PostgreSQL, and run `record-wire`. Read what it recorded before you
+**To write a script,** write everything except the lines that start with `<`, and run `record-wire`. Read what it recorded before you
 commit it. Never write or change a reply by hand.
 
 ### Scripts against Tenax
@@ -386,7 +401,7 @@ A test compares every recorded reply with the model's. Never edit these files by
 4. `blood test`. The first reply that differs from the model's is shown with its file, line and messages.
 
 Recording them all takes more than an hour: at least half a second for each step, and five seconds for a step with a `Query` or `FunctionCall` that the
-server skips after an error. Never record two files at the same time, because all scripts share one database. Replaying them takes a few seconds.
+server skips after an error. Replaying them takes a few seconds.
 
 ### The format
 
@@ -438,7 +453,6 @@ Everything else is compared, byte for byte.
 
 ```
 blood build testkit.main -o testkit/out/testkit
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit order
 testkit/out/testkit order --seed 7 --values 500
 ```
@@ -456,8 +470,8 @@ is no difference, every `float4`, `float8`, `numeric`, `bpchar` and `interval` r
 compared. To see a difference again, use the same `--seed` and `--values`.
 
 The command creates the database `tenax_order` (or `--database`) and drops it at the end. It does not drop a database that was there before. If a run
-was killed or crashed, drop the database yourself before the next run. It connects to the database `postgres` to do this. The options
-`--host`, `--port` and `--user` name the server, as seen from this computer.
+on a [server of your own](#postgresql) was killed or crashed, drop the database yourself before the next run. It connects to the database `postgres` to do
+this. The options `--host`, `--port` and `--user` name such a server, as seen from this computer.
 
 ## Reading and writing values
 
@@ -465,7 +479,6 @@ was killed or crashed, drop the database yourself before the next run. It connec
 
 ```
 blood build testkit.main -o testkit/out/testkit
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit types
 testkit/out/testkit types --seed 7 --values 500
 ```
@@ -508,7 +521,6 @@ protocol, nor the warning about a precision above 6. The tests in `pkg/types/io`
 
 ```
 blood build testkit.main -o testkit/out/testkit
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit copy
 testkit/out/testkit copy --seed 7 --cases 500
 ```
@@ -548,7 +560,6 @@ PostgreSQL's goes on with `, column ` where Tenax's does not.
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit passwords --tenax testkit/out/tenax
 testkit/out/testkit passwords --seed 7 --passwords 500
 testkit/out/testkit passwords --every
@@ -581,7 +592,6 @@ rises and this rate does not, Tenax is being fitted to the tests.
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit queries --tenax testkit/out/tenax
 testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
@@ -604,7 +614,7 @@ A step of a case can be marked as one that may skip an error, as in the piece `f
 With `--piece` the same cases are drawn, but only those of one piece are asked and counted. Use it to test one topic in depth.
 
 It succeeds only if every case agrees, every piece was drawn and both `tenax` servers ended cleanly. With `--replay` it runs one case and writes no files.
-It creates the database `tenax_queries` and drops it at the end, as `order` does with its own, so do not start two runs at the same time.
+It creates the database `tenax_queries` and drops it at the end, as `order` does with its own.
 The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
 `run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as every night does.
@@ -644,7 +654,6 @@ transactions one after the other in the order of their commits.
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle psql
 testkit/out/testkit replay --tenax testkit/out/tenax
 testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
 ```
@@ -697,7 +706,6 @@ conflicted, with its place in words and the `commits_of_this_server` that wrote 
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle
 testkit/out/testkit timeouts --tenax testkit/out/tenax
 testkit/out/testkit timeouts --tenax testkit/out/tenax --seed 7 --cases 2000
 ```
@@ -730,7 +738,6 @@ Each does the same list of things and prints what its driver gave it. The comman
 ```
 blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
-docker compose up --build --detach --wait oracle psql
 docker compose build drivers
 testkit/out/testkit drivers --tenax testkit/out/tenax
 testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
@@ -1213,6 +1220,13 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `libpq` and `psycopg` also print the messages that went over the connection (`PQtrace`), for parameters, pipelines and prepared statements.
 - The containers use this computer's network, because Tenax and the oracle listen on `127.0.0.1` only.
 - A program that takes longer than 90 seconds is stopped, and its container is removed.
+
+**A PostgreSQL for each run** (`own_oracle.blood`)
+
+- It is a Compose project of its own, so containers, network and volume are never shared. `compose.yaml` stays the only place that says how the server starts.
+- It never builds the image, because CI loads a finished one, and a build would not find its layers.
+- The process number in the name of the project says whose it is. What belongs to a process that is gone is removed by the next run.
+- Two runs may remove the same leftovers at once, and one of them then fails to. That is no error, because the next run looks again.
 
 **A FoundationDB for each run** (`fdb_process.blood`)
 
