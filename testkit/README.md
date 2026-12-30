@@ -282,8 +282,9 @@ With `--tenax testkit/out/testkit`, which is [a server for tests](#a-server-for-
 a statement starts in PostgreSQL's script. A statement on a list must go on passing, also if other statements begin to pass.
 
 `run --tenax` compares each statement with the lists. When statements begin to pass that are not listed, it fails too, because nothing protects
-them yet. Run all tests again with `--record`, and commit the lists with your change. `--record` only adds lines. Two changes that add lines to the
-same list merge without a conflict.
+them yet. `--record` in a run of all tests adds them, and only adds lines. CI does that for you: when its job "Regression tests" finds new ones, the artifact
+`scoreboard-regression` holds `tenax-regress/passed.patch`. Apply it with `git apply`, and commit the lists with your change. Two changes that add lines to
+the same list merge without a conflict.
 
 Some statements pass by accident: a query that should find no rows also finds none if the `INSERT` before it was refused. Such a statement is not put
 on a list, because later progress could make it fail. It counts as an accident if something it uses is broken and its answer has only what missing data

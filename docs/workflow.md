@@ -18,7 +18,7 @@ How work is split, checked, committed and approved, and the rules for CI.
 * **Coordination:** One orchestrator splits the work and integrates the results. Each worker gets its own Git worktree and a brief that names the files it may change; no two workers change the same file at the same time. The orchestrator reads every change in full and runs the checks itself before merging it; a worker's report is not proof. Every brief that touches Blood code tells the worker to load the `blood` skill first, and every brief that changes behaviour tells it to load and follow the `tdd` skill. The orchestrator sends back work whose tests were never shown to fail.
 * **Removing a worktree:** Whoever removes one deletes its store in Blood's cache in the same step, because Blood never does. `grep -l '"physical_path":"/path/of/the/worktree"' ~/.cache/blood/v1/ws/*/origin` finds it, and the folder of that file goes. Containers and images that only this worktree used go too, but nothing that belongs to another project.
 * **Small, atomic changes:** One behavior or bug fix per change, always paired with shrinking PBT or `bt1_` DST regression tests.
-* **Commits:** The owner has given standing permission for the main session to commit and push each change to `main` once it has verified it. Orchestrators and workers never commit.
+* **Commits:** Each orchestrator commits and pushes its piece to a branch of its own, `feature/NAME`, and opens a pull request. The main session reviews it and merges it into `main` once CI passes, and pushes small changes of its own straight to `main`. The owner has given standing permission for this. Workers never commit, and nobody else touches `main`.
 * **Owner decisions:** Work stops at the [gates of the plan](plan/README.md#when-the-owner-approves) until the owner approves. Between them the main session decides what is next, and shows each part when it is done. Accepted [decision records](decisions/README.md) are locked: only the owner accepts, replaces or rejects one, and nothing may be built on a proposed one. Ledger entries, statements that are given up, tier changes and dependency changes always need the owner too. The [weekly Blood upgrade](choices.md#weekly-blood-upgrade) is the one exception.
 * **Weekly Blood upgrade:** A separate change that updates the `toolchain` pin in `workspace.blood`, `docs/VERSIONS.md`, and the vendored skill with its version in `AGENTS.md`, then runs every gate. If anything fails and cannot be adapted, keep the old pin and write the problem into [blood-problems.md](blood-problems.md). This is also the time to try the known problems there again. Nothing is reported upstream without the owner's permission.
 * **Sweeps of the whole codebase:** The `swarm-review` skill sends many cheap reviewers through the code and reports only what was verified. It is useful before a milestone gate, when enough new code has built up. Its reports stay out of the repository.
@@ -36,7 +36,7 @@ Record: [public repository, hosted CI](choices.md#public-repository-hosted-ci)
 The files in `.github/workflows/` say what runs. These rules hold for them:
 
 * **Only GitHub-hosted runners.** The repository is public, so **never register a self-hosted runner on it**: pull requests from strangers could run code there.
-* **Everything runs on every push, in a small size:** type checks and lints, all Blood tests with fixed seeds, the milestone's regression tier, and the comparisons with real servers (PostgreSQL, FoundationDB, the drivers).
+* **Everything runs on every push to a pull request or to `main`, in a small size:** type checks and lints, all Blood tests with fixed seeds, the milestone's regression tier, and the comparisons with real servers (PostgreSQL, FoundationDB, the drivers).
 * **Keep it short.** The slowest path decides how long a push takes. Put a new check into a short job, and what takes more than a minute into the nightly run, unless a decision record wants it on every push.
 * **No skipped tests.** CI fails if a test is switched off with `@skip` or left out by `@target`, because `blood test` also succeeds when every test is skipped. Switching one off needs the owner ([no skipped tests](choices.md#no-skipped-tests)).
 * **No statement goes backwards, and no change adds needless trips to FoundationDB** ([climbing with agents](testing.md#climbing-with-agents)). A change that makes statements pass also commits [their lists](../testkit/README.md#no-statement-goes-backwards).
@@ -45,15 +45,22 @@ The files in `.github/workflows/` say what runs. These rules hold for them:
 
 ### Checking a change
 
-**Normal tests run on the development machine, heavy ones in CI.** `blood check`, `blood lint` and `blood test --skip-tag simulation` with the seeds in the test files run locally before a push; when a change touches what the simulations cover (transactions, the catalog's cache, the server cluster), run that package's simulations with `blood test --tag simulation pkg/NAME`. CI runs everything, simulations included, on every push. Suites that need containers, and long runs with random input, such as many seeds or everything the nightly run does, run only in CI.
+**The tests that a change touches run on the development machine, all others in CI.** Before a push, run `blood check`, `blood lint` and the test files that belong to the change, by name; for a change to transactions, the catalog's cache or the server cluster, also the file with its simulation. Never run everything locally: it blocks the machine for the others, and CI does it in less time. Name the regression tests too (`testkit run ... test_setup join`), and compare at most a few thousand random queries. Containers are used locally only for something quick, such as asking PostgreSQL about one statement or replaying one token.
 
-**Nobody waits for CI.** The main session pushes a verified change straight to `main` and goes on with the next one. If the change touches the store, transactions or a comparison with a real server, it also starts the large sizes: `gh workflow run nightly.yaml --ref main`. When a run fails, the repair comes before other work. A part counts as done, and is shown to the owner, only when both runs pass on its last commit.
+**A piece goes through a pull request:**
 
-A planted mistake that only a real server can show gets a branch of its own, which never goes to `main`. Containers are used locally only for something quick, such as asking PostgreSQL about one statement or replaying one token. An orchestrator that needs such a suite says so in its report, because only the main session pushes.
+1. Push the branch `feature/NAME` and open the pull request as a draft as soon as the piece holds together. CI runs everything on it, simulations included, merged with `main`. If the branch conflicts with `main`, CI does not start at all: merge `main` into it first.
+2. If the change touches the store, transactions, the planner or a comparison with a real server, also start the large sizes: `gh workflow run nightly.yaml --ref feature/NAME`.
+3. Go on with the next work, and look at the results later. Repair a failure before anything else, with the one test that failed.
+4. When both runs pass, mark the pull request as ready. The main session reads the whole diff, and sends the piece back or merges it as one commit. Then the branch is deleted.
+
+A pull request that is based on another one names it, and is merged after it. A part counts as done, and is shown to the owner, only when CI and the nightly run pass on `main` with it.
+
+A planted mistake that only a real server can show gets a branch and a draft of its own, which is closed and never merged.
 
 ### The nightly run
 
-`.github/workflows/nightly.yaml` runs the large sizes every night on `main`, or by hand with `gh workflow run nightly.yaml --ref main`.
+`.github/workflows/nightly.yaml` runs the large sizes every night on `main`, or by hand on any branch with `gh workflow run nightly.yaml --ref BRANCH`.
 
 * The number of the run is the seed, so every night draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again.
 * All Blood tests run again [with new seeds](testing.md#new-seeds-every-night). If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
