@@ -11,6 +11,7 @@ priv struct OpenedHashJoin {
     keys: Vec<JoinPlace>
     computed: Vec<OpenedJoinKey>
     keeps_rows: bool
+    lookup: Option<OpenedLookup>
     state: u64
 }
 
@@ -25,8 +26,11 @@ priv struct HashJoinRun {
     key_map_bytes: u64 = 0
     keys_are_salted: bool = false
     unkeyed: Vec<u64> = []
+    open_rows: u64 = 0
+    kept_any: bool = false
     candidates: Option<Candidates> = .None
     either: EitherRun
+    lookup: Option<LookupRun> = .None
 }
 
 @derive(Copy)
@@ -52,6 +56,18 @@ priv fn empty_key_map() -> std.SecureMap<Vec<u8>, Vec<u64>> {
 
 priv fn empty_hash_join_state(inner_width: u64) -> HashJoinRun {
     HashJoinRun { join: empty_loaded_join(inner_width), key_map: empty_key_map(), either: EitherRun {} }
+}
+
+priv fn stores_kept_rows(opened: OpenedHashJoin, state: HashJoinRun) -> bool {
+    state.either.kept == OUTER || opened.keeps_rows
+}
+
+priv fn marks_kept_rows(kind: plan.JoinKind, kept: u64) -> bool {
+    kind is .Full || (kept == OUTER && (kind is .Left || kind is .Semi || kind is .Anti))
+}
+
+priv fn counts_open_rows(kind: plan.JoinKind, kept: u64) -> bool {
+    kept == OUTER && (kind is .Semi || kind is .Anti)
 }
 
 priv fn open_hash_join(
@@ -80,9 +96,15 @@ priv fn open_hash_join(
     let shape = join_shape(outer_numbers, inner_numbers, hash.kind, hash.condition, mut run, mut context)?
     let keeps_rows = shape.kind.gives_inner() || shape.has_condition
     let state = empty_hash_join_state(shape.inner_width)
-    if hash.keeps_either_side { state.either = both_inputs() }
+    let lookup: Option<OpenedLookup> = if hash.lookup is .Some(found) {
+        state.lookup = .Some(empty_lookup_run())
+        Option.Some(open_lookup(found, outer_numbers, keys, mut run, mut context)?)
+    } else {
+        Option.None
+    }
+    if hash.keeps_either_side || lookup is .Some(_) { state.either = both_inputs() }
     run.hash_joins.push(state)
-    OpenedHashJoin { inputs, shape, keys, computed, keeps_rows, state: run.hash_joins.len() - 1 }
+    OpenedHashJoin { inputs, shape, keys, computed, keeps_rows, lookup, state: run.hash_joins.len() - 1 }
 }
 
 priv fn step_hash_join(
@@ -98,6 +120,17 @@ priv fn step_hash_join(
     if run.hash_joins[opened.state].join.is_done { return .None }
     let state = std.mem.replace(mut run.hash_joins[opened.state], empty_hash_join_state(opened.shape.inner_width))
     let answer = try step_hash_join_run(opened, mut state, mut run, mut t, mut context, most)
+    let has_stopped = answer is .Err(_) || (answer is .Ok(.Some(batch)) && batch.has_trouble())
+    if state.join.is_done && !has_stopped && opened.inputs is .Fixed { .. } && state.lookup is .Some(_) {
+        close_inputs(mut state.either, mut t)
+        let next = empty_hash_join_state(opened.shape.inner_width)
+        next.join.effort = state.join.effort
+        next.either = both_inputs()
+        next.lookup = std.mem.take(mut state.lookup)
+        run.hash_joins[opened.state] = next
+        let given = answer?
+        return .Some(given ?? plan.Batch.new(opened.shape.width))
+    }
     if state.join.is_done || answer is .Err(_) {
         close_inputs(mut state.either, mut t)
         run.hash_joins[opened.state].join.is_done = true
@@ -120,7 +153,13 @@ priv fn step_hash_join_run(
 {
     let feed = match opened.inputs {
         .Fixed { outer, inner } => {
-            feed_join(opened.shape, outer, inner, mut state.join, mut run, mut t, mut context)?
+            if state.either.phase == .Pairing {
+                feed_either(opened, [], mut state, mut run, mut t, mut context)?
+            } else if opened.lookup is .Some(found) && state.lookup is .Some(_) {
+                keep_outer_chunk(opened, found, outer, mut state, mut run, mut t, mut context, most)?
+            } else {
+                feed_join(opened.shape, outer, inner, mut state.join, mut run, mut t, mut context)?
+            }
         },
         .Either(plans) => feed_either(opened, plans, mut state, mut run, mut t, mut context)?,
     }
@@ -130,8 +169,11 @@ priv fn step_hash_join_run(
         .Pairs => (),
     }
     let sizes = run.sizes
-    if state.join.outer_is_done { return give_unmatched_inner(opened.shape, mut state.join, most, sizes) }
-    let batch = fill_hash_pairs(opened, mut state, most, sizes, run.parameters, mut context)
+    let kept_side = state.either.kept
+    if state.join.outer_is_done {
+        return give_unmatched_kept(opened.shape, mut state.join, kept_side, most, sizes)
+    }
+    let batch = fill_hash_pairs(opened, mut state, mut t, most, sizes, run.parameters, mut context)
     if batch.has_trouble() { return .Some(batch) }
     if state.join.outer_row >= outer_rows(state.join) {
         state.join.outer_batch = .None
@@ -165,6 +207,9 @@ priv fn remember_rows(
     parameters: plan.ValueList,
     mut context: builtins.Context,
 ) -> Option<wire.Report> needs { types.Zones, types.StopSign, std.sys.Clock, std.sys.Random } {
+    if input.count() > 0 { state.kept_any = true }
+    let kept_side = state.either.kept
+    let kind = opened.shape.kind
     if !state.keys_are_salted {
         let .Some(sip_key) = random_map_key() else {
             return .Some(executor_error("XX000", "could not draw a random key"))
@@ -175,17 +220,18 @@ priv fn remember_rows(
     for row in 0..input.count() {
         let stopped = join_stop(mut state.join.effort)
         if stopped is .Some(_) { return stopped }
-        let key = row_key(opened, input, row, state.either.kept, parameters, mut context) catch {
+        let key = row_key(opened, input, row, kept_side, parameters, mut context) catch {
             report => return .Some(report),
         }
         let kept_row = state.join.kept.count()
-        if opened.keeps_rows {
+        if stores_kept_rows(opened, state) {
             append_row(mut state.join.kept, input, row)
-            if opened.shape.kind is .Full { state.join.matched.push(0) }
+            if marks_kept_rows(kind, kept_side) { state.join.matched.push(0) }
         }
         match move key {
             .Found(found) => {
-                state.key_map_bytes += if opened.keeps_rows {
+                if counts_open_rows(kind, kept_side) { state.open_rows += 1 }
+                state.key_map_bytes += if stores_kept_rows(opened, state) {
                     remember_inner_key(mut state.key_map, move found, kept_row)
                 } else {
                     remember_key(mut state.key_map, move found)
@@ -193,6 +239,7 @@ priv fn remember_rows(
             },
             .HasNull => (),
             .Failed => {
+                if counts_open_rows(kind, kept_side) { state.open_rows += 1 }
                 state.unkeyed.push(kept_row)
                 state.key_map_bytes += std.mem.size_of<u64>()
             },
@@ -204,14 +251,16 @@ priv fn remember_rows(
 priv fn fill_hash_pairs(
     opened: OpenedHashJoin,
     mut state: HashJoinRun,
+    mut t: txn.ActiveTxn,
     most: u64,
     sizes: Sizes,
     parameters: plan.ValueList,
     mut context: builtins.Context,
-) -> plan.Batch needs { types.Zones, types.StopSign, std.sys.Clock } {
+) -> plan.Batch needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock } {
     let batch = plan.Batch.new(opened.shape.width)
     let pair = plan.Batch.new(opened.shape.pair_width)
     let outer_count = outer_rows(state.join)
+    let kind = opened.shape.kind
     while state.join.outer_row < outer_count && takes_more(batch, most, sizes) {
         if state.candidates is .None {
             state.candidates = .Some(find_candidates(opened, state, parameters, mut context) catch {
@@ -222,12 +271,11 @@ priv fn fill_hash_pairs(
                 },
             })
         }
-        let .Some(inner_row) = next_candidate(opened, mut state) else {
-            if !state.join.outer_has_match && keeps_unmatched_outer(opened.shape.kind) {
-                if state.join.outer_batch is .Some(outer) {
-                    append_outer_alone(mut batch, opened.shape, outer, state.join.outer_row)
-                }
+        let .Some(kept_row) = next_candidate(opened, mut state) else {
+            if !state.join.outer_has_match {
+                give_unmatched_probed(opened, state, mut batch)
             }
+            drop_marked_candidates(opened, mut state)
             state.join.outer_row += 1
             state.candidates = .None
             state.join.outer_has_match = false
@@ -239,10 +287,11 @@ priv fn fill_hash_pairs(
             }
             continue
         }
+        if candidate_marked(kind, state, kept_row) { continue }
         let matched_now = false
         let failure: Option<wire.Report> = .None
-        if state.join.outer_batch is .Some(outer) {
-            let is_match = meets_kept_row(opened.shape, state, outer, inner_row, mut pair, parameters, mut context) catch {
+        if state.join.outer_batch is .Some(probed) {
+            let is_match = meets_kept_row(opened.shape, state, probed, kept_row, mut pair, parameters, mut context) catch {
                 report => {
                     failure = .Some(report)
                     false
@@ -250,11 +299,7 @@ priv fn fill_hash_pairs(
             }
             if is_match {
                 matched_now = true
-                if opened.shape.kind.gives_inner() {
-                    append_with_kept_row(mut batch, opened.shape, state, outer, inner_row)
-                } else if opened.shape.kind is .Semi {
-                    append_outer_alone(mut batch, opened.shape, outer, state.join.outer_row)
-                }
+                append_match(opened, state, mut batch, probed, kept_row)
             }
         }
         if move failure is .Some(report) {
@@ -264,8 +309,23 @@ priv fn fill_hash_pairs(
         }
         if matched_now {
             state.join.outer_has_match = true
-            if opened.shape.kind is .Full { state.join.matched[inner_row] = 1 }
-            if !opened.shape.kind.gives_inner() { state.candidates = .Some(no_more_candidates(state)) }
+            if marks_kept_rows(kind, state.either.kept) { state.join.matched[kept_row] = 1 }
+            if counts_open_rows(kind, state.either.kept) {
+                state.open_rows -= 1
+            }
+            if !kind.gives_inner() && state.either.kept == INNER {
+                state.candidates = .Some(no_more_candidates(state))
+            }
+            if counts_open_rows(kind, state.either.kept) && state.open_rows == 0 {
+                let probed_side = other_side(state.either.kept)
+                close_input(mut state.either.sides[probed_side], mut t)
+                if kind is .Semi {
+                    state.join.is_done = true
+                } else {
+                    state.join.outer_is_done = true
+                }
+                return batch
+            }
         }
         let stopped = join_stop(mut state.join.effort)
         if move stopped is .Some(report) {
@@ -275,6 +335,65 @@ priv fn fill_hash_pairs(
         }
     }
     batch
+}
+
+priv fn append_match(
+    opened: OpenedHashJoin,
+    state: HashJoinRun,
+    mut batch: plan.Batch,
+    probed: plan.Batch,
+    kept_row: u64,
+) {
+    let kind = opened.shape.kind
+    if kind.gives_inner() {
+        append_with_kept_row(mut batch, opened.shape, state, probed, kept_row)
+    } else if kind is .Semi {
+        if state.either.kept == INNER {
+            append_outer_alone(mut batch, opened.shape, probed, state.join.outer_row)
+        } else {
+            append_outer_alone(mut batch, opened.shape, state.join.kept, kept_row)
+        }
+    }
+}
+
+priv fn give_unmatched_probed(opened: OpenedHashJoin, state: HashJoinRun, mut batch: plan.Batch) {
+    let .Some(probed) = state.join.outer_batch else { return }
+    if state.either.kept == INNER {
+        if keeps_unmatched_outer(opened.shape.kind) {
+            append_outer_alone(mut batch, opened.shape, probed, state.join.outer_row)
+        }
+    } else if opened.shape.kind is .Full {
+        append_inner_alone(mut batch, opened.shape, probed, state.join.outer_row)
+    }
+}
+
+priv fn candidate_marked(kind: plan.JoinKind, state: HashJoinRun, kept_row: u64) -> bool {
+    counts_open_rows(kind, state.either.kept) && state.join.matched[kept_row] != 0
+}
+
+priv fn drop_marked_candidates(opened: OpenedHashJoin, mut state: HashJoinRun) {
+    if !counts_open_rows(opened.shape.kind, state.either.kept) { return }
+    if state.candidates is .Some(candidates) {
+        if candidates.entry is .Some(entry) {
+            let marks = state.join.matched.view_of()
+            std.SecureMap.with_value_mut(mut state.key_map, entry, |mut rows: Vec<u64>| -> () {
+                drop_marked_rows(mut rows, marks)
+            })
+        }
+    }
+    drop_marked_rows(mut state.unkeyed, state.join.matched.view_of())
+}
+
+priv fn drop_marked_rows(mut rows: Vec<u64>, matched: [u8]) {
+    let kept: u64 = 0
+    let total = rows.len()
+    for at in 0..total {
+        let row = rows[at]
+        if matched[row] != 0 { continue }
+        if kept != at { rows.swap(kept, at) }
+        kept += 1
+    }
+    rows.truncate(kept)
 }
 
 priv fn meets_kept_row(
@@ -316,12 +435,13 @@ priv fn find_candidates(
     mut context: builtins.Context,
 ) -> Candidates needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
     let .Some(outer) = state.join.outer_batch else { return Candidates {} }
+    if is_already_looked_up(opened, state, outer) { return Candidates {} }
     match row_key(opened, outer, state.join.outer_row, other_side(state.either.kept), parameters, mut context)? {
         .HasNull => Candidates {},
         .Failed => Candidates { reads_all: true },
         .Found(key) => {
             let .Some(entry) = state.key_map.index_of_slice_opt(key.view_of()) else { return Candidates {} }
-            let match_count: u64 = if opened.keeps_rows { state.key_map.values_view()[entry].len() } else { 1 }
+            let match_count: u64 = if stores_kept_rows(opened, state) { state.key_map.values_view()[entry].len() } else { 1 }
             Candidates { entry: .Some(entry), match_count }
         },
     }
@@ -344,7 +464,7 @@ priv fn next_candidate(opened: OpenedHashJoin, mut state: HashJoinRun) -> Option
         .None
     }
     let matching: Option<u64> = if candidates.next_match < candidates.match_count {
-        .Some(if opened.keeps_rows { matching_row(state, candidates) } else { 0 })
+        .Some(if stores_kept_rows(opened, state) { matching_row(state, candidates) } else { 0 })
     } else {
         .None
     }
@@ -426,5 +546,7 @@ priv fn remember_key(mut map: std.SecureMap<Vec<u8>, Vec<u64>>, move key: Vec<u8
 }
 
 priv fn kept_by_hash_join(state: HashJoinRun) -> u64 {
-    kept_by_loaded_join(state.join) + state.key_map_bytes + waiting_in(state.either)
+    let collected = if state.lookup is .Some(lookup) { lookup.bytes } else { 0 }
+    kept_by_loaded_join(state.join) + state.key_map_bytes + waiting_in(state.either) + state.either.range_bytes
+        + collected
 }

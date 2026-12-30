@@ -1,0 +1,239 @@
+namespace server
+
+priv const LOOKUP_QUERY_SEED: u64 = 5_301
+priv const LOOKUP_QUERY_TRIALS: u64 = 80
+
+priv const LOOKUP_CHOICES: [plan.Choices; 4] = [
+    plan.Choices {},
+    plan.Choices { nested_loops: false },
+    plan.Choices { index_scans: false },
+    plan.Choices { hash_joins: false, merge_joins: false },
+]
+
+priv fn lookup_setup() -> Vec<(str, str)> {
+    [
+        ("CREATE TABLE big (id int PRIMARY KEY, k int, v int)", "CREATE TABLE | idle"),
+        ("CREATE TABLE small (id int PRIMARY KEY, k int)", "CREATE TABLE | idle"),
+        (
+            "INSERT INTO small VALUES (1, 1), (2, 2), (3, NULL), (4, 9), (5, 1000), (6, 30), (7, 500), (8, 2)",
+            "INSERT 0 8 | idle",
+        ),
+        ("INSERT INTO big SELECT g, g % 5, g * 10 FROM generate_series(1, 200) g", "INSERT 0 200 | idle"),
+        ("CREATE INDEX big_k ON big (k)", "CREATE INDEX | idle"),
+        ("CREATE INDEX big_v ON big (v) WHERE v < 100", "CREATE INDEX | idle"),
+    ]
+}
+
+priv fn described_plan(mut c: Client, sql: str) -> str
+    needs { parser_ffi.SqlParser, Databases, types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let query = keyed_bound(mut c.backend, sql)?
+    keyed_planned(mut c, query, plan.Choices {})?.describe()
+}
+
+test "a small outer side restricted by key looks up the primary key, a second, a partial and a covering index" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, lookup_setup())
+            let cases: Vec<(str, str)> = [
+                (
+                    "SELECT concat(s.id, '-', b.v) AS pair FROM small s JOIN big b ON b.id = s.k WHERE s.id = 1",
+                    "(pair:25/-1) | [1-10] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT concat(s.id, '-', b.id) AS pair FROM small s JOIN big b ON b.k = s.k WHERE s.id <= 2 AND b.id <= 12 ORDER BY s.id, b.id",
+                    "(pair:25/-1) | [1-1] | [1-6] | [1-11] | [2-2] | [2-7] | [2-12] | SELECT 6 | idle",
+                ),
+                (
+                    "SELECT concat(s.id, '-', coalesce(b.id::text, 'n')) AS pair FROM small s LEFT JOIN big b ON b.id = s.k WHERE s.id >= 1 ORDER BY s.id",
+                    "(pair:25/-1) | [1-1] | [2-2] | [3-n] | [4-9] | [5-n] | [6-30] | [7-n] | [8-2] | SELECT 8 | idle",
+                ),
+                (
+                    "SELECT concat(s.id) AS id FROM small s WHERE s.id < 6 AND EXISTS (SELECT 1 FROM big b WHERE b.k = s.k) ORDER BY s.id",
+                    "(id:25/-1) | [1] | [2] | SELECT 2 | idle",
+                ),
+                (
+                    "SELECT concat(s.id) AS id FROM small s WHERE s.id < 6 AND NOT EXISTS (SELECT 1 FROM big b WHERE b.k = s.k) ORDER BY s.id",
+                    "(id:25/-1) | [3] | [4] | [5] | SELECT 3 | idle",
+                ),
+                (
+                    "SELECT concat(s.id, '-', b.id) AS pair FROM small s JOIN big b ON b.v = s.k WHERE s.id >= 6 AND b.v < 100 ORDER BY s.id",
+                    "(pair:25/-1) | [6-3] | SELECT 1 | idle",
+                ),
+                (
+                    "SELECT count(*), count(b.id) FROM small s JOIN big b ON b.k = s.k WHERE s.id = 2",
+                    "(count:20/8,count:20/8) | [40,40] | SELECT 1 | idle",
+                ),
+            ]
+            for (sql, _) in cases {
+                let shown = described_plan(mut client, sql)?
+                std.test.assert_msg(shown.contains("LookupJoin"), "$sql: $shown")
+            }
+            expect_talk(mut client, cases)
+            let covered = described_plan(mut client, "SELECT count(b.id) FROM small s JOIN big b ON b.k = s.k WHERE s.id = 2")?
+            std.test.assert_msg(covered.contains("by index") && !covered.contains("looking up rows"), covered)
+            let unrestricted = described_plan(mut client, "SELECT count(*) FROM small s JOIN big b ON b.id = s.k")?
+            std.test.assert_msg(!unrestricted.contains("LookupJoin"), unrestricted)
+        }
+    }
+}
+
+test "an update that shifts a primary key sorts the rows of a lookup join by the row key" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let rows = "(1, 6), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)"
+            let ids = "(ids:25/-1) | [0 1 2 4 5 6] | SELECT 1 | idle"
+            expect_talk(mut client, [
+                ("CREATE TABLE moving (id int PRIMARY KEY, k int)", "CREATE TABLE | idle"),
+                ("CREATE TABLE other (id int PRIMARY KEY)", "CREATE TABLE | idle"),
+                ("INSERT INTO moving VALUES $rows", "INSERT 0 6 | idle"),
+                ("INSERT INTO other VALUES (1), (2), (3), (4), (5), (6)", "INSERT 0 6 | idle"),
+                (
+                    "UPDATE moving SET id = moving.id - 1 WHERE moving.id <= 3 AND EXISTS (SELECT 1 FROM other o WHERE o.id = moving.k)",
+                    "UPDATE 3 | idle",
+                ),
+                ("SELECT string_agg(id::text, ' ' ORDER BY id) AS ids FROM moving", ids.clone()),
+                ("DELETE FROM moving", "DELETE 6 | idle"),
+                ("INSERT INTO moving VALUES $rows", "INSERT 0 6 | idle"),
+                (
+                    "UPDATE moving SET id = moving.id - 1 FROM other o WHERE o.id = moving.k AND moving.id <= 3",
+                    "UPDATE 3 | idle",
+                ),
+                ("SELECT string_agg(id::text, ' ' ORDER BY id) AS ids FROM moving", ids),
+            ])
+        }
+    }
+}
+
+test "a lookup join sees the writes of its transaction, and a cursor that is closed half way leaves it usable" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, lookup_setup())
+            let by_index = "SELECT count(*) FROM small s JOIN big b ON b.k = s.k WHERE s.id = 2"
+            let shown = described_plan(mut client, by_index)?
+            std.test.assert_msg(shown.contains("LookupJoin"), shown)
+            expect_talk(mut client, [
+                ("BEGIN", "BEGIN | open"),
+                ("INSERT INTO big VALUES (500, 7, 0)", "INSERT 0 1 | open"),
+                ("UPDATE small SET k = 500 WHERE id = 1", "UPDATE 1 | open"),
+                ("UPDATE small SET k = 7 WHERE id = 8", "UPDATE 1 | open"),
+                ("DELETE FROM big WHERE id = 2", "DELETE 1 | open"),
+                (
+                    "SELECT string_agg(concat(s.id, '-', b.id), ' ' ORDER BY s.id) AS pairs FROM small s JOIN big b ON b.id = s.k WHERE s.id <= 2",
+                    "(pairs:25/-1) | [1-500] | SELECT 1 | open",
+                ),
+                (
+                    "SELECT string_agg(concat(s.id, '-', b.id), ' ') AS pairs FROM small s JOIN big b ON b.k = s.k WHERE s.id = 8",
+                    "(pairs:25/-1) | [8-500] | SELECT 1 | open",
+                ),
+                (by_index.clone(), "(count:20/8) | [39] | SELECT 1 | open"),
+                (
+                    "DECLARE c CURSOR FOR SELECT concat(s.id, '-', b.id) AS pair FROM small s JOIN big b ON b.k = s.k WHERE s.id = 2",
+                    "DECLARE CURSOR | open",
+                ),
+            ])
+            let half = client.ask("FETCH 2 FROM c")
+            std.test.assert_msg(half.starts_with("(pair:25/-1) | [2-"), half)
+            std.test.assert_msg(half.ends_with("| FETCH 2 | open"), half)
+            expect_talk(mut client, [
+                ("CLOSE c", "CLOSE CURSOR | open"),
+                (by_index.clone(), "(count:20/8) | [39] | SELECT 1 | open"),
+                ("COMMIT", "COMMIT | idle"),
+                (by_index, "(count:20/8) | [39] | SELECT 1 | idle"),
+            ])
+        }
+    }
+}
+
+priv fn drawn_lookup_query(mut t: std.Tape) -> str {
+    let restriction = match t.pick(4) {
+        0 => "s.id = ${1 + t.pick(8)}",
+        1 => "s.id <= ${t.pick(9)}",
+        2 => "s.id IN (1, ${t.pick(9)}, 7)",
+        _ => "s.id > ${t.pick(8)}",
+    }
+    let key = match t.pick(4) {
+        0 => "b.id = s.k",
+        1 => "b.k = s.k",
+        2 => "b.k = s.k AND b.v > ${100 * t.pick(20)}",
+        _ => "b.v = s.k AND b.v < 100",
+    }
+    match t.pick(4) {
+        0 => "SELECT s.id, b.id FROM small s JOIN big b ON $key WHERE $restriction",
+        1 => "SELECT s.id, b.id FROM small s LEFT JOIN big b ON $key WHERE $restriction",
+        2 => "SELECT s.id, s.k FROM small s WHERE $restriction AND EXISTS (SELECT 1 FROM big b WHERE $key)",
+        _ => "SELECT s.id, s.k FROM small s WHERE $restriction AND NOT EXISTS (SELECT 1 FROM big b WHERE $key)",
+    }
+}
+
+priv fn lookup_query_holds(mut t: std.Tape, mut c: Client, mut reached: verify.ReachTracker) -> bool
+    needs {
+        parser_ffi.SqlParser, Databases, types.Zones, types.StopSign, storage.KvStore, std.sys.Clock,
+        std.sys.Random, Interruption
+    }
+    fails { txn.Error, wire.Report }
+{
+    let sql = drawn_lookup_query(mut t)
+    let query = MetaQuery { sql, columns: [.AsWritten, .AsWritten] }
+    let .Some(run) = meta_run(mut t, mut c, query, LOOKUP_CHOICES)? else { return false }
+    if run.plans.is_empty() || run.answer.trouble is .Some(_) {
+        t.show("statement", query.sql)
+        t.show("trouble", run.answer.trouble)
+        return false
+    }
+    let shown = run.plans[0].describe()
+    let is_looked_up = shown.contains("LookupJoin")
+    let _ = reached.sometimes("looked up", is_looked_up)
+    let _ = reached.sometimes("looked up in an index", is_looked_up && shown.contains("by index"))
+    let _ = reached.sometimes("looked up in the primary key", is_looked_up && !shown.contains("by index"))
+    let _ = reached.sometimes("rows from a lookup", is_looked_up && !run.answer.rows.is_empty())
+    true
+}
+
+test "every choice of joins answers a drawn lookup query alike" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, lookup_setup())
+            let reached = verify.ReachTracker.new()
+            verify.property(
+                name: "lookup joins under every choice", seed: LOOKUP_QUERY_SEED, trials: LOOKUP_QUERY_TRIALS,
+            ) { mut t =>
+                lookup_query_holds(mut t, mut client, mut reached) ?? false
+            }
+            reached.assert_all()
+        }
+    }
+}

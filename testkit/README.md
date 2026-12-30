@@ -1171,8 +1171,8 @@ For each scenario it counts:
 
 - **requests:** read versions fetched, reads of a key or a range (every further portion of a range is one), commits of a transaction that wrote or
   added a write conflict, and watches. A transaction that begins at a known version and a read-only commit cost nothing.
-- **rounds:** how often the program waited for the cluster after it had asked for something new. Ten reads that are asked together are one round,
-  ten reads asked one after another are ten.
+- **rounds:** how many answers one after another the program had to wait for. Ten reads asked together are one round, and a read asked while the
+  answers of earlier ones are still arriving starts no round of its own until it is waited for.
 - **keys_read** and **bytes_read:** the rows and values that were answered, with their keys. A key that was not found counts too.
 - **keys_written** and **bytes_written:** each `set`, `clear`, `clear_range` and `mutate`, with its keys, value and operand.
 

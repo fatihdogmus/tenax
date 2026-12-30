@@ -14,6 +14,8 @@ priv struct EitherRun {
     phase: EitherPhase = .Choosing
     kept: u64 = INNER
     sides: Vec<JoinInput> = []
+    looked_up: Option<plan.Operator> = .None
+    range_bytes: u64 = 0
 }
 
 priv struct JoinInput {
@@ -113,15 +115,27 @@ priv fn feed_either(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    if state.join.outer_batch is .Some(_) { return .Pairs }
+    if state.join.outer_batch is .Some(_) || state.join.outer_is_done { return .Pairs }
     let phase = state.either.phase
     let side = match phase {
-        .Choosing => side_to_read(state.either),
+        .Choosing => if state.lookup is .Some(_) { OUTER } else { side_to_read(state.either) },
         .Keeping => state.either.kept,
         .Pairing => other_side(state.either.kept),
     }
     let pulled = if phase is .Choosing {
         read_input(plans[side], mut state.either.sides[side], mut run, mut t, mut context)?
+    } else if side == INNER && state.either.looked_up is .Some(_) {
+        let looked_up = std.mem.take(mut state.either.looked_up)
+        let rows_before = rows_looked_up_by(state.either.sides[side])
+        let read: Option<plan.Batch> = if looked_up is .Some(ranged) {
+            next_of_input(ranged, mut state.either.sides[side], mut run, mut t, mut context)?
+        } else {
+            Option.None
+        }
+        let rows_fetched = rows_looked_up_by(state.either.sides[side]) - rows_before
+        count_looked_up_rows(mut state, rows_fetched)
+        state.either.looked_up = looked_up
+        read
     } else {
         next_of_input(plans[side], mut state.either.sides[side], mut run, mut t, mut context)?
     }
@@ -129,7 +143,12 @@ priv fn feed_either(
         let trouble = input.take_trouble()
         if trouble is .None && input.count() > 0 {
             match phase {
-                .Choosing => keep_waiting(opened.shape, mut state, side, move input, mut t, context),
+                .Choosing => {
+                    if opened.lookup is .Some(found) {
+                        trouble = add_lookup_keys(found, mut state, input, run.sizes, run.parameters, mut context, t)
+                    }
+                    if trouble is .None { keep_waiting(opened.shape, mut state, side, move input, mut t, context) }
+                },
                 .Keeping => {
                     trouble = remember_rows(opened, mut state, input, run.parameters, mut context)
                     if trouble is .None { trouble = make_room(opened.shape, mut state, mut t, context) }
@@ -143,8 +162,21 @@ priv fn feed_either(
         }
         trouble
     } else {
-        if end_side(opened.shape, mut state, side, mut t) { return .Answer(.None) }
-        .None
+        if phase is .Choosing && opened.lookup is .Some(found) {
+            if found.looks_up_rows {
+                look_up_collected(found.inner, mut state, run.sizes.first_looked_up_keys.to_u64())
+            } else {
+                look_up_collected(found.inner, mut state, std.u64.MAX)
+                state.lookup = .None
+            }
+        }
+        if phase is .Pairing && has_ranges_left(state) {
+            go_on_after_ranges(opened, mut state, run.parameters, run.sizes, mut t, mut context)
+        } else {
+            if end_side(opened.shape, mut state, side, mut t) { return .Answer(.None) }
+            if state.join.outer_is_done { return .Pairs }
+            .None
+        }
     }
     if move trouble is .Some(report) {
         state.join.is_done = true
@@ -157,21 +189,49 @@ priv fn side_to_read(either: EitherRun) -> u64 {
     if either.sides[OUTER].waiting_bytes > either.sides[INNER].waiting_bytes { INNER } else { OUTER }
 }
 
+priv fn side_end_ends_join(kind: plan.JoinKind, side: u64, is_empty: bool) -> bool {
+    if !is_empty { return false }
+    if side == OUTER { !(kind is .Full) } else { kind is .Inner || kind is .Semi }
+}
+
+priv fn keeps_unmatched_kept(kind: plan.JoinKind, kept: u64) -> bool {
+    kind is .Full || (kept == OUTER && (kind is .Left || kind is .Anti))
+}
+
 priv fn end_side(shape: JoinShape, mut state: HashJoinRun, side: u64, mut t: txn.ActiveTxn) -> bool
     needs { storage.KvStore }
 {
     match state.either.phase {
         .Choosing => {
-            state.join.is_done = state.either.sides[side].waiting.is_empty()
+            let is_empty = state.either.sides[side].waiting.is_empty()
+            state.join.is_done = side_end_ends_join(shape.kind, side, is_empty)
             state.either.sides[side].is_over = true
             start_keeping(mut state, shape, side)
         },
         .Keeping => {
             close_input(mut state.either.sides[side], mut t)
-            state.join.is_done = state.join.kept.count() == 0
+            let is_empty = !state.kept_any
             state.either.phase = .Pairing
+            if side_end_ends_join(shape.kind, state.either.kept, is_empty) {
+                state.join.is_done = true
+            } else if counts_open_rows(shape.kind, state.either.kept) && state.open_rows == 0 {
+                let probed_side = other_side(state.either.kept)
+                close_input(mut state.either.sides[probed_side], mut t)
+                if shape.kind is .Semi {
+                    state.join.is_done = true
+                } else {
+                    state.join.outer_is_done = true
+                }
+            }
         },
-        .Pairing => state.join.is_done = true,
+        .Pairing => {
+            close_input(mut state.either.sides[side], mut t)
+            if keeps_unmatched_kept(shape.kind, state.either.kept) {
+                state.join.outer_is_done = true
+            } else {
+                state.join.is_done = true
+            }
+        },
     }
     state.join.is_done
 }
@@ -196,10 +256,21 @@ priv fn start_keeping(mut state: HashJoinRun, shape: JoinShape, side: u64) {
     state.either.phase = .Keeping
     state.either.kept = side
     state.join.kept = plan.Batch.new(if side == OUTER { shape.outer_width } else { shape.inner_width })
+    state.join.matched = []
+    state.join.unmatched_row = 0
+    state.open_rows = 0
+    state.kept_any = false
     state.key_map = empty_key_map()
     state.key_map_bytes = 0
     state.keys_are_salted = false
     state.unkeyed = []
+    if side == INNER { give_up_lookup(mut state) }
+}
+
+priv fn give_up_lookup(mut state: HashJoinRun) {
+    state.lookup = .None
+    state.either.looked_up = .None
+    state.either.range_bytes = 0
 }
 
 priv fn room_failure(state: HashJoinRun, context: builtins.Context) -> Option<wire.Report> {
@@ -217,6 +288,8 @@ priv fn make_room(
     let side = state.either.kept
     let other = other_side(side)
     close_input(mut state.either.sides[other], mut t)
+    if room_failure(state, context) is .None { return .None }
+    give_up_lookup(mut state)
     let failure = room_failure(state, context)
     if failure is .None || state.either.sides[other].did_not_fit { return failure }
     close_input(mut state.either.sides[side], mut t)
