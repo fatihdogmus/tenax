@@ -1,0 +1,261 @@
+namespace planner
+
+priv struct AwaitedKey {
+    numbers: Vec<u32>
+    is_point: bool
+}
+
+priv fn with_key_subqueries(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Query needs { types.Zones, types.StopSign } {
+    if context.plan_rules.is_plain || !context.choices.index_scans || context.early_stays { return query.clone() }
+    let known = with_early_values(query, context.early)
+    let waiting = [
+        subquery.number for subquery in known.subqueries
+        if may_run_early(subquery) && early_answer(context.early, subquery.number) is .None
+    ]
+    if waiting.is_empty() { return known }
+    let parts = known_condition_parts(known.filter, parameters, mut context)
+    let wanted: Vec<u32> = []
+    for source in known.sources { note_source_keys(source, parts, waiting, parameters, mut context, mut wanted) }
+    let subqueries = [
+        plan.Subquery { gives_key: subquery.gives_key || wanted.contains(subquery.number), ..subquery.clone() }
+        for subquery in known.subqueries
+    ]
+    known.subqueries = subqueries
+    known
+}
+
+priv fn update_with_key_subqueries(
+    update: plan.Update,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Update needs { types.Zones, types.StopSign } {
+    let read = read_by_a_write(update.table, update.from, update.filter, update.subqueries)
+    let children = [child.table.clone() for child in update.children]
+    let known = write_with_key_subqueries(read, children, parameters, mut context)
+    plan.Update {
+        from: known.sources.clone(),
+        filter: known.filter.clone(),
+        subqueries: known.subqueries.clone(),
+        ..update.clone()
+    }
+}
+
+priv fn delete_with_key_subqueries(
+    delete: plan.Delete,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Delete needs { types.Zones, types.StopSign } {
+    let read = read_by_a_write(delete.table, delete.from, delete.filter, delete.subqueries)
+    let children = [child.table.clone() for child in delete.children]
+    let known = write_with_key_subqueries(read, children, parameters, mut context)
+    plan.Delete {
+        from: known.sources.clone(),
+        filter: known.filter.clone(),
+        subqueries: known.subqueries.clone(),
+        ..delete.clone()
+    }
+}
+
+priv fn write_with_key_subqueries(
+    move read: plan.Query,
+    children: Vec<plan.TableSource>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.Query needs { types.Zones, types.StopSign } {
+    let count = read.sources.len()
+    for child in children { read.sources.push(plan.Source.Table(child.clone())) }
+    let known = with_key_subqueries(read, parameters, mut context)
+    let from = known.sources[1..count].to_vec()
+    known.sources = from
+    known
+}
+
+priv fn early_answer(early: Vec<builtins.EarlyAnswer>, number: u32) -> Option<plan.SubqueryAnswer> {
+    let .Some(at) = early.find_index({ one => one.number == number }) else { return .None }
+    Option.Some(early[at].answer.clone())
+}
+
+priv fn with_early_values(query: plan.Query, early: Vec<builtins.EarlyAnswer>) -> plan.Query {
+    let values: Vec<plan.Computed> = []
+    for subquery in query.subqueries {
+        let .Some(.Parameter(number)) = early_answer(early, subquery.number) else { continue }
+        let type = shown_targets(subquery.query)[0].value.result_type()
+        values.push(plan.Computed { number: subquery.number, value: .Parameter { number, type, at: .None } })
+    }
+    if values.is_empty() { return query.clone() }
+    plan.Query {
+        sources: [join_with_constants(source, values) for source in query.sources],
+        filter: optional_with_constants(query.filter, values),
+        subqueries: [
+            compared_with_constants(subquery, values) for subquery in query.subqueries
+            if !values.any({ value => value.number == subquery.number })
+        ],
+        ..query.clone()
+    }
+}
+
+priv fn may_run_early(subquery: plan.Subquery) -> bool {
+    subquery.kind is .Scalar && subquery.comparison is .None && subquery.more.is_empty() && subquery.outer.is_empty()
+        && shown_targets(subquery.query).len() == 1 && !is_volatile_subquery(subquery)
+        && !needs_its_place(subquery.query, [])
+}
+
+priv fn needs_its_place(query: plan.Query, known: Vec<u32>) -> bool {
+    let within = known.clone()
+    for shared in query.shared { within.push(shared.number) }
+    for recursive in query.recursive_union { within.push(recursive.work_table) }
+    query.locking is .Some(_)
+        || (query.shared_rows is .Some(rows) && !within.contains(rows.number))
+        || (query.work_table is .Some(table) && !within.contains(table.number))
+        || query.sources.any({ source => source_needs_its_place(source, within) })
+        || query.subqueries.any({ subquery => needs_its_place(subquery.query, within) })
+        || query.recursive_union.any({ recursive =>
+            needs_its_place(recursive.first, within) || needs_its_place(recursive.recursive, within)
+        })
+        || query.shared.any({ shared => shared.body is .Query(item) && needs_its_place(item, within) })
+}
+
+priv fn source_needs_its_place(source: plan.Source, known: Vec<u32>) -> bool {
+    match source {
+        .Query(nested) => needs_its_place(nested.query, known),
+        .SetOperation(set) => needs_its_place(set.left, known) || needs_its_place(set.right, known),
+        .Join(join) => source_needs_its_place(join.left, known) || source_needs_its_place(join.right, known),
+        .Table(_) | .Values(_) | .Function(_) | .Sequence(_) => false,
+    }
+}
+
+priv fn known_condition_parts(
+    condition: Option<plan.Expression>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Vec<plan.Expression> needs { types.Zones, types.StopSign } {
+    let .Some(written) = condition else { return [] }
+    top_parts(as_condition(simplified_if_possible(written, parameters, mut context)))
+}
+
+priv fn note_source_keys(
+    source: plan.Source,
+    parts: Vec<plan.Expression>,
+    waiting: Vec<u32>,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+    mut wanted: Vec<u32>,
+) needs { types.Zones, types.StopSign } {
+    match source {
+        .Table(table) => {
+            note_table_keys(table, parts, waiting, parameters, mut wanted)
+            for child in table.children {
+                note_table_keys(child_source(table, table.columns, child), parts, waiting, parameters, mut wanted)
+            }
+        },
+        .Join(join) => {
+            let on = known_condition_parts(join.condition, parameters, mut context)
+            let for_left = parts.clone()
+            let for_right = parts.clone()
+            if join.kind is .Inner { for_left.append_move(on.clone()) }
+            if !(join.kind is .Full) { for_right.append_move(on) }
+            note_source_keys(join.left, for_left, waiting, parameters, mut context, mut wanted)
+            note_source_keys(join.right, for_right, waiting, parameters, mut context, mut wanted)
+        },
+        .Values(_) | .Function(_) | .Query(_) | .SetOperation(_) | .Sequence(_) => (),
+    }
+}
+
+priv fn note_table_keys(
+    table: plan.TableSource,
+    parts: Vec<plan.Expression>,
+    waiting: Vec<u32>,
+    parameters: plan.ValueList,
+    mut wanted: Vec<u32>,
+) {
+    let keys = scan_keys(table, parts)
+    for key in keys {
+        let known = scan_for_parts(table, key, parts, parameters)
+        if known.is_point || known.ranges.is_empty() { return }
+    }
+    let of_every_key: Vec<u32> = []
+    for key in keys {
+        let AwaitedKey { numbers, is_point } = awaited_key(table, key, parts, waiting, parameters)
+        if is_point {
+            wanted.append_move(numbers)
+            return
+        }
+        of_every_key.append_move(numbers)
+    }
+    wanted.append_move(of_every_key)
+}
+
+priv fn awaited_key(
+    table: plan.TableSource,
+    key: ScanKey,
+    parts: Vec<plan.Expression>,
+    waiting: Vec<u32>,
+    parameters: plan.ValueList,
+) -> AwaitedKey {
+    let found: Vec<Option<KeyCondition>> = Vec.with_capacity(parts.len())
+    let awaited: Vec<u64> = []
+    for at in 0..parts.len() {
+        let known = key_condition(table, key, parts[at], parameters)
+        if known is .None {
+            awaited.push(at)
+            known = awaited_condition(table, key, parts[at], waiting)
+        }
+        found.push(known)
+    }
+    let walk = walk_key(key.reach.parts.len(), found, key_prefix_bytes(key, table))
+    let numbers: Vec<u32> = []
+    for place in places_used(walk) {
+        if awaited.contains(place) { numbers.append_move(expression_subquery_numbers(parts[place])) }
+    }
+    AwaitedKey { numbers, is_point: finds_one_row(walk, key, found) }
+}
+
+priv fn awaited_condition(
+    table: plan.TableSource,
+    key: ScanKey,
+    part: plan.Expression,
+    waiting: Vec<u32>,
+) -> Option<KeyCondition> {
+    let .Call(call) = part else { return .None }
+    if call.arguments.len() != 2 { return .None }
+    let is_turned = waits_for(call.arguments[0], waiting)
+    let column_at: u64 = if is_turned { 1 } else { 0 }
+    if !waits_for(call.arguments[1 - column_at], waiting) { return .None }
+    let .Some(key_part) = key_part_of(table, key, call.arguments[column_at]) else { return .None }
+    if !fits_key(call.arguments[1 - column_at].result_type(), key.reach.parts[key_part].kind) { return .None }
+    let .Some(body) = builtins.body_of(call.function.oid) else { return .None }
+    let .Some(comparison) = key_comparison_of(body) else { return .None }
+    if !is_ordered_comparison(comparison) { return .None }
+    if comparison is .Equal {
+        let values: Vec<types.Value> = [.Int8(0)]
+        return .Some(KeyCondition { key_part, check: .OneOf(values) })
+    }
+    let check: KeyCheck = .Bound {
+        comparison: if is_turned { turned(comparison) } else { comparison }, value: .Held(.Int8(0)), later: [],
+    }
+    Option.Some(KeyCondition { key_part, check })
+}
+
+priv fn waits_for(value: plan.Expression, waiting: Vec<u32>) -> bool {
+    let numbers = expression_subquery_numbers(value)
+    !numbers.is_empty() && numbers.all({ number => waiting.contains(number) })
+        && !value.any({ part => !becomes_known(part) })
+}
+
+priv fn becomes_known(part: plan.Expression) -> bool {
+    match part {
+        .Constant { .. } | .Parameter { .. } | .Subquery { .. } | .Relabel { .. } | .Coalesce { .. } => true,
+        .Call(call) => call.function.volatility is .Immutable,
+        .Extreme { function, .. } => function.volatility is .Immutable,
+        .Column { .. } | .Outer { .. } | .CaseTest { .. } | .ViaText { .. } | .Collate { .. } | .And { .. } | .Or { .. }
+        | .Not { .. } | .IsNull { .. } | .Case { .. } | .IsDistinct(_) | .InList(_) => false,
+    }
+}
+
+priv fn fits_key(type: plan.ColumnType, kind: types.Kind) -> bool {
+    has_kind(type, kind) || (kind is .Int2 | .Int4 | .Int8 && type.oid is 20 | 21 | 23)
+}
