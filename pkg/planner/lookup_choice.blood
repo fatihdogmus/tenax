@@ -1,0 +1,203 @@
+namespace planner
+
+priv struct LookedUpTable {
+    table: plan.TableSource
+    parts: Vec<plan.Expression>
+    rank: ScanRank
+}
+
+priv struct LookupChoice {
+    index: Option<plan.WrittenIndex>
+    lookup: Vec<plan.LookupPart>
+}
+
+priv fn looked_up_table(
+    source: plan.Source,
+    parts: Vec<plan.Expression>,
+    parameters: plan.ValueList,
+    choices: plan.Choices,
+) -> Option<LookedUpTable> {
+    let .Table(table) = source else { return .None }
+    let any_order = unsorted_rows([], plan.Rules {})
+    let ChosenScan { rank, .. } = choose_scan(table, any_order, parts_filtering(parts.clone()), parameters, choices)
+    Option.Some(LookedUpTable { table: table.clone(), parts: parts.clone(), rank })
+}
+
+priv fn lookup_join_of(
+    outer: plan.Operator,
+    inner: plan.Operator,
+    looked_up: LookedUpTable,
+    kind: plan.JoinKind,
+    parts: Vec<plan.Expression>,
+    keys: Vec<plan.JoinKey>,
+    keeps_either_side: bool,
+    rules: plan.Rules,
+    choices: plan.Choices,
+) -> Option<plan.Operator> {
+    if rules.is_plain || !choices.nested_loops || !choices.index_scans { return .None }
+    if kind is .Full || keys.is_empty() || !(rules.under_limit || reads_by_key(outer)) { return .None }
+    let table = looked_up.table
+    if !table.children.is_empty() || table.stored_as is .Some(_) || !reads_one_table(inner, table) { return .None }
+    if !looked_up.parts.all({ part => runs_anywhere(part) }) { return .None }
+    if parts.any({ part => part.is_volatile() }) || looked_up.rank.is_point { return .None }
+    let needed = inner.output()
+    for part in looked_up.parts { needed.append_move(part.columns()) }
+    let columns = scanned_columns(table, needed)
+    let .Some(chosen) = best_lookup(table, looked_up.parts, keys, columns, choices) else { return .None }
+    let LookupChoice { index, lookup } = move chosen
+    if lookup.len() <= looked_up.rank.leading { return .None }
+    let path = ScanPath { legs: [ScanLeg { index, ranges: [] }] }
+    let whole_inner = reading_columns(inner, table, columns, choices)
+    let scan = scan_operator(table, move path, move columns, choices)
+    let read = filtered_operator(scan, parts_filtering(looked_up.parts.clone()))
+    let condition = parts_condition(parts_beside_keys(parts, outer.output(), read.output(), keys))
+    Option.Some(plan.Operator.HashJoin(plan.HashJoin {
+        outer: outer.clone(),
+        inner: whole_inner,
+        keys: keys.clone(),
+        kind,
+        condition,
+        keeps_either_side,
+        lookup: .Some(plan.Lookup { inner: read, parts: lookup }),
+    }))
+}
+
+priv fn reading_columns(
+    inner: plan.Operator,
+    table: plan.TableSource,
+    columns: Vec<plan.TableColumn>,
+    choices: plan.Choices,
+) -> plan.Operator {
+    match inner {
+        .Project(project) => reading_columns(project.below, table, columns, choices),
+        .Filter(filter) => .Filter(plan.Filter {
+            below: reading_columns(filter.below, table, columns, choices),
+            condition: filter.condition.clone(),
+        }),
+        .Scan(scan) => .Scan(plan.Scan { columns: columns.clone(), ..scan.clone() }),
+        .IndexScan(scan) => {
+            let is_covered = scan.legs.any({ leg =>
+                leg is .Entries { layout, .. } && choices.index_only_scans && table.stored_as is .None
+                    && plan.index_holds(layout, table.layout, columns)
+            })
+            plan.Operator.IndexScan(plan.IndexScan {
+                columns: columns.clone(),
+                looks_up_rows: !is_covered,
+                ..scan.clone()
+            })
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn reads_one_table(inner: plan.Operator, table: plan.TableSource) -> bool {
+    match inner {
+        .Project(project) => {
+            project.columns.all({ column => column.value is .Column { number, .. } && number == column.number })
+                && reads_one_table(project.below, table)
+        },
+        .Filter(filter) => reads_one_table(filter.below, table),
+        .Scan(scan) => scan.place == table.place,
+        .IndexScan(scan) => scan.place == table.place,
+        _ => false,
+    }
+}
+
+priv fn reads_by_key(operator: plan.Operator) -> bool {
+    match operator {
+        .Scan(scan) => !reads_whole(scan.ranges, whole_table_range(scan.place)),
+        .IndexScan(scan) => !scan.legs.any({ leg => reads_whole_leg(scan.place, leg) }),
+        .Filter(filter) => reads_by_key(filter.below),
+        .Project(project) => reads_by_key(project.below),
+        .KeptRows(rows) => reads_by_key(rows.below),
+        .Sort(sort) => reads_by_key(sort.below),
+        .Subqueries(subqueries) => reads_by_key(subqueries.below),
+        .Limit(_) => true,
+        .NestedLoop(nested) => reads_by_key(nested.outer),
+        .HashJoin(hash) => reads_by_key(hash.outer),
+        .MergeJoin(merge) => reads_by_key(merge.outer),
+        .LateralJoin(lateral) => reads_by_key(lateral.outer),
+        _ => false,
+    }
+}
+
+priv fn reads_whole_leg(place: storage.RowPlace, leg: plan.IndexLeg) -> bool {
+    match leg {
+        .Rows { ranges } => reads_whole(ranges, whole_table_range(place)),
+        .Entries { place: index_place, ranges, .. } => {
+            let prefix: Vec<u8> = []
+            storage.push_index_prefix(mut prefix, index_place)
+            reads_whole(ranges, storage.prefix_span(prefix))
+        },
+    }
+}
+
+priv fn reads_whole(ranges: Vec<storage.Span>, whole: storage.Span) -> bool {
+    ranges.len() == 1 && ranges[0] == whole
+}
+
+priv fn best_lookup(
+    table: plan.TableSource,
+    own_parts: Vec<plan.Expression>,
+    keys: Vec<plan.JoinKey>,
+    columns: Vec<plan.TableColumn>,
+    choices: plan.Choices,
+) -> Option<LookupChoice> {
+    let best: Option<LookupChoice> = .None
+    let best_rank: [u64; 4] = [0, 0, 0, 0]
+    for key in scan_keys(table, own_parts) {
+        let .Some(lookup) = lookup_along(table, key, own_parts, keys) else { continue }
+        let rank: [u64; 4] = [
+            step_of(key.reach.is_unique && lookup.len() >= own_key_parts(key)),
+            lookup.len(),
+            step_of(key.index is .None),
+            step_of(reads_alone(table, key.index, columns, choices)),
+        ]
+        if best is .Some(_) && !ranks_above(rank, best_rank) { continue }
+        best_rank = rank
+        best = .Some(LookupChoice { index: key.index.clone(), lookup })
+    }
+    best
+}
+
+priv fn lookup_along(
+    table: plan.TableSource,
+    key: ScanKey,
+    own_parts: Vec<plan.Expression>,
+    keys: Vec<plan.JoinKey>,
+) -> Option<Vec<plan.LookupPart>> {
+    let lookup: Vec<plan.LookupPart> = []
+    let is_joined = false
+    for part in key.reach.parts {
+        let .Column(column) = part.source else { break }
+        let .Some(at) = table.columns.find_index({ known => known.column == column }) else { break }
+        let target = table.columns[at]
+        if !has_kind(target.type, part.kind) { break }
+        if keys.find_index({ one => one.inner == target.number }) is .Some(found) {
+            lookup.push(.Outer(keys[found].outer))
+            is_joined = true
+            continue
+        }
+        let .Some(constant) = fixed_by_constant(own_parts, target.number) else { break }
+        lookup.push(.Constant(constant))
+    }
+    if is_joined { .Some(lookup) } else { .None }
+}
+
+priv fn fixed_by_constant(parts: Vec<plan.Expression>, number: u32) -> Option<plan.Expression> {
+    for part in parts {
+        if !key_bytes_decide(part) { continue }
+        let .Some((first, second)) = compared_by_key(part) else { continue }
+        if is_join_column(first, number) && is_given_value(second) { return .Some(second) }
+        if is_join_column(second, number) && is_given_value(first) { return .Some(first) }
+    }
+    Option.None
+}
+
+priv fn is_join_column(expression: plan.Expression, number: u32) -> bool {
+    join_key_column(expression) is .Some((found, _)) && found == number
+}
+
+priv fn is_given_value(expression: plan.Expression) -> bool {
+    expression is .Constant { .. } || expression is .Parameter { .. }
+}

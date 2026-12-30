@@ -1,0 +1,339 @@
+namespace executor
+
+priv struct OpenedLookup {
+    inner: plan.Operator
+    looks_up_rows: bool
+    key: LookedUpKey
+    kinds: Vec<types.Kind>
+    parts: Vec<OpenedLookupPart>
+}
+
+priv enum OpenedLookupPart {
+    Outer(JoinPlace)
+    Constant(builtins.Ready)
+}
+
+priv enum LookedUpKey {
+    Rows { place: storage.RowPlace, layout: storage.RowLayout }
+    Index { place: storage.IndexPlace, layout: storage.IndexLayout }
+}
+
+priv struct LookupRun {
+    spans: Vec<storage.Span> = []
+    seen: std.BTreeSet<Vec<u8>>
+    bytes: u64 = 0
+    earlier_bytes: u64 = 0
+    next_rows: u64 = 0
+    rows_looked_up: u64 = 0
+    next_ranges: u64 = 0
+    given_to: Vec<u8> = []
+    read_whole: Option<plan.ValueList> = .None
+}
+
+priv fn empty_lookup_run() -> LookupRun { LookupRun { seen: std.BTreeSet.new() } }
+
+priv fn looks_up_rows(inner: plan.Operator) -> bool {
+    match inner {
+        .Filter(filter) => looks_up_rows(filter.below),
+        .IndexScan(scan) => scan.looks_up_rows,
+        _ => false,
+    }
+}
+
+priv fn count_looked_up_rows(mut state: HashJoinRun, rows: u64) {
+    let .Some(lookup) = std.mem.take(mut state.lookup) else { return }
+    lookup.rows_looked_up += rows
+    state.lookup = .Some(lookup)
+}
+
+priv fn rows_looked_up_by(input: JoinInput) -> u64 {
+    let .Some(open) = input.open else { return 0 }
+    let rows: u64 = 0
+    for scan in open.run.index_scans { rows += scan.rows_looked_up }
+    rows
+}
+
+priv fn drop_lookup(opened: OpenedHashJoin, mut state: HashJoinRun) {
+    let effort = state.join.effort
+    state = empty_hash_join_state(opened.shape.inner_width)
+    state.join.effort = effort
+}
+
+priv fn key_of_outer(keys: Vec<JoinPlace>, outer: u64) -> JoinPlace {
+    keys[keys.find_index({ key => key.outer == outer }) ?? 0]
+}
+
+priv fn open_lookup(
+    lookup: plan.Lookup,
+    outer_numbers: Vec<u32>,
+    keys: Vec<JoinPlace>,
+    mut run: Run,
+    mut context: builtins.Context,
+) -> OpenedLookup needs { types.StopSign } fails { wire.Report } {
+    let key = looked_up_key(lookup.inner)?
+    let kinds: Vec<types.Kind> = []
+    for part in looked_up_parts(key) { kinds.push(part.kind) }
+    let parts: Vec<OpenedLookupPart> = []
+    let no_input: Vec<u32> = []
+    for part in lookup.parts {
+        parts.push(match part {
+            .Outer(number) => {
+                let place = outer_numbers.find_index({ known => known == number }) ?? outer_numbers.len()
+                .Outer(key_of_outer(keys, place))
+            },
+            .Constant(value) => .Constant(open_expression(value, no_input, mut run, mut context)?),
+        })
+    }
+    OpenedLookup { inner: lookup.inner.clone(), looks_up_rows: looks_up_rows(lookup.inner), key, kinds, parts }
+}
+
+priv fn looked_up_key(inner: plan.Operator) -> LookedUpKey fails { wire.Report } {
+    match inner {
+        .Filter(filter) => looked_up_key(filter.below)?,
+        .Scan(scan) => .Rows { place: scan.place, layout: scan.layout.clone() },
+        .IndexScan(scan) => {
+            let .Entries { place, layout, .. } = scan.legs[0] else { fail unlooked_inner() }
+            let parts = storage.index_scan_order(layout, scan.layout, false)
+            LookedUpKey.Index { place, layout: storage.IndexLayout { parts, ..layout.clone() } }
+        },
+        _ => fail unlooked_inner(),
+    }
+}
+
+priv fn unlooked_inner() -> wire.Report {
+    executor_error("XX000", "a lookup join needs a table or an index as its inner side")
+}
+
+priv fn looked_up_parts(key: LookedUpKey) -> [storage.KeyPart] from key {
+    match key {
+        .Rows { layout, .. } => layout.parts.view_of(),
+        .Index { layout, .. } => layout.parts.view_of(),
+    }
+}
+
+priv fn ranged_inner(inner: plan.Operator, move spans: Vec<storage.Span>) -> plan.Operator {
+    match inner {
+        .Filter(filter) => .Filter(plan.Filter {
+            below: ranged_inner(filter.below, move spans),
+            condition: filter.condition.clone(),
+        }),
+        .Scan(scan) => .Scan(plan.Scan { ranges: spans, ..scan.clone() }),
+        .IndexScan(scan) => {
+            let .Entries { place, layout, .. } = scan.legs[0] else { return inner.clone() }
+            let leg = plan.IndexLeg.Entries { place, layout: layout.clone(), ranges: spans }
+            plan.Operator.IndexScan(plan.IndexScan { legs: [leg], ..scan.clone() })
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn add_lookup_keys(
+    opened: OpenedLookup,
+    mut state: HashJoinRun,
+    batch: plan.Batch,
+    sizes: Sizes,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+    t: txn.ActiveTxn,
+) -> Option<wire.Report> needs { types.Zones, types.StopSign, std.sys.Clock } {
+    let .Some(lookup) = std.mem.take(mut state.lookup) else { return .None }
+    let constants = lookup_constants(opened, parameters, mut context) catch { report => return .Some(report) }
+    for row in 0..batch.count() {
+        let stopped = join_stop(mut state.join.effort)
+        if stopped is .Some(_) { return stopped }
+        let .Some(span) = lookup_span(opened, batch, row, constants, OUTER) else { continue }
+        if lookup.seen.contains(span.begin) { continue }
+        lookup.bytes += span.begin.len() + span.end.len() + plan.RANGE_FRAME_BYTES
+        let _ = lookup.seen.insert(span.begin.clone())
+        lookup.spans.push(span)
+    }
+    let is_too_long = lookup.earlier_bytes + lookup.bytes > sizes.total_range_bytes
+    let fills_txn = t.counted_bytes() + lookup.bytes > t.given_settings().limits.bytes / 2
+    if !is_too_long && !fills_txn { state.lookup = .Some(lookup) }
+    Option.None
+}
+
+priv fn look_up_collected(inner: plan.Operator, mut state: HashJoinRun, first_ranges: u64) {
+    let .Some(lookup) = std.mem.take(mut state.lookup) else { return }
+    let LookupRun { spans, bytes, earlier_bytes, next_rows, rows_looked_up, .. } = move lookup
+    spans.sort_by({ one, other => std.bytes.cmp(other.begin, one.begin) })
+    let collected = LookupRun {
+        spans,
+        earlier_bytes: earlier_bytes + bytes,
+        next_rows,
+        rows_looked_up,
+        next_ranges: first_ranges,
+        ..empty_lookup_run()
+    }
+    state.either.range_bytes = bytes
+    give_ranges(inner, mut state.either, mut collected)
+    state.lookup = .Some(collected)
+}
+
+priv fn give_ranges(inner: plan.Operator, mut either: EitherRun, mut lookup: LookupRun) {
+    let given: Vec<storage.Span> = []
+    for _ in 0..std.num.min(lookup.next_ranges, lookup.spans.len()) {
+        let span = lookup.spans.pop() catch { NotFound => break }
+        lookup.given_to = span.begin.clone()
+        given.push(span)
+    }
+    lookup.next_ranges = 2 * given.len()
+    either.looked_up = .Some(ranged_inner(inner, move given))
+}
+
+priv fn has_ranges_left(state: HashJoinRun) -> bool {
+    state.lookup is .Some(lookup) && !lookup.spans.is_empty()
+}
+
+priv fn go_on_after_ranges(
+    opened: OpenedHashJoin,
+    mut state: HashJoinRun,
+    parameters: plan.ValueList,
+    sizes: Sizes,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> Option<wire.Report> needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock } {
+    close_input(mut state.either.sides[INNER], mut t)
+    let .Some(found) = opened.lookup else { return .None }
+    let .Some(lookup) = std.mem.take(mut state.lookup) else { return .None }
+    if lookup.rows_looked_up > sizes.looked_up_rows.to_u64() {
+        let constants = lookup_constants(found, parameters, mut context) catch { report => return .Some(report) }
+        lookup.read_whole = .Some(constants)
+        lookup.spans = []
+        state.either.range_bytes = 0
+        state.either.looked_up = .None
+    } else {
+        give_ranges(found.inner, mut state.either, mut lookup)
+    }
+    state.lookup = .Some(lookup)
+    .None
+}
+
+priv fn is_already_looked_up(opened: OpenedHashJoin, state: HashJoinRun, inner: plan.Batch) -> bool {
+    let .Some(found) = opened.lookup else { return false }
+    let .Some(lookup) = state.lookup else { return false }
+    let .Some(constants) = lookup.read_whole else { return false }
+    let .Some(span) = lookup_span(found, inner, state.join.outer_row, constants, INNER) else { return false }
+    std.bytes.cmp(span.begin, lookup.given_to) != .Greater
+}
+
+priv fn keep_outer_chunk(
+    opened: OpenedHashJoin,
+    found: OpenedLookup,
+    outer: Opened,
+    mut state: HashJoinRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> JoinFeed
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let width = opened.shape.width
+    let .Some(lookup) = std.mem.take(mut state.lookup) else { return .Answer(.None) }
+    if lookup.rows_looked_up > run.sizes.looked_up_rows.to_u64() {
+        drop_lookup(opened, mut state)
+        return .Answer(.Some(plan.Batch.new(width)))
+    }
+    let first_most = if found.looks_up_rows {
+        std.num.min(run.sizes.first_looked_up_keys.to_u64(), run.sizes.batch_rows)
+    } else {
+        run.sizes.batch_rows
+    }
+    let wanted = if lookup.next_rows == 0 { std.num.clamp(most, 1, first_most) } else { lookup.next_rows }
+    let pulled = next_batch(outer, mut run, mut t, mut context, wanted)?
+    let .Some(chunk) = move pulled else {
+        state.join.is_done = true
+        return .Answer(.None)
+    }
+    lookup.next_rows = std.num.min(2 * wanted, run.sizes.batch_rows)
+    state.lookup = .Some(lookup)
+    let trouble = chunk.take_trouble()
+    if trouble is .None && chunk.count() > 0 {
+        trouble = add_lookup_keys(found, mut state, chunk, run.sizes, run.parameters, mut context, t)
+        if trouble is .None && state.lookup is .Some(_) {
+            start_keeping(mut state, opened.shape, OUTER)
+            look_up_collected(found.inner, mut state, std.u64.MAX)
+            trouble = remember_rows(opened, mut state, chunk, run.parameters, mut context)
+            if trouble is .None && room_failure(state, context) is .None {
+                if end_side(opened.shape, mut state, OUTER, mut t) { return .Answer(.None) }
+                return feed_either(opened, [], mut state, mut run, mut t, mut context)?
+            }
+        }
+        if trouble is .None {
+            drop_lookup(opened, mut state)
+            state.join.outer_batch = .Some(chunk)
+        }
+    }
+    if move trouble is .Some(report) {
+        state.join.is_done = true
+        return .Answer(.Some(refused_batch(width, move report)))
+    }
+    .Answer(.Some(plan.Batch.new(width)))
+}
+
+priv fn lookup_constants(
+    opened: OpenedLookup,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> plan.ValueList needs { types.Zones, types.StopSign, std.sys.Clock } fails { wire.Report } {
+    let constants = plan.ValueList.new()
+    let no_columns = row_without_columns()
+    for part in opened.parts {
+        let .Constant(ready) = part else { continue }
+        if ready.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+        ready.evaluate(parameters, no_columns, 0, mut constants, mut context)?
+    }
+    constants
+}
+
+priv fn lookup_span(
+    opened: OpenedLookup,
+    batch: plan.Batch,
+    row: u64,
+    constants: plan.ValueList,
+    side: u64,
+) -> Option<storage.Span> {
+    let values: Vec<types.Value> = []
+    let used_constants: u64 = 0
+    for at in 0..opened.parts.len() {
+        let kind = opened.kinds[at]
+        if opened.parts[at] is .Outer(key) {
+            let place = if side == INNER { key.inner } else { key.outer }
+            if builtins.wide_integer(batch.value(row, place)) is .Some(number) {
+                values.push(integer_of_kind(kind, number))
+            } else {
+                values.push(batch.value(row, place))
+            }
+        } else {
+            if builtins.wide_integer(constants.at(used_constants)) is .Some(number) {
+                values.push(integer_of_kind(kind, number))
+            } else {
+                values.push(constants.at(used_constants))
+            }
+            used_constants += 1
+        }
+    }
+    if values.any({ value => value is .Null }) { return .None }
+    let condition = storage.ScanCondition { equal: values.view_of() }
+    let spans = match opened.key {
+        .Rows { place, layout } => storage.row_spans(place, layout, condition, storage.FormatLimits {}),
+        .Index { place, layout } => storage.index_spans(place, layout, condition, storage.FormatLimits {}),
+    }
+    spans.try_remove(0)
+}
+
+priv fn integer_of_kind(kind: types.Kind, number: i64) -> types.Value {
+    let (lowest, highest) = match kind {
+        .Int2 => (std.i16.MIN.to_i64(), std.i16.MAX.to_i64()),
+        .Int4 => (std.i32.MIN.to_i64(), std.i32.MAX.to_i64()),
+        _ => (std.i64.MIN, std.i64.MAX),
+    }
+    if number < lowest || number > highest { return .Null }
+    match kind {
+        .Int2 => .Int2(number.to_i16()),
+        .Int4 => .Int4(number.to_i32()),
+        _ => .Int8(number),
+    }
+}
