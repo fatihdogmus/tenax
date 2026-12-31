@@ -1,0 +1,228 @@
+namespace server
+
+priv const LOCKSTAGE_UNLOCK: str = "SELECT pg_advisory_unlock(11)"
+priv const LOCKSTAGE_ALONE: Counts = Counts { clients: 2, sessions: 2, ..Counts {} }
+
+@derive(Copy)
+priv enum LockstageEnding {
+    OutOfTime
+    HungUp
+    Cancelled
+    GrantedAtShutdown
+    ShutDown
+}
+
+priv fn lockstage_record() needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let start_id: [u8; 16] = [0; 16]
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 1_000 })?
+    storage.KvStore.set(tx, storage.server_key(1), storage.server_record_value(start_id, 1))
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn lockstage_play(mut server: Server, client: StagedClient, query: str) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+{
+    send_query(client, query)
+    let _ = play_on_stage(mut server)
+    heard_by(client)
+}
+
+priv fn lockstage_told(mut server: Server, watch: LockWatch, client: u64, number: u64) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+{
+    Stage.tell_news(.LockWaitEnded { client, number, end: .Granted })
+    let _ = play_on_stage(mut server)
+    if Stage.take_ended_lock_waits() == [(watch.client, watch.number)] { "over" } else { "waits" }
+}
+
+test "a session that waits for a lock keeps no place, so with one place its holder can still give the lock back" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                lockstage_record()?
+                let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                let server = staged_server(Limits { running_statements: 1, ..Limits {} }, Sizes {})
+                let holder = enter_after(mut server, [LOCKWIRE_KEEP])
+                let waiter = enter_stage(mut server)
+                std.test.assert_eq_str("nothing is sent yet", lockstage_play(mut server, waiter, LOCKWIRE_KEEP), "")
+                std.test.assert_eq("no place, and not in the queue", server.counts(), LOCKSTAGE_ALONE)
+                std.test.assert_eq("no timer but that of the number", Stage.wakes_at(), .Some(std.u64.MAX))
+                let watches = Stage.take_lock_watches()
+                std.test.assert_eq("one watch", watches.len(), 1)
+                let watch = watches[0].clone()
+                std.test.assert_eq("the number of the wait", watch.number, 1)
+                std.test.assert_eq("the lock", watch.name, name)
+                std.test.assert_eq("the mode", watch.mode, storage.LockMode.Exclusive)
+                std.test.assert_eq("held before", watch.held, storage.LockModes {})
+                std.test.assert_eq("when to search a circle", watch.deadlock_timeout, SECOND)
+                std.test.assert_eq("since", watch.since, std.sys.Clock.now())
+                std.test.assert_eq_str("the holder", lockstage_play(mut server, holder, LOCKSTAGE_UNLOCK), ONE_ROW)
+                std.test.assert_eq_str("another wait", lockstage_told(mut server, watch, watch.client, 2), "waits")
+                let earlier = watch.client - CLIENT_SLOTS
+                std.test.assert_eq_str("an earlier client of the slot", lockstage_told(mut server, watch, earlier, 1), "waits")
+                std.test.assert_eq_str("still silent", heard_by(waiter), "")
+                std.test.assert_eq_str("this wait", lockstage_told(mut server, watch, watch.client, 1), "over")
+                std.test.assert_eq_str("the answer", heard_by(waiter), ONE_ROW)
+                std.test.assert_eq("the new owner alone", lockrun_entries(world, name), 1)
+                std.test.assert_eq("nothing is left of the wait", server.counts(), LOCKSTAGE_ALONE)
+            }
+        }
+    }
+}
+
+test "a wait that ends in the turn in which it began is told to the lock task before its end, so that nothing stays there" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                lockstage_record()?
+                let server = staged_server(Limits {}, Sizes {})
+                let _ = enter_after(mut server, [LOCKWIRE_KEEP])
+                let waiter = enter_stage(mut server)
+                send_query(waiter, LOCKWIRE_KEEP)
+                let .Some(job) = hold_job(mut server) else { return std.test.assert_msg(false, "no job") }
+                finish_job(job)
+                Stage.tell_news(.NumberLost)
+                let _ = turn_often(mut server)
+                std.test.assert_eq_str("ended", heard_by(waiter), "columns | ${SHUT_DOWN}")
+                let watches = Stage.take_lock_watches()
+                std.test.assert_eq("begun waits", watches.len(), 1)
+                let ended: Vec<(u64, u64)> = [(watches[0].client, watches[0].number)]
+                std.test.assert_eq("ended waits", Stage.take_ended_lock_waits(), ended)
+                std.test.assert_eq("what the task still waits for", Stage.awaited_locks().len(), 0)
+                std.test.assert_eq("no timer", Stage.wakes_at(), .None)
+            }
+        }
+    }
+}
+
+priv fn lockstage_ends(mut server: Server, waiter: StagedClient, watch: LockWatch, ending: LockstageEnding) -> Option<Ending>
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock, std.sys.Clock.TestControl,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+{
+    match ending {
+        .OutOfTime => std.sys.Clock.Test.advance(std.time.nanos(100 * MILLISECOND)),
+        .HungUp => Stage.hang_up(waiter.socket),
+        .Cancelled => {
+            let _ = send_cancel(waiter)
+        },
+        .GrantedAtShutdown | .ShutDown => {
+            Stage.signal()
+            if play_on_stage(mut server) is .Some(too_early) { return .Some(too_early) }
+            if ending is .ShutDown {
+                std.sys.Clock.Test.advance(std.time.nanos(SECOND))
+            } else {
+                Stage.tell_news(.LockWaitEnded { client: watch.client, number: watch.number, end: .Granted })
+            }
+        },
+    }
+    play_on_stage(mut server)
+}
+
+test "timers, a lost socket, a cancel and a shutdown end a wait, and the lock task hears of each" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let cases: Vec<(LockstageEnding, str, u64, bool)> = [
+            (.OutOfTime, "columns | ${LOCKWAIT_OUT_OF_TIME} | ready I", 1, false),
+            (.HungUp, "", 1, false),
+            (.Cancelled, "columns | ${CANCELED} | ready I", 1, false),
+            (.GrantedAtShutdown, "${ONE_ROW} | ${SHUT_DOWN}", 0, true),
+            (.ShutDown, "columns | ${SHUT_DOWN}", 0, true),
+        ]
+        for (ending, wanted, entries, is_finished) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                    lockstage_record()?
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    let limits = Limits { shutdown_timeout: SECOND, leave_time: 0, ..Limits {} }
+                    let server = staged_server(limits, Sizes {})
+                    let _ = enter_after(mut server, [LOCKWIRE_KEEP])
+                    let limit: str = if ending is .OutOfTime { "SET lock_timeout = 100" } else { "SELECT 1" }
+                    let waiter = enter_after(mut server, [limit])
+                    let _ = lockstage_play(mut server, waiter, LOCKWIRE_KEEP)
+                    if ending is .OutOfTime {
+                        std.test.assert_eq("the timer", Stage.wakes_at(), .Some(std.sys.Clock.now() + 100 * MILLISECOND))
+                    }
+                    let watch = Stage.take_lock_watches()[0].clone()
+                    let ended = lockstage_ends(mut server, waiter, watch, ending)
+                    let wanted_end: Option<Ending> = if is_finished { .Some(.Finished) } else { .None }
+                    std.test.assert_eq("$wanted: the server", ended, wanted_end)
+                    std.test.assert_eq_str("what the client got", heard_by(waiter), wanted)
+                    std.test.assert_eq("$wanted: ended waits", Stage.take_ended_lock_waits(), [(watch.client, watch.number)])
+                    if !is_finished {
+                        std.test.assert_eq("$wanted: no timer but that of the number", Stage.wakes_at(), .Some(std.u64.MAX))
+                    }
+                    std.test.assert_eq("$wanted: entries", lockrun_entries(world, name), entries)
+                    let is_closed = is_finished || ending is .HungUp
+                    std.test.assert_eq("$wanted: the socket", Stage.is_closed(waiter.socket), is_closed)
+                    std.test.assert_eq("$wanted: running", server.counts().running, 0)
+                }
+            }
+        }
+    }
+}
+
+test "a session that got its lock and then waits too long for a place gives the lock back" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                lockstage_record()?
+                let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                let server = staged_server(Limits { running_statements: 1, queue_timeout: 100, ..Limits {} }, Sizes {})
+                let holder = enter_after(mut server, [LOCKWIRE_KEEP])
+                let waiter = enter_stage(mut server)
+                let busy = enter_stage(mut server)
+                let _ = lockstage_play(mut server, waiter, LOCKWIRE_KEEP)
+                let watch = Stage.take_lock_watches()[0].clone()
+                let _ = lockstage_play(mut server, holder, LOCKSTAGE_UNLOCK)
+                std.test.assert_eq("the store gave it the lock", lockrun_entries(world, name), 1)
+                send_query(busy, "SELECT 1")
+                let .Some(held) = hold_job(mut server) else { return std.test.assert_msg(false, "no job") }
+                Stage.tell_news(.LockWaitEnded { client: watch.client, number: watch.number, end: .Granted })
+                let _ = turn_often(mut server)
+                std.test.assert_eq("it stands in the queue", server.counts().waiting, 1)
+                std.sys.Clock.Test.advance(std.time.nanos(100))
+                let _ = play_on_stage(mut server)
+                let hint = "hint You might need to increase \"tenax.queue_timeout\"."
+                std.test.assert_eq_str(
+                    "refused", heard_by(waiter), "columns | ERROR 53000 the statement waited too long for its turn ${hint} | ready I",
+                )
+                std.test.assert_eq("nobody holds the lock", lockrun_entries(world, name), 0)
+                finish_job(held)
+                let _ = play_on_stage(mut server)
+                std.test.assert_eq_str("the other one", heard_by(busy), ONE_ROW)
+                std.test.assert_eq("nobody waits", server.counts().waiting, 0)
+            }
+        }
+    }
+}

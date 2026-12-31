@@ -1,0 +1,803 @@
+namespace txn
+
+priv const FENCING_SERVER: u16 = 7
+priv const FENCING_OTHER: u64 = 1
+priv const FENCING_RESOLVER: u64 = 2
+priv const FENCING_LOADER: u64 = 3
+priv const FENCING_ALWAYS: u64 = 1_000_000
+priv const FENCING_SHARED: storage.LockModes = storage.LockModes { shared: true, exclusive: false }
+priv const FENCING_EXCLUSIVE: storage.LockModes = storage.LockModes { shared: false, exclusive: true }
+priv const FENCING_BOTH: storage.LockModes = storage.LockModes { shared: true, exclusive: true }
+priv const FENCING_NONE: storage.LockModes = storage.LockModes { shared: false, exclusive: false }
+
+priv const FENCING_TRIALS: u64 = 96
+priv const FENCING_KNOWN_SEED: u64 = 4_610
+priv const FENCING_UNKNOWN_SEED: u64 = 4_620
+priv const FENCING_MOST_LOOKS: u64 = 5_000
+priv const FENCING_MOST_SLOW: u64 = 3
+priv const FENCING_OPERATIONS: u64 = 8
+priv const FENCING_TIMEOUT_MS: u32 = 1_000
+priv const FENCING_LATE_NS: u64 = 30_000_000
+priv const FENCING_SETTLE_MS: i64 = 100
+
+priv const FENCING_BY_READ: str = "the commit was refused by the read of the entry"
+priv const FENCING_BY_CONFLICT: str = "the commit was refused by the conflict on the entry"
+priv const FENCING_LANDED: str = "an unknown end had landed"
+priv const FENCING_LOST: str = "an unknown end had not landed"
+
+priv struct FencingPut {
+    key: Vec<u8>
+    value: Option<Vec<u8>>
+}
+
+priv fn fencing_name(second: u32) -> storage.LockName { storage.LockName { database: 5, space: 1, first: 0, second } }
+
+priv fn fencing_holder(session: u64) -> storage.LockHolder { storage.LockHolder { start_id: [1; 16], session } }
+
+priv fn fencing_key(second: u32) -> Vec<u8> { storage.lock_owner_key(fencing_name(second), fencing_holder(1)) }
+
+priv fn fencing_value(modes: storage.LockModes) -> Vec<u8> { storage.lock_owner_value(FENCING_SERVER, modes) }
+
+priv fn fencing_entry(second: u32, modes: storage.LockModes) -> FencingPut {
+    FencingPut { key: fencing_key(second), value: .Some(fencing_value(modes)) }
+}
+
+priv fn fencing_gone(second: u32) -> FencingPut { FencingPut { key: fencing_key(second), value: .None } }
+
+priv fn fencing_put(key: [u8], value: [u8]) -> FencingPut {
+    FencingPut { key: key.to_vec(), value: .Some(value.to_vec()) }
+}
+
+priv fn fencing_held(second: u32, now: storage.LockModes, after: storage.LockModes) -> HeldFence {
+    HeldFence { name: fencing_name(second), now, after }
+}
+
+priv fn fencing_apply(puts: Vec<FencingPut>) -> Option<storage.Commit>
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    for at in 0..puts.len() {
+        if puts[at].value is .Some(value) {
+            storage.KvStore.set(tx, puts[at].key, value)
+        } else {
+            storage.KvStore.clear(tx, puts[at].key)
+        }
+    }
+    storage.KvStore.commit(move tx)?
+}
+
+priv fn fencing_do(puts: Vec<FencingPut>) -> i64 needs { storage.KvStore } {
+    let landed: Option<storage.Commit> = fencing_apply(puts) ?? .None
+    assert landed is .Some(_)
+    if landed is .Some(commit) { commit.version } else { 0 }
+}
+
+priv fn fencing_note(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>, call: str) {
+    calls.with_mutex { mut made => made.push(call.clone()) }
+}
+
+priv fn fencing_count(calls: Vec<str>, wanted: str) -> u64 { calls.count({ call => call == wanted }) }
+
+priv fn fencing_takes_one(left: std.sync.Shared<std.sync.Mutex<u64>>) -> bool {
+    left.with_mutex { mut count =>
+        let is_left = count > 0
+        if is_left { count -= 1 }
+        is_left
+    }
+}
+
+priv layer FencingCalls(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        fencing_note(calls, "begin")
+        storage.KvStore.begin(options)?
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        fencing_note(calls, "start_read")
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        fencing_note(calls, "wait_answer")
+        storage.KvStore.wait_answer(tx)
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        fencing_note(calls, "set")
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        fencing_note(calls, "clear")
+        storage.KvStore.clear(tx, key)
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        fencing_note(calls, if access is .Read { "read conflict" } else { "write conflict" })
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        fencing_note(calls, "commit")
+        storage.KvStore.commit(move tx)?
+    }
+    fn cancel(move tx: storage.Transaction) {
+        fencing_note(calls, "cancel")
+        storage.KvStore.cancel(move tx)
+    }
+    ..
+}
+
+priv layer FencingMeanwhile(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    puts: Vec<FencingPut>,
+    has_acted: std.sync.Shared<std.sync.Mutex<bool>>,
+): storage.KvStore needs { storage.KvStore, std.sys.Clock } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let is_first = has_acted.with_mutex { mut held =>
+            let before = held
+            held = true
+            !before
+        }
+        if is_first {
+            provide { storage.SimKvStore(world, FENCING_OTHER) } { let _ = fencing_do(puts) }
+        }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv layer FencingBlind(
+    has_acted: std.sync.Shared<std.sync.Mutex<bool>>,
+    left: std.sync.Shared<std.sync.Mutex<u64>>,
+    code: i32,
+): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let is_after = has_acted.with_mutex { mut held => held }
+        if is_after && options.at is .None && fencing_takes_one(left) { fail storage.KvError { code } }
+        storage.KvStore.begin(options)?
+    }
+    ..
+}
+
+priv layer FencingFailedRead(
+    left: std.sync.Shared<std.sync.Mutex<u64>>,
+    code: i32,
+): storage.KvStore needs { storage.KvStore } {
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        if answer is .Some(given) && fencing_takes_one(left) {
+            return .Some(storage.Answer { tag: given.tag, found: .Failed(storage.KvError { code }) })
+        }
+        answer
+    }
+    ..
+}
+
+test "a commit without fences asks the store for nothing new" {
+    for is_given_none in [false, true] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            if is_given_none { t.fence_locks(fencing_holder(1), []) }
+            let told = provide { FencingCalls(calls) } { live_end(move t) }
+            std.test.assert_eq_str("given none $is_given_none", told, "committed")
+            let made = calls.with_mutex { mut held => held.clone() }
+            let wanted: Vec<str> = ["cancel", "begin", "read conflict", "read conflict", "set", "set", "commit"]
+            std.test.assert_msg(made == wanted, "given none $is_given_none: $made")
+        }
+    }
+}
+
+test "the final transaction reads all owner entries before it awaits the first, each with a conflict range" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_start(world)?
+        let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE), fencing_entry(2, FENCING_SHARED)])
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        live_write(mut t, "a", "1")?
+        t.fence_locks(fencing_holder(1), [
+            fencing_held(1, FENCING_EXCLUSIVE, FENCING_NONE), fencing_held(2, FENCING_SHARED, FENCING_SHARED),
+        ])
+        let told = provide { FencingCalls(calls) } { live_end(move t) }
+        std.test.assert_eq_str("the end", told, "committed")
+        let made = calls.with_mutex { mut held => held.clone() }
+        let first_wait = made.find_index({ call => call == "wait_answer" }) ?? made.len()
+        std.test.assert_msg(made[1] == "begin", "$made")
+        std.test.assert_msg(fencing_count(made.slice(0, first_wait), "start_read") == 2, "$made")
+        std.test.assert_msg(fencing_count(made, "start_read") == 2, "$made")
+        std.test.assert_msg(fencing_count(made, "wait_answer") == 2, "$made")
+        std.test.assert_msg(fencing_count(made, "read conflict") == 4, "$made")
+        std.test.assert_msg(fencing_count(made, "clear") == 1, "$made")
+        std.test.assert_msg(fencing_count(made, "set") == 2, "$made")
+    }
+}
+
+test "the fence leaves, clears or rewrites the owner entry, and refuses a commit when the entry gives too little" {
+    let cases: Vec<(str, Option<storage.LockModes>, storage.LockModes, storage.LockModes, str, Option<storage.LockModes>)> = [
+        ("kept", .Some(FENCING_EXCLUSIVE), FENCING_EXCLUSIVE, FENCING_EXCLUSIVE, "committed", .Some(FENCING_EXCLUSIVE)),
+        ("missing", .None, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE, "57P01", .None),
+        ("wrong mode", .Some(FENCING_SHARED), FENCING_EXCLUSIVE, FENCING_EXCLUSIVE, "57P01", .Some(FENCING_SHARED)),
+        ("one mode of two", .Some(FENCING_SHARED), FENCING_BOTH, FENCING_NONE, "57P01", .Some(FENCING_SHARED)),
+        ("cleared", .Some(FENCING_EXCLUSIVE), FENCING_EXCLUSIVE, FENCING_NONE, "committed", .None),
+        ("rewritten", .Some(FENCING_BOTH), FENCING_BOTH, FENCING_SHARED, "committed", .Some(FENCING_SHARED)),
+        ("more than held", .Some(FENCING_BOTH), FENCING_SHARED, FENCING_SHARED, "committed", .Some(FENCING_SHARED)),
+    ]
+    for (name, stored, now, after, wanted, left) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            if stored is .Some(modes) { let _ = fencing_do([fencing_entry(1, modes)]) }
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [fencing_held(1, now, after)])
+            let told = provide { FencingCalls(calls) } { live_end(move t) }
+            std.test.assert_eq_str(name, told, wanted)
+            let entry: Option<Vec<u8>> = if left is .Some(modes) { .Some(fencing_value(modes)) } else { .None }
+            std.test.assert_msg(live_stored(world, fencing_key(1)) == entry, "$name: the entry")
+            std.test.assert_msg(live_stored(world, "a").is_some() == (wanted == "committed"), "$name: the write")
+            let sent = calls.with_mutex { mut held => fencing_count(held, "commit") }
+            std.test.assert_msg((sent == 1) == (wanted == "committed"), "$name: $sent commits")
+        }
+    }
+}
+
+test "two locks are fenced in one commit, and one lost lock leaves both as they were" {
+    for is_second_there in [true, false] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            if is_second_there { let _ = fencing_do([fencing_entry(2, FENCING_BOTH)]) }
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [
+                fencing_held(1, FENCING_EXCLUSIVE, FENCING_NONE), fencing_held(2, FENCING_BOTH, FENCING_SHARED),
+            ])
+            let wanted = if is_second_there { "committed" } else { "57P01" }
+            std.test.assert_eq_str("second there $is_second_there", live_end(move t), wanted)
+            let first: Option<Vec<u8>> = if is_second_there { .None } else { .Some(fencing_value(FENCING_EXCLUSIVE)) }
+            let second: Option<Vec<u8>> = if is_second_there { .Some(fencing_value(FENCING_SHARED)) } else { .None }
+            assert live_stored(world, fencing_key(1)) == first
+            assert live_stored(world, fencing_key(2)) == second
+        }
+    }
+}
+
+test "an entry removed before the view is refused by the read, one removed after it by the conflict" {
+    for is_before_view in [true, false] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            if is_before_view { let _ = fencing_do([fencing_gone(1)]) }
+            live_write(mut t, "a", "1")?
+            if !is_before_view { let _ = fencing_do([fencing_gone(1)]) }
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+            let told = provide { FencingCalls(calls) } { live_end(move t) }
+            std.test.assert_eq_str("before the view $is_before_view", told, "57P01")
+            let sent = calls.with_mutex { mut held => fencing_count(held, "commit") }
+            std.test.assert_msg((sent == 0) == is_before_view, "before the view $is_before_view: $sent commits")
+            assert live_stored(world, "a") is .None
+        }
+    }
+}
+
+test "what another does between the read and the commit decides how the commit is refused" {
+    let cases: Vec<(str, Vec<FencingPut>, str)> = [
+        ("the entry is removed", [fencing_gone(1)], "57P01"),
+        ("the entry gives too little", [fencing_entry(1, FENCING_SHARED)], "57P01"),
+        ("the entry is written as it was", [fencing_entry(1, FENCING_EXCLUSIVE)], "40001"),
+        ("a read key changes", [fencing_put("b", "2")], "40001"),
+        ("a read key changes and the entry is removed", [fencing_put("b", "2"), fencing_gone(1)], "57P01"),
+        ("another key is written", [fencing_put("c", "3")], "committed"),
+        ("the entry is damaged", [fencing_put(fencing_key(1), [1, 0])], "XX001"),
+    ]
+    for (name, puts, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let has_acted = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move has_acted)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let _ = live_get(mut t, "b")?
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+            let told = provide { FencingMeanwhile(world, puts.clone(), has_acted) } { live_end(move t) }
+            std.test.assert_eq_str(name, told, wanted)
+            assert has_acted.with_mutex({ mut held => held })
+            std.test.assert_msg(live_stored(world, "a").is_some() == (wanted == "committed"), "$name: the write")
+        }
+    }
+}
+
+test "a new waiter in line does not disturb the commit" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let has_acted = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move has_acted)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_start(world)?
+        let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        live_write(mut t, "a", "1")?
+        t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+        let waiter = storage.lock_waiter_key(fencing_name(1), storage.LockPlace { class: 1, ticket: 1 })
+        let standing = storage.lock_waiter_value(fencing_holder(2), FENCING_SERVER, .Exclusive)
+        let told = provide { FencingMeanwhile(world, [fencing_put(waiter, standing)], has_acted) } { live_end(move t) }
+        std.test.assert_eq_str("the end", told, "committed")
+        assert has_acted.with_mutex({ mut held => held })
+    }
+}
+
+test "an expired view is refused for the lost lock, and for its age while the lock is still there" {
+    let cases: Vec<(bool, str)> = [(false, "40001"), (true, "57P01")]
+    for (is_removed, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            live_sleep(10_000)
+            live_put("elsewhere", "1")?
+            if is_removed { let _ = fencing_do([fencing_gone(1)]) }
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+            std.test.assert_eq_str("removed $is_removed", live_end(move t), wanted)
+            assert live_stored(world, "a") is .None
+        }
+    }
+}
+
+test "a second look that fails is tried again, and then the commit is refused with 40001, never unknown" {
+    let cases: Vec<(str, i32, u64, str)> = [
+        ("a failure that passes", 1037, 3, "57P01"),
+        ("failures until the patience is over", 1037, FENCING_ALWAYS, "40001"),
+        ("a failure that does not pass", 1025, FENCING_ALWAYS, "40001"),
+    ]
+    for (name, code, times, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let has_acted = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move has_acted)
+        let left = std.sync.Shared.new_mutex<u64>(times)
+        defer std.sync.Shared.release_mutex(move left)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            let t = ActiveTxn.begin(renewals, Settings { patience_ms: 200, ..Settings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+            let told = provide {
+                FencingMeanwhile(world, [fencing_gone(1)], has_acted), FencingBlind(has_acted, left, code),
+            } {
+                live_end(move t)
+            }
+            std.test.assert_eq_str(name, told, wanted)
+            std.test.assert_msg(left.with_mutex({ mut count => count }) < times, "$name: the second look was not tried")
+        }
+    }
+}
+
+test "a failed read of an entry is tried again if it may pass, and nothing is written if not" {
+    let cases: Vec<(i32, str)> = [(1037, "committed"), (1025, "58030")]
+    for (code, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let left = std.sync.Shared.new_mutex<u64>(1)
+        defer std.sync.Shared.release_mutex(move left)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_NONE)])
+            let told = provide { FencingFailedRead(left, code) } { live_end(move t) }
+            std.test.assert_eq_str("code $code", told, wanted)
+            assert live_stored(world, "a").is_some() == (wanted == "committed")
+            assert live_stored(world, fencing_key(1)).is_some() == (wanted != "committed")
+        }
+    }
+}
+
+test "a damaged or newer owner entry is reported as such, and nothing is written" {
+    let cases: Vec<(Vec<u8>, str)> = [([1, 0], "XX001"), ([9, 0, 7, 1], "XX000")]
+    for (value, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let _ = fencing_do([fencing_put(fencing_key(1), value)])
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_NONE)])
+            std.test.assert_eq_str(wanted, live_end(move t), wanted)
+            assert live_stored(world, "a") is .None
+            assert live_stored(world, fencing_key(1)) == .Some(value.clone())
+        }
+    }
+}
+
+test "fences stay with a transaction that rests" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        live_start(world)?
+        let _ = fencing_do([fencing_entry(1, FENCING_EXCLUSIVE)])
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        live_write(mut t, "a", "1")?
+        t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_EXCLUSIVE)])
+        let resting = t.rest()
+        let _ = fencing_do([fencing_gone(1)])
+        let woken = resting.wake()
+        std.test.assert_eq_str("the end", live_end(move woken), "57P01")
+    }
+}
+
+test "a commit that sends nothing reads no entry" {
+    for is_viewing in [false, true] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            if is_viewing { let _ = live_get(mut t, "a")? }
+            t.fence_locks(fencing_holder(1), [fencing_held(1, FENCING_EXCLUSIVE, FENCING_NONE)])
+            let told = provide { FencingCalls(calls) } { live_end(move t) }
+            std.test.assert_eq_str("viewing $is_viewing", told, "nothing sent")
+            let made = calls.with_mutex { mut held => held.clone() }
+            let wanted: Vec<str> = if is_viewing { ["cancel"] } else { [] }
+            std.test.assert_msg(made == wanted, "viewing $is_viewing: $made")
+        }
+    }
+}
+
+test "fences count towards the size of a transaction" {
+    let cases: Vec<(u32, str)> = [(1, "committed"), (20, "54000")]
+    for (locks, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            live_start(world)?
+            let fences: Vec<HeldFence> = []
+            for second in 0..locks {
+                let _ = fencing_do([fencing_entry(second, FENCING_EXCLUSIVE)])
+                fences.push(fencing_held(second, FENCING_EXCLUSIVE, FENCING_NONE))
+            }
+            let t = ActiveTxn.begin(renewals, Settings { limits: Limits { bytes: 2_000 }, ..Settings {} })
+            errdefer ActiveTxn.roll_back(move t)
+            live_write(mut t, "a", "1")?
+            t.fence_locks(fencing_holder(1), fences)
+            std.test.assert_eq_str("$locks locks", live_end(move t), wanted)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FencingMeeting {
+    RemovedFirst
+    RemovedBetween
+    CommittedFirst
+    Racing
+}
+
+@derive(Eq, Show)
+priv struct FencingCase {
+    meeting: FencingMeeting
+    held: storage.LockModes
+    kept: storage.LockModes
+    write_after_ms: u64
+    commit_after_ms: u64
+    remove_after_ms: u64
+    take_after_ms: u64
+    faults: Vec<storage.SimFault>
+    schedule: u64
+}
+
+@derive(Eq, Show)
+priv struct FencingOutcome {
+    wrote: str
+    told: str
+    removed_at: Option<i64>
+    landed: Vec<i64>
+    has_data: bool
+    has_entry: bool
+    conflicts: u64
+}
+
+priv struct FencingLog {
+    has_view: bool = false
+    is_ended: bool = false
+    removed_at: Option<i64> = .None
+    wrote: str = ""
+    told: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum FencingMoment { View, Removal, End }
+
+priv fn fencing_await(log: std.sync.Shared<std.sync.Mutex<FencingLog>>, moment: FencingMoment)
+    needs { std.sys.Clock }
+{
+    for _ in 0..FENCING_MOST_LOOKS {
+        let has_come = log.with_mutex { mut held =>
+            match moment {
+                .View => held.has_view,
+                .Removal => held.removed_at is .Some(_),
+                .End => held.is_ended,
+            }
+        }
+        if has_come { break }
+        live_sleep(1)
+    }
+}
+
+priv fn fencing_draw_fault(mut tape: std.Tape) -> storage.SimCommitFault {
+    match tape.pick(8) {
+        0 | 1 | 2 => .UnknownButDone,
+        3 | 4 => .TimedOutThenDone(0),
+        5 => .TimedOutThenDone(FENCING_LATE_NS),
+        6 => .UnknownAndLost,
+        _ => .TimedOutAndLost,
+    }
+}
+
+priv fn fencing_draw_meeting(mut tape: std.Tape, has_unknown: bool) -> FencingMeeting {
+    let drawn = tape.pick(8)
+    if has_unknown {
+        match drawn {
+            5 | 6 => .RemovedBetween,
+            7 => .Racing,
+            _ => .CommittedFirst,
+        }
+    } else {
+        match drawn {
+            0 | 1 | 2 => .RemovedFirst,
+            3 | 4 | 5 => .RemovedBetween,
+            6 => .CommittedFirst,
+            _ => .Racing,
+        }
+    }
+}
+
+priv fn fencing_draw(mut tape: std.Tape, has_unknown: bool) -> FencingCase {
+    let meeting = fencing_draw_meeting(mut tape, has_unknown)
+    let held = match tape.pick(3) {
+        0 => FENCING_SHARED,
+        1 => FENCING_EXCLUSIVE,
+        _ => FENCING_BOTH,
+    }
+    let kept = storage.LockModes { shared: held.shared && tape.bool(), exclusive: held.exclusive && tape.bool() }
+    let write_after_ms = tape.pick(8)
+    let commit_after_ms = tape.pick(8)
+    let remove_after_ms = tape.pick(16)
+    let take_after_ms = tape.pick(8)
+    let faults: Vec<storage.SimFault> = []
+    for _ in 0..tape.pick(FENCING_MOST_SLOW) {
+        let server = tape.pick(2)
+        let operation = tape.pick(FENCING_OPERATIONS)
+        let by_ns = (1 + tape.pick(20)) * TXN_MILLISECOND
+        if tape.bool() {
+            faults.push(.SlowRequest { server, operation, by_ns })
+        } else {
+            faults.push(.SlowAnswer { server, operation, by_ns })
+        }
+    }
+    if has_unknown { faults.push(.FailedCommit { server: 0, commit: 0, how: fencing_draw_fault(mut tape) }) }
+    let schedule = tape.draw<u64>()
+    FencingCase {
+        meeting, held, kept, write_after_ms, commit_after_ms, remove_after_ms, take_after_ms, faults, schedule,
+    }
+}
+
+priv fn fencing_session(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<FencingLog>>,
+    renewals: Renewals,
+    c: FencingCase,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    if c.meeting is .RemovedFirst { fencing_await(log, .Removal) }
+    live_sleep(c.write_after_ms.to_i64())
+    let t = ActiveTxn.begin(renewals, Settings { store_timeout_ms: FENCING_TIMEOUT_MS, ..Settings {} })
+    let wrote = live_write_code(mut t, "a")
+    log.with_mutex { mut held =>
+        held.wrote = wrote.clone()
+        held.has_view = true
+    }
+    if c.meeting is .RemovedBetween { fencing_await(log, .Removal) }
+    live_sleep(c.commit_after_ms.to_i64())
+    t.fence_locks(fencing_holder(1), [fencing_held(1, c.held, c.kept)])
+    let end = t.commit()
+    log.with_mutex { mut held => held.is_ended = true }
+    live_sleep(FENCING_SETTLE_MS)
+    let told = provide { storage.SimKvStore(world, FENCING_RESOLVER) } { live_resolve(move end, 10_000) }
+    log.with_mutex { mut held => held.told = told.clone() }
+}
+
+priv fn fencing_remover(log: std.sync.Shared<std.sync.Mutex<FencingLog>>, c: FencingCase)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    if c.meeting is .RemovedBetween { fencing_await(log, .View) }
+    if c.meeting is .CommittedFirst { fencing_await(log, .End) }
+    live_sleep(c.remove_after_ms.to_i64())
+    let removed_at = fencing_do([fencing_gone(1)])
+    log.with_mutex { mut held => held.removed_at = .Some(removed_at) }
+    live_sleep(c.take_after_ms.to_i64())
+    let taken = storage.lock_owner_key(fencing_name(1), fencing_holder(2))
+    let _ = fencing_do([fencing_put(taken, fencing_value(FENCING_EXCLUSIVE))])
+    let _ = fencing_do([fencing_put("b", "2")])
+}
+
+priv fn fencing_act(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<FencingLog>>,
+    renewals: Renewals,
+    c: FencingCase,
+    actor: u64,
+) -> bool
+    needs { std.sys.Clock }
+{
+    if actor == 0 {
+        provide { storage.SimKvStore(world, 0) } {
+            provide { LiveRandom } { fencing_session(world, log, renewals, c) }
+        }
+    } else {
+        provide { storage.SimKvStore(world, FENCING_OTHER) } { fencing_remover(log, c) }
+    }
+    true
+}
+
+priv fn fencing_run(c: FencingCase) -> FencingOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.fiber_seed(c.schedule)
+    let limits = storage.SimLimits { request_ns: 1_000_000, answer_ns: 1_000_000, idle_batch_ns: 1_000_000 }
+    let world = storage.sim_world(limits, storage.SimPlan { faults: c.faults.clone() })
+    defer std.sync.Shared.release_mutex(move world)
+    let log = std.sync.Shared.new_mutex<FencingLog>(FencingLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { storage.SimKvStore(world, FENCING_LOADER) } {
+        let _ = fencing_do([
+            fencing_put(storage.format_version_key(), storage.format_version_value()), fencing_entry(1, c.held),
+        ])
+    }
+    let _ = std.tasks.for_n_bounded(2, 2, |actor: u64| -> bool { fencing_act(world, log, renewals, c, actor) })
+    let landed: Vec<i64> = []
+    for landing in world.with_mutex({ mut w => w.landings() }) {
+        if landing.server == 0 { landed.push(landing.commit.version) }
+    }
+    let has_data = live_stored(world, "a").is_some()
+    let has_entry = live_stored(world, fencing_key(1)).is_some()
+    let conflicts = world.with_mutex { mut w => w.counts().conflicts }
+    log.with_mutex { mut held =>
+        FencingOutcome {
+            wrote: held.wrote.clone(),
+            told: held.told.clone(),
+            removed_at: held.removed_at,
+            landed: landed.clone(),
+            has_data,
+            has_entry,
+            conflicts,
+        }
+    }
+}
+
+priv fn fencing_judge(c: FencingCase, has_unknown: bool, o: FencingOutcome) -> str {
+    let .Some(removed_at) = o.removed_at else { return "the entry was never removed" }
+    if o.wrote != "fine" { return "the write ended with ${o.wrote}" }
+    if o.landed.any({ version => version > removed_at }) {
+        return "a write of the session stands behind the removal of its lock"
+    }
+    if o.has_entry { return "the removed entry is back" }
+    let ends: Vec<str> = ["committed", "57P01", "Committed", "NotCommitted"]
+    if !ends.contains(o.told) { return "the commit ended with ${o.told}" }
+    let is_landed = o.told == "committed" || o.told == "Committed"
+    if o.has_data != is_landed { return "the commit ended with ${o.told}, and its write is there: ${o.has_data}" }
+    let refused_at_commit = if has_unknown { "NotCommitted" } else { "57P01" }
+    let is_expected = match c.meeting {
+        .RemovedFirst => o.told == "57P01",
+        .RemovedBetween => o.told == refused_at_commit,
+        .CommittedFirst => o.told != "57P01",
+        .Racing => true,
+    }
+    if !is_expected { return "in the case ${c.meeting} the commit ended with ${o.told}" }
+    ""
+}
+
+priv fn fencing_reach(mut reached: verify.ReachTracker, has_unknown: bool, o: FencingOutcome) {
+    if has_unknown {
+        let _ = reached.sometimes(FENCING_LANDED, o.told == "Committed")
+        let _ = reached.sometimes(FENCING_LOST, o.told == "NotCommitted")
+    } else {
+        let _ = reached.sometimes(FENCING_BY_READ, o.told == "57P01" && o.conflicts == 0)
+        let _ = reached.sometimes(FENCING_BY_CONFLICT, o.told == "57P01" && o.conflicts > 0)
+    }
+}
+
+priv fn fencing_property(has_unknown: bool, seed: u64) needs { std.test.Asserts } {
+    let reached = verify.ReachTracker.new()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        std.test.assert_msg(simulated_has_fibers(), "without fibers no removal overlaps the commit")
+        verify.property(name: "the fence of a commit", seed: seed, trials: FENCING_TRIALS) { mut tape =>
+            let c = fencing_draw(mut tape, has_unknown)
+            let outcome = fencing_run(c)
+            fencing_reach(mut reached, has_unknown, outcome)
+            let problem = fencing_judge(c, has_unknown, outcome)
+            if problem != "" {
+                tape.show("problem", problem)
+                tape.show("case", c)
+                tape.show("outcome", outcome)
+            }
+            problem == ""
+        }
+    }
+    reached.assert_all()
+}
+
+@tag("simulation")
+test "a commit with a fence lands before the removal of its lock or is refused" {
+    fencing_property(false, FENCING_KNOWN_SEED)
+}
+
+@tag("simulation")
+test "an unknown commit with a fence never lands behind the removal of its lock" {
+    fencing_property(true, FENCING_UNKNOWN_SEED)
+}

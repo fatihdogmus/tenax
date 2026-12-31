@@ -19,6 +19,11 @@ Problems with the Blood language, its compiler, library or tools that made us wr
   `BLOOD_TOOLCHAIN_ACTIVE=1` from the `blood test` that switched. `testkit/architecture_tests.blood` then fails with an error of the other version. Smallest program: a
   test that runs `blood --version`, in a workspace that pins another version than the default one. Instead, make the pinned version the default one, or put
   its folder first in `PATH`.
+* **In the interpreter, a value that `Shared.with_mutex` has lent stays in memory until the test ends,** also after `release_mutex`. `with_mutex` takes the
+  address of the value's slot, the collector keeps every cell whose address was taken (`exposed` in `compiler/eval/value/gc.blood`), and `release_mutex` does not
+  empty the slot. This is read from Blood's source, not measured alone: simulations that make a world in every trial ended with `VM byte cap spent (67108864)`, but
+  they had other costs too. Smallest program, not tried yet: a test that repeats `Shared.new_mutex` with a large `Vec`, one `with_mutex` and `release_mutex`.
+  Instead, `storage.release_sim_world` in `pkg/storage/sim/sim_world.blood` puts an empty world in place of the used one before it releases it.
 
 ## Reported
 

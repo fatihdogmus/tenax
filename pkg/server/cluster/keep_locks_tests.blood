@@ -1,0 +1,458 @@
+namespace server
+
+priv const LOCKTASK_DATABASE: u32 = 5
+priv const LOCKTASK_OURS: u16 = 1
+priv const LOCKTASK_THEIRS: u16 = 2
+priv const LOCKTASK_STRANGER: u64 = 1_000
+priv const LOCKTASK_SESSIONS: u64 = 1
+priv const LOCKTASK_PATIENT: u64 = 1_000_000_000_000
+
+priv struct StagedLockTask {
+    keeper: LockKeeper
+    gate: FormatGate
+    watchers: Vec<storage.Watcher>
+}
+
+priv fn staged_lock_task(sizes: ClusterSizes) -> StagedLockTask {
+    StagedLockTask { keeper: LockKeeper.new(sizes), gate: open_gate(), watchers: Vec.new_linear<storage.Watcher>() }
+}
+
+priv fn release_lock_task(move task: StagedLockTask) needs { storage.KvStore } {
+    let StagedLockTask { watchers, .. } = move task
+    for watcher in move watchers { storage.KvStore.close_watcher(move watcher) }
+}
+
+priv fn locktask_works(mut task: StagedLockTask, desk: LockDesk, time: u64) -> LockTurn
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let until = std.sys.Clock.now() + time
+    let last: LockTurn = .GoOn
+    while last is .GoOn && std.sys.Clock.now() < until {
+        last = task.keeper.take_turn(task.gate, desk, mut task.watchers)
+    }
+    last
+}
+
+priv fn locktask_seat(session: u64) -> txn.LockSeat {
+    let is_theirs = session >= LOCKTASK_STRANGER
+    let start_id: [u8; 16] = if is_theirs { CLUSTER_THEIRS } else { CLUSTER_OURS }
+    let server = if is_theirs { LOCKTASK_THEIRS } else { LOCKTASK_OURS }
+    txn.LockSeat { holder: storage.LockHolder { start_id, session }, server }
+}
+
+priv fn locktask_name(lock: u64) -> storage.LockName { storage.LockName.of_int8(LOCKTASK_DATABASE, lock.to_i64()) }
+
+priv fn locktask_link(session: u64, lock: u64) -> txn.LockLink {
+    let seat = locktask_seat(session)
+    txn.LockLink { holder: seat.holder, server: seat.server, name: locktask_name(lock), mode: .Exclusive }
+}
+
+priv fn locktask_start(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>) needs { std.sys.Clock } fails { storage.KvError } {
+    provide { storage.SimKvStore(world, CLUSTER_STARTER) } {
+        put_raw(storage.format_version_key(), storage.format_version_value())?
+        put_raw(storage.server_key(LOCKTASK_OURS), storage.server_record_value(CLUSTER_OURS, 1))?
+        put_raw(storage.server_key(LOCKTASK_THEIRS), storage.server_record_value(CLUSTER_THEIRS, 1))?
+    }
+}
+
+priv fn locktask_loses_record(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, server: u16)
+    needs { std.sys.Clock }
+    fails { storage.KvError }
+{
+    provide { storage.SimKvStore(world, CLUSTER_STARTER) } {
+        let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+        storage.KvStore.clear(tx, storage.server_key(server))
+        commit_cluster(move tx)?
+    }
+}
+
+priv fn locktask_takes(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, session: u64, lock: u64) -> txn.LockAnswer
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    provide { storage.SimKvStore(world, LOCKTASK_SESSIONS) } {
+        let circle: Vec<txn.LockLink> = []
+        let none = storage.LockModes {}
+        txn.take_lock(locktask_seat(session), locktask_name(lock), .Exclusive, none, true, mut circle, txn.Settings {})?
+    }
+}
+
+priv fn locktask_leaves(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, session: u64, lock: u64)
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    provide { storage.SimKvStore(world, LOCKTASK_SESSIONS) } {
+        txn.leave_lock(locktask_seat(session).holder, locktask_name(lock), storage.LockModes {}, txn.Settings {})?
+    }
+}
+
+priv fn locktask_watch(session: u64, lock: u64, number: u64, deadlock_timeout: u64) -> LockWatch needs { std.sys.Clock } {
+    LockWatch {
+        client: session,
+        number,
+        seat: locktask_seat(session),
+        name: locktask_name(lock),
+        mode: .Exclusive,
+        held: storage.LockModes {},
+        deadlock_timeout,
+        since: std.sys.Clock.now(),
+    }
+}
+
+priv fn locktask_release(session: u64, lock: u64) -> txn.LeftLock {
+    .Release { holder: locktask_seat(session).holder, name: locktask_name(lock) }
+}
+
+priv fn locktask_told(session: u64, number: u64, end: txn.LockWaitEnd) -> str {
+    shown_news(.LockWaitEnded { client: session, number, end: end.clone() })
+}
+
+priv fn locktask_owns(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, session: u64, lock: u64) -> bool {
+    stored_value(world, storage.lock_owner_key(locktask_name(lock), locktask_seat(session).holder)) is .Some(_)
+}
+
+priv fn locktask_stands_in_line(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, session: u64) -> bool {
+    stored_value(world, storage.lock_wait_key(locktask_seat(session).holder)) is .Some(_)
+}
+
+priv fn locktask_opens(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    desk: LockDesk,
+    holder: u64,
+    waiter: u64,
+    deadlock_timeout: u64,
+) needs { std.sys.Clock, std.test.Asserts } fails { storage.KvError, txn.Error } {
+    locktask_start(world)?
+    std.test.assert_msg(locktask_takes(world, holder, 1)? is .Granted, "the first session does not get the lock")
+    std.test.assert_msg(locktask_takes(world, waiter, 1)? is .Waits(_), "the second session does not wait")
+    desk.await_lock(locktask_watch(waiter, 1, 1, deadlock_timeout))
+}
+
+priv layer LosesChanges: storage.KvStore needs { storage.KvStore, std.sys.Clock } {
+    fn wait_change(_watcher: storage.Watcher, timeout_ms: u32) -> Option<storage.Change> {
+        std.sys.Clock.sleep(std.time.nanos(timeout_ms.to_u64() * MILLISECOND))
+        .None
+    }
+    ..
+}
+
+priv layer TakesBackAtBegin(desk: LockDesk, client: u64, number: u64): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        desk.stop_awaiting(client, number)
+        storage.KvStore.begin(options)?
+    }
+    ..
+}
+
+test "sessions are told at once when their locks are granted, however many wait" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+        let task = staged_lock_task(ClusterSizes { lock_waits_watched_at_once: 2, ..ClusterSizes {} })
+        defer release_lock_task(move task)
+        locktask_start(world)?
+        for lock in 1..=5u64 {
+            assert locktask_takes(world, LOCKTASK_STRANGER, lock)? is .Granted
+            assert locktask_takes(world, lock, lock)? is .Waits(_)
+            desk.await_lock(locktask_watch(lock, lock, 1, LOCKTASK_PATIENT))
+        }
+        assert locktask_works(mut task, desk, SECOND) is .GoOn
+        assert take_told(told).is_empty()
+        for lock in 1..=5u64 {
+            locktask_leaves(world, LOCKTASK_STRANGER, lock)?
+            let _ = locktask_works(mut task, desk, 100 * MILLISECOND)
+            std.test.assert_eq("told of lock $lock", take_told(told), [locktask_told(lock, 1, .Granted)])
+        }
+    }
+}
+
+test "a grant between two looks is found without news, and when no watch can be had" {
+    for open_watchers in [1_000u64, 0] {
+        let world = storage.sim_world(storage.SimLimits { open_watchers, ..storage.SimLimits {} }, storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let desk = LockDesk.new()
+        defer LockDesk.release(move desk)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+            let task = staged_lock_task(ClusterSizes {})
+            defer release_lock_task(move task)
+            locktask_opens(world, desk, LOCKTASK_STRANGER, 1, LOCKTASK_PATIENT)?
+            provide { LosesChanges } {
+                let _ = locktask_works(mut task, desk, SECOND)
+                locktask_leaves(world, LOCKTASK_STRANGER, 1)?
+                let _ = locktask_works(mut task, desk, 6 * SECOND)
+            }
+            assert take_told(told).contains(locktask_told(1, 1, .Granted))
+        }
+    }
+}
+
+test "the end of a wait is told again until the session has taken its question back" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+        let task = staged_lock_task(ClusterSizes {})
+        defer release_lock_task(move task)
+        locktask_opens(world, desk, LOCKTASK_STRANGER, 1, LOCKTASK_PATIENT)?
+        locktask_leaves(world, LOCKTASK_STRANGER, 1)?
+        let granted = locktask_told(1, 1, .Granted)
+        let _ = locktask_works(mut task, desk, SECOND)
+        std.test.assert_eq("told at once", take_told(told), [granted.clone()])
+        let _ = locktask_works(mut task, desk, 7 * SECOND)
+        std.test.assert_eq("told again", take_told(told), [granted.clone()])
+        desk.stop_awaiting(1, 7)
+        let _ = locktask_works(mut task, desk, 7 * SECOND)
+        assert !take_told(told).is_empty()
+        desk.stop_awaiting(1, 1)
+        assert locktask_works(mut task, desk, 7 * SECOND) is .Idle
+        assert take_told(told).is_empty()
+        assert locktask_owns(world, 1, 1)
+    }
+}
+
+test "a session whose wait was taken back while the task looked or searched is told nothing" {
+    for has_circle in [false, true] {
+        let world = cluster_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let desk = LockDesk.new()
+        defer LockDesk.release(move desk)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+            let task = staged_lock_task(ClusterSizes {})
+            defer release_lock_task(move task)
+            locktask_opens(world, desk, LOCKTASK_STRANGER, 1, SECOND)?
+            if has_circle {
+                assert locktask_takes(world, 1, 2)? is .Granted
+                assert locktask_takes(world, LOCKTASK_STRANGER, 2)? is .Waits(_)
+            }
+            let _ = locktask_works(mut task, desk, 900 * MILLISECOND)
+            if !has_circle { locktask_leaves(world, LOCKTASK_STRANGER, 1)? }
+            let end = provide { TakesBackAtBegin(desk, 1, 1) } { locktask_works(mut task, desk, 7 * SECOND) }
+            assert end is .Idle
+            assert take_told(told).is_empty()
+            assert !locktask_stands_in_line(world, 1)
+        }
+    }
+}
+
+test "a circle is searched when `deadlock_timeout` is over, found once, and told again, also if its search does not know its end" {
+    for is_unknown in [false, true] {
+        let faults: Vec<storage.SimFault> = if is_unknown {
+            [.FailedCommit { server: 0, commit: 0, how: .UnknownButDone }]
+        } else {
+            []
+        }
+        let world = cluster_world(faults)
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let desk = LockDesk.new()
+        defer LockDesk.release(move desk)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+            let task = staged_lock_task(ClusterSizes {})
+            defer release_lock_task(move task)
+            locktask_opens(world, desk, LOCKTASK_STRANGER, 1, SECOND)?
+            assert locktask_takes(world, 1, 2)? is .Granted
+            assert locktask_takes(world, LOCKTASK_STRANGER, 2)? is .Waits(_)
+            let _ = locktask_works(mut task, desk, 900 * MILLISECOND)
+            assert take_told(told).is_empty() && locktask_stands_in_line(world, 1)
+            let circle: Vec<txn.LockLink> = [locktask_link(1, 1), locktask_link(LOCKTASK_STRANGER, 2)]
+            let deadlock = locktask_told(1, 1, .Deadlock { circle })
+            let _ = locktask_works(mut task, desk, SECOND)
+            let first = take_told(told)
+            assert !first.is_empty() && first[first.len() - 1] == deadlock
+            assert !first.contains(locktask_told(1, 1, .Lost))
+            assert !locktask_stands_in_line(world, 1)
+            let _ = locktask_works(mut task, desk, 7 * SECOND)
+            std.test.assert_eq("told again", take_told(told), [deadlock.clone()])
+        }
+    }
+}
+
+test "a store that fails for a while delays the end of a wait and does not lose it" {
+    let world = cluster_world([.Cut { server: 0, direction: .Requests, from_ns: SECOND, for_ns: 20 * SECOND }])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+        let task = staged_lock_task(ClusterSizes {})
+        defer release_lock_task(move task)
+        locktask_opens(world, desk, LOCKTASK_STRANGER, 1, 2 * SECOND)?
+        let _ = locktask_works(mut task, desk, 2 * SECOND)
+        locktask_leaves(world, LOCKTASK_STRANGER, 1)?
+        let _ = locktask_works(mut task, desk, 10 * SECOND)
+        let granted = locktask_told(1, 1, .Granted)
+        let while_cut = take_told(told)
+        assert !while_cut.is_empty() && !while_cut.contains(granted)
+        let _ = locktask_works(mut task, desk, 16 * SECOND)
+        assert take_told(told).contains(granted)
+    }
+}
+
+test "a dead server that holds the lock is passed, although nobody tells of its death" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+        let task = staged_lock_task(ClusterSizes {})
+        defer release_lock_task(move task)
+        locktask_opens(world, desk, LOCKTASK_STRANGER, 1, LOCKTASK_PATIENT)?
+        let _ = locktask_works(mut task, desk, SECOND)
+        locktask_loses_record(world, LOCKTASK_THEIRS)?
+        let _ = locktask_works(mut task, desk, 6 * SECOND)
+        std.test.assert_eq("told", take_told(told), [locktask_told(1, 1, .Granted)])
+        assert !locktask_owns(world, LOCKTASK_STRANGER, 1)
+    }
+}
+
+test "a release is repeated until it succeeds, also when the number of the server is lost" {
+    for has_lost_number in [false, true] {
+        let world = cluster_world([
+            .FailedCommit { server: 0, commit: 0, how: .UnknownAndLost }, .FailedCommit { server: 0, commit: 1, how: .UnknownAndLost },
+        ])
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let desk = LockDesk.new()
+        defer LockDesk.release(move desk)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+            let task = staged_lock_task(ClusterSizes {})
+            defer release_lock_task(move task)
+            locktask_start(world)?
+            assert locktask_takes(world, 1, 1)? is .Granted
+            assert locktask_takes(world, LOCKTASK_STRANGER, 1)? is .Waits(_)
+            if has_lost_number { locktask_loses_record(world, LOCKTASK_OURS)? }
+            desk.finish_locks([locktask_release(1, 1)])
+            assert locktask_works(mut task, desk, 1_500 * MILLISECOND) is .GoOn
+            assert locktask_owns(world, 1, 1)
+            assert take_told(told).len() == 2
+            assert locktask_works(mut task, desk, SECOND) is .Idle
+            assert !locktask_owns(world, 1, 1)
+            assert locktask_owns(world, LOCKTASK_STRANGER, 1)
+        }
+    }
+}
+
+test "a task that has nothing to do reads nothing, passes no time and keeps no watcher" {
+    let world = storage.sim_world(storage.SimLimits { open_watchers: 1, ..storage.SimLimits {} }, storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    let told = told_lines()
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+        let task = staged_lock_task(ClusterSizes {})
+        defer release_lock_task(move task)
+        let began = std.sys.Clock.now()
+        assert locktask_works(mut task, desk, SECOND) is .Idle
+        assert std.sys.Clock.now() == began
+        locktask_opens(world, desk, LOCKTASK_STRANGER, 1, SECOND)?
+        assert locktask_works(mut task, desk, SECOND) is .GoOn
+        desk.stop_awaiting(1, 1)
+        assert locktask_works(mut task, desk, SECOND) is .Idle
+        let free = storage.KvStore.open_watcher()?
+        storage.KvStore.close_watcher(move free)
+    }
+}
+
+test "a closed task finishes the releases that it has, and gives up when its patience is over" {
+    for is_cut in [false, true] {
+        let faults: Vec<storage.SimFault> = if is_cut {
+            [.Cut { server: 0, direction: .Requests, from_ns: 0, for_ns: 100 * SECOND }]
+        } else {
+            []
+        }
+        let world = cluster_world(faults)
+        defer std.sync.Shared.release_mutex(move world)
+        let told = told_lines()
+        defer std.sync.Shared.release_mutex(move told)
+        let desk = LockDesk.new()
+        defer LockDesk.release(move desk)
+        provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ToldList(told), ClusterRandom(1) } {
+            let task = staged_lock_task(ClusterSizes {})
+            defer release_lock_task(move task)
+            locktask_opens(world, desk, 1, 2, SECOND)?
+            desk.finish_locks([locktask_release(1, 1)])
+            desk.close()
+            let began = std.sys.Clock.now()
+            assert locktask_works(mut task, desk, 10 * SECOND) is .Over
+            assert locktask_owns(world, 1, 1) == is_cut
+            let sizes = ClusterSizes {}
+            assert std.sys.Clock.now() - began <= sizes.give_up_for + sizes.store_timeout_ms.to_u64() * MILLISECOND
+        }
+    }
+}
+
+priv fn wait_beside_lock_task(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, desk: LockDesk)
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+    desk.await_lock(locktask_watch(1, 1, 1, LOCKTASK_PATIENT))
+    std.sys.Clock.sleep(std.time.nanos(SECOND))
+    locktask_leaves(world, LOCKTASK_STRANGER, 1)?
+    std.sys.Clock.sleep(std.time.nanos(SECOND))
+    desk.stop_awaiting(1, 1)
+    std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+    desk.finish_locks([locktask_release(1, 1)])
+    std.sys.Clock.sleep(std.time.nanos(SECOND))
+}
+
+priv fn run_lock_task(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    told: std.sync.Shared<std.sync.Mutex<Vec<ToldNews>>>,
+    desk: LockDesk,
+    task: u64,
+) -> bool
+    needs { std.sys.Clock }
+{
+    if task == 0 {
+        provide { storage.SimKvStore(world, 0) } {
+            provide { ToldAt(told), ClusterRandom(1) } { keep_locks(ClusterSizes {}, open_gate(), desk) }
+        }
+        return true
+    }
+    let has_waited = (try wait_beside_lock_task(world, desk)).is_ok()
+    desk.close()
+    has_waited
+}
+
+@tag("simulation")
+test "the task sleeps until it is needed, and ends when its desk is closed" {
+    let world = cluster_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let told = std.sync.Shared.new_mutex<Vec<ToldNews>>([])
+    defer std.sync.Shared.release_mutex(move told)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, storage.SimKvStore(world, 0) } {
+        check_cluster_fibers()
+        locktask_start(world)?
+        assert locktask_takes(world, LOCKTASK_STRANGER, 1)? is .Granted
+        assert locktask_takes(world, 1, 1)? is .Waits(_)
+        let began = std.sys.Clock.now()
+        let has_worked = std.tasks.for_n_bounded(2, 2, |task: u64| -> bool { run_lock_task(world, told, desk, task) })
+        assert has_worked[1]
+        assert std.sys.Clock.now() - began < 9 * SECOND + 200 * MILLISECOND
+        let news = told.with_mutex { mut all => std.mem.take(mut all) }
+        assert news.len() == 1
+        std.test.assert_eq_str("the news", shown_news(news[0].news), locktask_told(1, 1, .Granted))
+        assert news[0].at - began < 4 * SECOND + 200 * MILLISECOND
+        assert !locktask_owns(world, 1, 1)
+    }
+}
