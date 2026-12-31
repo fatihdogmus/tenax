@@ -348,7 +348,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), looked-up writes, locks and subqueries (`looked_up_writes.wire`, `looked_up_rows.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, and run `record-wire`. Read what it recorded before you
@@ -1132,6 +1132,7 @@ testkit/out/testkit prove --mistakes
 | `model_marker*.blood` | [Unknown commits](../docs/transactions.md#unknown-commits): the marker, the fence and the sweeper, wherever the original commit lands | `pkg/txn/commit/marker.blood` |
 | `model_foreign_key*.blood` | [Foreign keys](../docs/transactions.md#foreign-keys): no child without its parent, every answer fits the order of the commits, and nobody is refused without a reason | `pkg/txn/foreign_key.blood` |
 | `model_sequence*.blood` | [Sequences](../docs/transactions.md#sequences): no number twice between epoch changes, snapshots follow setval and ALTER, setval then nextval, altered sequences stay private, and nextval never conflicts | `pkg/txn/sequence.blood` |
+| `model_lock*.blood` | [Advisory locks](../docs/transactions.md#advisory-locks): no commit under a lock that its session has lost, whoever gets a lock sees what was committed under it, the line is in PostgreSQL's order, one session of each circle fails, and nobody waits for ever | `pkg/txn/locks/lock_rules.blood`, `pkg/txn/reads/snapshot.blood` |
 
 - The command prints one line for each configuration: `PROVED` with the number of states and steps, or the shortest run that breaks a rule. It also
   counts the states of situations that must occur, and fails if one never does. A run that reaches its limit of states counts as not proven.

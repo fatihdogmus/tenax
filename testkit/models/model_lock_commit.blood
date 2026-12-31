@@ -1,0 +1,330 @@
+namespace testkit
+
+const LOCK_MODES: [storage.LockMode; 2] = [.Exclusive, .Shared]
+const LOCK_ENDS: [LockEnd; 3] = [.Heard, .Unheard, .OnItsWay]
+
+priv fn lock_view_is_fresh(view: LockView) -> bool { !view.is_behind && !view.misses && !view.is_moved }
+
+priv fn lock_can_use_view(w: LockWorld, s: u8) -> bool {
+    lock_is_running(w, s) && w.clients[s].stage == .Viewing && !w.clients[s].snapshot.is_lost
+}
+
+priv fn lock_client_is_lost(x: LockClient) -> LockClient {
+    LockClient { snapshot: txn.Snapshot { version: 0, is_lost: true }, view: LockView {}, helper: .Absent, owes: .Nothing, ..x }
+}
+
+priv fn lock_renewal_is_refused(p: LockModel, x: LockClient) -> LockClient {
+    if x.owes == .AfterGrant && p.fault != .RefusedRenewalIgnored { return lock_client_is_lost(x) }
+    LockClient { owes: .Nothing, ..x }
+}
+
+priv fn lock_reads(p: LockModel, w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !p.views || p.first_only_reads && s != 0 { return .None }
+    if !lock_is_running(w, s) || x.phase != .Idle || x.owes != .Nothing { return .None }
+    if x.stage == .Fresh { return .Some(lock_with(w, s, LockClient { stage: .Viewing, ..x })) }
+    if x.stage != .Viewing || !x.view.misses || lock_is_none(lock_known(x)) { return .None }
+    let reading = x.snapshot
+    if reading.take_answer(0, false) != .Take { return .None }
+    .Some(lock_breaks(w, .SeesEarlierCommits))
+}
+
+priv fn lock_renews(p: LockModel, w: LockWorld, s: u8, end: LockEnd) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !lock_can_use_view(w, s) || !(x.phase is .Idle | .Waiting) || end == .OnItsWay { return .None }
+    if x.owes == .Nothing && (x.snapshot.is_stuck || lock_view_is_fresh(x.view)) { return .None }
+    let .Some(helper) = x.snapshot.send_helper() else {
+        if !x.snapshot.is_stuck || end == .Unheard { return .None }
+        return .Some(lock_with(w, s, lock_renewal_is_refused(p, x)))
+    }
+    if end == .Unheard {
+        if !p.lost_answers { return .None }
+        if p.fault != .UnknownRenewalIsEnough { return .Some(w.clone()) }
+        return .Some(lock_with(w, s, LockClient { owes: .Nothing, ..w.clients[s] }))
+    }
+    x.snapshot.take_helper_result(helper.id, if x.view.is_behind { .Refused } else { .Committed(1) })
+    x.snapshot.helpers = 0
+    if x.view.is_behind { return .Some(lock_with(w, s, lock_renewal_is_refused(p, x))) }
+    .Some(lock_with(w, s, LockClient { view: LockView {}, owes: .Nothing, ..x }))
+}
+
+priv fn lock_sends_helper(p: LockModel, w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !p.early_helpers || !lock_can_use_view(w, s) || !(x.phase is .Idle | .Waiting) || x.owes != .Nothing { return .None }
+    if x.snapshot.send_helper() is .None { return .None }
+    .Some(lock_with(w, s, LockClient { helper: .Out, ..x }))
+}
+
+priv fn lock_helper_lands(w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if x.helper != .Out { return .None }
+    let landed: LockHelper = if x.view.is_behind { .Refused } else { .Passed(LockView {}) }
+    .Some(lock_with(w, s, LockClient { helper: landed, ..x }))
+}
+
+priv fn lock_helper_is_heard(p: LockModel, w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !lock_can_use_view(w, s) { return .None }
+    let id = x.snapshot.helpers
+    match x.helper {
+        .Absent | .Out => return .None,
+        .Passed(view) => {
+            x.snapshot.take_helper_result(id, .Committed(1))
+            x.view = view
+            if p.fault == .EarlierHelperCounts && x.owes == .AfterGrant { x.owes = .Nothing }
+        },
+        .Refused => x.snapshot.take_helper_result(id, .Refused),
+    }
+    x.snapshot.helpers = 0
+    x.helper = .Absent
+    .Some(lock_with(w, s, x))
+}
+
+priv fn lock_txn_ends(x: LockClient, lets_go: bool) -> LockClient {
+    LockClient {
+        phase: if lets_go && !lock_is_none(x.guarded) { .Leaving } else { .Idle },
+        for_session: x.for_session,
+        was_removed: x.was_removed,
+        lost_to_another: x.lost_to_another,
+        late: x.late,
+        has_ghost: x.has_ghost,
+    }
+}
+
+priv fn lock_commit_lands(p: LockModel, w: LockWorld, s: u8) -> LockWorld {
+    let x = w.clients[s]
+    let known = lock_known(x)
+    let after = w.table
+    match txn.fence_lock(lock_entries(w.table).owner(lock_holder(s)), known, x.for_session) {
+        .Clear => after.owned[s] = storage.LockModes {},
+        .Rewrite(owner) => after.owned[s] = owner.modes,
+        .GoOn | .Refuse => (),
+    }
+    let n = lock_writes(p, w, after, s)
+    if x.was_removed || !txn.has_lock_modes(w.table.owned[s], known) { n = lock_breaks(n, .CommitsOnlyWhileHeld) }
+    if x.is_overtaken { n = lock_breaks(n, .EndsWithTheCommit) }
+    let committed_under = lock_union(known, x.guarded)
+    for other in 0..LOCK_SESSIONS {
+        if other == s { continue }
+        let y = lock_gets_behind(n.clients[other])
+        if lock_modes_clash(y.guarded, committed_under) { y.is_overtaken = true }
+        n.clients[other] = y
+    }
+    n
+}
+
+priv fn lock_releases_and_commits(p: LockModel, w: LockWorld, s: u8, has_read: bool) -> LockWorld {
+    let n = lock_leaves(p, w, s, w.clients[s].for_session)
+    let x = n.clients[s]
+    lock_with(n, s, LockClient { for_txn: storage.LockModes {}, stage: .Sent(has_read), snapshot: txn.Snapshot { version: 0 }, view: LockView {}, ..x })
+}
+
+priv fn lock_commits(p: LockModel, w: LockWorld, s: u8, end: LockEnd) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if p.first_only_reads && s == 0 { return .None }
+    if !lock_is_running(w, s) || x.phase != .Idle || x.owes != .Nothing { return .None }
+    if lock_is_none(lock_known(x)) || !(x.stage is .Fresh | .Viewing) || end != .Heard && !p.lost_answers { return .None }
+    let has_read = x.stage == .Viewing
+    let ending = x.snapshot
+    ending.note_write()
+    match ending.start_commit() {
+        .Wait | .NothingToSend => return .None,
+        .Lost => return if end == .Heard { .Some(lock_with(w, s, lock_txn_ends(x, true))) } else { .None },
+        .Send => (),
+    }
+    if x.view.is_behind { return if end == .Heard { .Some(lock_with(w, s, lock_txn_ends(x, true))) } else { .None } }
+    if p.fault == .ReleasesBeforeCommit && !lock_is_none(x.for_txn) {
+        return if end == .OnItsWay { .Some(lock_releases_and_commits(p, w, s, has_read)) } else { .None }
+    }
+    let fence = txn.fence_lock(lock_entries(w.table).owner(lock_holder(s)), lock_known(x), x.for_session)
+    let is_stopped = x.view.is_moved && lock_fence_is_declared(p)
+    let is_refused = fence == .Refuse && !(p.fault is .NoFence | .FenceDeclaredNotRead)
+    if is_stopped || is_refused {
+        if end != .Heard { return .None }
+        let n = lock_with(w, s, if is_stopped { lock_txn_ends(x, true) } else { lock_client_over(x, .Ending) })
+        return .Some(if x.was_removed { n } else { lock_breaks(n, .LostForAReason) })
+    }
+    let sent = LockClient { stage: .Sent(has_read), snapshot: txn.Snapshot { version: 0 }, view: LockView {}, ..x }
+    if end == .OnItsWay { return .Some(lock_with(w, s, sent)) }
+    let n = lock_commit_lands(p, w, s)
+    let landed = LockClient { stage: .Landed, late: n.clients[s].late, ..sent }
+    .Some(lock_with(n, s, if end == .Heard { lock_txn_ends(landed, false) } else { landed }))
+}
+
+priv fn lock_sent_commit_lands(p: LockModel, w: LockWorld, s: u8) -> Option<LockWorld> {
+    if !(w.clients[s].stage is .Sent(_)) { return .None }
+    let n = lock_commit_lands(p, w, s)
+    .Some(lock_with(n, s, LockClient { stage: .Landed, late: n.clients[s].late, ..w.clients[s] }))
+}
+
+priv fn lock_settles_commit(w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !lock_is_running(w, s) || x.phase != .Idle || x.stage is .Fresh | .Viewing { return .None }
+    .Some(lock_with(w, s, lock_txn_ends(x, x.stage != .Landed)))
+}
+
+priv fn lock_finishes(w: LockWorld, s: u8) -> Option<LockWorld> {
+    let x = w.clients[s]
+    if !lock_is_running(w, s) || x.phase != .Idle { return .None }
+    let has_transaction = x.stage == .Viewing || x.stage == .Fresh && !lock_is_none(x.guarded)
+    if has_transaction { .Some(lock_with(w, s, lock_txn_ends(x, true))) } else { .None }
+}
+
+priv fn lock_record_changes(p: LockModel, w: LockWorld, server: u8, now: LockServer) -> LockWorld {
+    let n = w.clone()
+    for s in 0..LOCK_SESSIONS {
+        let .Sent { wish, .. } = w.clients[s].late else { continue }
+        let entries = lock_entries(w.table)
+        let is_read = lock_settles_past_the_gone(mut entries, s, wish.mode, lock_records(w), lock_gone_check(p))
+        if is_read[server] || LOCK_HOMES[s] == server && p.fault != .OwnRecordNotRead { n.clients[s].late = .Absent }
+    }
+    n.servers[server] = now
+    n
+}
+
+priv fn lock_server_dies(w: LockWorld, server: u8) -> Option<LockWorld> {
+    let now: LockServer = match w.servers[server] {
+        .Up => .Dying,
+        .Unrecorded => .Dead,
+        .Dying | .Dead => return .None,
+    }
+    let n = w.clone()
+    n.servers[server] = now
+    for s in 0..LOCK_SESSIONS {
+        if LOCK_HOMES[s] == server { n.clients[s] = lock_client_over(w.clients[s], .Ended) }
+    }
+    .Some(n)
+}
+
+priv fn lock_is_tidied(p: LockModel, w: LockWorld) -> Option<LockWorld> {
+    let entries = lock_entries(w.table)
+    let records = lock_records(w)
+    entries.owners.retain({ owner => !lock_is_gone(records, owner.holder) })
+    entries.line.retain({ waiter => !lock_is_gone(records, waiter.holder) })
+    let n = lock_writes(p, w, lock_table(entries), LOCK_SESSIONS)
+    if n == w { .None } else { .Some(n) }
+}
+
+priv fn lock_leaves_something(w: LockWorld, s: u8) -> bool {
+    let x = w.clients[s]
+    if w.servers[LOCK_HOMES[s]] is .Dying | .Dead || x.has_ghost { return false }
+    match x.phase {
+        .Idle => lock_waits_in(w.table, s) || !txn.has_lock_modes(lock_known(x), w.table.owned[s]),
+        .Ended => lock_waits_in(w.table, s) || !lock_is_free_of(w.table, s),
+        .Taking | .Waiting | .Leaving | .Ending => false,
+    }
+}
+
+priv fn lock_forgets_the_past(w: LockWorld) -> LockWorld {
+    let n = w.clone()
+    for s in 0..LOCK_SESSIONS {
+        let x = w.clients[s]
+        if x.phase is .Ending | .Ended { n.clients[s] = lock_client_over(x, x.phase) }
+        if lock_is_none(lock_known(x)) { n.clients[s].was_removed = false }
+    }
+    n
+}
+
+priv fn next_lock_world(p: LockModel, w: LockWorld, act: LockAct) -> Option<LockWorld> {
+    match act {
+        .Take { s, wish, end } => lock_begins_to_take(p, w, s, wish, end),
+        .TakeAgain { s, end } => lock_takes_again(p, w, s, end),
+        .LandLate(s) => lock_late_take_lands(p, w, s),
+        .Look { s, end } => lock_looks(p, w, s, end),
+        .Unlock { s, mode } => lock_unlocks(w, s, mode),
+        .Cancel(s) => lock_is_cancelled(w, s),
+        .End(s) => lock_session_ends(w, s),
+        .Leave { s, end } => lock_lets_go(p, w, s, end),
+        .Read(s) => lock_reads(p, w, s),
+        .Renew { s, end } => lock_renews(p, w, s, end),
+        .SendHelper(s) => lock_sends_helper(p, w, s),
+        .HelperLands(s) => lock_helper_lands(w, s),
+        .HelperIsHeard(s) => lock_helper_is_heard(p, w, s),
+        .Commit { s, end } => lock_commits(p, w, s, end),
+        .LandCommit(s) => lock_sent_commit_lands(p, w, s),
+        .Settle(s) => lock_settles_commit(w, s),
+        .Finish(s) => lock_finishes(w, s),
+        .Rebirth(s) => lock_session_is_reborn(p, w, s),
+        .GhostLeaves(s) => lock_ghost_leaves(p, w, s),
+        .RemoveRecord(server) => match w.servers[server] {
+            .Up => .Some(lock_record_changes(p, w, server, .Unrecorded)),
+            .Dying => .Some(lock_record_changes(p, w, server, .Dead)),
+            .Unrecorded | .Dead => .None,
+        },
+        .TakeRecordBack(server) => if w.servers[server] == .Unrecorded { .Some(lock_record_changes(p, w, server, .Up)) } else { .None },
+        .Die(server) => lock_server_dies(w, server),
+        .Tidy => lock_is_tidied(p, w),
+    }
+}
+
+priv fn lock_wishes(p: LockModel) -> Vec<LockWish> {
+    let wishes: Vec<LockWish> = []
+    for mode in LOCK_MODES {
+        if mode == .Shared && !p.both_modes { continue }
+        for for_txn in [false, true] {
+            if for_txn && !p.txn_locks || !for_txn && !p.session_locks { continue }
+            wishes.push(LockWish { mode, for_txn, waits: true })
+            if p.tries { wishes.push(LockWish { mode, for_txn, waits: false }) }
+        }
+    }
+    wishes
+}
+
+impl verify.Model<LockWorld, LockAct> for LockModel {
+    fn init(_p: Self, mut out: Vec<LockWorld>) { out.push(LockWorld {}) }
+
+    fn actions(p: Self, w: LockWorld, mut out: Vec<LockAct>) {
+        for s in 0..p.sessions {
+            match w.clients[s].phase {
+                .Idle => {
+                    let wishes = lock_wishes(p)
+                    for wish in wishes {
+                        for end in LOCK_ENDS { out.push(.Take { s, wish, end }) }
+                    }
+                    for mode in LOCK_MODES { out.push(.Unlock { s, mode }) }
+                    for end in LOCK_ENDS { out.push(.Commit { s, end }) }
+                    out.push(.Read(s))
+                    out.push(.Settle(s))
+                    out.push(.Finish(s))
+                },
+                .Taking => { for end in LOCK_ENDS { out.push(.TakeAgain { s, end }) } },
+                .Waiting => { for end in LOCK_ENDS { out.push(.Look { s, end }) } },
+                .Leaving | .Ending => { for end in LOCK_ENDS { out.push(.Leave { s, end }) } },
+                .Ended => (),
+            }
+            if w.clients[s].stage == .Viewing {
+                for end in LOCK_ENDS { out.push(.Renew { s, end }) }
+                out.push(.SendHelper(s))
+                out.push(.HelperLands(s))
+                out.push(.HelperIsHeard(s))
+            }
+            out.push(.LandLate(s))
+            out.push(.LandCommit(s))
+            out.push(.Cancel(s))
+            out.push(.End(s))
+            out.push(.Rebirth(s))
+            out.push(.GhostLeaves(s))
+        }
+        for server in 0..p.failing_servers {
+            out.push(.RemoveRecord(server))
+            out.push(.TakeRecordBack(server))
+            out.push(.Die(server))
+        }
+        out.push(.Tidy)
+    }
+
+    fn step(p: Self, w: LockWorld, act: LockAct) -> Option<LockWorld> {
+        let .Some(next) = next_lock_world(p, w, act) else { return .None }
+        .Some(lock_forgets_the_past(next))
+    }
+
+    fn check(p: Self, w: LockWorld, mut broken: Vec<verify.FailureId>) {
+        if w.wrong is .Broken(rule) { broken.push(lock_broken(rule)) }
+        if lock_has_two_masters(w.table) { broken.push(lock_broken(.NoTwoMasters)) }
+        for s in 0..p.sessions {
+            if lock_leaves_something(w, s) { broken.push(lock_broken(.LeavesNothing)) }
+        }
+    }
+}
+
+priv fn lock_broken(rule: LockRule) -> verify.FailureId { verify.FailureId.invariant(rule.text(), .Custom("broken")) }
