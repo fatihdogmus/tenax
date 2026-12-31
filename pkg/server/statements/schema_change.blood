@@ -16,7 +16,7 @@ priv fn is_schema_change(body: parser.StatementBody) -> bool {
         | .CreateRange(_) | .CreateFunction(_) | .CreateOpClass(_) | .CreateSequence(_) | .AlterSequence(_)
         | .Drop(_) | .Truncate(_) | .AlterTable(_) | .RenameColumn(_) | .RenameConstraint(_) | .RenameTable(_)
         | .RenameIndex(_) | .RenameSequence(_) | .SetTableSchema(_) | .SetSequenceSchema(_)
-        | .CreateView(_) | .RenameView(_) | .SetViewSchema(_)
+        | .CreateView(_) | .RenameView(_) | .SetViewSchema(_) | .Comment(_)
 }
 
 priv fn change_tag(body: parser.StatementBody) -> str {
@@ -55,6 +55,7 @@ priv fn change_tag(body: parser.StatementBody) -> str {
         .RenameColumn(wanted) => if wanted.is_view { "ALTER VIEW" } else { "ALTER TABLE" },
         .RenameConstraint(_) => "ALTER TABLE",
         .RenameTable(_) | .SetTableSchema(_) => "ALTER TABLE",
+        .Comment(_) => "COMMENT",
         _ => "",
     }
 }
@@ -211,6 +212,10 @@ priv fn apply_schema_change(
         },
         .AlterTable(wanted) => {
             alter_table(mut b, mut lent, wanted)?
+            .None
+        },
+        .Comment(wanted) => {
+            run_comment(mut b, mut lent, command, wanted)?
             .None
         },
         _ => .None,
@@ -389,13 +394,20 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         fail answer
     }
     let _ = toast_options(wanted.options)?
-    if key is .Some(found) { make_key(mut lent, oids, command, table, oid, found)? }
-    make_table_indexes(mut lent, oids, command, oid, indexes)?
+    let primary_comment: Option<TableIndexMade> = .None
+    if key is .Some(found) {
+        let made = make_key(mut lent, oids, command, table, oid, found.clone())?
+        primary_comment = .Some(TableIndexMade { oid: made, comment_of: found.comment_of })
+    }
+    let index_comments = make_table_indexes(mut lent, oids, command, oid, indexes)?
     if !foreign_keys.is_empty() {
         let child = created_table(mut lent, oid, schema)?
         let fk_around = surroundings(b)?
         add_foreign_keys(mut lent, oids, command, child, foreign_keys, fk_around, facts)?
     }
+    copy_like_comments(
+        mut lent, command, oid, place.is_temporary, sources, primary_comment, index_comments,
+    )?
 }
 
 priv fn found_parents(
@@ -494,7 +506,7 @@ priv fn make_key(
     table: catalog.NewTable,
     oid: u32,
     key: binder.NewKey,
-) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+) -> u32 needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
     let name = key_name(mut lent, table, key.name)?
     let index = catalog.NewIndex {
         table: oid,
@@ -504,7 +516,93 @@ priv fn make_key(
         is_primary: true,
         is_constraint: false,
     }
-    let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+    let made = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+    made
+}
+
+priv struct PendingLikeComment {
+    objoid: u32
+    classoid: u32
+    objsubid: i32
+    text: str
+}
+
+priv fn copy_like_comments(
+    mut lent: SessionTransaction,
+    command: u32,
+    table: u32,
+    is_temporary: bool,
+    sources: Vec<binder.LikeSource>,
+    primary: Option<TableIndexMade>,
+    indexes: Vec<TableIndexMade>,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let pending: Vec<PendingLikeComment> = []
+    let relation = current_relation(mut lent, table)?
+    for source in sources {
+        if !source.clause.comments { continue }
+        let temporary = lent.held.is_temporary_schema(source.relation.schema)
+        let columns = lent.held.stored_descriptions(
+            mut lent.t, source.oid, catalog.PG_CLASS, temporary,
+        ) catch { error => fail store_report(error) }
+        for column in source.relation.columns {
+            if column.is_dropped { continue }
+            let .Some(at) = relation.columns.find_index({ one => !one.is_dropped && one.name == column.name }) else {
+                continue
+            }
+            let number = relation.columns[at].number
+            match columns.get_cloned(column.number.to_i32()) {
+                .Some(text) => pending.push(PendingLikeComment {
+                    objoid: table, classoid: catalog.PG_CLASS, objsubid: number.to_i32(), text,
+                }),
+                .None => (),
+            }
+        }
+        for check in source.relation.checks {
+            if !source.clause.constraints { continue }
+            let .Some(made) = find_check(relation, check.name) else { continue }
+            let comment = lent.held.stored_description(
+                mut lent.t, check.oid, catalog.PG_CONSTRAINT, 0, temporary,
+            ) catch { error => fail store_report(error) }
+            if comment is .Some(text) {
+                pending.push(PendingLikeComment {
+                    objoid: made.oid, classoid: catalog.PG_CONSTRAINT, objsubid: 0, text: text.clone(),
+                })
+            }
+        }
+        for not_null in source.relation.not_nulls {
+            let .Some(at) = relation.not_nulls.find_index({ one => one.name == not_null.name }) else { continue }
+            let made = relation.not_nulls[at]
+            let comment = lent.held.stored_description(
+                mut lent.t, not_null.oid, catalog.PG_CONSTRAINT, 0, temporary,
+            ) catch { error => fail store_report(error) }
+            if comment is .Some(text) {
+                pending.push(PendingLikeComment {
+                    objoid: made.oid, classoid: catalog.PG_CONSTRAINT, objsubid: 0, text: text.clone(),
+                })
+            }
+        }
+    }
+    let all_indexes: Vec<TableIndexMade> = []
+    if primary is .Some(one) { all_indexes.push(one) }
+    for at in 0..indexes.len() { all_indexes.push(indexes[at]) }
+    for one in all_indexes {
+        if one.comment_of == 0 { continue }
+        let source_index = current_relation(mut lent, one.comment_of)?
+        let temporary = lent.held.is_temporary_schema(source_index.schema)
+        let comment = lent.held.stored_description(
+            mut lent.t, one.comment_of, catalog.PG_CLASS, 0, temporary,
+        ) catch { error => fail store_report(error) }
+        if comment is .Some(text) {
+            pending.push(PendingLikeComment {
+                objoid: one.oid, classoid: catalog.PG_CLASS, objsubid: 0, text: text.clone(),
+            })
+        }
+    }
+    for one in pending {
+        lent.held.set_description(
+            mut lent.t, command, one.objoid, one.classoid, one.objsubid, .Some(one.text.clone()), is_temporary,
+        ) catch { error => fail change_report(error) }
+    }
 }
 
 priv fn key_name(mut lent: SessionTransaction, table: catalog.NewTable, wanted: Option<str>) -> str
