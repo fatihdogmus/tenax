@@ -50,7 +50,7 @@ A user with a verifier must always prove the password, also with `trust`. A user
 * `server_version` sets the text that the server calls its version. The default is the version of PostgreSQL that Tenax follows.
 * Every other setting is only a default for each session.
 
-`SHOW` answers all of them. A session can `SET` a `tenax.*` name like any name with a dot, but this changes nothing in the server.
+`SHOW` answers all of them. A session cannot change a `tenax.*` setting of the server: `SET` refuses it with `55P02`, as for any setting that takes effect only when the server starts.
 
 The server refuses to start in these cases:
 
