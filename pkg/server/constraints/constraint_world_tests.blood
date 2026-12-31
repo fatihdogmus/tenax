@@ -7,12 +7,6 @@ priv const CONSIM_RENEW_AFTER_MS: u64 = 60
 priv const CONSIM_IDLE_MS: i64 = 70
 priv const CONSIM_SETTLE_S: i64 = 10
 
-priv const CONSIM_KID_TABLE: str =
-    "CREATE TABLE kid (id int4 PRIMARY KEY, pid int4 REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE, pcode int4 REFERENCES p (code) ON DELETE SET NULL ON UPDATE CASCADE)"
-priv const CONSIM_WARD_TABLE: str =
-    "CREATE TABLE ward (id int4 PRIMARY KEY, pid int4 DEFAULT 1 REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET NULL, pcode int4 REFERENCES p (code) ON DELETE RESTRICT ON UPDATE NO ACTION)"
-priv const CONSIM_NODE_TABLE: str =
-    "CREATE TABLE node (id int4 PRIMARY KEY, up int4 REFERENCES node (id) ON DELETE CASCADE ON UPDATE NO ACTION)"
 priv const CONSIM_CHK_TABLE: str =
     "CREATE TABLE chk (id int4 PRIMARY KEY, a int4 NOT NULL, b int4 NOT NULL, CONSTRAINT chk_sum CHECK (a + b <= 10))"
 
@@ -24,6 +18,45 @@ priv enum ConMistake {
     NoCheckRead
     ReadsParent
     ReadsChildren
+    RolledBackRuns
+    DueForgotten
+}
+
+priv fn consim_deferred_mistake(mistake: ConMistake) -> executor.DeferredMistake {
+    match mistake {
+        .RolledBackRuns => .RolledBackRuns,
+        .DueForgotten => .DueForgotten,
+        _ => .None,
+    }
+}
+
+priv fn consim_deferral(keys: ConKeys) -> str {
+    match keys {
+        .NotDeferrable => "",
+        .InitiallyDeferred => " DEFERRABLE INITIALLY DEFERRED",
+        .Deferrable => " DEFERRABLE",
+    }
+}
+
+priv fn consim_kid_table(keys: ConKeys) -> str {
+    let (on_pid, on_pcode) = match keys {
+        .NotDeferrable => ("CASCADE", "SET NULL"),
+        .InitiallyDeferred => ("NO ACTION", "SET NULL"),
+        .Deferrable => ("CASCADE", "NO ACTION"),
+    }
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE kid (id int4 PRIMARY KEY, pid int4 REFERENCES p (id) ON DELETE $on_pid ON UPDATE CASCADE$deferral, pcode int4 REFERENCES p (code) ON DELETE $on_pcode ON UPDATE CASCADE$deferral)"
+}
+
+priv fn consim_ward_table(keys: ConKeys) -> str {
+    let on_pcode = if keys is .InitiallyDeferred { "NO ACTION" } else { "RESTRICT" }
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE ward (id int4 PRIMARY KEY, pid int4 DEFAULT 1 REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET NULL$deferral, pcode int4 REFERENCES p (code) ON DELETE $on_pcode ON UPDATE NO ACTION$deferral)"
+}
+
+priv fn consim_node_table(keys: ConKeys) -> str {
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE node (id int4 PRIMARY KEY, up int4 REFERENCES node (id) ON DELETE CASCADE ON UPDATE NO ACTION$deferral)"
 }
 
 @derive(Copy)
@@ -31,6 +64,7 @@ priv struct ConOids {
     database: u32
     kid: u32
     chk: u32
+    keys: ConKeys
 }
 
 @derive(Copy)
@@ -139,8 +173,14 @@ priv fn consim_settings() -> txn.Settings {
     }
 }
 
-priv layer ConSimSizes: Databases needs { Databases } {
-    fn statement_sizes() -> StatementSizes { StatementSizes { transactions: consim_settings(), ..StatementSizes {} } }
+priv layer ConSimSizes(mistake: ConMistake): Databases needs { Databases } {
+    fn statement_sizes() -> StatementSizes {
+        StatementSizes {
+            transactions: consim_settings(),
+            deferred_mistake: consim_deferred_mistake(mistake),
+            ..StatementSizes {}
+        }
+    }
     ..
 }
 
@@ -234,7 +274,7 @@ priv fn consim_start(stage: ConStage, sessions_n: u64, faulted: bool) -> ConRun 
         clients.push(select_client(stage.oids.database)?)
     }
     let reader = select_client(stage.oids.database)?
-    ConRun { history: ConHistory { faulted }, sessions, clients, reader }
+    ConRun { history: ConHistory { keys: stage.oids.keys, faulted }, sessions, clients, reader }
 }
 
 priv fn consim_ask(stage: ConStage, mut client: Client, server: u64, block: u64, sql: str) -> str
@@ -245,7 +285,7 @@ priv fn consim_ask(stage: ConStage, mut client: Client, server: u64, block: u64,
         provide { ConSimRecording(server, stage.log) } {
             provide { ConSimMistaken(stage.mistake, stage.oids) } {
                 provide { SeqSimDatabases(server, stage.facts.share(), stage.holder) } {
-                    provide { ConSimSizes } {
+                    provide { ConSimSizes(stage.mistake) } {
                         client.ask(sql)
                     }
                 }
@@ -295,7 +335,7 @@ priv fn consim_read(stage: ConStage, mut client: Client, version: Option<i64>) -
         let said = provide { storage.SimKvStore(stage.world, peek) } {
             provide { ConSimAt(version) } {
                 provide { SeqSimDatabases(peek, stage.facts.share(), stage.holder) } {
-                    provide { ConSimSizes } {
+                    provide { ConSimSizes(stage.mistake) } {
                         client.ask(consim_scan_sql(table))
                     }
                 }
@@ -453,6 +493,10 @@ priv fn consim_finish_block(stage: ConStage, mut run: ConRun, who: u64, rolls_ba
     let wanted = if rolls_back || had_failed { "ROLLBACK" } else { "COMMIT" }
     let code = answer.code.clone()
     if code == "" && answer.tag != wanted { code = "$word answered ${answer.tag}" }
+    if !rolls_back && !had_failed {
+        let statement = ConStatement { kind: .Commit }
+        run.history.txns[index].steps.push(ConStep { statement, answer: answer.clone() })
+    }
     let end: ConEnd = if answer.code == "" && answer.tag == "ROLLBACK" { .RolledBack } else { consim_end_of(code) }
     run.sessions[who] = ConSession { server }
     consim_collect(stage, mut run)
@@ -534,7 +578,7 @@ priv fn consim_oid(cache: catalog.Cache, table: str) -> u32 needs { storage.KvSt
     found.ok() ?? 0
 }
 
-priv fn consim_tables_made(prepared: PreparedDatabase) -> ConOids
+priv fn consim_tables_made(prepared: PreparedDatabase, keys: ConKeys) -> ConOids
     needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
     fails { catalog.Error, wire.Report }
 {
@@ -545,11 +589,11 @@ priv fn consim_tables_made(prepared: PreparedDatabase) -> ConOids
             let client = select_client(cache.database)?
             expect_talk(mut client, [
                 ("CREATE TABLE p (id int4 PRIMARY KEY, code int4 UNIQUE, note int4)", "CREATE TABLE | idle"),
-                (CONSIM_KID_TABLE, "CREATE TABLE | idle"),
-                (CONSIM_WARD_TABLE, "CREATE TABLE | idle"),
+                (consim_kid_table(keys), "CREATE TABLE | idle"),
+                (consim_ward_table(keys), "CREATE TABLE | idle"),
                 ("CREATE INDEX ward_by_pid ON ward (pid)", "CREATE INDEX | idle"),
                 ("CREATE INDEX ward_by_pcode ON ward (pcode)", "CREATE INDEX | idle"),
-                (CONSIM_NODE_TABLE, "CREATE TABLE | idle"),
+                (consim_node_table(keys), "CREATE TABLE | idle"),
                 (CONSIM_CHK_TABLE, "CREATE TABLE | idle"),
                 ("INSERT INTO p VALUES (1, 11, 0), (2, 12, 0), (3, 13, 0)", "INSERT 0 3 | idle"),
                 ("INSERT INTO kid VALUES (1, 2, 12)", "INSERT 0 1 | idle"),
@@ -558,6 +602,6 @@ priv fn consim_tables_made(prepared: PreparedDatabase) -> ConOids
                 ("INSERT INTO chk VALUES (1, 2, 2), (2, 3, 3)", "INSERT 0 2 | idle"),
             ])
         }
-        ConOids { database: cache.database, kid: consim_oid(cache, "kid"), chk: consim_oid(cache, "chk") }
+        ConOids { database: cache.database, kid: consim_oid(cache, "kid"), chk: consim_oid(cache, "chk"), keys }
     }
 }
