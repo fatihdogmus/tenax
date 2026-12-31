@@ -21,9 +21,16 @@ COPY --from=chisel /chisel.tar.gz /
 # Which files of a package belong together.
 ADD https://github.com/canonical/chisel-releases.git#479012c3b11526620f97fc0295d6a120afa69db1 /release
 # tzdata-legacy has the old names of time zones, such as US/Pacific.
+# chisel downloads from Ubuntu's servers, which sometimes do not answer, so it gets three tries.
 RUN tar --extract --gzip --file /chisel.tar.gz --directory /usr/bin chisel \
- && mkdir /files \
- && chisel cut --release /release --root /files libc6_libs zlib1g_libs tzdata_zoneinfo tzdata-legacy_zoneinfo
+ && for seconds in 0 10 30; do \
+        sleep $seconds; \
+        mkdir /files \
+         && chisel cut --release /release --root /files libc6_libs zlib1g_libs tzdata_zoneinfo tzdata-legacy_zoneinfo \
+         && exit 0; \
+        rm -r /files; \
+    done; \
+    exit 1
 
 FROM scratch
 COPY --from=files /files /
