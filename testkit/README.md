@@ -770,10 +770,9 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
-| psycopg: `rollback()` after it has prepared a statement by itself | `DEALLOCATE ALL` | Milestone 5 |
 | JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
-| psql: `\d`, `\gdesc` | Queries on the catalog, `format_type` | Milestone 5 |
+| psql: `\d` | Queries on the catalog | Milestone 5 |
 
 ## Load test
 
