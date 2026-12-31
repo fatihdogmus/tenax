@@ -71,6 +71,8 @@ The details are in [testing.md](../testing.md#simulation-generated-input-and-mod
   passed. We reported it: [anomalyco/blood#4429](https://github.com/anomalyco/blood/issues/4429). In the source, the next task comes from a private
   generator (`compiler/eval/vm_fibers.blood`, lines 1348 to 1352 and 1647 to 1659), which `verify.simulate` never sets
   (`pkg/verify/run.blood`, lines 291 to 295).
+* **Added on 2026-12-31:** Blood 0.0.28 repairs this for `verify.simulate`, whose tokens now repeat the order. `verify.property`, which our simulations use,
+  still does not set the generator, and in neither can shrinking make the order simpler. So the decision holds, and so does the seed from the tape.
 * **The repair works in a small test** with three tasks that each wait three times: 99 tapes gave the same order under nine other seeds each, and a
   planted bug shrank to at most three delays that were not zero. A first version numbered the waits in the order they began. It failed, because that
   order comes from the private generator too. Hence the number of the node.

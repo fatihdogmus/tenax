@@ -1,0 +1,498 @@
+namespace server
+
+priv fn bot_remove_rows(
+    renewals: txn.Renewals,
+    span: storage.Span,
+) needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, storage.KvError, storage.CommitError }
+{
+    let keys: Vec<Vec<u8>> = []
+    for entry in dct_entries(renewals, span)? { keys.push(entry.key.clone()) }
+    dct_mutate(keys, [])?
+}
+
+priv fn bot_remove_class(cache: catalog.Cache, renewals: txn.Renewals, table_oid: u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, storage.KvError, storage.CommitError }
+{
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, .Catalog { database: cache.database, table: catalog.PG_CLASS })
+    storage.push_key_column(mut prefix, .Oid(table_oid), storage.KeyOrder {})
+    bot_remove_rows(renewals, storage.prefix_span(prefix))?
+}
+
+priv fn bot_remove_constraint(cache: catalog.Cache, renewals: txn.Renewals, table_oid: u32, name: str)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, storage.KvError, storage.CommitError }
+{
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, .Catalog { database: cache.database, table: catalog.PG_CONSTRAINT })
+    storage.push_key_column(mut prefix, .Oid(table_oid), storage.KeyOrder {})
+    storage.push_key_column(mut prefix, .Text(std.bytes.of_str(name)), storage.KeyOrder {})
+    bot_remove_rows(renewals, storage.prefix_span(prefix))?
+}
+
+priv fn bot_bump_object(cache: catalog.Cache, renewals: txn.Renewals, oid: u32)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, storage.KvError, storage.CommitError }
+{
+    let key = storage.schema_key(cache.database, oid)
+    let entries = dct_entries(renewals, storage.prefix_span(key.clone()))?
+    let changed = entries[0].value.clone()
+    changed[0] = changed[0] ^ 1
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.set(tx, key, changed)
+    storage.KvStore.mutate(
+        tx, .SetVersionstampedValue, storage.METADATA_VERSION_KEY,
+        b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    )
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv enum BotDrop {
+    Check { oid: u32, name: str }
+    NotNull { oid: u32, name: str }
+    Column { oid: u32, number: u16 }
+}
+
+priv fn bot_drop(cache: catalog.Cache, want: BotDrop)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, std.test.Asserts }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let tx = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let held = catalog.TxnCatalog.open(cache)
+    let command = tx.begin_command()
+    let outcome: Result<bool, catalog.Error> = try {
+        match want {
+            .Check { oid, name } => held.drop_check(mut tx, command, oid, name)?,
+            .NotNull { oid, name } => held.drop_not_null(mut tx, command, oid, name)?,
+            .Column { oid, number } => {
+                let dropped = held.drop_column(mut tx, command, oid, number, [], .Restrict, [])?
+                dropped.is_empty()
+            },
+        }
+    }
+    tx.end_command(command)
+    held.close()
+    match move outcome {
+        .Ok(dropped) => {
+            let ok = committed(move tx)
+            std.test.assert_msg(dropped && ok, "the catalog object was dropped")
+        },
+        .Err(error) => {
+            txn.ActiveTxn.roll_back(move tx)
+            std.test.assert_msg(false, "the catalog object could not be dropped: ${error.sqlstate()}")
+        },
+    }
+}
+
+priv fn bot_report(report: wire.Report) -> str {
+    "${report.sqlstate} ${std.text.from_utf8_lossy(report.message)}"
+}
+
+test "a table with a child missing from the catalog is reported for reads, views and alters" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_p (id int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_c () INHERITS (bot_p)")?
+            dct_step(mut client, cache, renewals, "CREATE VIEW bot_v AS SELECT id FROM bot_p")?
+            dct_step(mut client, cache, renewals, "INSERT INTO bot_p VALUES (1)")?
+            dct_step(mut client, cache, renewals, "INSERT INTO bot_c VALUES (2)")?
+            let child_oid = dct_oid(cache, "bot_c")
+            bot_remove_class(cache, renewals, child_oid)?
+            bot_bump_object(cache, renewals, child_oid)?
+            let wanted = "ERROR XX001 the child table $child_oid of relation \"bot_p\" is missing | idle"
+            std.test.assert_eq_str("select", client.ask("SELECT id FROM bot_p ORDER BY id"), wanted)
+            std.test.assert_eq_str("view", client.ask("SELECT id FROM bot_v ORDER BY id"), wanted)
+            std.test.assert_eq_str("alter", client.ask("ALTER TABLE bot_p ADD COLUMN b int4"), wanted)
+        }
+    }
+}
+
+test "a table loader reports a child missing from the catalog" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_t (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_tc () INHERITS (bot_t)")?
+            let parent_oid = dct_oid(cache, "bot_t")
+            let child_oid = dct_oid(cache, "bot_tc")
+            bot_remove_class(cache, renewals, child_oid)?
+            bot_bump_object(cache, renewals, child_oid)?
+            let fresh = catalog.Cache.open(cache.database, catalog.Settings {})?
+            defer catalog.Cache.release(move fresh)
+            let held = catalog.TxnCatalog.open(fresh)
+            let uses = catalog.new_uses()
+            let wanted: Vec<parser.TableName> = [
+                parser.TableName { names: ["bot_t"], alias: .None, at: 0 },
+            ]
+            let edges: Vec<catalog.InheritEdge> = [
+                catalog.InheritEdge { parent: parent_oid, child: child_oid },
+            ]
+            let zone = types.Zone.gmt()
+            let around = binder.Surroundings {
+                database: "postgres",
+                database_oid: cache.database,
+                user: "postgres",
+                search_path: "\"$$user\", public",
+                input: types.InputSettings { zone, transaction_start: 0 },
+                server: 0,
+                session: 0,
+                temporary: "",
+            }
+            let answer = match (try binder.find_tables(held, mut uses, wanted, [], around, edges)) {
+                .Ok(_) => "loaded",
+                .Err(report) => bot_report(report),
+            }
+            held.close()
+            std.test.assert_eq_str(
+                "child", answer, "XX001 the child table $child_oid of relation \"bot_t\" is missing",
+            )
+        }
+    }
+}
+
+test "a referenced table with children is loaded without them" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_pp (a int4 PRIMARY KEY)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_cc () INHERITS (bot_pp)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_rf (x int4 REFERENCES bot_pp (a))")?
+            std.test.assert_eq_str(
+                "absent parent",
+                client.ask("INSERT INTO bot_rf VALUES (5)"),
+                "ERROR 23503 insert or update on table \"bot_rf\" violates foreign key constraint \"bot_rf_x_fkey\" detail Key (x)=(5) is not present in table \"bot_pp\". | idle",
+            )
+        }
+    }
+}
+
+test "a damaged child missing an inherited check is reported when it is validated" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_cp (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_cc () INHERITS (bot_cp)")?
+            dct_step(
+                mut client, cache, renewals, "ALTER TABLE bot_cp ADD CONSTRAINT bot_ck CHECK (a > 0) NOT VALID",
+            )?
+            let child_oid = dct_oid(cache, "bot_cc")
+            bot_drop(cache, BotDrop.Check { oid: child_oid, name: "bot_ck" })
+            std.test.assert_eq_str(
+                "validate",
+                client.ask("ALTER TABLE bot_cp VALIDATE CONSTRAINT bot_ck"),
+                "ERROR XX001 the check constraint \"bot_ck\" of relation \"bot_cc\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "a damaged child missing an inherited not-null constraint is reported when it is validated" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_np (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_nc () INHERITS (bot_np)")?
+            dct_step(
+                mut client, cache, renewals,
+                "ALTER TABLE bot_np ADD CONSTRAINT bot_nn NOT NULL a NOT VALID",
+            )?
+            let child_oid = dct_oid(cache, "bot_nc")
+            bot_drop(cache, BotDrop.NotNull { oid: child_oid, name: "bot_nn" })
+            std.test.assert_eq_str(
+                "validate",
+                client.ask("ALTER TABLE bot_np VALIDATE CONSTRAINT bot_nn"),
+                "ERROR XX001 the not-null constraint data is damaged | idle",
+            )
+        }
+    }
+}
+
+test "a constraint row missing from the catalog is reported by its updates" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_k (a int4)")?
+            dct_step(mut client, cache, renewals, "ALTER TABLE bot_k ADD CONSTRAINT bot_kc CHECK (a > 0) NOT VALID")?
+            let table_oid = dct_oid(cache, "bot_k")
+            bot_remove_constraint(cache, renewals, table_oid, "bot_kc")?
+            std.test.assert_eq_str(
+                "validate",
+                client.ask("ALTER TABLE bot_k VALIDATE CONSTRAINT bot_kc"),
+                "ERROR XX001 the stored data is damaged: the check constraint \"bot_kc\" of relation \"bot_k\" is missing | idle",
+            )
+            std.test.assert_eq_str(
+                "rename column",
+                client.ask("ALTER TABLE bot_k RENAME COLUMN a TO b"),
+                "ERROR XX001 the stored data is damaged: the check constraint \"bot_kc\" of relation \"bot_k\" is missing | idle",
+            )
+            std.test.assert_eq_str(
+                "rename constraint",
+                client.ask("ALTER TABLE bot_k RENAME CONSTRAINT bot_kc TO bot_kc2"),
+                "ERROR XX001 the stored data is damaged: the constraint \"bot_kc\" of relation \"bot_k\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "a missing inherited check row is reported when it is enforced" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_ep (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_ec () INHERITS (bot_ep)")?
+            dct_step(
+                mut client, cache, renewals,
+                "ALTER TABLE bot_ep ADD CONSTRAINT bot_ke_c CHECK (a > 0) NOT ENFORCED",
+            )?
+            let child_oid = dct_oid(cache, "bot_ec")
+            bot_remove_constraint(cache, renewals, child_oid, "bot_ke_c")?
+            std.test.assert_eq_str(
+                "enforce",
+                client.ask("ALTER TABLE bot_ec ADD CONSTRAINT bot_ke_c CHECK (a > 0)"),
+                "ERROR XX001 the stored data is damaged: the check constraint \"bot_ke_c\" of relation \"bot_ec\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "dropping a column reports an inherited child without that column" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_dp (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_dc () INHERITS (bot_dp)")?
+            let child_oid = dct_oid(cache, "bot_dc")
+            bot_drop(cache, BotDrop.Column { oid: child_oid, number: 1 })
+            std.test.assert_eq_str(
+                "drop column",
+                client.ask("ALTER TABLE bot_dp DROP COLUMN a"),
+                "ERROR XX001 the column \"a\" of relation \"bot_dc\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "an inherited check row missing from the catalog is reported when it is merged" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_ip (a int4)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_ic () INHERITS (bot_ip)")?
+            dct_step(mut client, cache, renewals, "ALTER TABLE bot_ip ADD CONSTRAINT bot_ick CHECK (a > 0)")?
+            let child_oid = dct_oid(cache, "bot_ic")
+            bot_remove_constraint(cache, renewals, child_oid, "bot_ick")?
+            std.test.assert_eq_str(
+                "merge",
+                client.ask("ALTER TABLE bot_ic ADD CONSTRAINT bot_ick CHECK (a > 0)"),
+                "ERROR XX001 the stored data is damaged: the check constraint \"bot_ick\" of relation \"bot_ic\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "a not-null row missing from the catalog is reported when its inheritance changes" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(
+                mut client, cache, renewals,
+                "CREATE TABLE bot_in (a int4 CONSTRAINT bot_inn NOT NULL NO INHERIT)",
+            )?
+            let table_oid = dct_oid(cache, "bot_in")
+            bot_remove_constraint(cache, renewals, table_oid, "bot_inn")?
+            std.test.assert_eq_str(
+                "inherit",
+                client.ask("ALTER TABLE bot_in ALTER CONSTRAINT bot_inn INHERIT"),
+                "ERROR XX001 the stored data is damaged: the not-null constraint \"bot_inn\" of relation \"bot_in\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "a foreign key row missing from the catalog is reported by its updates" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_fp (id int4 PRIMARY KEY)")?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_fc (pid int4)")?
+            dct_step(
+                mut client, cache, renewals,
+                "ALTER TABLE bot_fc ADD CONSTRAINT bot_fk FOREIGN KEY (pid) REFERENCES bot_fp(id) NOT VALID",
+            )?
+            let child_oid = dct_oid(cache, "bot_fc")
+            bot_remove_constraint(cache, renewals, child_oid, "bot_fk")?
+            std.test.assert_eq_str(
+                "validate",
+                client.ask("ALTER TABLE bot_fc VALIDATE CONSTRAINT bot_fk"),
+                "ERROR XX001 the stored data is damaged: the foreign key \"bot_fk\" of relation \"bot_fc\" is missing | idle",
+            )
+            std.test.assert_eq_str(
+                "enforce",
+                client.ask("ALTER TABLE bot_fc ALTER CONSTRAINT bot_fk NOT ENFORCED"),
+                "ERROR XX001 the stored data is damaged: the foreign key \"bot_fk\" of relation \"bot_fc\" is missing | idle",
+            )
+        }
+    }
+}
+
+test "truncating a parent reports a referencing child missing from the catalog" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_tp (id int4 PRIMARY KEY)")?
+            dct_step(
+                mut client, cache, renewals,
+                "CREATE TABLE bot_tc (pid int4 REFERENCES bot_tp(id))",
+            )?
+            let child_oid = dct_oid(cache, "bot_tc")
+            bot_remove_class(cache, renewals, child_oid)?
+            bot_bump_object(cache, renewals, child_oid)?
+            std.test.assert_eq_str(
+                "truncate",
+                client.ask("TRUNCATE bot_tp CASCADE"),
+                "ERROR XX001 the table $child_oid of a foreign key is missing | idle",
+            )
+        }
+    }
+}
+
+test "a not-null row missing from the catalog is reported when it is validated" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            dct_step(mut client, cache, renewals, "CREATE TABLE bot_nn (a int4)")?
+            dct_step(
+                mut client, cache, renewals,
+                "ALTER TABLE bot_nn ADD CONSTRAINT bot_nnc NOT NULL a NOT VALID",
+            )?
+            let table_oid = dct_oid(cache, "bot_nn")
+            bot_remove_constraint(cache, renewals, table_oid, "bot_nnc")?
+            std.test.assert_eq_str(
+                "validate",
+                client.ask("ALTER TABLE bot_nn VALIDATE CONSTRAINT bot_nnc"),
+                "ERROR XX001 the stored data is damaged: the not-null constraint \"bot_nnc\" of relation \"bot_nn\" is missing | idle",
+            )
+        }
+    }
+}
