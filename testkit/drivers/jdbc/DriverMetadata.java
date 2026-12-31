@@ -65,12 +65,16 @@ final class DriverMetadata {
             "CREATE INDEX meta_t_lower_idx ON jdbc_meta.meta_t (lower(c_text))",
             "CREATE INDEX meta_t_desc_idx ON jdbc_meta.meta_t (c_timestamptz DESC NULLS LAST)",
             "CREATE INDEX meta_t_include_idx ON jdbc_meta.meta_t (c_small) INCLUDE (extra)",
-            "CREATE UNIQUE INDEX meta_t_nulls_idx ON jdbc_meta.meta_t (code) NULLS NOT DISTINCT"
+            "CREATE UNIQUE INDEX meta_t_nulls_idx ON jdbc_meta.meta_t (code) NULLS NOT DISTINCT",
+            "COMMENT ON TABLE jdbc_meta.meta_t IS 'table with many types'",
+            "COMMENT ON COLUMN jdbc_meta.meta_t.code IS 'code column remark'"
     );
 
     private static final List<String> TABLES = List.of(
             "parent", "meta_t", "composite_pk", "base", "base_child"
     );
+
+    private static final Set<String> INDEX_STAT_COLUMNS = Set.of("CARDINALITY", "PAGES");
 
     private final Driver driver;
 
@@ -93,10 +97,22 @@ final class DriverMetadata {
                     () -> metadata.getTables(null, "jdbc_meta", "%", null));
             call("getTables(null, jdbc_meta, %, [TABLE, VIEW])",
                     () -> metadata.getTables(null, "jdbc_meta", "%", new String[] {"TABLE", "VIEW"}));
+            call("getColumns(null, jdbc_meta, %, %)",
+                    () -> metadata.getColumns(null, "jdbc_meta", "%", "%"));
+            call("getColumns(null, jdbc_meta, meta_t, %)",
+                    () -> metadata.getColumns(null, "jdbc_meta", "meta_t", "%"));
+            call("getColumns(null, jdbc_meta, meta_t, c\\_d%)",
+                    () -> metadata.getColumns(null, "jdbc_meta", "meta_t", "c\\_d%"));
             for (String table : TABLES) {
                 call("getPrimaryKeys(null, jdbc_meta, " + table + ")",
                         () -> metadata.getPrimaryKeys(null, "jdbc_meta", table));
             }
+            call("getIndexInfo(null, jdbc_meta, meta_t, false, false)",
+                    () -> metadata.getIndexInfo(null, "jdbc_meta", "meta_t", false, false),
+                    INDEX_STAT_COLUMNS);
+            call("getIndexInfo(null, jdbc_meta, meta_t, true, false)",
+                    () -> metadata.getIndexInfo(null, "jdbc_meta", "meta_t", true, false),
+                    INDEX_STAT_COLUMNS);
             call("getImportedKeys(null, jdbc_meta, meta_t)",
                     () -> metadata.getImportedKeys(null, "jdbc_meta", "meta_t"));
             call("getExportedKeys(null, jdbc_meta, parent)",
@@ -107,6 +123,8 @@ final class DriverMetadata {
             callTypeInfo(connection, metadata);
             call("getTables(null, jdbc_meta_missing, %, null)",
                     () -> metadata.getTables(null, "jdbc_meta_missing", "%", null));
+            call("getColumns(null, jdbc_meta_missing, %, %)",
+                    () -> metadata.getColumns(null, "jdbc_meta_missing", "%", "%"));
         } finally {
             executeStep(connection, DROP_SCHEMA);
         }
@@ -121,9 +139,14 @@ final class DriverMetadata {
     }
 
     private void call(String label, MetadataQuery query) throws SQLException {
+        call(label, query, Set.of());
+    }
+
+    private void call(String label, MetadataQuery query, Set<String> fixedColumns)
+            throws SQLException {
         driver.line("call " + label);
         try (ResultSet rows = query.run()) {
-            printResultSet(rows, false, null, false);
+            printResultSet(rows, false, null, fixedColumns, false);
         } catch (SQLException failure) {
             driver.serverError(failure);
         }
@@ -133,7 +156,7 @@ final class DriverMetadata {
         driver.line("call getTypeInfo()");
         Set<String> pgCatalogTypes = loadPgCatalogTypes(connection);
         try (ResultSet rows = metadata.getTypeInfo()) {
-            printResultSet(rows, true, pgCatalogTypes, true);
+            printResultSet(rows, true, pgCatalogTypes, Set.of(), true);
         } catch (SQLException failure) {
             driver.serverError(failure);
         }
@@ -165,12 +188,16 @@ final class DriverMetadata {
             ResultSet rows,
             boolean pgCatalogOnly,
             Set<String> pgCatalogTypes,
+            Set<String> fixedColumns,
             boolean sortRows) throws SQLException {
         ResultSetMetaData columns = rows.getMetaData();
         int count = columns.getColumnCount();
+        boolean[] fixed = new boolean[count];
         StringBuilder header = new StringBuilder("columns");
         for (int column = 1; column <= count; column++) {
-            header.append(' ').append(Driver.escaped(columns.getColumnLabel(column)));
+            String label = columns.getColumnLabel(column);
+            fixed[column - 1] = fixedColumns.contains(label);
+            header.append(' ').append(Driver.escaped(label));
         }
         driver.line(header.toString());
         List<String> lines = sortRows ? new ArrayList<>() : null;
@@ -180,7 +207,8 @@ final class DriverMetadata {
             }
             StringBuilder row = new StringBuilder("row");
             for (int column = 1; column <= count; column++) {
-                row.append(" | ").append(Driver.escaped(rows.getString(column)));
+                String value = fixed[column - 1] ? "-" : Driver.escaped(rows.getString(column));
+                row.append(" | ").append(value);
             }
             if (lines != null) {
                 lines.add(row.toString());

@@ -783,7 +783,7 @@ in `testkit/drivers/`, build the image again.
 Every program prints the same 25 sections: five about the login, then simple queries, several statements in one text, parameters, `NULL`, a statement
 that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, a table in text and binary form, savepoints,
 a transaction that lost its snapshot, isolation levels, application name, time zone, cancel, query timeout and a second connection. The JDBC program
-prints one more section, `metadata`, for `DatabaseMetaData`: `getTables`, `getPrimaryKeys`, `getImportedKeys`,
+prints one more section, `metadata`, for `DatabaseMetaData`: `getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`,
 `getExportedKeys`, `getMaxColumnsInIndex`, `getSchemas` and `getTypeInfo`. A program that
 leaves one out, prints one twice or empty, ends early or writes to standard error counts as failed, also if it does so against both servers.
 
@@ -794,8 +794,6 @@ The programs use only what Tenax has. When a milestone adds something that drive
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
 | JDBC: the type of `pg_sleep`'s `void` column in `cancel` and `query timeout` | A query on `pg_type` | Milestone 5 |
-| JDBC: `getColumns` and `getIndexInfo` | Queries with `pg_get_expr` and `pg_get_indexdef` | Milestone 5.5 |
-| JDBC: the remarks of tables and columns | Nothing, but their setup needs `COMMENT` | Milestone 5.5 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
 | psql: `\d` | Queries on the catalog | Milestone 5 |
 
