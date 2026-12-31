@@ -30,7 +30,7 @@ We chose **the seven rules**, because each one serves one of these aims. They ar
 
 * **Say what to fix next:** each run ends with a ranked list of causes of failing statements.
 * **No statement goes backwards:** CI (the automatic checks on each change) fails if a statement that passed before fails now.
-* **Queries nobody has seen:** each night, newly generated queries run against Tenax and PostgreSQL.
+* **Queries nobody has seen:** in every run of CI, newly generated queries run against Tenax and PostgreSQL.
 * **Count work, not time:** CI counts trips to FoundationDB, keys and bytes, and fails if a count rises without a reason.
   Times on shared CI machines vary too much.
 * **Check the data after every test:** indexes, unique and foreign keys and the catalog (the data about tables) must agree.
@@ -46,7 +46,7 @@ The full rules are in the table in [testing.md](../testing.md#climbing-with-agen
   tests.
 * Good, because every failure of a new query is shrunk (reduced to its smallest form) into a small task.
 * Bad, because a change that has to give up one passing statement has to name it and the reason, and the owner decides.
-* Bad, because the unseen queries need work every night.
+* Bad, because the unseen queries cost time in every run of CI, and can fail for a bug that the change did not cause.
 * Bad, because these tools have to be built into the test runner and CI, which is work besides the engine itself.
 
 ### Confirmation

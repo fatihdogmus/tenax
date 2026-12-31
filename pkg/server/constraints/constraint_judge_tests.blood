@@ -1,0 +1,466 @@
+namespace server
+
+priv const CONSIM_ANSWER: str = "a transaction that landed got an answer other than the model's in the order of the landings"
+priv const CONSIM_VIEW: str = "a transaction that did not land saw no one state of the database"
+priv const CONSIM_BROKEN: str = "stored rows break a constraint"
+priv const CONSIM_STORED: str = "stored rows differ from the model's"
+priv const CONSIM_UNREAD: str = "the stored rows could not be read without a fault"
+priv const CONSIM_LOST: str = "a transaction was told that it committed changes that never landed"
+priv const CONSIM_PHANTOM: str = "a transaction was told that it did not commit, and landed"
+priv const CONSIM_TWICE: str = "a transaction landed twice"
+priv const CONSIM_CONFLICT: str = "a 40001 without a key that a committed transaction wrote"
+priv const CONSIM_UNEXPECTED: str = "an error that neither a constraint nor a fault explains"
+priv const CONSIM_AFTER_FAILURE: str = "a transaction landed although a step of it failed and was not rolled back"
+
+@derive(Eq, Show)
+priv struct ConStep {
+    statement: ConStatement
+    answer: ConAnswer
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConEnd {
+    Committed
+    RolledBack
+    Refused
+    Unknown
+}
+
+@derive(Eq, Show)
+priv struct ConTxn {
+    server: u64 = 0
+    from: u64 = 0
+    until: u64 = 0
+    end: ConEnd = .Committed
+    refusal: str = ""
+    steps: Vec<ConStep> = []
+    is_block: bool = false
+}
+
+@derive(Eq, Show)
+priv struct ConSeen {
+    landings: u64
+    rows: ConModel
+}
+
+priv struct ConHistory {
+    txns: Vec<ConTxn> = []
+    landed: Vec<u64> = []
+    stored: Vec<ConSeen> = []
+    unread: u64 = 0
+    faulted: bool = false
+}
+
+priv struct ConReplay {
+    model: ConModel
+    wrong: Vec<str>
+    failed: Vec<str>
+    reads: Vec<str>
+    writes: Vec<str>
+}
+
+priv fn consim_is_store_code(code: str) -> bool {
+    code != "" && code != "23502" && code != "23505" && code != "23514" && code != "23503" && code != "23001"
+}
+
+priv fn consim_fits(answer: ConAnswer, effect: ConEffect) -> bool {
+    if !effect.refusals.is_empty() {
+        return effect.refusals.any({ one => one.code == answer.code && one.name == answer.name })
+    }
+    answer.code == "" && answer.tag == effect.tag && answer.rows == effect.rows
+}
+
+priv fn consim_last_mark(marks: Vec<(u64, ConModel, u64)>, mark: u64) -> Option<u64> {
+    let at = marks.len()
+    while at > 0 {
+        at -= 1
+        if marks[at].0 == mark { return .Some(at) }
+    }
+    .None
+}
+
+priv fn consim_replay(start: ConModel, tx: ConTxn, has_landed: bool) -> ConReplay {
+    let current = start.clone()
+    let marks: Vec<(u64, ConModel, u64)> = []
+    let wrong: Vec<str> = []
+    let failed: Vec<str> = []
+    let reads: Vec<str> = []
+    let writes: Vec<str> = []
+    for step in tx.steps {
+        let statement = step.statement.clone()
+        let is_commit_unknown = !tx.is_block && step.answer.code == "08007"
+        if step.answer.code != "" && !is_commit_unknown {
+            failed.push("${consim_sql(statement)} answered ${step.answer.code}")
+        }
+        if statement.kind is .Savepoint | .RollbackTo | .Release {
+            if step.answer.code != "" { continue }
+            if statement.kind is .Savepoint {
+                marks.push((statement.mark, current.clone(), failed.len()))
+            } else if consim_last_mark(marks, statement.mark) is .Some(found) {
+                if statement.kind is .RollbackTo {
+                    current = marks[found].1.clone()
+                    failed.truncate(marks[found].2)
+                    marks.truncate(found + 1)
+                } else {
+                    marks.truncate(found)
+                }
+            }
+            continue
+        }
+        consim_footprint(current, statement, mut reads, mut writes)
+        if is_commit_unknown {
+            if has_landed {
+                let effect = consim_apply(current, statement)
+                if effect.refusals.is_empty() {
+                    current = effect.attempted.clone()
+                } else {
+                    wrong.push("${consim_sql(statement)} landed, the model refuses it: ${effect.refusals}")
+                }
+            }
+            continue
+        }
+        if consim_is_store_code(step.answer.code) { continue }
+        let effect = consim_apply(current, statement)
+        if !consim_fits(step.answer, effect) {
+            wrong.push("${consim_sql(statement)} answered ${step.answer}, the model says ${effect.tag} ${effect.refusals}")
+        }
+        if effect.refusals.is_empty() && step.answer.code == "" { current = effect.attempted.clone() }
+    }
+    ConReplay { model: current, wrong, failed, reads, writes }
+}
+
+priv fn consim_landing_places(landed: Vec<u64>, which: u64) -> u64 { landed.count({ one => one == which }) }
+
+priv fn consim_judge_unlanded(
+    tx: ConTxn,
+    states: Vec<ConModel>,
+    which: u64,
+    mut problems: Vec<str>,
+) {
+    let last = states.len() - 1
+    let fits: u64 = 0
+    let is_unchanged = false
+    let said: Vec<str> = []
+    for place in std.num.min(tx.from, last)..std.num.min(tx.until, last) + 1 {
+        let replay = consim_replay(states[place].clone(), tx, false)
+        if !replay.wrong.is_empty() {
+            said = replay.wrong.clone()
+            continue
+        }
+        fits += 1
+        if replay.model == states[place] { is_unchanged = true }
+    }
+    if fits == 0 {
+        let answers = std.text.join(said, "; ")
+        problems.push("$CONSIM_VIEW: transaction $which: $answers")
+    } else if (tx.end is .Committed) && !is_unchanged {
+        problems.push("$CONSIM_LOST: transaction $which")
+    }
+}
+
+priv fn consim_judge_conflict(
+    h: ConHistory,
+    tx: ConTxn,
+    states: Vec<ConModel>,
+    written: Vec<Vec<str>>,
+    which: u64,
+    mut problems: Vec<str>,
+) {
+    let is_refused = tx.refusal == "40001" || tx.steps.any({ step => step.answer.code == "40001" })
+    if !is_refused || h.faulted { return }
+    let last = states.len() - 1
+    let reads: Vec<str> = []
+    for place in std.num.min(tx.from, last)..std.num.min(tx.until, last) + 1 {
+        let replay = consim_replay(states[place].clone(), tx, false)
+        for key in replay.reads { consim_note(mut reads, key) }
+    }
+    for at in tx.from..std.num.min(tx.until, h.landed.len()) {
+        if h.landed[at] == which { continue }
+        if written[at].any({ key => reads.contains(key.clone()) }) { return }
+    }
+    let statements = std.text.join(tx.steps.map({ step => consim_sql(step.statement) }), "; ")
+    problems.push("$CONSIM_CONFLICT: transaction $which: $statements")
+}
+
+priv fn consim_judge_errors(h: ConHistory, tx: ConTxn, which: u64, mut problems: Vec<str>) {
+    let codes: Vec<str> = tx.steps.map({ step => step.answer.code.clone() })
+    codes.push(tx.refusal.clone())
+    for code in codes {
+        let is_expected = !consim_is_store_code(code) || code == "40001" || code == "25P02"
+        if code == "broken" || (!h.faulted && !is_expected) {
+            problems.push("$CONSIM_UNEXPECTED: transaction $which got $code")
+            return
+        }
+    }
+}
+
+priv fn consim_problems(h: ConHistory) -> Vec<str> {
+    let problems: Vec<str> = []
+    let states: Vec<ConModel> = [consim_initial()]
+    let written: Vec<Vec<str>> = []
+    for at in 0..h.landed.len() {
+        let replay = consim_replay(states[at].clone(), h.txns[h.landed[at]], true)
+        for one in replay.wrong { problems.push("$CONSIM_ANSWER: transaction ${h.landed[at]}: $one") }
+        for one in replay.failed { problems.push("$CONSIM_AFTER_FAILURE: transaction ${h.landed[at]}: $one") }
+        written.push(replay.writes.clone())
+        states.push(replay.model.clone())
+    }
+    for seen in h.stored {
+        for broken in consim_broken(seen.rows) {
+            problems.push("$CONSIM_BROKEN: after ${seen.landings} landings: $broken")
+        }
+        if seen.landings < states.len() && seen.rows != states[seen.landings] {
+            problems.push("$CONSIM_STORED: after ${seen.landings} landings: ${seen.rows}")
+        }
+    }
+    if h.unread > 0 && !h.faulted { problems.push(CONSIM_UNREAD.clone()) }
+    for which in 0..h.txns.len() {
+        let tx = h.txns[which].clone()
+        let places = consim_landing_places(h.landed, which)
+        if places == 0 {
+            consim_judge_unlanded(tx, states, which, mut problems)
+        } else if places > 1 {
+            problems.push("$CONSIM_TWICE: transaction $which")
+        } else if tx.end is .RolledBack | .Refused {
+            problems.push("$CONSIM_PHANTOM: transaction $which")
+        }
+        consim_judge_conflict(h, tx, states, written, which, mut problems)
+        consim_judge_errors(h, tx, which, mut problems)
+    }
+    problems
+}
+
+priv fn consim_ok(tag: str) -> ConAnswer { ConAnswer { tag: tag.clone() } }
+
+priv fn consim_refused(code: str, name: str) -> ConAnswer { ConAnswer { code: code.clone(), name: name.clone() } }
+
+priv fn consim_did(statement: ConStatement, answer: ConAnswer) -> ConStep {
+    ConStep { statement: statement.clone(), answer: answer.clone() }
+}
+
+priv fn consim_add_child(table: ConTable, id: i64, parent: i64) -> ConStatement {
+    ConStatement { kind: .Insert, table, rows: [ConRow { id, x: .Some(parent) }] }
+}
+
+priv fn consim_set_cell(table: ConTable, id: i64, column: ConColumn, value: i64) -> ConStatement {
+    ConStatement { kind: .Set, table, ids: [id], column, value: .Some(value) }
+}
+
+priv fn consim_add_family(parent: i64, id: i64, under: i64) -> ConStatement {
+    ConStatement {
+        kind: .InsertBoth,
+        table: .Kid,
+        parents: [ConRow { id: parent, x: .Some(10 + parent), y: .Some(0) }],
+        rows: [ConRow { id, x: .Some(under) }],
+    }
+}
+
+priv fn consim_delete_row(table: ConTable, id: i64) -> ConStatement { ConStatement { kind: .Delete, table, ids: [id] } }
+
+priv fn consim_select_row(table: ConTable, id: i64) -> ConStatement { ConStatement { kind: .Select, table, ids: [id] } }
+
+priv fn consim_after(statement: ConStatement) -> ConModel { consim_apply(consim_initial(), statement).attempted.clone() }
+
+priv fn consim_two(first: ConTxn, second: ConTxn, landed: Vec<u64>) -> ConHistory {
+    ConHistory { txns: [first.clone(), second.clone()], landed: landed.clone() }
+}
+
+priv fn consim_finds(h: ConHistory, rule: str) -> bool {
+    consim_problems(h).any({ problem => problem.starts_with(rule) })
+}
+
+test "the constraint judge accepts a right history and finds every mistake in hand-made histories" {
+    let add = consim_add_child(.Kid, 10, 3)
+    let added = consim_did(add, consim_ok("INSERT 0 1"))
+    let landed_add = ConTxn { until: 1, steps: [added.clone()] }
+    let right = ConHistory {
+        txns: [landed_add.clone()],
+        landed: [0],
+        stored: [ConSeen { landings: 0, rows: consim_initial() }, ConSeen { landings: 1, rows: consim_after(add) }],
+    }
+    std.test.assert_eq("a right history", consim_problems(right), [])
+
+    let wrong_tag = ConTxn { until: 1, steps: [consim_did(add, consim_ok("INSERT 0 2"))] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [wrong_tag], landed: [0] }, CONSIM_ANSWER),
+        "a wrong answer of a landed transaction was not found",
+    )
+
+    let orphaned = consim_initial()
+    consim_drop(mut orphaned, .P, 2)
+    std.test.assert_msg(
+        consim_finds(ConHistory { stored: [ConSeen { landings: 0, rows: orphaned }] }, CONSIM_BROKEN),
+        "a child without its parent was not found",
+    )
+    let too_big = consim_initial()
+    consim_put(mut too_big, .Chk, ConRow { id: 1, x: .Some(9), y: .Some(9) })
+    std.test.assert_msg(
+        consim_finds(ConHistory { stored: [ConSeen { landings: 0, rows: too_big }] }, CONSIM_BROKEN),
+        "a broken CHECK was not found",
+    )
+    let same_code = consim_initial()
+    consim_put(mut same_code, .P, ConRow { id: 3, x: .Some(11), y: .Some(0) })
+    std.test.assert_msg(
+        consim_finds(ConHistory { stored: [ConSeen { landings: 0, rows: same_code }] }, CONSIM_BROKEN),
+        "a broken unique key was not found",
+    )
+    let other_note = consim_after(consim_set_cell(.P, 3, .Second, 7))
+    std.test.assert_msg(
+        consim_finds(ConHistory { stored: [ConSeen { landings: 0, rows: other_note }] }, CONSIM_STORED),
+        "stored rows that differ from the model were not found",
+    )
+    std.test.assert_msg(
+        consim_finds(ConHistory { unread: 1 }, CONSIM_UNREAD),
+        "rows that could not be read were not found",
+    )
+
+    let stale = ConAnswer { tag: "SELECT 1", rows: [ConRow { id: 3, x: .Some(13), y: .Some(9) }] }
+    let read = ConTxn { steps: [consim_did(consim_select_row(.P, 3), stale)] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [read] }, CONSIM_VIEW),
+        "rows that no state holds were not found",
+    )
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [landed_add.clone()] }, CONSIM_LOST),
+        "a committed change that never landed was not found",
+    )
+    let refused_add = ConTxn { until: 1, end: .Refused, refusal: "40001", steps: [added.clone()] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [refused_add], landed: [0], faulted: true }, CONSIM_PHANTOM),
+        "a refused transaction that landed was not found",
+    )
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [landed_add.clone()], landed: [0, 0] }, CONSIM_TWICE),
+        "a transaction that landed twice was not found",
+    )
+
+    let unknown_add = ConTxn { until: 1, end: .Unknown, refusal: "08007", steps: [added.clone()] }
+    std.test.assert_eq(
+        "an unknown commit that landed",
+        consim_problems(ConHistory { txns: [unknown_add.clone()], landed: [0], faulted: true }),
+        [],
+    )
+    std.test.assert_eq(
+        "an unknown commit that did not land",
+        consim_problems(ConHistory { txns: [unknown_add], faulted: true }),
+        [],
+    )
+
+    let odd = ConTxn { end: .Refused, refusal: "XX000", steps: [consim_did(add, consim_refused("XX000", ""))] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [odd.clone()] }, CONSIM_UNEXPECTED),
+        "an error without a fault was not found",
+    )
+    std.test.assert_eq("an error of a fault", consim_problems(ConHistory { txns: [odd], faulted: true }), [])
+}
+
+test "the constraint judge reads the answer of a lone statement's commit as the commit's" {
+    let add = consim_add_child(.Kid, 10, 3)
+    let lone = ConTxn { until: 1, end: .Unknown, refusal: "08007", steps: [consim_did(add, consim_refused("08007", ""))] }
+    let as_before = ConSeen { landings: 0, rows: consim_initial() }
+    std.test.assert_eq(
+        "a lone statement whose unknown commit landed",
+        consim_problems(ConHistory {
+            txns: [lone.clone()], landed: [0], faulted: true,
+            stored: [ConSeen { landings: 1, rows: consim_after(add) }],
+        }),
+        [],
+    )
+    std.test.assert_eq(
+        "a lone statement whose unknown commit did not land",
+        consim_problems(ConHistory { txns: [lone.clone()], stored: [as_before], faulted: true }),
+        [],
+    )
+    let without_effect = ConHistory {
+        txns: [lone.clone()], landed: [0], faulted: true,
+        stored: [ConSeen { landings: 1, rows: consim_initial() }],
+    }
+    std.test.assert_msg(consim_finds(without_effect, CONSIM_STORED), "a landed statement without its effect was not found")
+    let with_effect = ConHistory {
+        txns: [lone], faulted: true,
+        stored: [ConSeen { landings: 0, rows: consim_after(add) }],
+    }
+    std.test.assert_msg(consim_finds(with_effect, CONSIM_STORED), "the effect of a statement that did not land was not found")
+
+    let orphan = consim_add_child(.Kid, 10, 9)
+    let refused_orphan = ConTxn { until: 1, end: .Unknown, refusal: "08007", steps: [consim_did(orphan, consim_refused("08007", ""))] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [refused_orphan], landed: [0], faulted: true }, CONSIM_ANSWER),
+        "a landed statement that the model refuses was not found",
+    )
+
+    let added = consim_did(add, consim_ok("INSERT 0 1"))
+    let refused = consim_did(consim_add_child(.Kid, 11, 3), consim_refused("40001", ""))
+    let half = ConTxn { is_block: true, until: 1, steps: [added.clone(), refused.clone()] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [half], landed: [0], faulted: true }, CONSIM_AFTER_FAILURE),
+        "a transaction that landed after a failed step was not found",
+    )
+    let in_block = ConTxn { is_block: true, until: 1, steps: [consim_did(add, consim_refused("08007", ""))] }
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [in_block], landed: [0], faulted: true }, CONSIM_AFTER_FAILURE),
+        "a block that landed after a step answered 08007 was not found",
+    )
+    let saved = consim_did(ConStatement { kind: .Savepoint, mark: 1 }, consim_ok("SAVEPOINT"))
+    let undone = consim_did(ConStatement { kind: .RollbackTo, mark: 1 }, consim_ok("ROLLBACK"))
+    let rolled = ConTxn { is_block: true, until: 1, steps: [added, saved, refused, undone] }
+    std.test.assert_eq(
+        "a failed step that was rolled back to a savepoint",
+        consim_problems(ConHistory { txns: [rolled], landed: [0], faulted: true }),
+        [],
+    )
+
+    let lost_family = consim_did(consim_add_family(5, 11, 9), consim_ok("INSERT 0 1"))
+    std.test.assert_msg(
+        consim_finds(ConHistory { txns: [ConTxn { until: 1, steps: [lost_family] }], landed: [0] }, CONSIM_ANSWER),
+        "a child without its parent in a statement that also adds a parent was not found",
+    )
+}
+
+test "the constraint judge wants a key that both sides of a 40001 may conflict on" {
+    let add = ConTxn {
+        until: 1, end: .Refused, refusal: "40001",
+        steps: [consim_did(consim_add_child(.Kid, 10, 2), consim_ok("INSERT 0 1"))],
+    }
+    let renamed = ConTxn { until: 1, steps: [consim_did(consim_set_cell(.P, 2, .Second, 5), consim_ok("UPDATE 1"))] }
+    std.test.assert_msg(
+        consim_finds(consim_two(add, renamed, [1]), CONSIM_CONFLICT),
+        "a child that was refused because its parent's note changed was not found",
+    )
+    let removed = ConTxn { until: 1, steps: [consim_did(consim_delete_row(.P, 2), consim_ok("DELETE 1"))] }
+    std.test.assert_eq("a child that met a delete of its parent", consim_problems(consim_two(add, removed, [1])), [])
+
+    let delete = ConTxn {
+        until: 1, end: .Refused, refusal: "40001",
+        steps: [consim_did(consim_delete_row(.P, 3), consim_ok("DELETE 1"))],
+    }
+    let other = ConTxn { until: 1, steps: [consim_did(consim_add_child(.Kid, 10, 1), consim_ok("INSERT 0 1"))] }
+    std.test.assert_msg(
+        consim_finds(consim_two(delete, other, [1]), CONSIM_CONFLICT),
+        "a delete that was refused because another parent's child was added was not found",
+    )
+    let own = ConTxn { until: 1, steps: [consim_did(consim_add_child(.Kid, 10, 3), consim_ok("INSERT 0 1"))] }
+    std.test.assert_eq("a delete that met a child of its parent", consim_problems(consim_two(delete, own, [1])), [])
+
+    let refused_same = ConTxn {
+        until: 1, end: .Refused, refusal: "40001",
+        steps: [consim_did(consim_set_cell(.Node, 2, .First, 1), consim_ok("UPDATE 1"))],
+    }
+    let kept_id = ConTxn {
+        until: 1,
+        steps: [consim_did(consim_set_cell(.Node, 2, .Id, 2), consim_ok("UPDATE 1"))],
+    }
+    std.test.assert_eq(
+        "a node whose id was set to its own value",
+        consim_problems(consim_two(refused_same, kept_id, [1])),
+        [],
+    )
+    let other_node = ConTxn {
+        until: 1,
+        steps: [consim_did(consim_set_cell(.Node, 1, .First, 1), consim_ok("UPDATE 1"))],
+    }
+    std.test.assert_msg(
+        consim_finds(consim_two(refused_same, other_node, [1]), CONSIM_CONFLICT),
+        "a node that was refused because another node was updated was not found",
+    )
+}

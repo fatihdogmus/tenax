@@ -48,7 +48,7 @@ pub fn find_altered(
             continue
         }
         let .Some(version) = held.named(catalog.relation_name(schema_oid, name), mut uses) else { continue }
-        found = opened_table(held, mut uses, move version, schema)
+        found = opened_table(held, mut uses, move version, schema)?
         if found is .Some(_) { break }
     }
     let .Some(known) = found else {
@@ -73,7 +73,8 @@ pub fn find_altered(
         fail binder_error("42809", "\"$name\" is not a view", .None)
     }
     if known.relation.body is .Index { .. } && !allow_index { fail unsupported("$what on an index", .None) }
-    Altered { found: with_descendants(held, mut uses, .Some(known.clone()), edges) }
+    let with_children = with_descendants(held, mut uses, .Some(known), edges)?
+    Altered { found: with_children }
 }
 
 pub fn find_schema(held: catalog.TxnCatalog, mut uses: catalog.Uses, name: str) -> u32 fails { wire.Report } {
@@ -102,11 +103,15 @@ pub fn find_constraint_index(
     mut uses: catalog.Uses,
     table: u32,
     name: str,
-) -> Option<plan.FoundIndex> {
+) -> Option<plan.FoundIndex> fails { wire.Report } {
     for index_oid in held.indexes_of(table, mut uses) {
-        let .Some(relation) = altered_relation(held, mut uses, index_oid) else { continue }
+        let .Some(relation) = altered_relation(held, mut uses, index_oid) else {
+            fail binder_error("XX001", "the index $index_oid of relation \"$table\" is missing", .None)
+        }
+        let .Index { layout, is_primary, is_constraint, .. } = relation.body else {
+            fail binder_error("XX001", "the index $index_oid of relation \"$table\" is missing", .None)
+        }
         if relation.name != name { continue }
-        let .Index { layout, is_primary, is_constraint, .. } = relation.body else { continue }
         return .Some(plan.FoundIndex {
             oid: index_oid,
             name: relation.name.clone(),
@@ -205,10 +210,19 @@ pub fn bind_added_column(
     built_ins: catalog.BuiltIns,
 ) -> AddedColumn needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     if relation.columns.len() >= MOST_COLUMNS { fail too_many_columns() }
+    let is_key = false
     for constraint in definition.constraints.clone() {
         if constraint is .Key { at, .. } {
-            fail unsupported("a primary key on a column added by ALTER TABLE", .Some(at))
+            if is_key { fail several_keys(table_name, at) }
+            is_key = true
         }
+    }
+    let conflicting = is_key && definition.constraints.clone().any({ constraint =>
+        if constraint is .NotNull { no_inherit, .. } { no_inherit } else { false }
+    })
+    if conflicting {
+        let message = "conflicting NO INHERIT declarations for not-null constraints on column \"${definition.name}\""
+        fail binder_error("42601", message, .None)
     }
     let (made, sequence) = bound_column(definition, table_name, built_ins)?
     let default_expression: Option<parser.Expression> = .None
@@ -269,7 +283,7 @@ pub fn find_inherit_parent(
             continue
         }
         let .Some(version) = held.named(catalog.relation_name(schema_oid, name), mut uses) else { continue }
-        looked = opened_table(held, mut uses, move version, schema)
+        looked = opened_table(held, mut uses, move version, schema)?
         if looked is .Some(_) { break }
     }
     let .Some(table) = looked else {
@@ -416,9 +430,17 @@ pub fn check_add_inherit(
     let not_nulls: Vec<str> = []
     for parent_constraint in parent.not_nulls.clone() {
         if parent_constraint.no_inherit { continue }
-        let .Some(parent_column) = parent.columns.get_cloned(parent_constraint.column.to_u64() - 1) else { continue }
-        let .Some(child_column) = find_column_named(child, parent_column.name) else { continue }
-        let .Some(child_constraint) = catalog.not_null_on_column(child, child_column.number) else { continue }
+        let .Some(parent_column) = parent.columns.get_cloned(parent_constraint.column.to_u64() - 1) else {
+            fail binder_error("XX001", "the not-null constraint data is damaged", .None)
+        }
+        let .Some(child_column) = find_column_named(child, parent_column.name) else {
+            fail binder_error(
+                "XX001", "the column \"${parent_column.name}\" of relation \"${child.name}\" is missing", .None,
+            )
+        }
+        let .Some(child_constraint) = catalog.not_null_on_column(child, child_column.number) else {
+            fail binder_error("XX001", "the not-null constraint data is damaged", .None)
+        }
         if child_constraint.no_inherit {
             fail binder_error(
                 "42P17",
@@ -466,7 +488,6 @@ pub fn bind_column_type(
     collation: Option<parser.CollationName>,
     around: Surroundings,
     built_ins: catalog.BuiltIns,
-    at: u32,
 ) -> BoundType needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let b = new_binding(around, .NotAllowed)?
     let using_bound: Option<plan.Expression> = match using {
@@ -483,15 +504,6 @@ pub fn bind_column_type(
         .None => .None,
     }
     let number = find_alter_column(relation, name)?
-    if column_in_foreign_key(relation, number) {
-        fail unsupported("changing the type of a column in a foreign key", .Some(at))
-    }
-    if is_key_column(relation, number) {
-        fail unsupported("changing the type of a primary key column", .Some(at))
-    }
-    if found_index_uses_column(found, number) {
-        fail unsupported("changing the type of an indexed column", .Some(at))
-    }
     let old_column = column_by_number(relation, number)
     let type_oid = cast_target(built_ins, wanted)?
     let modifier = type_modifier(type_oid, wanted)?
@@ -578,10 +590,30 @@ pub fn null_check_query(
     }
 }
 
-pub fn first_row_query(found: FoundTable, relation: catalog.Relation, around: Surroundings) -> plan.Query {
-    plan.Query {
-        sources: [.Table(altered_source(found, relation, around, []))],
-        limit: .Some(int8_one()),
+pub fn keeps_stored_values(
+    built_ins: catalog.BuiltIns,
+    old: catalog.Column,
+    type_oid: u32,
+    modifier: i32,
+    using: Option<parser.Expression>,
+) -> bool {
+    if using is .Some(expression) {
+        let .Column { names, .. } = expression else { return false }
+        if names.len() == 0 || names[names.len() - 1] != old.name { return false }
+    }
+    if old.type_oid == type_oid {
+        return modifier == old.modifier || modifier == -1 || loosens_modifier(type_oid, old.modifier, modifier)
+    }
+    let .Some(cast) = built_ins.cast_between(old.type_oid, type_oid) else { return false }
+    cast.method is .Binary && modifier == -1
+}
+
+priv fn loosens_modifier(type_oid: u32, from: i32, to: i32) -> bool {
+    if from == -1 || to < from { return false }
+    match type_oid {
+        1043 | 1083 | 1114 | 1184 | 1266 | 1562 => true,
+        1700 => (from - 4) % 65_536 == (to - 4) % 65_536,
+        _ => false,
     }
 }
 
@@ -774,16 +806,6 @@ priv fn interval_cast_sql(name: str, modifier: i32) -> str {
     if precision == 65_535 { return "$name$phrase" }
     if phrase.is_empty() { return "$name($precision)" }
     "$name$phrase($precision)"
-}
-
-priv fn column_in_foreign_key(relation: catalog.Relation, number: u16) -> bool {
-    for key in relation.foreign_keys.clone() {
-        if key.columns.contains(number) { return true }
-    }
-    for reference in relation.referencing.clone() {
-        if reference.parent_columns.contains(number) { return true }
-    }
-    false
 }
 
 pub fn is_key_column(relation: catalog.Relation, number: u16) -> bool {
