@@ -50,6 +50,7 @@ A conflict range on the single global key would abort every running write transa
 * **Constants whose meaning depends on the session,** such as `'today'::date` or `'t'::regclass`, are stored with the value that they had when the view was made, as in PostgreSQL.
 * **`pg_get_viewdef` writes the query from its meaning, not from the stored text.** It shows the names that hold now.
 * The columns that a view uses are in `pg_depend`, under its rule in `pg_rewrite`, as in PostgreSQL. `DROP` and `ALTER TABLE` read them there.
+* A built-in view, such as `information_schema.sequences`, keeps its SQL text in the program; its columns use the base types of the `information_schema` domains with their modifiers and collations, and the privilege conditions of PostgreSQL are left out until privileges exist.
 
 ## Creating a cluster and a database
 
