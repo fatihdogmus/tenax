@@ -1,0 +1,140 @@
+namespace testkit
+
+@derive(Copy)
+priv struct LocksWatch {
+    number: u16
+    waiter: LocksSession
+    is_answered: bool = false
+    was_record_there: bool = false
+    record_gone: Option<u64> = .None
+}
+
+priv fn LocksRun.look_at(run: LocksRun, mut watch: LocksWatch, struck_at: u64, is_due: bool)
+    needs { std.sys.Clock, storage.KvStore }
+    fails { LoadFailed, storage.KvError }
+{
+    if watch.is_answered { return }
+    let has_answer = run.has_answer(watch.waiter)
+    if !has_answer && !is_due { return }
+    let is_there = has_record(watch.number)?
+    if !is_there && watch.record_gone is .None { watch.record_gone = .Some(std.sys.Clock.now() - struck_at) }
+    if has_answer {
+        watch.is_answered = true
+        watch.was_record_there = is_there
+    }
+}
+
+priv fn LocksRun.watch_losses(
+    mut run: LocksRun, mut dead: LocksWatch, mut stopped: LocksWatch, mut idle: LocksWatch, struck_at: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, storage.KvStore }
+    fails { std.sys.IoError, LoadFailed, storage.KvError }
+{
+    run.waiting_for = "A to get the locks of the killed and the stopped server"
+    let looked_at: u64 = 0
+    while std.sys.Clock.now() < struck_at + LOCKS_LOSS_NS
+        && !(dead.is_answered && stopped.is_answered && idle.is_answered)
+    {
+        run.listen()?
+        let is_due = std.sys.Clock.now() - looked_at >= LOCKS_LOOK_NS
+        if is_due { looked_at = std.sys.Clock.now() }
+        run.look_at(mut dead, struck_at, is_due)?
+        run.look_at(mut stopped, struck_at, is_due)?
+        run.look_at(mut idle, struck_at, is_due)?
+    }
+}
+
+priv fn LocksRun.locks_loss_of(run: LocksRun, watch: LocksWatch, struck_at: u64) -> LocksLoss {
+    LocksLoss {
+        granted: run.answer(watch.waiter, struck_at),
+        was_record_there: watch.was_record_there,
+        record_gone: watch.record_gone,
+    }
+}
+
+priv fn LocksRun.write_under_lock(mut run: LocksRun, session: LocksSession, read: str, table: str) -> Vec<LocksAnswer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, LoadFailed, BadSuite }
+{
+    let answers: Vec<LocksAnswer> = []
+    answers.push(run.tell(session, "BEGIN")?)
+    let found = run.tell(session, read)?
+    let next = (locks_number(found) ?? 0) + 1
+    answers.push(found)
+    answers.push(run.tell(session, "UPDATE $table SET n = $next WHERE id = 1")?)
+    answers.push(run.tell(session, "COMMIT")?)
+    answers.push(run.tell(session, "SELECT pg_advisory_unlock(8)")?)
+    answers
+}
+
+pub fn LocksRun.check_lost_servers(mut run: LocksRun, dead_server: u32, stopped_server: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, storage.KvStore }
+    fails { std.sys.IoError, LoadFailed, BadSuite, storage.KvError }
+{
+    let setup = run.session(LOCKS_A)
+    let dead_waiter = run.session(LOCKS_A)
+    let stopped_waiter = run.session(LOCKS_A)
+    let idle_waiter = run.session(LOCKS_A)
+    let dead_holder = run.session(LOCKS_B)
+    let stopped_holder = run.session(LOCKS_C)
+    let idle_holder = run.session(LOCKS_C)
+    let bystander = run.session(LOCKS_C)
+    let table = "locks_counter_${std.sys.Process.pid()}"
+    let read = "SELECT n FROM $table WHERE id = 1"
+    let second = "locks_second_${std.sys.Process.pid()}"
+    let _ = run.tell(setup, "CREATE TABLE $table (id int4 PRIMARY KEY, n int4 NOT NULL)")?
+    let _ = run.tell(setup, "INSERT INTO $table VALUES (1, 0)")?
+    let _ = run.tell(setup, "CREATE TABLE $second (id int4 PRIMARY KEY)")?
+
+    let held = run.tell(dead_holder, "SELECT pg_advisory_lock(7)")?
+    let set_up: Vec<LocksAnswer> = []
+    set_up.push(run.tell(stopped_holder, "BEGIN")?)
+    set_up.push(run.tell(stopped_holder, "SELECT pg_advisory_lock(8)")?)
+    let before = run.tell(stopped_holder, read)?
+    let next = (locks_number(before) ?? 0) + 1
+    set_up.push(before.clone())
+    set_up.push(run.tell(stopped_holder, "UPDATE $table SET n = $next WHERE id = 1")?)
+    let idle_set_up: Vec<LocksAnswer> = [run.tell(idle_holder, "SELECT pg_advisory_lock(9)")?]
+
+    let dead_asked = run.ask(dead_waiter, "SELECT pg_advisory_lock(7)")?
+    let stopped_asked = run.ask(stopped_waiter, "SELECT pg_advisory_lock(8)")?
+    let idle_asked = run.ask(idle_waiter, "SELECT pg_advisory_lock(9)")?
+    run.pause("A to stay in line for locks 7, 8 and 9", LOCKS_QUIET_NS)?
+    let dead_early = run.answer(dead_waiter, dead_asked)
+    let stopped_early = run.answer(stopped_waiter, stopped_asked)
+    let idle_early = run.answer(idle_waiter, idle_asked)
+    let dead = LocksWatch { number: run.server_number(dead_holder), waiter: dead_waiter }
+    let stopped = LocksWatch { number: run.server_number(stopped_holder), waiter: stopped_waiter }
+    let idle = LocksWatch { number: run.server_number(idle_holder), waiter: idle_waiter }
+
+    let struck_at = std.sys.Clock.now()
+    kill_tenax(dead_server)
+    freeze_tenax(stopped_server)
+    defer resume_tenax(stopped_server)
+    run.watch_losses(mut dead, mut stopped, mut idle, struck_at)?
+    let dead_loss = run.locks_loss_of(dead, struck_at)
+    judge_locks_dead(mut run.table, LocksDead { held, early: dead_early, loss: dead_loss })
+
+    let loss = run.locks_loss_of(stopped, struck_at)
+    let idle_loss = run.locks_loss_of(idle, struck_at)
+    let by_a: Vec<LocksAnswer> = []
+    if is_locks_done(loss.granted) { by_a = run.write_under_lock(stopped_waiter, read, table)? }
+    resume_tenax(stopped_server)
+    let committed_at = run.ask(stopped_holder, "COMMIT")?
+    let inserted_at = run.ask(idle_holder, "INSERT INTO $second VALUES (1)")?
+    let resumed: Vec<LocksSession> = [stopped_holder, idle_holder]
+    run.await_answers("server C to answer COMMIT and INSERT", resumed, 2, committed_at + LOCKS_GIVE_UP_NS)?
+    let commit = run.answer(stopped_holder, committed_at)
+    let insert = run.answer(idle_holder, inserted_at)
+    let answered = run.tell(bystander, "SELECT 1")?
+    let after = run.tell(setup, read)?
+    let written = run.tell(setup, "SELECT count(*) FROM $second")?
+    judge_locks_stopped(mut run.table, LocksStopped {
+        set_up, early: stopped_early, loss, by_a, commit, before, after, bystander: answered,
+    })
+    judge_locks_idle(mut run.table, LocksIdle {
+        set_up: idle_set_up, early: idle_early, loss: idle_loss, insert, written,
+    })
+    let _ = run.tell(setup, "DROP TABLE $table")?
+    let _ = run.tell(setup, "DROP TABLE $second")?
+}
