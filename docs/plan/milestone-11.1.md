@@ -8,6 +8,7 @@
 * **Network addresses:** `inet` and `cidr`, which Healthchecks needs, and `macaddr` and `macaddr8`.
 * **Polymorphic functions** (`anyarray`, `anyenum`, `anyrange` and the like), which all of these rely on.
 * All of them work as columns of keys and indexes where PostgreSQL allows it, with [example bytes](../storage.md#changing-a-stored-format) of each new form.
+* **Tests to adopt:** CockroachDB's `check_constraints`, its regression tests for #46675 with `(k, a) IS NULL` and `IS NOT NULL`, when rows as values are built.
 
 ## Exit criteria
 

@@ -35,8 +35,9 @@ the [server number](../server.md#the-server-number) with its rules for dead serv
 * **Taking.** Each owner has a key of its own under the lock. It names the server, by the 16 random bytes of its record, and the session. Taking a
   lock is a small transaction of its own. It reads all owners of the lock, and those that wait, and writes its key if nobody is in the way. FoundationDB
   lets only one of two such transactions commit.
-* **The fence.** As long as a session holds a lock, each of its writing transactions declares the owner's key as read. Whoever removes that key therefore
-  makes every commit fail that the old owner still has under way.
+* **The fence.** As long as a session holds a lock, each of its writing transactions reads the owner's key in the FoundationDB transaction that commits. If
+  the key is gone, nothing is written, and the session ends. Whoever removes the key also makes every commit fail that the old owner still has under way,
+  because the commit depends on what it read.
 * **A stopped server.** An owner whose server has no record any more counts as gone. The next session that wants the lock removes its key and takes the
   lock.
 * **A server that is cut off.** When it can no longer trust its number, after 20 seconds, it ends its sessions that hold advisory locks. Others may take
@@ -93,7 +94,10 @@ The rules are in [transactions.md](../transactions.md#advisory-locks), with thos
 
 ## More information
 
-* Nothing of this has been tried yet. That is why the model comes first.
+* Nothing of this had been tried when the decision was made. That is why the model comes first.
+* **Corrected by the owner on 2026-12-31.** The fence first said that a commit only *declares* the owner's key as read. The model showed that this is too
+  weak: a server that slept through the loss of its lock and then begins a new transaction finds no change since that beginning, and commits. So the
+  commit really reads the key.
 * Why a time limit alone is not enough: Martin Kleppmann, ["How to do distributed locking"](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html).
 * Who uses such locks: [twelve applications](../audit/applications.md).
 * Row locks that wait stay a matter of [ADR-0040](0040-long-transactions-later.md). The line of waiting sessions could serve them too.

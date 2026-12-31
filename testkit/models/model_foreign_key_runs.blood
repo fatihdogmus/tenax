@@ -2,6 +2,10 @@ namespace testkit
 
 const FOREIGN_MOST_STATES: u64 = 30_000_000
 const FOREIGN_MODES: [ForeignOnRemoval; 3] = [.Refuse, .Cascade, .SetNull]
+const FOREIGN_DEFERRED_MODES: [ForeignOnRemoval; 3] = [.Refuse, .Restrict, .Cascade]
+const FOREIGN_PAIRS: [(ForeignOnRemoval, ForeignOnRemoval); 4] = [
+    (.Cascade, .SetNull), (.Cascade, .Cascade), (.SetNull, .Cascade), (.Refuse, .Cascade),
+]
 
 @derive(Copy, Eq)
 pub enum ForeignGoal {
@@ -20,6 +24,17 @@ pub enum ForeignGoal {
     RenewsInTheSearch
     RenewsPastAMarkedParent
     RenewalRefused
+    ChildBeforeItsParent
+    ToldThatACheckFails
+    ChecksAgainAfterARollback
+    RenewsBeforeACheck
+    ChildGetsTheDefault
+    RefusedForTheDefault
+    RowIsItsOwnParent
+    CascadeFromACascade
+    TwoActionsInOneRow
+    ParentReplacedBesideANewChild
+    RefusedForAnUndoneRange
 }
 
 pub struct ForeignRun {
@@ -49,6 +64,7 @@ priv struct ForeignDeeds {
     deleted: u8 = 0
     inserted: u8 = 0
     marked: u8 = 0
+    replaced: u8 = 0
     was_told_no_parent: bool = false
     was_told_children: bool = false
 }
@@ -70,59 +86,95 @@ priv fn foreign_goal_text(goal: ForeignGoal) -> str {
         .RenewsInTheSearch => "a snapshot is renewed in the middle of a search for children",
         .RenewsPastAMarkedParent => "a snapshot is renewed past a change to another column of a checked parent",
         .RenewalRefused => "a renewal is refused",
+        .ChildBeforeItsParent => "a transaction inserts a child before its parent, and commits",
+        .ToldThatACheckFails => "a transaction was told that a deferred check fails, repairs it and commits",
+        .ChecksAgainAfterARollback => "a check that ran before a rollback to a savepoint runs again",
+        .RenewsBeforeACheck => "a snapshot is renewed between a statement and its deferred check",
+        .ChildGetsTheDefault => "a removed parent gives its child the default, and the transaction commits",
+        .RefusedForTheDefault => "a commit is refused only because of the reference key of the default",
+        .RowIsItsOwnParent => "a row becomes its own parent, and the transaction commits",
+        .CascadeFromACascade => "a row that a cascade deletes takes its own children with it",
+        .TwoActionsInOneRow => "a removed parent meets one child through both keys",
+        .ParentReplacedBesideANewChild => "a parent is replaced within one statement while it gets a child, and both commit",
+        .RefusedForAnUndoneRange => "a commit is refused only because of ranges that a failed or rolled back statement declared",
     }
 }
 
-priv fn foreign_group(place: txn.ForeignKeyPlace) -> u8 { foreign_bit(place, 0) | foreign_bit(place, 1) }
+priv fn foreign_group(m: ForeignModel, place: txn.ForeignKeyPlace) -> u16 {
+    match place {
+        .ParentRow => if m.tables == .OneTable { 7 } else { 3 },
+        .ChildRow => if m.tables == .OneTable { 7 } else { 12 },
+        .ReferenceKey => 0x00f0,
+        .ChildrenKey => 0xff00,
+    }
+}
 
-priv fn foreign_parents_in(mask: u8, place: txn.ForeignKeyPlace) -> u8 {
+priv fn foreign_parents_in(m: ForeignModel, mask: u16, place: txn.ForeignKeyPlace) -> u8 {
     let parents: u8 = 0
-    for parent in 0..FOREIGN_ROWS {
-        if (mask & foreign_bit(place, parent)) != 0 { parents |= foreign_bit(.ParentRow, parent) }
+    for key in 0..m.keys {
+        for row in 0..foreign_parents(m) {
+            if (mask & foreign_bit(place, key, row)) != 0 { parents |= foreign_row_bit(row) }
+        }
     }
     parents
 }
 
-priv fn foreign_deeds(x: ForeignTxn) -> ForeignDeeds {
+priv fn foreign_deeds(m: ForeignModel, x: ForeignTxn) -> ForeignDeeds {
     let deeds = ForeignDeeds {}
+    let parents = foreign_row_bit(foreign_parents(m)) - 1
     for i in 0..x.count {
-        if x.answers[i] == .NoParent { deeds.was_told_no_parent = true }
+        if x.answers[i] is .NoParent(_) { deeds.was_told_no_parent = true }
         if x.answers[i] is .HasChildren(_) { deeds.was_told_children = true }
         if !(x.answers[i] is .Done(_)) { continue }
         match x.statements[i] {
-            .InsertChild { parent, .. } | .MoveChild { parent, .. } => deeds.given |= foreign_bit(.ParentRow, parent),
-            .DeleteParent(parent) => deeds.deleted |= foreign_bit(.ParentRow, parent),
-            .InsertParent(parent) => deeds.inserted |= foreign_bit(.ParentRow, parent),
-            .MarkParent(parent) => deeds.marked |= foreign_bit(.ParentRow, parent),
+            .Insert { row, parents: owners } => {
+                deeds.inserted |= foreign_row_bit(row) & parents
+                for key in 0..m.keys {
+                    if owners[key] != FOREIGN_NULL { deeds.given |= foreign_row_bit(owners[key]) }
+                }
+            },
+            .Point { parent, .. } => deeds.given |= foreign_row_bit(parent),
+            .Delete(row) => deeds.deleted |= foreign_row_bit(row) & parents,
+            .Mark(row) => deeds.marked |= foreign_row_bit(row) & parents,
+            .Replace(row) => deeds.replaced |= foreign_row_bit(row),
             _ => (),
         }
     }
     deeds
 }
 
-priv fn foreign_existing_parents(data: ForeignData) -> u8 {
-    let parents: u8 = 0
-    for parent in 0..FOREIGN_ROWS {
-        if data.parents[parent].exists { parents |= foreign_bit(.ParentRow, parent) }
+priv fn foreign_existing_rows(data: ForeignData) -> u8 {
+    let rows: u8 = 0
+    for row in 0..FOREIGN_ROWS {
+        if foreign_row(data, row).exists { rows |= foreign_row_bit(row) }
     }
-    parents
+    rows
 }
 
 priv fn foreign_reaches_renewal(m: ForeignModel, x: ForeignTxn, t: u8, goal: ForeignGoal) -> bool {
     if !foreign_can_renew(m, x, t) { return false }
-    let marked = x.overwritten & foreign_group(.ParentRow)
+    let is_refused = foreign_is_refused(x)
+    let marked = foreign_parents_in(m, x.overwritten, .ParentRow)
     match goal {
-        .RenewsInTheSearch => !foreign_is_refused(x) && x.step is .LookForChild { child: 1, .. },
-        .RenewsPastAMarkedParent => !foreign_is_refused(x) && (marked & foreign_parents_in(x.reads, .ReferenceKey)) != 0,
-        .RenewalRefused => foreign_is_refused(x),
+        .RenewsInTheSearch => !is_refused && x.step is .LookForChild { child, .. } && child + 1 == foreign_end_of_rows(m),
+        .RenewsPastAMarkedParent => !is_refused && (marked & foreign_parents_in(m, x.reads, .ReferenceKey)) != 0,
+        .RenewsBeforeACheck => !is_refused && x.stage == .Open && x.step == .Between && !foreign_is_quiet(x.later),
+        .RenewalRefused => is_refused,
         _ => false,
     }
 }
 
-priv fn foreign_reaches_refusal(x: ForeignTxn, goal: ForeignGoal) -> bool {
+priv fn foreign_reaches_refusal(m: ForeignModel, x: ForeignTxn, goal: ForeignGoal) -> bool {
     let clash = x.reads & x.overwritten
-    let targets: u8 = 0
-    for i in 0..x.count { targets |= foreign_targets(x.statements[i]) }
+    if (x.reads & x.overwritten_by_standing) == 0 {
+        return goal == .RefusedForAnUndoneRange && (x.depends & x.changed_by_others) == 0
+    }
+    if goal == .RefusedForTheDefault {
+        let has_default = x.statements[0] is .Delete(_) && x.answers[0] is .Done(rows) && rows != 0
+        return has_default && clash == foreign_bit(.ReferenceKey, 0, FOREIGN_DEFAULT)
+    }
+    let targets: u16 = 0
+    for i in 0..x.count { targets |= foreign_targets(m, x.statements[i]) }
     let place: txn.ForeignKeyPlace = match goal {
         .RefusedForALostKey => .ReferenceKey,
         .RefusedForANewChild => .ChildrenKey,
@@ -130,34 +182,82 @@ priv fn foreign_reaches_refusal(x: ForeignTxn, goal: ForeignGoal) -> bool {
         .RefusedForAFoundChild => .ChildRow,
         _ => return false,
     }
-    (clash & (targets | ~foreign_group(place))) == 0
+    (clash & (targets | ~foreign_group(m, place))) == 0
 }
 
-priv fn foreign_reaches_commit(x: ForeignTxn, goal: ForeignGoal) -> bool {
-    if x.stage != .Open || x.step != .Between || x.writes == 0 || x.overwritten == 0 { return false }
-    if foreign_is_refused(x) { return foreign_reaches_refusal(x, goal) }
-    let deeds = foreign_deeds(x)
-    let marked = foreign_parents_in(x.overwritten, .ParentRow)
-    let got_child = foreign_parents_in(x.overwritten, .ChildrenKey)
+priv fn foreign_is_checked_again(x: ForeignTxn) -> bool {
+    let has_checked = false
+    let has_rolled_back = false
+    for i in 0..x.count {
+        if x.statements[i] == .SetImmediate && x.answers[i] is .Done(_) { has_checked = true }
+        if x.statements[i] == .RollBack && has_checked { has_rolled_back = true }
+    }
+    has_rolled_back && x.stage == .Settled
+}
+
+priv fn foreign_was_told_unmet(x: ForeignTxn) -> bool {
+    for i in 0..x.count {
+        if x.answers[i] == .Unmet { return true }
+    }
+    false
+}
+
+priv fn foreign_has_own_parent(data: ForeignData) -> bool {
+    for row in 0..FOREIGN_ROWS {
+        let read = foreign_row(data, row)
+        if read.exists && read.parents[0] == row { return true }
+    }
+    false
+}
+
+priv fn foreign_reaches_end(m: ForeignModel, x: ForeignTxn, goal: ForeignGoal) -> bool {
+    if !foreign_can_commit(x) { return false }
+    let first = x.statements[0]
+    let touched: u8 = if x.answers[0] is .Done(rows) { rows } else { 0 }
+    match goal {
+        .ChildBeforeItsParent => {
+            let owner = if first is .Insert { parents, .. } { parents[0] } else { FOREIGN_NULL }
+            owner != FOREIGN_NULL && x.statements[1] == .Insert { row: owner, parents: FOREIGN_NO_PARENTS }
+        },
+        .ToldThatACheckFails => foreign_was_told_unmet(x),
+        .ChecksAgainAfterARollback => foreign_is_checked_again(x),
+        .ChildGetsTheDefault => first is .Delete(_) && touched != 0,
+        .RowIsItsOwnParent => !foreign_has_own_parent(x.view) && foreign_has_own_parent(x.own),
+        .CascadeFromACascade => first is .Delete(row) && touched != (foreign_children_of(x.view, 0, row) & ~foreign_row_bit(row)),
+        .TwoActionsInOneRow => first is .Delete(row) && (foreign_children_of(x.view, 0, row) & foreign_children_of(x.view, 1, row)) != 0,
+        _ => false,
+    }
+}
+
+priv fn foreign_reaches_commit(m: ForeignModel, x: ForeignTxn, goal: ForeignGoal) -> bool {
+    if !foreign_can_commit(x) || x.overwritten == 0 { return false }
+    if foreign_is_refused(x) { return foreign_reaches_refusal(m, x, goal) }
+    let deeds = foreign_deeds(m, x)
+    let marked = foreign_parents_in(m, x.overwritten, .ParentRow)
+    let got_child = foreign_parents_in(m, x.overwritten_by_standing, .ChildrenKey)
     match goal {
         .ChildAddedToAMarkedParent => (deeds.given & marked) != 0,
         .ParentMarkedBesideANewChild => (deeds.marked & got_child) != 0,
-        .ParentDeletedBesideOtherChildren => deeds.deleted != 0 && (x.overwritten & foreign_group(.ChildRow)) != 0,
+        .ParentDeletedBesideOtherChildren => deeds.deleted != 0 && (x.overwritten & foreign_group(m, .ChildRow)) != 0,
         .TwoChildrenAddedToOneParent => (deeds.given & got_child) != 0,
         .CommitsAfterNoParent => deeds.was_told_no_parent,
         .CommitsAfterHasChildren => deeds.was_told_children,
-        .ParentDeletedAndInserted => (deeds.deleted & deeds.inserted & foreign_existing_parents(x.own)) != 0,
+        .ParentDeletedAndInserted => (deeds.deleted & deeds.inserted & foreign_existing_rows(x.own)) != 0,
         .ParentAndChildInserted => (deeds.inserted & deeds.given) != 0,
+        .ParentReplacedBesideANewChild => (deeds.replaced & got_child) != 0,
         _ => false,
     }
+}
+
+priv fn foreign_reaches(m: ForeignModel, x: ForeignTxn, t: u8, goal: ForeignGoal) -> bool {
+    foreign_reaches_commit(m, x, goal) || foreign_reaches_end(m, x, goal) || foreign_reaches_renewal(m, x, t, goal)
 }
 
 priv fn foreign_is_reached<C>(m: ForeignModel, space: verify.Space<ForeignWorld, ForeignAct, C>, goal: ForeignGoal) -> bool {
     for i in 0..space.states_len() {
         let .Some(w) = space.get_cloned(i) else { break }
         for t in 0..FOREIGN_TXNS {
-            let x = w.txns[t]
-            if foreign_reaches_commit(x, goal) || foreign_reaches_renewal(m, x, t, goal) { return true }
+            if foreign_reaches(m, w.txns[t], t, goal) { return true }
         }
     }
     false
@@ -208,8 +308,10 @@ priv fn foreign_report(run: ForeignRun, most_states: u64) -> ForeignReport {
 priv fn foreign_mode_text(on_removal: ForeignOnRemoval) -> str {
     match on_removal {
         .Refuse => "children refuse the removal",
+        .Restrict => "children refuse the removal at once",
         .Cascade => "children follow",
         .SetNull => "children are set to NULL",
+        .SetDefault => "children get the default",
     }
 }
 
@@ -224,13 +326,47 @@ priv fn foreign_goals_of_two(on_removal: ForeignOnRemoval) -> Vec<ForeignGoal> {
     let goals: Vec<ForeignGoal> = [
         .RefusedForANewParent, .RefusedForAFoundChild, .CommitsAfterNoParent, .ParentDeletedAndInserted, .ParentAndChildInserted,
     ]
-    if on_removal == .Refuse { goals.push(.CommitsAfterHasChildren) }
+    if on_removal == .Refuse {
+        goals.push(.CommitsAfterHasChildren)
+        goals.push(.RefusedForAnUndoneRange)
+    }
     goals
 }
 
 priv fn foreign_goals_of_renewal() -> Vec<ForeignGoal> { [.RenewsInTheSearch, .RenewsPastAMarkedParent, .RenewalRefused] }
 
+priv fn foreign_goals_of_deferral() -> Vec<ForeignGoal> {
+    [
+        .RefusedForALostKey, .RefusedForANewChild, .TwoChildrenAddedToOneParent, .ParentDeletedAndInserted, .ChildBeforeItsParent,
+    ]
+}
+
+priv fn foreign_goals_of_deferred_renewal() -> Vec<ForeignGoal> { [.RenewsBeforeACheck, .RenewsInTheSearch, .RenewalRefused] }
+
+priv fn foreign_goals_of_savepoints() -> Vec<ForeignGoal> { [.ChecksAgainAfterARollback, .ToldThatACheckFails] }
+
+priv fn foreign_goals_of_default() -> Vec<ForeignGoal> { [.ChildGetsTheDefault, .RefusedForTheDefault] }
+
+priv fn foreign_goals_of_one_table(on_removal: ForeignOnRemoval) -> Vec<ForeignGoal> {
+    let goals: Vec<ForeignGoal> = [.RefusedForALostKey, .RefusedForANewChild, .TwoChildrenAddedToOneParent, .RowIsItsOwnParent]
+    if on_removal == .Cascade { goals.push(.CascadeFromACascade) }
+    goals
+}
+
+priv fn foreign_goals_of_two_keys(on_removal: ForeignOnRemoval) -> Vec<ForeignGoal> {
+    let goals: Vec<ForeignGoal> = [.RefusedForAFoundChild]
+    if on_removal != .Refuse { goals.push(.TwoActionsInOneRow) }
+    goals
+}
+
 priv fn foreign_mistake_runs() -> Vec<ForeignRun> {
+    let runs = foreign_first_mistake_runs()
+    runs.append_move(foreign_deferral_mistake_runs())
+    runs.append_move(foreign_shape_mistake_runs())
+    runs
+}
+
+priv fn foreign_first_mistake_runs() -> Vec<ForeignRun> {
     [
         ForeignRun {
             name: "a found parent's reference key is not declared as read",
@@ -290,7 +426,107 @@ priv fn foreign_mistake_runs() -> Vec<ForeignRun> {
     ]
 }
 
+priv fn foreign_deferral_mistake_runs() -> Vec<ForeignRun> {
+    let deferred = ForeignModel { is_deferred: true, is_whole: true }
+    [
+        ForeignRun {
+            name: "a deferred check is forgotten",
+            model: ForeignModel { mistake: .ForgetsDeferredChecks, ..deferred },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "a later change of a new child does not queue its own check",
+            model: ForeignModel { statements: [2, 1, 0], mistake: .ForgetsAfterAChange, ..deferred },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "a check that was rolled back still runs",
+            model: ForeignModel { controlling: 1, mistake: .RunsRolledBackChecks, ..deferred },
+            breaks: FOREIGN_ONE_SNAPSHOT.clone(),
+        },
+        ForeignRun {
+            name: "a check that a rolled back SET CONSTRAINTS ran is lost",
+            model: ForeignModel { controlling: 1, statements: [2, 0, 0], mistake: .LosesChecksThatRan, ..deferred },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "a deferred check does not declare what it read",
+            model: ForeignModel { mistake: .SettlesWithoutReading, ..deferred },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "a removed key is declared at its statement, and not only at its deferred check",
+            model: ForeignModel { statements: [2, 1, 0], mistake: .DeclaresAtTheStatement, ..deferred },
+            breaks: FOREIGN_REASON.clone(),
+        },
+    ]
+}
+
+priv fn foreign_shape_mistake_runs() -> Vec<ForeignRun> {
+    let default = ForeignModel { on_removal: .SetDefault, is_whole: true }
+    let one_table = ForeignModel { tables: .OneTable, is_whole: true }
+    let two_keys = ForeignModel { keys: 2, children: 1, is_whole: true }
+    [
+        ForeignRun {
+            name: "the parent of a default is not checked",
+            model: ForeignModel { mistake: .TrustsTheDefault, ..default },
+            breaks: FOREIGN_ONE_SNAPSHOT.clone(),
+        },
+        ForeignRun {
+            name: "the parent of a default is not declared as read",
+            model: ForeignModel { mistake: .DoesNotReadTheDefault, ..default },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "a row looks for its parent among the other rows only",
+            model: ForeignModel { mistake: .LooksAmongOtherRows, ..one_table },
+            breaks: FOREIGN_ONE_SNAPSHOT.clone(),
+        },
+        ForeignRun {
+            name: "a row that a cascade deletes does not declare its own children key",
+            model: ForeignModel { on_removal: .Cascade, mistake: .CascadesWithoutReading, ..one_table },
+            breaks: FOREIGN_NO_ORPHAN.clone(),
+        },
+        ForeignRun {
+            name: "the second key of a child is not checked",
+            model: ForeignModel { mistake: .SkipsTheSecondKey, ..two_keys },
+            breaks: FOREIGN_ONE_SNAPSHOT.clone(),
+        },
+        ForeignRun {
+            name: "a child that two removed parents delete is not declared as read",
+            model: ForeignModel { on_removal: .Cascade, on_second_removal: .Cascade, mistake: .NotRead(.ChildRow), ..two_keys },
+            breaks: FOREIGN_COMMIT_ORDER.clone(),
+        },
+        ForeignRun {
+            name: "a key that another row took over in the same statement is declared",
+            model: ForeignModel { replaces: true, is_whole: true, mistake: .DeclaresReplacedKeys },
+            breaks: FOREIGN_REASON.clone(),
+        },
+    ]
+}
+
 priv fn foreign_large_runs() -> Vec<ForeignRun> {
+    let runs = foreign_first_runs()
+    runs.append_move(foreign_deferred_runs())
+    runs.append_move(foreign_default_runs())
+    runs.append_move(foreign_one_table_runs())
+    runs.append_move(foreign_two_keys_runs())
+    runs.push(ForeignRun {
+        name: "2 transactions, 1 statement each, the first renews, step by step, a parent is replaced within one statement",
+        model: ForeignModel { replaces: true, renewing: 1 },
+        goals: [.ParentReplacedBesideANewChild],
+    })
+    runs.push(ForeignRun {
+        name: "2 transactions, 2 and 1 statements, the first has a savepoint, children follow",
+        model: ForeignModel {
+            on_removal: .Cascade, controlling: 1, has_marks: false, statements: [2, 1, 0], is_whole: true,
+        },
+        goals: [.RefusedForAnUndoneRange],
+    })
+    runs
+}
+
+priv fn foreign_first_runs() -> Vec<ForeignRun> {
     let runs: Vec<ForeignRun> = []
     for on_removal in FOREIGN_MODES {
         let mode = foreign_mode_text(on_removal)
@@ -332,6 +568,88 @@ priv fn foreign_large_runs() -> Vec<ForeignRun> {
         model: ForeignModel { on_removal: .Cascade, statements: [1, 1, 1], renewing: 1 },
         goals: foreign_goals_of_renewal(),
     })
+    runs
+}
+
+priv fn foreign_deferred_runs() -> Vec<ForeignRun> {
+    let runs: Vec<ForeignRun> = []
+    for on_removal in FOREIGN_DEFERRED_MODES {
+        let mode = foreign_mode_text(on_removal)
+        runs.push(ForeignRun {
+            name: "deferred checks, 2 transactions, 2 and 1 statements, $mode",
+            model: ForeignModel { on_removal, is_deferred: true, statements: [2, 1, 0], is_whole: true },
+            goals: foreign_goals_of_deferral(),
+        })
+        runs.push(ForeignRun {
+            name: "deferred checks, 2 transactions that renew, 1 statement each, step by step, $mode",
+            model: ForeignModel { on_removal, is_deferred: true, renewing: 2 },
+            goals: foreign_goals_of_deferred_renewal(),
+        })
+    }
+    let goals = foreign_goals_of_savepoints()
+    goals.push(.RenewsBeforeACheck)
+    goals.push(.RefusedForAnUndoneRange)
+    runs.push(ForeignRun {
+        name: "deferred checks, 2 transactions, 2 and 1 statements, the first renews and has a savepoint and SET CONSTRAINTS, children refuse the removal",
+        model: ForeignModel {
+            is_deferred: true, controlling: 1, has_marks: false, statements: [2, 1, 0], renewing: 1, is_whole: true,
+        },
+        goals,
+    })
+    runs
+}
+
+priv fn foreign_default_runs() -> Vec<ForeignRun> {
+    let default = ForeignModel { on_removal: .SetDefault }
+    [
+        ForeignRun {
+            name: "2 transactions, 2 and 1 statements, children get the default",
+            model: ForeignModel { statements: [2, 1, 0], is_whole: true, ..default },
+            goals: foreign_goals_of_default(),
+        },
+        ForeignRun {
+            name: "2 transactions that renew, 1 statement each, step by step, children get the default",
+            model: ForeignModel { renewing: 2, ..default },
+            goals: foreign_goals_of_renewal(),
+        },
+    ]
+}
+
+priv fn foreign_one_table_runs() -> Vec<ForeignRun> {
+    let runs: Vec<ForeignRun> = []
+    for on_removal in FOREIGN_MODES {
+        let mode = foreign_mode_text(on_removal)
+        let one_table = ForeignModel { tables: .OneTable, on_removal }
+        runs.push(ForeignRun {
+            name: "a table that references itself, 2 transactions, 2 and 1 statements, $mode",
+            model: ForeignModel { statements: [2, 1, 0], is_whole: true, ..one_table },
+            goals: foreign_goals_of_one_table(on_removal),
+        })
+        runs.push(ForeignRun {
+            name: "a table that references itself, 2 transactions, 1 statement each, the first renews, step by step, $mode",
+            model: ForeignModel { renewing: 1, ..one_table },
+            goals: foreign_goals_of_renewal(),
+        })
+    }
+    runs
+}
+
+priv fn foreign_two_keys_runs() -> Vec<ForeignRun> {
+    let runs: Vec<ForeignRun> = []
+    for (on_removal, on_second_removal) in FOREIGN_PAIRS {
+        let modes = "${foreign_mode_text(on_removal)}, by the second key ${foreign_mode_text(on_second_removal)}"
+        let two_keys = ForeignModel { keys: 2, children: 1, on_removal, on_second_removal }
+        runs.push(ForeignRun {
+            name: "two keys of one child, 2 transactions, 2 and 1 statements, $modes",
+            model: ForeignModel { statements: [2, 1, 0], is_whole: true, ..two_keys },
+            goals: foreign_goals_of_two_keys(on_removal),
+        })
+        runs.push(ForeignRun {
+            name: "two keys of one child, 2 transactions that renew, 1 statement each, step by step, $modes",
+            model: ForeignModel { renewing: 2, ..two_keys },
+            goals: foreign_goals_of_renewal(),
+        })
+    }
     runs
 }
 

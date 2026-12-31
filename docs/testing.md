@@ -148,6 +148,13 @@ The simulations above each hold one part of a server. The files in `pkg/server/w
 
 For more seeds, use the command above with `pkg/server/whole/whole_simulation_tests.blood`.
 
+### The simulation of constraints
+
+The files in `pkg/server/constraints/` run sessions on several servers that add, move and delete parents and children and change both columns of one `CHECK` rule, with faults and renewals. A plain model, written from PostgreSQL's rules, replays the landed transactions in the order of their landings.
+
+* **It finds** an answer other than the model's, a stored row that breaks a constraint, a wrong report of a commit, and a `40001` although no committed transaction wrote a [key](transactions.md#foreign-keys) that the failed one may have relied on. Some tests drop or add a conflict range and require this to be found.
+* **What it cannot see:** one statement runs at a time, so two statements never read or check at the same moment, and only a fault makes a commit land late. Keys are single integer columns, and statements name rows by their primary key. It does not judge which of several broken rules is reported. `MATCH FULL`, deferred constraints, schema changes and the wire protocol are not in it.
+
 ## Comparison modes
 
 Records: [ADR-0035](decisions/0035-two-comparison-modes.md), [ADR-0033](decisions/0033-postgresql-test-suite.md)
@@ -196,7 +203,7 @@ Milestone 5 also builds [what real applications need](plan/milestone-5.5.md), su
 
 Records: [ADR-0052](decisions/0052-isolation-suites.md), [ADR-0050](decisions/0050-serial-order.md), [ADR-0060](decisions/0060-judge-tenax-by-commit-order.md)
 
-Three more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md), and copies of the specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders), adapted in `testkit/isolation/` so that the order of the commits can judge them, beside `lock-table`, a spec of our own. PostgreSQL's own `isolationtester` runs all of them. They have their own scoreboards and count in no tier. The [plan](plan/README.md) says from which milestone Tenax must pass which of them.
+Three more suites test transactions that overlap: PostgreSQL's 124 isolation specs, vendored and frozen like the regression suite, 14 scenarios adapted from [Hermitage](../testkit/hermitage/README.md), and copies of the specs of [group 2](audit/isolation-specs.md#group-2-judged-by-serial-orders) and three from YugabyteDB, adapted in `testkit/isolation/` so that the order of the commits can judge them, beside `lock-table`, a spec of our own. PostgreSQL's own `isolationtester` runs all of them. They have their own scoreboards and count in no tier. The [plan](plan/README.md) says from which milestone Tenax must pass which of them.
 
 * **Text:** On the PostgreSQL oracle, CI requires every byte to be the same. For Tenax that is often the wrong question, because PostgreSQL waits for locks and Tenax does not. [audit/isolation-specs.md](audit/isolation-specs.md) sorts the specs by what they can say about Tenax.
 * **Serial orders:** For Hermitage and the adapted specs, `testkit` also checks that the committed transactions read and leave the same rows as in some one-after-another order that really ran on PostgreSQL. At least one must commit. [testkit/README.md](../testkit/README.md#the-serial-order-check) says how it decides and what it cannot see.
@@ -321,7 +328,7 @@ Agents write most of Tenax, and they work towards whatever is measured. So the m
 | **No statement goes backwards** | CI compares single statements, not totals: if a statement that passed on `main` fails now, CI fails. A change that has to give one up names it and the reason, and the owner decides. [Lists in the repository](../testkit/README.md#no-statement-goes-backwards) say what passed, and Git's history shows if a line was taken off. | Milestone 3 |
 | **Queries nobody has seen** | In every run of the [deep tests](workflow.md#the-deep-tests), [newly generated queries](../testkit/README.md#queries-nobody-has-seen) run against Tenax and PostgreSQL. A feature that Tenax learns adds its own piece to the generator. Every run shows this rate and those of the suites, in the scoreboards of two jobs. If the suites improve and this does not, the engine is being fitted to the tests. Every failure is shrunk to a small task. | Milestone 3 |
 | **Count work, not time** | For a fixed set of statements, CI counts trips to FoundationDB, and keys and bytes read and written. It fails if a count rises without a reason given in the change. Times on shared CI machines vary too much for this. The [counts](../testkit/README.md#counted-work) come from the simulated store, where they are the same in every run. | Milestone 3 |
-| **Check the data after every test** | One checker compares every index with its table, looks for broken unique and foreign keys, and checks that the catalog agrees with itself. It runs after each regression file, simulation and cluster test. | Milestone 5 |
+| **Check the data after every test** | One checker compares every index with its table, looks for broken unique keys, foreign keys and `CHECK` constraints, and checks that the catalog agrees with itself. It runs after each regression file, simulation and cluster test. | Milestone 5 |
 | **Replay real applications** | Statements recorded from real applications run against Tenax and PostgreSQL, long before the applications themselves can. | Milestone 5 |
 | **Break the code on purpose** | A tool makes small changes to the engine and runs the tests. A change that no test notices shows code that is not really tested. | Milestone 6 |
 
