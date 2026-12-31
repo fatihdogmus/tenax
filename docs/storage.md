@@ -62,7 +62,7 @@ Records: [ADR-0012](decisions/0012-key-encoding.md), [ADR-0013](decisions/0013-r
 * **Keys:** A dedicated order-preserving key codec guarantees `encode(a) < encode(b)` bytewise if and only if `a < b` in SQL, supporting `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` (including arbitrary-precision `numeric`).
 * **Rows:** A separate versioned row codec is addressed by column attribute number (`attnum`), so `ADD COLUMN` / `DROP COLUMN` require no table rewrite unless they [change the primary key](#key-layout). Large rows are split over several chunks transparently. The first chunk says how many there are. A reader that finds more or fewer reports damaged data. Deleting or shrinking a row clears each chunk by its own key, because clearing a range costs FoundationDB's RocksDB engine more. Ranges are cleared only for many rows at once, as in `TRUNCATE` and `DROP`.
 * **A row holds every column, also those of its primary key.** Keys give order and identity. Equal values have equal key bytes even if they look different, so a key cannot always give back what was stored.
-* **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timetz`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, and later `jsonb` and text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
+* **Faithful types.** A scan may take a column's value from a key only for these: `bool`, `int2`, `int4`, `int8`, `oid`, `text`, `varchar`, `name`, `bytea`, `uuid`, `date`, `time`, `timetz`, `timestamp`, `timestamptz`, and `numeric(p,s)` and `char(n)`, whose form follows from the column's definition. Not faithful are `numeric` without a scale, `float4`, `float8`, `interval`, `json`, `jsonb`, arrays, and later text with a collation that treats different strings as equal. One function decides this, and a new type is not faithful until a test shows that it is.
 * **"Changed" means that the stored bytes changed,** not that the SQL values differ. Index entries, `INCLUDE` columns and `ON UPDATE CASCADE` follow this rule.
 * **Descending order inverts the bytes.** That works because the key bytes of one value are never the beginning of those of another value of the same type. The mark for `NULL` is chosen from `NULLS FIRST` or `NULLS LAST` alone and never inverted.
 * **No hidden allocations:** Enforce `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on hot encode/decode routines so coding agents cannot introduce hidden allocations.
@@ -83,7 +83,7 @@ A reader refuses everything that a writer would not have written: a length that 
 
 ### The stored form of a value
 
-This is how a value lies in a row. It is the binary format in which PostgreSQL sends the type, so it keeps what was stored, also where SQL sees no difference: `1.0` and `1.00`, `-0` and `0`, `24:00:00` and `1 day`.
+This is how a value lies in a row. It keeps what was stored, also where SQL sees no difference: `1.0` and `1.00`, `-0` and `0`, `24:00:00` and `1 day`. For every type but [`jsonb`](#the-stored-form-of-jsonb) it is the binary format in which PostgreSQL sends the type.
 
 | Kind | PostgreSQL's types | Stored form |
 |---|---|---|
@@ -101,6 +101,38 @@ This is how a value lies in a row. It is the binary format in which PostgreSQL s
 | Timestamp | `timestamp`, `timestamptz` | `i64`, microseconds since 2000-01-01. The largest and the smallest number are the infinities |
 | Interval | `interval` | `i64` microseconds, `i32` days, `i32` months |
 | Uuid | `uuid` | 16 bytes |
+| Json | `json` | The text as it was written, in UTF-8. It is never empty |
+| Jsonb | `jsonb` | [A format byte and a tree](#the-stored-form-of-jsonb) |
+| Point | `point` | The 8 bytes of IEEE 754 for `x`, then the 8 bytes for `y` |
+| Path | `path` | `01` if closed and `00` if open, then the `u32` number of points, then 16 bytes for each point as for `point` |
+| Array | The arrays in catalog tables | `u32` number of dimensions, 0 to 6, `u32` 1 if an element is `NULL` and otherwise 0, `u32` OID of the element type, then for each dimension its length and its lower bound as `i32`, then the elements, the last dimension changing fastest. An element is the `u32` length of its stored form and the stored form, or `ffffffff` for `NULL`. An empty array has no dimensions. `int2vector` and `oidvector` look the same, but their lower bound is 0, and an empty one has one dimension of length 0 |
+
+### The stored form of `jsonb`
+
+`01`, which is the format, and then one *node*, which is the whole value. The first byte of a node says what it is:
+
+| Byte | Node | What follows |
+|---|---|---|
+| `00` | `null` | Nothing |
+| `01` | `false` | Nothing |
+| `02` | `true` | Nothing |
+| `03` | A number | The stored form of the `numeric`, which is never `NaN` or an infinity |
+| `04` | A string | Varint length in bytes, then the characters in UTF-8, without quotes and escapes |
+| `05` | An array | `u32` number of elements, `u32` size of all elements in bytes, then the elements in their order, each a node |
+| `06` | An object | `u32` number of members, `u32` size of all members in bytes, then the members. A member is the varint length of its key in bytes, the key in UTF-8, and a node |
+
+For example, `{"b": 1.50, "a": [true]}` is
+
+```
+01 | 06 00000002 0000001b | 01 61  05 00000001 00000001 02 | 01 62  03 0002 0000 0000 0002 0001 1388
+```
+
+* **Keys are sorted by their length in bytes, then by their bytes,** and no key comes twice. This is PostgreSQL's order, which its text form shows. Of several members with the same key, the last one was kept.
+* **A number keeps its scale,** so `1.50` stays `1.50`. Two values can therefore be equal in SQL and have different bytes. Equality, order and hashing must look at the nodes and never at the bytes.
+* **There is no table of offsets.** Tenax always reads a whole value, and the sizes let a reader step over a node without looking into it.
+* **Why it is not PostgreSQL's binary format,** which is a version byte and the text: every operator would have to parse the text again, and damage would show only then. The two cannot be mistaken for each other, because the byte after `01` is at most `06` here, and at least `09` in a text.
+* **The format does not limit the nesting.** Reading a text does. Whoever walks a value must not use the call stack for its levels.
+* **Damaged** are an unknown format or first byte of a node, a number or length that is not in its shortest form, a count or size that does not fit its nodes, a key that is not larger than the one before it, `NaN` or an infinity, and bytes that are left over. Reading a row checks only what costs the same for every size: the format, the first byte, that count and size are possible and that the node ends with the value. A number or string alone is checked whole. Everything else is checked by whoever walks the value, so each step can fail. As for `text`, no reader checks that the characters are UTF-8.
 
 ### A column in a key
 
@@ -211,15 +243,17 @@ The first byte is the format, and the second the kind of layout: `01` a table, `
 
 | Byte | Kind | Byte | Kind |
 |---|---|---|---|
-| `01` | Bool | `09` | Char, then `00`, or `01` and the length as `u32` |
-| `02` | Int2 | `0a` | Bytea |
-| `03` | Int4 | `0b` | Date |
-| `04` | Int8 | `0c` | Time |
-| `05` | Oid | `0d` | Timestamp |
-| `06` | Float4 | `0e` | Interval |
-| `07` | Float8 | `0f` | Uuid |
-| `08` | Text | `10` | Numeric, then `00`, or `01` and the display scale as `u16` |
-| `11` | TimeTz | | |
+| `01` | Bool | `0c` | Time |
+| `02` | Int2 | `0d` | Timestamp |
+| `03` | Int4 | `0e` | Interval |
+| `04` | Int8 | `0f` | Uuid |
+| `05` | Oid | `10` | Numeric, then `00`, or `01` and the display scale as `u16` |
+| `06` | Float4 | `11` | TimeTz |
+| `07` | Float8 | `12` | Json |
+| `08` | Text | `13` | Jsonb |
+| `09` | Char, then `00`, or `01` and the length as `u32` | `14` | Point |
+| `0a` | Bytea | `15` | Path |
+| `0b` | Date | | |
 
 ### The marker of a transaction and the watermark
 
