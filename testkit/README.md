@@ -503,6 +503,8 @@ setting, and gives each one to PostgreSQL and to `pkg/types`:
 - **Modifiers:** the numbers in parentheses, and how the type is then written.
 - **At time zone:** a `timestamp`, `timestamptz` or `timetz` with a drawn zone: a name, an abbreviation, a rule such as `EST5EDT`, or an interval.
 
+It also compares arrays of every one of these types in text and binary form, drawing `--values` cases in all across the settings because each array reaches PostgreSQL as its own binary parameter.
+
 It also compares every time zone that PostgreSQL has, whatever `--values` says:
 
 - **Names of time zones:** for each file, whether it is a zone.
