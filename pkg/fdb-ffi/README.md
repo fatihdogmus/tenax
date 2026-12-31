@@ -54,7 +54,8 @@ own connections and its own database object. It costs about 16 MB of memory.
   rings the bell unless it has rung since `done` was last empty. The task waits for the bell through `std.sys.Poll`. So one
   task waits for any number of reads, and taking an answer looks at the first entry only.
 - During `begin` the bell rings only for the last answer. The read version, the metadata version and the reads in
-  `Begin.early` are asked for together, so the task wakes up once for all of them.
+  `Begin.early` are asked for together, so the task wakes up once for all of them. `begin` does not wait for the early
+  reads if it finds the version and the metadata before them, and from its end on every answer rings again.
 - Nothing rings the bell for an [interruption](../../docs/foundationdb.md#the-capability-kvstore). A wait that can be
   interrupted ends its poll at the latest after the time that `storage.Interrupts.patience` allows, and asks again. Every
   other wait polls without an end.
