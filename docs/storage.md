@@ -75,6 +75,8 @@ Records: [ADR-0012](decisions/0012-key-encoding.md), [ADR-0013](decisions/0013-r
 | Value, or one piece of a large row | 100,000 bytes | 90,000 bytes |
 | One transaction, with keys and conflict ranges | 10,000,000 bytes | 9,000,000 bytes, else `54000` |
 
+An `INCLUDE` column is stored as computed, without compression, and counts toward the 90,000-byte limit of its index entry.
+
 ## The bytes
 
 All numbers are big-endian, and all bytes are written in hexadecimal. `u16`, `u32` and `u64` are unsigned numbers of that many bits. A *varint* holds seven bits per byte, the lowest first, and every byte but the last has its highest bit set (LEB128). It is always as short as possible and has at most five bytes.
