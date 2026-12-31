@@ -17,6 +17,16 @@ priv const INVERTED_RANGE: i32 = 2005
 priv const STARTED_BEFORE: i32 = 2201
 priv const NO_RANGE_LIMIT: i32 = 2210
 priv const SHARD_CHECK_TIMEOUT_MS: u32 = 100
+priv const LATE_ANSWER_TIMEOUT_MS: u32 = 1_000
+
+@derive(Copy, Eq, Show)
+priv enum SilentReads {
+    Stopped
+    GivenUp
+    LeftOpen
+}
+
+priv const EVERY_SILENT_READS: [SilentReads; 3] = [.Stopped, .GivenUp, .LeftOpen]
 
 priv fn open_at(timeout_ms: u32) -> storage.Transaction needs { storage.KvStore } fails { storage.KvError } {
     storage.KvStore.begin(storage.Begin { timeout_ms, at: .Some(SNAPSHOT) })?
@@ -544,6 +554,240 @@ priv fn holders_and_sizes_keep_their_time_limit_and_leave_nothing()
     expect_no_leak("after holders and sizes on a silent cluster", before)?
 }
 
+priv fn wait_for_flag(flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5 * SECOND
+    while flag.load(.Acquire) == 0 && std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    flag.load(.Acquire) != 0
+}
+
+priv fn commit_code(client: Client, inbox: Inbox) -> i32 needs { Fdb, std.sys.Poll } {
+    try {
+        let _ = client.commit(inbox, client.never, 0)?
+        0
+    } catch { storage.CommitError { error, .. } => error.code }
+}
+
+priv fn gather_later_reads(
+    client: Client,
+    inbox: Inbox,
+    silent: u64,
+    later: u64,
+    later_key: Vec<u8>,
+    wanted: Vec<u8>,
+    done: std.sync.Atomic<u64>,
+) -> (u64, bool) needs { Fdb, std.sys.Poll } {
+    let later_first = silent + 1
+    Fdb.set(inbox, later_key, wanted)
+    for at in 0..later { Fdb.start_get(inbox, later_first + at, later_key, false) }
+    let seen: Set<u64> = Set.new()
+    let right: u64 = 0
+    let taken: u64 = 0
+    while taken < later {
+        let .Some(answer) = client.wait_answer(inbox, client.never, 0) else { break }
+        taken += 1
+        let is_ours = answer.tag >= later_first && answer.tag < later_first + later
+        if is_ours && seen.insert(answer.tag) && answer.found == storage.Found.Value(.Some(wanted.clone())) {
+            right += 1
+        }
+    }
+    let is_only = next_answer(inbox).is_none()
+    done.store(1, .Release)
+    (right, is_only)
+}
+
+priv fn finish_commit(
+    client: Client,
+    inbox: Inbox,
+    commit_key: Vec<u8>,
+    commit_value: Vec<u8>,
+    done: std.sync.Atomic<u64>,
+) -> i32 needs { Fdb, std.sys.Poll } {
+    Fdb.set(inbox, commit_key, commit_value)
+    let code = commit_code(client, inbox)
+    done.store(1, .Release)
+    code
+}
+
+priv fn gather_late_answer(
+    client: Client,
+    inbox: Inbox,
+    done: std.sync.Atomic<u64>,
+) -> Option<storage.Answer> needs { Fdb, std.sys.Poll } {
+    let found: Option<storage.Answer> = .None
+    while found.is_none() {
+        let .Some(answer) = client.wait_answer(inbox, client.never, 0) else { break }
+        if answer.tag == 4 { found = .Some(answer) }
+    }
+    done.store(1, .Release)
+    found
+}
+
+priv fn quiet_begin_case(
+    client: Client,
+    interrupts: storage.Interrupts,
+    wait_key: u64,
+    silent: u64,
+    way: SilentReads,
+    timeout_ms: u32,
+    label: str,
+) -> Inbox
+    needs { Fdb, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.test.Asserts }
+    fails { storage.KvError }
+{
+    std.test.assert_msg(client.take_place(), "$label: no place for a transaction")
+    let inbox = client.open_inbox()?
+    let began = Fdb.begin(inbox, SNAPSHOT, timeout_ms, false, false)
+    std.test.assert_msg(began == 0, "$label: begin failed with $began")
+    Fdb.ring_after(inbox, 2 + silent)
+    Fdb.start_version(inbox)
+    Fdb.start_metadata(inbox)
+    for tag in 1..=silent { Fdb.start_span_size(inbox, tag, "a", "b") }
+    let wait_began = std.sys.Clock.now()
+    let code: i32 = try {
+        let _ = client.wait_for_version_and_metadata(inbox, interrupts, wait_key)?
+        0
+    } catch { storage.KvError { code } => code }
+    let took = std.sys.Clock.now() - wait_began
+    std.test.assert_msg(
+        code == OLDER_THAN_ANY_VERSION_SEEN && took < SECOND,
+        "$label: waiting for the version and metadata gave $code after $took ns",
+    )
+    std.test.assert_msg(
+        Fdb.has_requests(inbox) && next_answer(inbox).is_none(),
+        "$label: the silent reads are not all still open",
+    )
+    match way {
+        .Stopped => { for tag in 1..=silent { Fdb.stop_requests(inbox, tag) } },
+        .GivenUp => {
+            for _ in 0..silent {
+                let given = scope {
+                    std.tasks.scope_token().cancel()
+                    client.wait_answer(inbox, client.never, 0)
+                }
+                let is_cancelled = if given is .Some(answer) {
+                    answer.found == storage.Found.Failed(storage.KvError { code: OPERATION_CANCELLED })
+                } else {
+                    false
+                }
+                std.test.assert_msg(is_cancelled, "$label: giving up a silent read answered $given")
+            }
+        },
+        .LeftOpen => (),
+    }
+    inbox
+}
+
+priv fn later_reads_case(
+    client: Client,
+    interrupts: storage.Interrupts,
+    wait_key: u64,
+    silent: u64,
+    later: u64,
+    way: SilentReads,
+) needs { Fdb, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.test.Asserts } fails { storage.KvError } {
+    let label = "silent $silent, later $later, $way"
+    let inbox = quiet_begin_case(client, interrupts, wait_key, silent, way, A_MINUTE_IN_MS, label)?
+    let later_key = std.bytes.of_str("later")
+    let wanted = std.bytes.of_str("later $silent $later $way")
+    let done = std.sync.Atomic.new<u64>(0)
+    let outcome = scope {
+        let worker = fork { gather_later_reads(client, inbox, silent, later, later_key, wanted, done) }
+        let arrived = wait_for_flag(done)
+        if !arrived { std.tasks.scope_token().cancel() }
+        let (right, is_only) = worker.join_ok()
+        (arrived, right, is_only)
+    }
+    let (arrived, right, is_only) = outcome
+    client.end_transaction(inbox)
+    std.test.assert_msg(arrived, "$label: the later reads were not answered within the bound")
+    std.test.assert_msg(
+        right == later && is_only,
+        "$label: $right of $later later reads were right, and nothing else was left: $is_only",
+    )
+}
+
+priv fn commit_case(
+    client: Client,
+    interrupts: storage.Interrupts,
+    wait_key: u64,
+    way: SilentReads,
+) needs { Fdb, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.test.Asserts } fails { storage.KvError } {
+    let label = "silent 3, later 0, $way, commit"
+    let inbox = quiet_begin_case(client, interrupts, wait_key, 3, way, A_MINUTE_IN_MS, label)?
+    let commit_key = std.bytes.of_str("commit")
+    let commit_value = std.bytes.of_str("commit value")
+    let done = std.sync.Atomic.new<u64>(0)
+    let outcome = scope {
+        let worker = fork { finish_commit(client, inbox, commit_key, commit_value, done) }
+        let arrived = wait_for_flag(done)
+        if !arrived { std.tasks.scope_token().cancel() }
+        let code = worker.join_ok()
+        (arrived, code)
+    }
+    let (arrived, code) = outcome
+    std.test.assert_msg(
+        arrived && code == OLDER_THAN_ANY_VERSION_SEEN,
+        "$label: the commit gave $code and arrived before the cancel: $arrived",
+    )
+}
+
+priv fn late_answer_case(
+    client: Client,
+    interrupts: storage.Interrupts,
+    wait_key: u64,
+    way: SilentReads,
+) needs { Fdb, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.test.Asserts } fails { storage.KvError } {
+    let label = "silent 3, later 1, $way, late answer"
+    let inbox = quiet_begin_case(client, interrupts, wait_key, 3, way, LATE_ANSWER_TIMEOUT_MS, label)?
+    Fdb.start_span_size(inbox, 4, "a", "b")
+    let done = std.sync.Atomic.new<u64>(0)
+    let outcome = scope {
+        let worker = fork { gather_late_answer(client, inbox, done) }
+        let arrived = wait_for_flag(done)
+        if !arrived { std.tasks.scope_token().cancel() }
+        let answer = worker.join_ok()
+        (arrived, answer)
+    }
+    let (arrived, answer) = outcome
+    client.end_transaction(inbox)
+    let is_timed_out = if answer is .Some(late) {
+        late.tag == 4 && late.found == storage.Found.Failed(storage.KvError { code: TIMED_OUT })
+    } else {
+        false
+    }
+    std.test.assert_msg(
+        arrived && is_timed_out,
+        "$label: the late answer gave $answer and arrived before the cancel: $arrived",
+    )
+}
+
+priv fn answers_ring_after_begin_left_reads_open()
+    needs { Fdb, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.test.Asserts }
+    fails { storage.KvError }
+{
+    let client = new_client(FdbSizes {})
+    defer close_client(move client)
+    let interrupts = storage.Interrupts.new()
+    defer storage.Interrupts.release(move interrupts)
+    let wait_key: u64 = 7
+    interrupts.enter(wait_key)
+    for way in EVERY_SILENT_READS {
+        late_answer_case(client, interrupts, wait_key, way)?
+    }
+    for way in EVERY_SILENT_READS {
+        commit_case(client, interrupts, wait_key, way)?
+    }
+    for silent in 1..=3u64 {
+        for later in 1..=3u64 {
+            for way in EVERY_SILENT_READS {
+                later_reads_case(client, interrupts, wait_key, silent, later, way)?
+            }
+        }
+    }
+}
+
 test "without a cluster the store starts, keeps its promises and stops, once per process" {
     provide { Fdb, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let sizes = FdbSizes { open_transactions: MOST_OPEN, network_threads: 3 }
@@ -565,6 +809,7 @@ test "without a cluster the store starts, keeps its promises and stops, once per
             a_deadline_ends_a_wait_at_its_time()
             tasks_that_begin_and_cancel_do_not_meet()?
             a_transaction_over_the_limit_is_refused()?
+            answers_ring_after_begin_left_reads_open()?
             std.sys.Clock.now()
         }
         expect_time("stopping", done, 0, 5 * SECOND)
