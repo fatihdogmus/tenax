@@ -47,7 +47,7 @@ priv fn detach_from_column(
     for index in indexes {
         detach_index(mut b, mut lent, command, target, relation, index, index.is_primary && is_key, mut detached)?
     }
-    if is_key { set_table_key(mut b, mut lent, command, found, target, [])? }
+    if is_key { set_table_key(mut b, mut lent, command, found, target, [], [])? }
 }
 
 priv fn detach_foreign_keys(
@@ -146,32 +146,38 @@ priv fn restore_detached(
     mut lent: SessionTransaction,
     found: binder.FoundTable,
     detached: Detached,
+    mut pending: Pending,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
     let command = lent.t.begin_command()
     errdefer lent.t.end_command(command)
-    for (table, name) in detached.checks { restore_check(mut b, mut lent, command, found, table, name)? }
+    for (table, name) in detached.checks { restore_check(b, mut lent, command, found, table, name, mut pending)? }
     for index in detached.indexes {
-        if index.is_primary || index.is_constraint { restore_index(mut b, mut lent, command, found, index)? }
+        if index.is_primary || index.is_constraint {
+            restore_index(mut b, mut lent, command, found, index, mut pending)?
+        }
     }
     for index in detached.indexes {
-        if !index.is_primary && !index.is_constraint { restore_index(mut b, mut lent, command, found, index)? }
+        if !index.is_primary && !index.is_constraint {
+            restore_index(mut b, mut lent, command, found, index, mut pending)?
+        }
     }
-    for key in detached.foreign_keys { restore_foreign_key(mut b, mut lent, command, key)? }
+    for key in detached.foreign_keys { restore_foreign_key(mut lent, command, key, mut pending)? }
     lent.t.end_command(command)
 }
 
 priv fn restore_check(
-    mut b: Backend,
+    b: Backend,
     mut lent: SessionTransaction,
     command: u32,
     found: binder.FoundTable,
     table: u32,
     name: str,
+    mut pending: Pending,
 )
-    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let target = fresh_found(mut lent, found, table)?
@@ -179,35 +185,8 @@ priv fn restore_check(
     let .Some(check) = find_check(relation, name) else {
         fail server_error("XX001", "the check constraint \"$name\" of relation \"${relation.name}\" is missing")
     }
-    let expression = parser.expression(check.text)?
-    let schemas = {
-        let around = surroundings(b)?
-        look_up_schemas(mut lent, expression_body(expression), around)?
-    }
-    let facts = Databases.built_ins()
-    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    let bound_result = {
-        let around = surroundings(b)?
-        around.schemas = schemas.clone()
-        facts.with({ known =>
-            try binder.bind_relation_check(
-                relation.clone(), target.schema.clone(), [], .Some(name.clone()), expression.clone(),
-                around, known, false,
-            )
-        })
-    }
-    let bound = match move bound_result {
-        .Ok(value) => value,
-        .Err(report) => fail wire.Report { position: .None, ..report },
-    }
-    if check.is_validated {
-        let query = {
-            let around = surroundings(b)?
-            around.schemas = schemas.clone()
-            binder.check_rows_query(target, relation, around, bound)
-        }
-        if finds_a_row(mut b, mut lent, query)? { fail violated_check_row(target, name) }
-    }
+    let (bound, _) = bound_stored_check(b, mut lent, target, name)?
+    if check.is_validated { pending.checks.push((table, name.clone())) }
     let _ = lent.held.drop_check(mut lent.t, command, table, name) catch { error => fail change_report(error) }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
@@ -221,6 +200,7 @@ priv fn restore_index(
     command: u32,
     found: binder.FoundTable,
     detached: DetachedIndex,
+    mut pending: Pending,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
@@ -259,22 +239,22 @@ priv fn restore_index(
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
     if !detached.is_primary {
-        create_filled_index(mut b, mut lent, oids, command, table, index)?
+        add_altered_index(mut b, mut lent, oids, command, table, index, mut pending)?
         return
     }
-    let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+    let created = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
     if !detached.key.is_empty() {
-        set_table_key(mut b, mut lent, command, found, detached.table, detached.key)?
+        key_altered_rows(mut b, mut lent, command, found, detached.table, detached.key, .Some(created), mut pending)?
     }
 }
 
 priv fn restore_foreign_key(
-    mut b: Backend,
     mut lent: SessionTransaction,
     command: u32,
     detached: DetachedForeignKey,
+    mut pending: Pending,
 )
-    needs { Databases, types.Zones, parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
@@ -305,10 +285,5 @@ priv fn restore_foreign_key(
     let oid = lent.held.add_foreign_key(mut lent.t, oids, command, detached.child, wanted) catch {
         error => fail change_report(error),
     }
-    if !detached.key.is_validated { return }
-    let relation = current_relation(mut lent, detached.child)?
-    let .Some(at) = relation.foreign_keys.find_index({ one => one.oid == oid }) else {
-        fail server_error("XX001", "the foreign key \"${detached.key.name}\" is missing")
-    }
-    validate_foreign_key_rows(mut b, mut lent, detached.child, relation.foreign_keys[at].clone())?
+    if detached.key.is_validated { pending.add_foreign_key(detached.child, oid) }
 }
