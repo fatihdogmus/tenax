@@ -697,6 +697,8 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--mistake lost-entry` | Now and then a commit is acknowledged without one index entry that it wrote to a user index |
 | `--mistake lost-cascade` | Now and then a commit is acknowledged without what a referential action wrote to a child table |
 | `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
+| `--mistake rolled-back-runs` | `ROLLBACK TO` keeps the deferred foreign key checks of the changes it takes back, and they run |
+| `--mistake due-forgotten` | A deferred check that `SET CONSTRAINTS ... IMMEDIATE` ran behind a savepoint does not run again after `ROLLBACK TO` |
 
 `lost-cascade` sees keys and values, not statements. It takes the writes to a table as those of a referential action if the table has a foreign key to another table with `CASCADE`, `SET NULL` or `SET DEFAULT`, and every row of it that the commit writes referred, in what was committed before, to a parent key that the same commit takes away, and is now deleted or refers elsewhere. Every eighth commit with such a table loses that table's rows and index entries. A table that references itself is not struck for that key. This is right unless a transaction itself deletes or moves a child of a parent that it also removes; then its own writes can be lost, which is a mistake too.
 

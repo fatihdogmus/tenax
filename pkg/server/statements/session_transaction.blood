@@ -5,6 +5,7 @@ priv const SAVEPOINT_BYTES: u64 = 256
 pub linear struct SessionTransaction {
     pub t: txn.ActiveTxn
     pub held: catalog.TxnCatalog
+    pub deferred: executor.DeferredForeignKeys
     pub asked: std.sync.Shared<std.sync.Mutex<NamesAsked>>
     pub facts: std.sync.Shared<catalog.BuiltIns>
 }
@@ -12,6 +13,7 @@ pub linear struct SessionTransaction {
 pub linear struct AwakeTransaction {
     pub t: txn.ActiveTxn
     pub held: Option<catalog.TxnCatalog>
+    pub deferred: executor.DeferredForeignKeys
 }
 
 pub fn Backend.borrow_transaction(mut b: Backend) -> SessionTransaction
@@ -20,7 +22,7 @@ pub fn Backend.borrow_transaction(mut b: Backend) -> SessionTransaction
 {
     let .Some(cache) = Databases.catalog(b.database_oid) else { fail unknown_database(b.context.session.database) }
     defer catalog.Cache.release(move cache)
-    let AwakeTransaction { t, held } = b.wake_transaction()
+    let AwakeTransaction { t, held, deferred } = b.wake_transaction()
     let used = match move held {
         .Some(known) => move known,
         .None => {
@@ -32,12 +34,12 @@ pub fn Backend.borrow_transaction(mut b: Backend) -> SessionTransaction
                     .Ok(matches) => matches,
                     .Err(error) => {
                         let code = error.sqlstate()
-                        b.rest_transaction(AwakeTransaction { t, held: .Some(opened) })
+                        b.rest_transaction(AwakeTransaction { t, held: .Some(opened), deferred })
                         fail server_error(code, "the catalog cannot be read: $error")
                     },
                 }
                 if !is_good {
-                    b.rest_transaction(AwakeTransaction { t, held: .Some(opened) })
+                    b.rest_transaction(AwakeTransaction { t, held: .Some(opened), deferred })
                     fail server_error("55000", "the temporary tables of this session were removed")
                 }
             }
@@ -47,44 +49,45 @@ pub fn Backend.borrow_transaction(mut b: Backend) -> SessionTransaction
     SessionTransaction {
         t,
         held: move used,
+        deferred,
         asked: std.sync.Shared.new_mutex<NamesAsked>(no_names()),
         facts: Databases.built_ins(),
     }
 }
 
 pub fn Backend.return_transaction(mut b: Backend, move lent: SessionTransaction) needs { Databases, storage.KvStore } {
-    let SessionTransaction { t, held, asked, facts } = move lent
+    let SessionTransaction { t, held, deferred, asked, facts } = move lent
     std.sync.Shared.release_mutex(move asked)
     std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    b.rest_transaction(AwakeTransaction { t: move t, held: .Some(move held) })
+    b.rest_transaction(AwakeTransaction { t: move t, held: .Some(move held), deferred: move deferred })
 }
 
 pub fn Backend.wake_transaction(mut b: Backend) -> AwakeTransaction needs { Databases } {
     let loads_chunks = b.loads_chunks
     match b.take_transaction() {
         .Some(rests) => {
-            let KeptTransaction { t, held } = move rests
+            let KeptTransaction { t, held, deferred } = move rests
             let awake = t.wake()
             if loads_chunks { awake.set_patience(COPY_CHUNK_PATIENCE_MS) }
-            AwakeTransaction { t: move awake, held: move held }
+            AwakeTransaction { t: move awake, held: move held, deferred: move deferred }
         },
         .None => {
             let own = Databases.transactions()
             let t = own.begin()
             own.release()
             if loads_chunks { t.set_patience(COPY_CHUNK_PATIENCE_MS) }
-            AwakeTransaction { t: move t, held: .None }
+            AwakeTransaction { t: move t, held: .None, deferred: executor.DeferredForeignKeys.new(Databases.statement_sizes().deferred_mistake) }
         },
     }
 }
 
 pub fn Backend.rest_transaction(mut b: Backend, move awake: AwakeTransaction) needs { Databases, storage.KvStore } {
-    let AwakeTransaction { t, held } = move awake
-    b.keep_transaction(KeptTransaction { t: t.rest(), held: move held })
+    let AwakeTransaction { t, held, deferred } = move awake
+    b.keep_transaction(KeptTransaction { t: t.rest(), held: move held, deferred: move deferred })
 }
 
 priv fn Backend.keep_transaction(mut b: Backend, move rests: KeptTransaction) needs { Databases } {
-    b.memory.transaction = rests.t.held_bytes()
+    b.memory.transaction = rests.t.held_bytes() + rests.deferred.held_bytes()
     let own = Databases.transactions()
     b.transaction = .Some(own.put(move rests))
     own.release()
@@ -131,11 +134,11 @@ pub fn Backend.forget_reads(mut b: Backend, kept: u64) needs { Databases } {
 fn Backend.close_at_rest(mut b: Backend, move execution: executor.Execution) needs { Databases } {
     let taken = b.take_transaction()
     if move taken is .Some(rests) {
-        let KeptTransaction { t, held } = move rests
+        let KeptTransaction { t, held, deferred } = move rests
         let awake = t.wake()
         provide { UnreadStore } {
             execution.close(mut awake)
-            b.keep_transaction(KeptTransaction { t: awake.rest(), held: move held })
+            b.keep_transaction(KeptTransaction { t: awake.rest(), held: move held, deferred: move deferred })
         }
     }
 }
@@ -207,13 +210,35 @@ pub fn Backend.give_up_transaction(mut b: Backend) needs { Databases } {
     if move taken is .Some(rests) { rests.give_up() }
 }
 
-pub fn Backend.commit_transaction(mut b: Backend)
-    needs { Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+priv fn Backend.take_checked_transaction(mut b: Backend) -> Option<KeptTransaction>
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let taken = b.take_transaction()
+    let .Some(rests) = move taken else { return .None }
+    if rests.deferred.due(.All).is_empty() { return .Some(move rests) }
+    b.keep_transaction(move rests)
+    b.check_every_due_key()?
+    b.take_transaction()
+}
+
+priv fn Backend.check_every_due_key(mut b: Backend)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let lent = b.borrow_transaction()?
+    defer b.return_transaction(move lent)
+    let due = lent.deferred.due(.All)
+    run_deferred_checks(mut b, mut lent, due)?
+}
+
+pub fn Backend.commit_transaction(mut b: Backend)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let taken = b.take_checked_transaction()?
     let .Some(rests) = move taken else { return }
-    let KeptTransaction { t, held } = move rests
+    let KeptTransaction { t, held, .. } = move rests
     let active = t.wake()
     let given = active.given_settings()
     let left: Option<catalog.TemporaryObjects> = .None

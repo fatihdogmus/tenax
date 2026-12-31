@@ -24,6 +24,9 @@ priv struct PendingChildEntry {
     row_seq: u64
     encoded: Option<Vec<u8>>
     raw_values: Vec<Vec<u8>>
+    row_key: Vec<u8> = []
+    command: u32 = 0
+    shape: DeferredShape = .ByKey
 }
 
 priv struct PendingChildGroup {
@@ -42,6 +45,7 @@ priv struct PendingParentEntry {
     encoded: Vec<u8>
     raw_values: Vec<Vec<u8>>
     new_raw_values: Vec<Vec<u8>> = []
+    command: u32 = 0
 }
 
 priv struct PendingParentGroup {
@@ -129,7 +133,7 @@ pub fn PendingForeignKeys.is_empty(pending: PendingForeignKeys) -> bool {
 }
 
 pub fn PendingForeignKeys.has_action(pending: PendingForeignKeys) -> bool {
-    for group in pending.parent_groups.clone() {
+    for group in pending.parent_groups {
         let action = fk_parent_action(group)
         if (action is .Cascade) || (action is .SetNull) || (action is .SetDefault) { return true }
     }
@@ -137,6 +141,16 @@ pub fn PendingForeignKeys.has_action(pending: PendingForeignKeys) -> bool {
 }
 
 pub fn PendingForeignKeys.held_bytes(pending: PendingForeignKeys) -> u64 { pending.bytes }
+
+pub fn PendingForeignKeys.has_deferrable(pending: PendingForeignKeys) -> bool {
+    for group in pending.child_groups {
+        if group.fk.is_deferrable { return true }
+    }
+    for group in pending.parent_groups {
+        if group.reference.is_deferrable { return true }
+    }
+    false
+}
 
 pub fn PendingForeignKeys.merge(
     mut dst: PendingForeignKeys,
@@ -169,21 +183,13 @@ pub fn PendingForeignKeys.merge(
                     if !dst.child_groups[idx].seen.contains(encoded.clone()) {
                         let place = dst.child_groups[idx].entries.len()
                         dst.child_groups[idx].seen.insert(encoded.clone(), place)
-                        dst.bytes += encoded.len() + fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
-                        dst.child_groups[idx].entries.push(PendingChildEntry {
-                            row_seq: shifted_seq,
-                            encoded: .Some(encoded),
-                            raw_values: entry.raw_values.clone(),
-                        })
+                        dst.bytes += fk_child_entry_bytes(entry)
+                        dst.child_groups[idx].entries.push(PendingChildEntry { row_seq: shifted_seq, ..entry.clone() })
                     }
                 },
                 .None => {
-                    dst.bytes += fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
-                    dst.child_groups[idx].entries.push(PendingChildEntry {
-                        row_seq: shifted_seq,
-                        encoded: .None,
-                        raw_values: entry.raw_values.clone(),
-                    })
+                    dst.bytes += fk_child_entry_bytes(entry)
+                    dst.child_groups[idx].entries.push(PendingChildEntry { row_seq: shifted_seq, ..entry.clone() })
                 },
             }
         }
@@ -199,12 +205,8 @@ pub fn PendingForeignKeys.merge(
                 dst.parent_groups[idx].seen.insert(entry.encoded.clone(), place)
                 dst.bytes += entry.encoded.len() + fk_raw_bytes(entry.raw_values)
                     + fk_raw_bytes(entry.new_raw_values) + FK_ENTRY_OVERHEAD
-                dst.parent_groups[idx].entries.push(PendingParentEntry {
-                    row_seq: entry.row_seq + offset,
-                    encoded: entry.encoded.clone(),
-                    raw_values: entry.raw_values.clone(),
-                    new_raw_values: entry.new_raw_values.clone(),
-                })
+                let shifted_seq = entry.row_seq + offset
+                dst.parent_groups[idx].entries.push(PendingParentEntry { row_seq: shifted_seq, ..entry.clone() })
             }
         }
     }
@@ -642,6 +644,8 @@ priv fn fk_record_child_row(
     into: WrittenTable,
     batch: plan.Batch,
     row: u64,
+    row_key: [u8],
+    command: u32,
     limits: storage.FormatLimits,
     mut context: builtins.Context,
 ) fails { wire.Report } {
@@ -649,9 +653,10 @@ priv fn fk_record_child_row(
     for fk in foreign_keys {
         let values = fk_column_values(into, fk.columns, batch, row)
         let (nulls, total) = fk_null_counts(values)
-        if nulls == total { continue }
-        if nulls > 0 {
-            if fk.match_full {
+        if nulls > 0 && nulls < total && fk.match_full {
+            if fk.is_deferrable {
+                fk_push_child_entry(mut pending, row_seq, into, fk, .None, values, row_key, command, .Mixed)
+            } else {
                 fk_note_match_full(mut pending, PendingMatchFull {
                     row_seq,
                     schema: into.schema.clone(),
@@ -662,64 +667,78 @@ priv fn fk_record_child_row(
             }
             continue
         }
-        let encoded_opt: Option<Vec<u8>> = match fk_encode_in_index_order(
-            values, fk.column_types, fk.parent_column_types, fk.parent_columns, fk.parent_index_layout, input,
-        )? {
-            .OutOfRange => .None,
-            .Encoded(bytes) => {
-                let parent_key = fk_parent_row_key(
-                    fk.parent_place, fk.parent_index_place, fk.parent_is_primary, bytes,
-                )
-                if parent_key.len() > limits.key_bytes { .None } else { .Some(bytes) }
-            },
+        if nulls > 0 {
+            if fk.is_deferrable {
+                fk_push_child_entry(mut pending, row_seq, into, fk, .None, values, row_key, command, .Null)
+            }
+            continue
         }
-        let child_columns = fk_child_table_columns(into, fk)
-        fk_push_child_entry(
-            mut pending, row_seq, into.schema, into.table, into.place,
-            into.layout, child_columns, fk, encoded_opt, values,
-        )
+        let encoded_opt = fk_child_lookup_key(fk, values, limits, input)?
+        fk_push_child_entry(mut pending, row_seq, into, fk, encoded_opt, values, row_key, command, .ByKey)
     }
     context.expect_room(pending.bytes)?
+}
+
+priv fn fk_child_lookup_key(
+    fk: plan.ForeignKeyCheck,
+    values: [types.Value],
+    limits: storage.FormatLimits,
+    input: types.InputSettings,
+) -> Option<Vec<u8>> fails { wire.Report } {
+    match fk_encode_in_index_order(
+        values, fk.column_types, fk.parent_column_types, fk.parent_columns, fk.parent_index_layout, input,
+    )? {
+        .OutOfRange => .None,
+        .Encoded(bytes) => {
+            let parent_key = fk_parent_row_key(
+                fk.parent_place, fk.parent_index_place, fk.parent_is_primary, bytes,
+            )
+            if parent_key.len() > limits.key_bytes { .None } else { .Some(bytes) }
+        },
+    }
 }
 
 priv fn fk_push_child_entry(
     mut pending: PendingForeignKeys,
     row_seq: u64,
-    schema: str,
-    table: str,
-    child_place: storage.RowPlace,
-    child_layout: storage.RowLayout,
-    child_columns: Vec<plan.TableColumn>,
+    into: WrittenTable,
     fk: plan.ForeignKeyCheck,
     encoded_opt: Option<Vec<u8>>,
     values: [types.Value],
+    row_key: [u8],
+    command: u32,
+    shape: DeferredShape,
 ) {
+    let child_columns = fk_child_table_columns(into, fk)
     let idx = fk_find_or_add_child_group(
-        mut pending, schema, table, child_place, child_layout, child_columns, fk,
+        mut pending, into.schema, into.table, into.place, into.layout, child_columns, fk,
     )
-    match encoded_opt {
-        .Some(encoded) => {
-            if pending.child_groups[idx].seen.contains(encoded.clone()) { return }
-            let raw = fk_raw_values_of(values)
-            let place = pending.child_groups[idx].entries.len()
-            pending.child_groups[idx].seen.insert(encoded.clone(), place)
-            pending.bytes += encoded.len() + fk_raw_bytes(raw) + FK_ENTRY_OVERHEAD
-            pending.child_groups[idx].entries.push(PendingChildEntry {
-                row_seq,
-                encoded: .Some(encoded.clone()),
-                raw_values: raw,
-            })
-        },
-        .None => {
-            let raw = fk_raw_values_of(values)
-            pending.bytes += fk_raw_bytes(raw) + FK_ENTRY_OVERHEAD
-            pending.child_groups[idx].entries.push(PendingChildEntry {
-                row_seq,
-                encoded: .None,
-                raw_values: raw,
-            })
-        },
+    if !fk.is_deferrable && encoded_opt is .Some(known) && pending.child_groups[idx].seen.contains(known.clone()) {
+        return
     }
+    let kept_key: Vec<u8> = if fk.is_deferrable { row_key.to_vec() } else { [] }
+    fk_append_child_entry(mut pending, idx, PendingChildEntry {
+        row_seq,
+        encoded: encoded_opt.clone(),
+        raw_values: fk_raw_values_of(values),
+        row_key: kept_key,
+        command,
+        shape,
+    })
+}
+
+priv fn fk_add_child_entry(mut pending: PendingForeignKeys, idx: u64, move entry: PendingChildEntry) {
+    if entry.encoded is .Some(known) && pending.child_groups[idx].seen.contains(known.clone()) { return }
+    fk_append_child_entry(mut pending, idx, move entry)
+}
+
+priv fn fk_append_child_entry(mut pending: PendingForeignKeys, idx: u64, move entry: PendingChildEntry) {
+    pending.bytes += fk_child_entry_bytes(entry)
+    if entry.encoded is .Some(encoded) {
+        let place = pending.child_groups[idx].entries.len()
+        pending.child_groups[idx].seen.insert(encoded.clone(), place)
+    }
+    pending.child_groups[idx].entries.push(move entry)
 }
 
 priv fn fk_record_moved_child(mut pending: PendingForeignKeys, children_key: Vec<u8>) {
@@ -737,6 +756,7 @@ priv fn fk_record_parent_lost(
     reference: plan.ReferencingKey,
     old_values: [types.Value],
     new_raw_values: Vec<Vec<u8>>,
+    command: u32,
 ) fails { wire.Report } {
     let encoded = fk_encode_parent_values(
         old_values, reference.parent_columns, reference.parent_index_layout,
@@ -752,6 +772,7 @@ priv fn fk_record_parent_lost(
         encoded,
         raw_values: raw,
         new_raw_values: new_raw_values.clone(),
+        command,
     })
 }
 
@@ -761,13 +782,15 @@ priv fn record_inserted_foreign_keys(
     into: WrittenTable,
     batch: plan.Batch,
     row: u64,
+    row_key: [u8],
+    command: u32,
     limits: storage.FormatLimits,
     mut context: builtins.Context,
 ) fails { wire.Report } {
     if foreign_keys.len() == 0 { return }
     let row_seq = pending.next_row_seq
     pending.next_row_seq += 1
-    fk_record_child_row(mut pending, row_seq, foreign_keys, into, batch, row, limits, mut context)?
+    fk_record_child_row(mut pending, row_seq, foreign_keys, into, batch, row, row_key, command, limits, mut context)?
 }
 
 priv fn record_updated_foreign_keys(
@@ -780,6 +803,9 @@ priv fn record_updated_foreign_keys(
     new_into: WrittenTable,
     new_batch: plan.Batch,
     new_row: u64,
+    row_key: [u8],
+    command: u32,
+    was_written: bool,
     row_moved: bool,
     limits: storage.FormatLimits,
     mut context: builtins.Context,
@@ -796,7 +822,7 @@ priv fn record_updated_foreign_keys(
         if fk_stored_bytes_equal(old_values, new_values) { continue }
         let new_raw = fk_raw_values_of(new_values)
         fk_record_parent_lost(
-            mut pending, row_seq, new_into.table, false, reference, old_values, new_raw,
+            mut pending, row_seq, new_into.table, false, reference, old_values, new_raw, command,
         )?
     }
     for fk in foreign_keys {
@@ -804,7 +830,9 @@ priv fn record_updated_foreign_keys(
         let (new_nulls, total) = fk_null_counts(new_values)
         if new_nulls == total { continue }
         if new_nulls > 0 {
-            if fk.match_full {
+            if fk.match_full && fk.is_deferrable {
+                fk_push_child_entry(mut pending, row_seq, new_into, fk, .None, new_values, row_key, command, .Mixed)
+            } else if fk.match_full {
                 fk_note_match_full(mut pending, PendingMatchFull {
                     row_seq,
                     schema: new_into.schema.clone(),
@@ -815,17 +843,7 @@ priv fn record_updated_foreign_keys(
             }
             continue
         }
-        let new_encoded: Option<Vec<u8>> = match fk_encode_in_index_order(
-            new_values, fk.column_types, fk.parent_column_types, fk.parent_columns, fk.parent_index_layout, input,
-        )? {
-            .OutOfRange => .None,
-            .Encoded(bytes) => {
-                let parent_key = fk_parent_row_key(
-                    fk.parent_place, fk.parent_index_place, fk.parent_is_primary, bytes,
-                )
-                if parent_key.len() > limits.key_bytes { .None } else { .Some(bytes) }
-            },
-        }
+        let new_encoded = fk_child_lookup_key(fk, new_values, limits, input)?
         let unchanged_key = false
         if new_encoded is .Some(new_bytes) {
             let old_values = fk_column_values(old_into, fk.columns, old_batch, old_row)
@@ -842,14 +860,10 @@ priv fn record_updated_foreign_keys(
                     let ch_key = fk_children_key(fk.parent_index_place.database, fk.oid, new_bytes)
                     fk_record_moved_child(mut pending, ch_key)
                 }
-                continue
+                if !(fk.is_deferrable && was_written) { continue }
             }
         }
-        let child_columns = fk_child_table_columns(new_into, fk)
-        fk_push_child_entry(
-            mut pending, row_seq, new_into.schema, new_into.table, new_into.place,
-            new_into.layout, child_columns, fk, new_encoded, new_values,
-        )
+        fk_push_child_entry(mut pending, row_seq, new_into, fk, new_encoded, new_values, row_key, command, .ByKey)
     }
     context.expect_room(pending.bytes)?
 }
@@ -860,6 +874,7 @@ priv fn record_deleted_foreign_keys(
     into: WrittenTable,
     batch: plan.Batch,
     row: u64,
+    command: u32,
     mut context: builtins.Context,
 ) fails { wire.Report } {
     if references.len() == 0 { return }
@@ -870,7 +885,7 @@ priv fn record_deleted_foreign_keys(
         let (old_nulls, _) = fk_null_counts(old_values)
         if old_nulls > 0 { continue }
         fk_record_parent_lost(
-            mut pending, row_seq, into.table, true, reference, old_values, [],
+            mut pending, row_seq, into.table, true, reference, old_values, [], command,
         )?
     }
     context.expect_room(pending.bytes)?
@@ -985,7 +1000,14 @@ priv fn fk_check_child_group(
     let fk = group.fk
     let lookup_indices: Vec<u64> = []
     for at in 0..group.entries.len() {
-        if group.entries[at].encoded is .None {
+        if group.entries[at].shape is .Mixed {
+            fk_keep_earlier(mut best, FkViolation {
+                row_seq: group.entries[at].row_seq,
+                is_child: true,
+                oid: fk.oid,
+                report: foreign_key_match_full_violation(group.schema, group.table, fk.name),
+            })
+        } else if group.entries[at].encoded is .None {
             fk_keep_earlier(mut best, fk_child_violation_of(group, group.entries[at].clone(), output))
         } else {
             lookup_indices.push(at)
@@ -1428,11 +1450,23 @@ priv fn fk_check_parent_group(
 }
 
 priv fn fk_child_entry_bytes(entry: PendingChildEntry) -> u64 {
-    let encoded_bytes = match entry.encoded.clone() {
+    let encoded_bytes = match entry.encoded {
         .Some(encoded) => encoded.len(),
         .None => 0,
     }
-    encoded_bytes + fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
+    encoded_bytes + entry.row_key.len() + fk_raw_bytes(entry.raw_values) + FK_ENTRY_OVERHEAD
+}
+
+priv fn fk_pending_bytes(pending: PendingForeignKeys) -> u64 {
+    let total: u64 = 0
+    for key in pending.moved_children { total += key.len() + FK_ENTRY_OVERHEAD }
+    for group in pending.child_groups {
+        for entry in group.entries { total += fk_child_entry_bytes(entry) }
+    }
+    for group in pending.parent_groups {
+        for entry in group.entries { total += fk_parent_entry_bytes(entry) }
+    }
+    total
 }
 
 priv fn fk_parent_entry_bytes(entry: PendingParentEntry) -> u64 {
@@ -1993,7 +2027,7 @@ priv fn fk_first_invalid_row(
 {
     let split = SplitRow {}
     let pending = PendingForeignKeys.new()
-    let fk_list: Vec<plan.ForeignKeyCheck> = [fk.clone()]
+    let fk_list: Vec<plan.ForeignKeyCheck> = [plan.ForeignKeyCheck { is_deferrable: false, ..fk.clone() }]
     let is_over = false
     while !is_over {
         let portion = t.next_rows(scan, sizes.batch_rows)?
@@ -2020,7 +2054,7 @@ priv fn fk_first_invalid_row(
                     batch.end_row()
                     let recorded: Result<(), wire.Report> = try {
                         record_inserted_foreign_keys(
-                            mut pending, fk_list, into, batch, 0, sizes.row_limits, mut context,
+                            mut pending, fk_list, into, batch, 0, [], 0, sizes.row_limits, mut context,
                         )?
                         .Ok(())
                     } catch { report => .Err(report) }
