@@ -1,0 +1,130 @@
+namespace server
+
+priv const LOCKNUMBER_OTHER_KEY: i64 = 12
+
+@derive(Copy, Show)
+priv enum LocknumberLoss { OutOfTime, RecordGone, Renumbered }
+
+priv struct LocknumberCase {
+    label: str
+    before: Vec<str>
+    query: str
+    interrupted: Vec<storage.InterruptedBy>
+    heard: str
+    left: u64
+}
+
+priv fn locknumber_release(watch: LockWatch, session: u64, name: storage.LockName) -> txn.LeftLock {
+    .Release { holder: storage.LockHolder { start_id: watch.seat.holder.start_id, session }, name }
+}
+
+priv fn locknumber_session(server: Server, client: StagedClient) -> u64 {
+    let slot = slot_of_process(std.bytes.load_i32_be(client.key, 0))
+    if server.clients[slot] is .Some(served) { served.key } else { 0 }
+}
+
+priv fn locknumber_loses(loss: LocknumberLoss) needs { Stage, std.sys.Clock.TestControl } {
+    match loss {
+        .OutOfTime => std.sys.Clock.Test.advance(std.time.nanos(SECOND)),
+        .RecordGone => Stage.tell_news(.NumberLost),
+        .Renumbered => Stage.tell_news(.Number { number: 2, until: std.u64.MAX }),
+    }
+}
+
+test "a server that loses its number ends the sessions that hold or wait for advisory locks, and no others" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let losses: Vec<LocknumberLoss> = [.OutOfTime, .RecordGone, .Renumbered]
+        for loss in losses {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                    lockstage_record()?
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    let other_name = storage.LockName.of_int8(cache.database, LOCKNUMBER_OTHER_KEY)
+                    let server = staged_server(Limits {}, Sizes {})
+                    let until = std.sys.Clock.now() + SECOND
+                    Stage.tell_news(.Number { number: 1, until })
+                    let idle = enter_after(mut server, ["SELECT 1"])
+                    std.test.assert_eq("$loss: no timer without locks", Stage.wakes_at(), .None)
+                    let holder = enter_after(mut server, [LOCKWIRE_KEEP])
+                    let in_block = enter_after(mut server, ["BEGIN", "SELECT pg_advisory_xact_lock(12)"])
+                    let waiter = enter_stage(mut server)
+                    std.test.assert_eq_str("$loss: the waiter", lockstage_play(mut server, waiter, LOCKWIRE_KEEP), "")
+                    std.test.assert_eq("$loss: the timer", Stage.wakes_at(), .Some(until))
+                    let watch = Stage.take_lock_watches()[0].clone()
+                    let owed: Vec<txn.LeftLock> = [
+                        locknumber_release(watch, locknumber_session(server, holder), name),
+                        locknumber_release(watch, locknumber_session(server, in_block), other_name),
+                        locknumber_release(watch, watch.client, name),
+                    ]
+                    locknumber_loses(loss)
+                    let _ = play_on_stage(mut server)
+                    std.test.assert_eq_str("$loss: holds a lock", heard_by(holder), SHUT_DOWN)
+                    std.test.assert_eq_str("$loss: holds one in a block", heard_by(in_block), SHUT_DOWN)
+                    std.test.assert_eq_str("$loss: waits", heard_by(waiter), "columns | ${SHUT_DOWN}")
+                    for ended in [holder, in_block, waiter] {
+                        std.test.assert_msg(Stage.is_closed(ended.socket), "$loss: a session with a lock stays")
+                    }
+                    std.test.assert_eq("$loss: ended waits", Stage.take_ended_lock_waits(), [(watch.client, watch.number)])
+                    let left = Stage.take_left_locks()
+                    std.test.assert_eq("$loss: left for the lock task", left.len(), owed.len())
+                    for lock in owed { std.test.assert_msg(left.contains(lock), "$loss: $lock is not left to the lock task") }
+                    std.test.assert_eq("$loss: the watching task gives nothing back itself", lockrun_entries(world, name), 2)
+                    std.test.assert_eq_str("$loss: holds nothing", lockstage_play(mut server, idle, "SELECT 1"), ONE_ROW)
+                    std.test.assert_eq("$loss: sessions", server.counts(), Counts { clients: 1, sessions: 1, ..Counts {} })
+                    std.test.assert_eq("$loss: no timer any more", Stage.wakes_at(), .None)
+                }
+            }
+        }
+    }
+}
+
+test "a statement under way when the number is lost ends its session only if it holds a lock, and a commit is not interrupted" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let cases: Vec<LocknumberCase> = [
+            LocknumberCase {
+                label: "holds a lock", before: [LOCKWIRE_KEEP], query: "SELECT 1",
+                interrupted: [.Abandonment], heard: "${ONE_ROW} | ${SHUT_DOWN}", left: 1,
+            },
+            LocknumberCase {
+                label: "commits with a lock", before: ["BEGIN", LOCKWIRE_KEEP], query: "COMMIT",
+                interrupted: [], heard: "COMMIT | ready I | ${SHUT_DOWN}", left: 1,
+            },
+            LocknumberCase {
+                label: "takes its first lock", before: [], query: LOCKWIRE_KEEP,
+                interrupted: [], heard: "${ONE_ROW} | ${SHUT_DOWN}", left: 1,
+            },
+            LocknumberCase { label: "holds nothing", before: [], query: "SELECT 1", interrupted: [], heard: ONE_ROW, left: 0 },
+        ]
+        for case in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                    lockstage_record()?
+                    let server = staged_server(Limits {}, Sizes {})
+                    let client = enter_after(mut server, case.before)
+                    send_query(client, case.query)
+                    let .Some(job) = hold_job(mut server) else { return std.test.assert_msg(false, "no job") }
+                    Stage.tell_news(.NumberLost)
+                    let _ = turn_often(mut server)
+                    std.test.assert_eq(case.label, Stage.take_interrupted(), case.interrupted)
+                    finish_job(job)
+                    let _ = play_on_stage(mut server)
+                    std.test.assert_eq_str(case.label, heard_by(client), case.heard)
+                    std.test.assert_eq("${case.label}: closed", Stage.is_closed(client.socket), case.left > 0)
+                    std.test.assert_eq("${case.label}: left for the lock task", Stage.take_left_locks().len(), case.left)
+                }
+            }
+        }
+    }
+}
