@@ -2,18 +2,30 @@ namespace server
 
 priv const COPY_FRAME_BYTES: u64 = 5
 
+priv struct RestBatch {
+    batch: plan.Batch
+    next_row: u64
+    trouble: Option<wire.Report>
+}
+
 priv struct CopyOutState {
     execution: executor.Execution
     writer: copy.Writer
     columns: Vec<plan.OutputColumn>
-    jsonb_columns: Vec<u64>
     format: i16
     names: NamesRead
     header: Vec<u8> = []
     rows: u64 = 0
+    rest: Option<RestBatch> = .None
 }
 
-priv fn copy_out_bytes(state: CopyOutState) -> u64 { state.execution.held_bytes() + state.header.len() }
+priv fn rest_bytes(state: CopyOutState) -> u64 {
+    if state.rest is .Some(rest) { rest.batch.held_bytes() } else { 0 }
+}
+
+priv fn copy_out_bytes(state: CopyOutState) -> u64 {
+    state.execution.held_bytes() + state.header.len() + rest_bytes(state)
+}
 
 priv fn copy_file_denied(is_from: bool) -> wire.Report {
     if is_from {
@@ -247,8 +259,7 @@ priv fn open_copy_to(
     let execution = provide { StopWhenInterrupted } {
         executor.Execution.open(operator, values, sizes, mut lent.t, mut b.context)?
     }
-    let jsonb_columns = jsonb_column_places(columns)
-    CopyOutState { execution, writer, columns, jsonb_columns, format, names }
+    CopyOutState { execution, writer, columns, format, names }
 }
 
 priv fn names_copied(operator: plan.Operator, columns: Vec<plan.OutputColumn>) -> NamesRead {
@@ -315,15 +326,19 @@ priv fn write_copied_rows(
         let .Some(batch) = named_batch(mut lent, place, mut state.execution, mut b.context, std.u64.MAX)? else { break }
         tell_notices(std.mem.take(mut b.context.notices), mut events)
         let trouble = batch.take_trouble()
-        let output = builtins.output_settings(b.context.styles, b.context.zone)
+        let base_output = builtins.output_settings(b.context.styles, b.context.zone)
+        let output = types.OutputSettings {
+            most_bytes: b.context.memory_limit,
+            used_bytes: 0,
+            ..base_output
+        }
         for row in 0..batch.count() {
-            if !state.jsonb_columns.is_empty() && expected_bytes(batch, row, 1, state.jsonb_columns.view_of()) > b.context.memory_limit {
-                fail answer_too_large(b.context.memory_limit)
-            }
             let values = provide { NamesInCatalog(lent.held, lent.facts, place, lent.asked) } {
                 copy_row_values(state.columns, batch, row, output, state.format)?
             }
+            let before = out.len()
             copy.Writer.row(state.writer, values, mut out)
+            if out.len() - before > output.most_bytes { fail answer_too_large(output.most_bytes) }
             if out.len() >= sizes.copy_file_piece { copy_file_write_all(fd, path, mut out)? }
         }
         state.rows += batch.count()
@@ -449,40 +464,57 @@ priv fn fill_copied(
 {
     let place = current_place(b)?
     let bytes: u64 = 0
-    while bytes <= b.room {
-        let asked = named_batch(mut lent, place, mut state.execution, mut b.context, std.u64.MAX)?
-        tell_notices(std.mem.take(mut b.context.notices), mut events)
-        let .Some(batch) = move asked else { return false }
-        let trouble = batch.take_trouble()
-        bytes += provide { NamesInCatalog(lent.held, lent.facts, place, lent.asked) } {
-            send_copied_batch(mut state, batch, b.context, mut events)?
+    loop {
+        if state.rest is .None {
+            let asked = named_batch(mut lent, place, mut state.execution, mut b.context, std.u64.MAX)?
+            tell_notices(std.mem.take(mut b.context.notices), mut events)
+            let .Some(batch) = move asked else { return false }
+            let trouble = batch.take_trouble()
+            state.rest = .Some(RestBatch { batch, next_row: 0, trouble })
         }
-        b.memory.grow(bytes + state.execution.held_bytes() + lent.t.held_bytes())?
-        if move trouble is .Some(report) { fail report }
+        let after = provide { NamesInCatalog(lent.held, lent.facts, place, lent.asked) } {
+            send_copied_batch(mut state, b.context, b.room, mut bytes, mut events)?
+        }
+        b.memory.grow(bytes + copy_out_bytes(state) + lent.t.held_bytes())?
+        if move after is .Some(report) { fail report }
+        if bytes > b.room { return true }
     }
-    true
 }
 
 priv fn send_copied_batch(
     mut state: CopyOutState,
-    batch: plan.Batch,
     context: builtins.Context,
+    room: u64,
+    mut bytes: u64,
     mut events: Vec<wire.Event>,
-) -> u64 needs { types.Zones } fails { wire.Report } {
-    let output = builtins.output_settings(context.styles, context.zone)
+) -> Option<wire.Report> needs { types.Zones } fails { wire.Report } {
+    let .Some(rest) = std.mem.take(mut state.rest) else { return .None }
+    let row = rest.next_row
+    let base_output = builtins.output_settings(context.styles, context.zone)
+    let output = types.OutputSettings {
+        most_bytes: context.memory_limit,
+        used_bytes: 0,
+        ..base_output
+    }
     let chunks: Vec<Vec<u8>> = []
-    let bytes: u64 = 0
     let written = try {
-        for row in 0..batch.count() {
-            let chunk = copied_row(mut state, batch, row, output, context.memory_limit)?
+        while row < rest.batch.count() && bytes <= room {
+            let chunk = copied_row(mut state, rest.batch, row, output)?
             bytes += chunk.len() + COPY_FRAME_BYTES
             chunks.push(chunk)
+            row += 1
         }
     }
     state.rows += chunks.len()
     if !chunks.is_empty() { events.push(.CopyData(chunks)) }
     if move written is .Err(report) { fail report }
-    bytes
+    if row < rest.batch.count() {
+        rest.next_row = row
+        state.rest = .Some(rest)
+        .None
+    } else {
+        std.mem.take(mut rest.trouble)
+    }
 }
 
 priv fn copied_row(
@@ -490,16 +522,12 @@ priv fn copied_row(
     batch: plan.Batch,
     row: u64,
     output: types.OutputSettings,
-    limit: u64,
 ) -> Vec<u8> needs { types.Zones } fails { wire.Report } {
-    if !state.jsonb_columns.is_empty() && expected_bytes(batch, row, 1, state.jsonb_columns.view_of()) > limit {
-        fail answer_too_large(limit)
-    }
     let values = copy_row_values(state.columns, batch, row, output, state.format)?
     let bytes = std.mem.take(mut state.header)
     let before = bytes.len()
     copy.Writer.row(state.writer, values, mut bytes)
-    if bytes.len() - before > limit { fail answer_too_large(limit) }
+    if bytes.len() - before > output.most_bytes { fail answer_too_large(output.most_bytes) }
     bytes
 }
 
@@ -519,6 +547,7 @@ priv fn copy_row_values(
     format: i16,
 ) -> Vec<Option<Vec<u8>>> needs { types.Zones } fails { wire.Report } {
     let values: Vec<Option<Vec<u8>>> = []
+    let used = output.used_bytes
     for at in 0..columns.len() {
         let value = batch.value(row, at)
         if value is .Null {
@@ -527,7 +556,9 @@ priv fn copy_row_values(
         }
         let kind = columns[at].type
         let bytes: Vec<u8> = []
-        builtins.write_in_form(builtins.output_form(kind.oid), kind.oid, value, format, output, mut bytes)?
+        let column_output = types.OutputSettings { used_bytes: used, ..output }
+        builtins.write_in_form(builtins.output_form(kind.oid), kind.oid, value, format, column_output, mut bytes)?
+        used += bytes.len()
         values.push(.Some(bytes))
     }
     values
