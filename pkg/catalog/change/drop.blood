@@ -345,18 +345,63 @@ priv fn dependents_of(c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, at: Fa
     for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [catalog_table_of(at.class), at.oid])? {
         let entry = read_reference(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
         let is_part = entry.class == PG_REWRITE && entry.kind == INTERNAL_DEPENDENCY
-        let is_known = entries.any({ other => other.object == entry.object && other.kind == entry.kind })
-        if !is_part && !is_known { entries.push(entry) }
+        if !is_part && !entry_is_known(entries, entry) { entries.push(entry) }
     }
     for entry in session_dependents(c, catalog_table_of(at.class), at.oid) {
-        let is_known = entries.any({ other => other.object == entry.object && other.kind == entry.kind })
-        if !is_known { entries.push(entry) }
+        if !entry_is_known(entries, entry) { entries.push(entry) }
+    }
+    if at.class is .Relation && !at.is_silent {
+        let uses = new_uses()
+        let constraint = match c.object(at.oid, mut uses) {
+            .Some(version) => {
+                let found = version.with({ object =>
+                    match object.content {
+                        .Relation(relation) => match relation.body {
+                            .Index { constraint, .. } => constraint,
+                            _ => 0,
+                        },
+                        .Schema(_) => 0,
+                    }
+                })
+                std.sync.Shared.release<ObjectVersion>(move version)
+                found
+            },
+            .None => fail damaged("relation ${at.oid} of a dependency is missing"),
+        }
+        if constraint != 0 {
+            for found in txn_rows(mut t, database, PG_DEPEND_REFERENCE, [PG_CONSTRAINT, constraint])? {
+                let entry = read_reference(found.row) catch {
+                    types.Damaged { reason } => fail damaged(reason),
+                }
+                if !entry_is_known(entries, entry) { entries.push(entry) }
+            }
+            for entry in session_dependents(c, PG_CONSTRAINT, constraint) {
+                if !entry_is_known(entries, entry) { entries.push(entry) }
+            }
+        }
     }
     entries.sort_by({ a, b => b.object.cmp(a.object) })
+    let table_constraints: Vec<ConstraintRow> = if at.class is .Relation && entries.any({ entry =>
+        entry.class == PG_CONSTRAINT && entry.kind == AUTOMATIC_DEPENDENCY
+            && entry.on_class == PG_CLASS && entry.on_object == at.oid
+    }) {
+        constraints_of_table(mut t, database, at.oid)?
+    } else {
+        []
+    }
     let dependents: Vec<Fallen> = []
     for entry in entries {
+        if entry.class == PG_ATTRDEF && at.class is .Relation && entry.kind == AUTOMATIC_DEPENDENCY
+            && entry.on_class == PG_CLASS && entry.on_object == at.oid
+        {
+            continue
+        }
         if entry.class == PG_CONSTRAINT {
-            let row = constraint_row_of_held(c, mut t, database, entry.object)?
+            let row = match find_constraint(table_constraints, entry.object) {
+                .Some(place) => table_constraints[place].clone(),
+                .None => constraint_row_of_held(c, mut t, database, entry.object)?,
+            }
+            if row.kind == 'c' && at.class is .Relation && row.relation == at.oid { continue }
             let is_silent = entry.kind != NORMAL_DEPENDENCY
             if row.kind == 'f' {
                 dependents.push(Fallen {
@@ -384,6 +429,31 @@ priv fn dependents_of(c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, at: Fa
     dependents
 }
 
+priv fn entry_is_known(entries: [DependRow], entry: DependRow) -> bool {
+    entries.any({ other =>
+        other.class == entry.class && other.object == entry.object && other.kind == entry.kind
+            && other.on_class == entry.on_class && other.on_object == entry.on_object
+    })
+}
+
+priv fn constraints_of_table(mut t: txn.ActiveTxn, database: u32, table: u32) -> Vec<ConstraintRow>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let rows: Vec<ConstraintRow> = []
+    for found in txn_rows(mut t, database, PG_CONSTRAINT, [table])? {
+        rows.push(read_constraint(found.row) catch { types.Damaged { reason } => fail damaged(reason) })
+    }
+    rows
+}
+
+priv fn find_constraint(rows: [ConstraintRow], oid: u32) -> Option<u64> {
+    for at in 0..rows.len() {
+        if rows[at].oid == oid { return .Some(at) }
+    }
+    Option.None
+}
+
 priv fn dependent_object(mut t: txn.ActiveTxn, database: u32, entry: DependRow) -> (FallenClass, u32)
     needs { storage.KvStore, std.sys.Clock }
     fails { Error }
@@ -405,7 +475,7 @@ priv fn constraint_owner(mut t: txn.ActiveTxn, database: u32, oid: u32) -> Optio
     for found in txn_rows(mut t, database, PG_DEPEND, [PG_CONSTRAINT, oid])? {
         let entry = read_depend(found.row) catch { types.Damaged { reason } => fail damaged(reason) }
         let is_owner = entry.class == PG_CONSTRAINT && entry.object == oid && entry.kind == AUTOMATIC_DEPENDENCY
-            && entry.on_class == PG_CLASS && entry.on_part > 0
+            && entry.on_class == PG_CLASS
         if is_owner { return .Some(entry.on_object) }
     }
     Option.None
@@ -528,15 +598,27 @@ priv fn plan_drop(
                 _ => (),
             }
         }
-        if content is .Relation(relation) && relation.body is .Index { table, .. } {
+        if content is .Relation(relation) && relation.body is .Index { table, is_primary, .. } {
             let falls_too = fallen_relations.contains(table)
-            if !falls_too { plan.tables.insert(table, held_relation(c, table, mut uses)?) }
+            if !falls_too {
+                let known: Option<Relation> = plan.tables.get_cloned(table)
+                let current = match known {
+                    .Some(found) => found,
+                    .None => held_relation(c, table, mut uses)?,
+                }
+                let next = if is_primary { Relation { key_constraint: 0, ..current } } else { current }
+                plan.tables.insert(table, next)
+            }
         }
         plan.reported.push(ReportedEntry { fallen: one.clone(), shown: shown.clone(), is_constraint: false })
         plan.objects.push(FallenObject { fallen: one.clone(), shown, target_shown, content })
     }
     for child in child_drops.keys_view() {
-        let relation = held_relation(c, child, mut uses)?
+        let known: Option<Relation> = plan.tables.get_cloned(child)
+        let relation = match known {
+            .Some(found) => found,
+            .None => held_relation(c, child, mut uses)?,
+        }
         let dropped = child_drops.get_cloned(child) ?? []
         let kept = relation.foreign_keys.clone().filter({ key => !dropped.contains(key.oid) })
         let base = without_dropped_foreign_key_dependencies(relation, dropped)
