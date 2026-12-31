@@ -49,7 +49,7 @@ The details are in [testing.md](../testing.md#simulation-generated-input-and-mod
 
 ### Confirmation
 
-Milestone 10 ends only when a fixed set of seeds runs in CI, and long runs at night, without a violation.
+Milestone 10 ends only when a fixed set of seeds and long runs with new seeds pass in CI without a violation.
 
 ## Pros and cons of the options
 
