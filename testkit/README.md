@@ -54,7 +54,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`timeouts --tenax`, `queries`, `replay`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `replay`, `load`, `cluster` and `locks`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -102,6 +102,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks cancel requests, rows and long transactions with [two servers on one cluster](#two-servers-on-one-cluster) |
+| `testkit/out/testkit locks --tenax PROGRAM` | Checks [advisory locks between three servers](#advisory-locks-between-three-servers) on one cluster |
 | `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
 | `testkit/out/testkit faults` | Kills, freezes and cuts off processes of a [replicated cluster](#faults-on-a-real-cluster) while clients write, and judges what they were told |
 
@@ -770,10 +771,9 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
-| psycopg: `rollback()` after it has prepared a statement by itself | `DEALLOCATE ALL` | Milestone 5 |
 | JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
-| psql: `\d`, `\gdesc` | Queries on the catalog, `format_type` | Milestone 5 |
+| psql: `\d` | Queries on the catalog | Milestone 5 |
 
 ## Load test
 
@@ -887,6 +887,35 @@ to the bounds, and fails if a value is out of its bound.
 
 Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
 [removes it](../docs/server.md#the-server-number). The command does not wait for that.
+
+## Advisory locks between three servers
+
+An [advisory lock](../docs/transactions.md#advisory-locks) holds for all servers of a cluster. The simulations cannot show
+what happens with real processes, sockets, watches and clocks, so `locks` checks it with three real `tenax` programs, A, B
+and C. They run with `tenax.max_running_statements=4`.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build tenax.main -o testkit/out/tenax
+testkit/out/testkit locks --tenax testkit/out/tenax
+```
+
+It starts [a cluster for Tenax](#a-cluster-for-tenax). Besides SQL it reads only the records of the servers and the keys
+of locks and waits in FoundationDB, so a cluster given with `--cluster-file` must have no other user of advisory locks.
+The command prints what it measured next to the bounds, and fails if a value is out of its bound or if the run takes longer
+than its time limit. Then it says what it was waiting for.
+
+| What happens | What must hold |
+|---|---|
+| B and then C ask for a lock that A holds, and it is unlocked twice | It goes to B and then to C, each soon enough to show that the server's watch works |
+| Many more sessions of B than it has places wait for one lock | Another session of B is answered at once, and all waiters get the shared lock together |
+| A wait has a `lock_timeout`, gets a cancel request through another server, or its client closes the socket | `55P03`, `57014`, and nothing stays in the line |
+| A session of A and one of B wait for each other | Exactly one fails with `40P01`, and after its `ROLLBACK` the other has its lock |
+| B is killed while it holds a lock that A waits for | A gets it, and only once the record of B is gone |
+| C is stopped with `SIGSTOP` while a transaction of one session holds a lock and has written a counter, and another session holds a second lock without an open transaction | A gets both locks once the record of C is gone and writes the counter. After `SIGCONT`, the `COMMIT` of the first session and a plain `INSERT` of the other into a second table fail with `57P01` or find their connection closed, the counter has grown once, the second table is empty, and a session of C without a lock goes on |
+| All sessions are closed | No key of a lock or a wait is left |
+
+B is killed and C is stopped at the same time, so the run waits only once for their records to be removed.
 
 ## One address for clients
 
@@ -1390,7 +1419,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `locks/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.

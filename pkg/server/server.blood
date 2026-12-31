@@ -13,6 +13,7 @@ pub struct Start {
     pub sizes: Sizes
     pub port: u16 = 0
     pub health_port: Option<u16> = Option.None
+    pub start_id: [u8; 16] = [0; 16]
 }
 
 @derive(Copy)
@@ -67,6 +68,11 @@ pub struct Server {
     priv passed_on: Vec<CancelRequest>
     priv looked_for: Vec<DatabaseRequest>
     priv entering: Map<u64, EnterWaiting>
+    priv begun_lock_waits: Vec<LockWatch>
+    priv ended_lock_waits: Vec<(u64, u64)>
+    priv left_locks: Vec<txn.LeftLock>
+    priv lock_lease: Option<u64>
+    priv lock_sessions: u64
     priv health: HealthVisits
     priv received_bytes: u64
     priv unsent_bytes: u64
@@ -99,6 +105,11 @@ pub fn Server.new(move start: Start) -> Server {
         passed_on: [],
         looked_for: [],
         entering: Map.new(),
+        begun_lock_waits: [],
+        ended_lock_waits: [],
+        left_locks: [],
+        lock_lease: .None,
+        lock_sessions: 0,
         health: HealthVisits.new(sizes),
         received_bytes: 0,
         unsent_bytes: 0,
@@ -132,6 +143,7 @@ pub fn Server.turn(mut s: Server) -> Option<Ending>
     s.pass_time()
     s.limit_send_memory()
     s.hand_over_look_ups()
+    s.hand_over_lock_waits()
     for process in std.mem.take(mut s.retired) { s.sessions.close(process) }
     s.hand_over_cancels()
     s.ending()
@@ -156,6 +168,7 @@ priv fn Server.hear(mut s: Server, move news: ClusterNews)
 {
     match move news {
         .Number { number, until } => s.take_number(number, until),
+        .NumberLost => s.end_lock_sessions(),
         .Cancel(request) => {
             let CancelRequest { process, secret } = move request
             if s.sessions.route(process, secret) is .Cancel { .. } { s.cancel(process) }
@@ -170,6 +183,7 @@ priv fn Server.hear(mut s: Server, move news: ClusterNews)
             s.become_ready()
         },
         .Database { client, answer } => s.take_database(client, answer),
+        .LockWaitEnded { client, number, end } => s.end_lock_wait(client, number, end),
     }
 }
 
@@ -188,9 +202,16 @@ priv fn Server.refuse_format(mut s: Server, version: u64)
     s.begin_shutdown()
 }
 
-priv fn Server.take_number(mut s: Server, number: u16, until: u64) needs { Log } {
+priv fn Server.take_number(mut s: Server, number: u16, until: u64)
+    needs { Sockets, StatementTasks, Log, Databases, Directory, types.Zones }
+{
     let before = s.lease
+    if before is .Some(lease) && lease.number != number { s.end_lock_sessions() }
+    let own = Databases.transactions()
+    own.keep_lock_server(txn.LockServer { start_id: s.start.start_id, number, until })
+    OpenTransactions.release(move own)
     s.lease = .Some(Lease { number, until })
+    s.lock_lease = .Some(until)
     if before is .Some(lease) && lease.number == number { return }
     s.sessions.renumber(number)
     if s.is_ready { Log.write(.Renumbered { number }) } else { s.become_ready() }
@@ -234,6 +255,13 @@ priv fn Server.hand_over_look_ups(mut s: Server)
     }
 }
 
+priv fn Server.hand_over_lock_waits(mut s: Server) needs { Cluster } {
+    for watch in std.mem.take(mut s.begun_lock_waits) { Cluster.await_lock(watch) }
+    for (client, number) in std.mem.take(mut s.ended_lock_waits) { Cluster.stop_awaiting(client, number) }
+    let left = std.mem.take(mut s.left_locks)
+    if !left.is_empty() { Cluster.finish_locks(left) }
+}
+
 priv fn Server.hand_over_cancels(mut s: Server) needs { Cluster } {
     let waiting = std.mem.take(mut s.passed_on)
     for request in move waiting { let _ = Cluster.pass_on(move request) }
@@ -251,7 +279,8 @@ priv fn Server.next_moment(s: Server) -> Option<u64> {
         .LastWords { until } => .Some(until),
         .Serving | .Forced => .None,
     }
-    let own = earlier_of(s.reopens_at, patience)
+    let lock_lease: Option<u64> = if s.lock_sessions > 0 { s.lock_lease } else { .None }
+    let own = earlier_of(earlier_of(s.reopens_at, patience), lock_lease)
     let waiting: Option<u64> = if s.looked_for.is_empty() { .None } else { .Some(s.later(10 * MILLISECOND)) }
     earlier_of(earlier_of(s.timers.next(), expiry), earlier_of(s.health.deadline(), earlier_of(own, waiting)))
 }
@@ -339,6 +368,8 @@ priv fn Server.welcome(mut s: Server, socket: i32)
     }
     let secret: Vec<u8> = random[..SECRET_SIZE].to_vec()
     let .Some(process) = s.sessions.open(secret.clone()) else { return Sockets.close(socket) }
+    s.accepted += 1
+    let key = client_key(s.accepted, slot_of_process(process))
     let connection = Connection.new(ConnectionStart {
         login: wire.LoginSeed {
             nonce: random[SECRET_SIZE..].to_vec(),
@@ -350,9 +381,8 @@ priv fn Server.welcome(mut s: Server, socket: i32)
         server_version: s.start.version.clone(),
         settings: s.start.settings.clone(),
         sizes: s.start.sizes.clone(),
+        client: key,
     })
-    s.accepted += 1
-    let key = client_key(s.accepted, slot_of_process(process))
     let refusal: Option<Refusal> = if s.start_refusal() is .Some(reason) {
         .Some(reason)
     } else {
@@ -388,6 +418,7 @@ priv fn Server.drop_client(mut s: Server, key: u64) needs { Sockets, StatementTa
 
 priv fn Server.pass_time(mut s: Server) needs { Sockets, StatementTasks, Log, Databases, Directory, types.Zones } {
     let now = s.now
+    if is_due(s.lock_lease, now) { s.end_lock_sessions() }
     while s.timers.pop_due(now) is .Some(slot) { s.pass_deadline(slot) }
     let timeout = s.start.limits.queue_timeout
     if now >= timeout {

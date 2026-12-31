@@ -1,0 +1,334 @@
+namespace executor
+
+priv const WAITRUN_CANNOT_WAIT: str = "(0A000 waiting for an advisory lock is not supported here)"
+
+priv struct WaitrunPart {
+    rows: Vec<str>
+    is_blocked: bool
+    is_over: bool
+}
+
+priv fn waitrun_part(
+    mut execution: Execution,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> WaitrunPart
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let part = WaitrunPart { rows: [], is_blocked: false, is_over: false }
+    loop {
+        let next = execution.next(mut t, mut context, std.u64.MAX)?
+        let .Some(batch) = next else {
+            part.is_over = true
+            return part
+        }
+        for row in 0..batch.count() {
+            let cells: Vec<str> = []
+            for column in 0..batch.width() { cells.push(seqrun_shown(batch.value(row, column))) }
+            part.rows.push(std.text.join(cells, ","))
+        }
+        let trouble = batch.take_trouble()
+        if move trouble is .Some(report) {
+            part.rows.push("(${report.sqlstate} ${std.text.from_utf8_lossy(report.message)})")
+            part.is_over = true
+            return part
+        }
+        if batch.count() == 0 && t.is_awaiting_lock() {
+            part.is_blocked = true
+            return part
+        }
+    }
+}
+
+priv fn waitrun_ended(mut t: txn.ActiveTxn, memory: txn.Renewals, move end: txn.LockWaitEnd) needs { storage.KvStore } {
+    let waiting = std.mem.replace<txn.ActiveTxn>(mut t, txn.ActiveTxn.begin(memory, txn.Settings {}))
+    let rests = waiting.rest()
+    rests.end_lock_wait(end)
+    let unused = std.mem.replace<txn.ActiveTxn>(mut t, rests.wake())
+    unused.roll_back()
+}
+
+priv fn waitrun_given_back(name: storage.LockName) needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    txn.leave_lock(seqrun_holder(9), name, storage.LockModes {}, txn.Settings {})?
+}
+
+priv fn waitrun_two_locks() -> plan.Operator {
+    plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: rows_of([10, 20, 30]),
+        calls: [
+            plan.SequenceCall.Next { number: 2, sequence: seqrun_sequence(47, 100) },
+            seqrun_lock(3, seqrun_take(), [column_of(1), number_of(0)]),
+            seqrun_lock(4, seqrun_take(), [column_of(1), number_of(1)]),
+        ],
+    })
+}
+
+test "a call that waits hands on the finished rows, and goes on in its own row without making a call again" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        seqrun_seed(1, 47, 1, false, 1)?
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        let second = storage.LockName.of_int4s(0, 20, 1)
+        seqrun_taken_elsewhere(second)?
+        let t = txn.ActiveTxn.begin(memory, txn.Settings {})
+        defer txn.ActiveTxn.roll_back(move t)
+        let context = fresh_context_with(1_048_576)?
+        let execution = Execution.open(waitrun_two_locks(), plan.ValueList.new(), Sizes {}, mut t, mut context)?
+        execution.let_wait(true)
+        let before = waitrun_part(mut execution, mut t, mut context)?
+        std.test.assert_eq("the finished row", before.rows, ["10,1,'',''"])
+        std.test.assert_msg(before.is_blocked && !before.is_over, "the operator does not say that it waits")
+        std.test.assert_msg(execution.held_bytes() > 0, "the kept row is not counted")
+        let still = waitrun_part(mut execution, mut t, mut context)?
+        std.test.assert_msg(still.is_blocked && still.rows.is_empty(), "a second look does something")
+        waitrun_given_back(second)?
+        waitrun_ended(mut t, memory, .Granted)
+        let after = waitrun_part(mut execution, mut t, mut context)?
+        std.test.assert_eq("the rest", after.rows, ["20,2,'',''", "30,3,'',''"])
+        std.test.assert_msg(after.is_over && !t.is_awaiting_lock(), "the wait is still open")
+        execution.close(mut t)
+    }
+}
+
+test "a wait that ends with a circle fails the row with PostgreSQL's words, and one that lost its lock fails the statement" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        let name = storage.LockName.of_int8(0, 7)
+        seqrun_taken_elsewhere(name)?
+        for is_lost in [false, true] {
+            let t = txn.ActiveTxn.begin(memory, txn.Settings {})
+            defer txn.ActiveTxn.roll_back(move t)
+            let context = fresh_context_with(1_048_576)?
+            let operator = seqrun_keys(rows_of([10]), seqrun_take(), [bound_of(7)])
+            let execution = Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context)?
+            execution.let_wait(true)
+            assert waitrun_part(mut execution, mut t, mut context)?.is_blocked
+            waitrun_ended(mut t, memory, if is_lost { .Lost } else { txn.LockWaitEnd.Deadlock { circle: [] } })
+            let ended = try waitrun_part(mut execution, mut t, mut context)
+            if is_lost {
+                std.test.assert_msg(ended is .Err(.LockLost), "the lost lock is not told")
+            } else {
+                std.test.assert_msg(ended is .Ok(part) && part.rows == ["(40P01 deadlock detected)"], "the circle is not told")
+            }
+            execution.close(mut t)
+        }
+    }
+}
+
+test "the report of a circle names every process, its mode and its lock, and who blocks it" {
+    let whole = storage.LockName.of_int8(5, 8_589_934_595)
+    let pair = storage.LockName.of_int4s(5, 1, -2)
+    let start_id = seqrun_start_id()
+    let circle: Vec<txn.LockLink> = [
+        txn.LockLink { holder: storage.LockHolder { start_id, session: 1_048_579 }, server: 1, name: whole, mode: .Exclusive },
+        txn.LockLink { holder: storage.LockHolder { start_id, session: 4 }, server: 2, name: pair, mode: .Shared },
+    ]
+    let report = deadlock_report(circle)
+    let first = "Process 1048579 waits for ExclusiveLock on advisory lock [5,2,3,1]; blocked by process 2097156."
+    let second = "Process 2097156 waits for ShareLock on advisory lock [5,1,4294967294,2]; blocked by process 1048579."
+    std.test.assert_eq("code", report.sqlstate, "40P01")
+    std.test.assert_eq("detail", report.detail, .Some("$first\n$second"))
+    std.test.assert_eq("hint", report.hint, .Some("See server log for query details."))
+}
+
+test "a deadlock that is found at once names both sessions" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        let name = storage.LockName.of_int8(0, 7)
+        let shared = storage.LockModes { shared: true }
+        let exclusive: storage.LockMode = .Exclusive
+        seqrun_store([
+            (storage.lock_owner_key(name, seqrun_holder(0)), storage.lock_owner_value(SEQRUN_LOCK_SERVER, shared)),
+            (storage.lock_owner_key(name, seqrun_holder(9)), storage.lock_owner_value(SEQRUN_LOCK_SERVER, shared)),
+            (
+                storage.lock_waiter_key(name, storage.LockPlace { class: 0, ticket: 1 }),
+                storage.lock_waiter_value(seqrun_holder(9), SEQRUN_LOCK_SERVER, exclusive),
+            ),
+        ])?
+        let t = txn.ActiveTxn.begin(memory, txn.Settings {})
+        defer txn.ActiveTxn.roll_back(move t)
+        let answer = t.take_advisory_lock(name, .Exclusive, .Session, true)?
+        let sessions: Vec<u64> = if answer is .Deadlock(circle) { circle.map({ link => link.holder.session }) } else { [] }
+        std.test.assert_eq("the circle", sessions, [0u64, 9])
+        std.test.assert_msg(!t.is_awaiting_lock(), "a session that found a circle does not wait")
+    }
+}
+
+priv fn waitrun_places(move calls: plan.Operator) -> Vec<(str, plan.Operator, bool)> {
+    let output = calls.output()
+    let columns: Vec<plan.Computed> = [plan.Computed { number: 9, value: column_of(1) }]
+    let numbers: Vec<u32> = [9]
+    let projected = plan.Operator.Project(plan.Project { below: calls.clone(), columns })
+    let nothing = plan.Operator.Project(plan.Project {
+        below: rows_of([]), columns: [plan.Computed { number: 9, value: column_of(1) }],
+    })
+    let both = plan.Operator.SetRows(plan.SetRows {
+        left: projected.clone(), right: nothing.clone(), kind: .Union, keeps_duplicates: true, numbers: numbers.clone(),
+    })
+    let distinct = plan.Operator.SetRows(plan.SetRows {
+        left: projected.clone(), right: nothing, kind: .Union, keeps_duplicates: false, numbers,
+    })
+    let limited = plan.Operator.Limit(plan.Limit { below: projected.clone(), count: .Some(bound_of(5)), offset: .None })
+    let filtered = plan.Operator.Filter(plan.Filter { below: calls.clone(), condition: truth_of(true) })
+    let stacked = plan.Operator.SequenceCalls(plan.SequenceCalls { below: calls.clone(), calls: [] })
+    let answered = plan.Operator.Subqueries(plan.Subqueries {
+        below: calls.clone(),
+        items: [plan.SubqueryItem { number: 9, kind: .Scalar, query: rows_of([1]), comparison: .None, outer: [] }],
+    })
+    assert output.len() == 2
+    [
+        ("alone", calls, true),
+        ("a projection", projected, true),
+        ("a limit", limited, true),
+        ("UNION ALL", both, true),
+        ("UNION", distinct, false),
+        ("a filter", filtered, false),
+        ("other calls", stacked, true),
+        ("a subquery", answered, true),
+    ]
+}
+
+priv const WAITRUN_CHAIN_ROWS: u64 = 8
+
+priv fn waitrun_next(number: u32, sequence: u32) -> plan.SequenceCall {
+    plan.SequenceCall.Next { number, sequence: seqrun_sequence(sequence, 100) }
+}
+
+priv fn waitrun_group_lock(number: u32, group: i32) -> plan.SequenceCall {
+    seqrun_lock(number, seqrun_take(), [column_of(1), number_of(group)])
+}
+
+priv fn waitrun_chain() -> plan.Operator {
+    let keys: Vec<i32> = [row.to_i32() + 1 for row in 0..WAITRUN_CHAIN_ROWS]
+    let coin = call_of(295, [random_expression(), constant_of(.Float8(0.5), FLOAT8_TYPE)], BOOL_TYPE)
+    let first = plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: rows_of(keys),
+        calls: [plan.SequenceCall.Value { number: 2, value: coin }, waitrun_next(3, 47), waitrun_group_lock(4, 0)],
+    })
+    let guarded = plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: first,
+        calls: [waitrun_next(5, 48), waitrun_group_lock(6, 1)],
+        guards: [plan.SequenceGuard {
+            number: 5, condition: plan.Expression.Column { number: 2, type: BOOL_TYPE, at: .None },
+        }],
+    })
+    let drawing = plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] }), calls: [waitrun_next(8, 49)],
+    })
+    let answered = plan.Operator.Subqueries(plan.Subqueries {
+        below: guarded,
+        items: [plan.SubqueryItem {
+            number: 7, kind: .Scalar, query: drawing, comparison: .None, outer: [1],
+            repeats_for_each_row: true, is_volatile: true, draws: true,
+        }],
+    })
+    plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: answered,
+        calls: [waitrun_next(9, 47), waitrun_group_lock(10, 2), waitrun_next(11, 50)],
+        one_row_at_a_time: true,
+    })
+}
+
+priv fn waitrun_chain_run(taken: Option<storage.LockName>) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Clock, std.test.Asserts }
+    fails { wire.Report, txn.Error, storage.KvError }
+{
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        for sequence in [47u32, 48, 49, 50] { seqrun_seed(1, sequence, 1, false, 1)? }
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        if taken is .Some(name) { seqrun_taken_elsewhere(name)? }
+        let t = txn.ActiveTxn.begin(memory, txn.Settings {})
+        defer txn.ActiveTxn.roll_back(move t)
+        let context = fresh_context_with(1_048_576)?
+        let execution = Execution.open(waitrun_chain(), plan.ValueList.new(), Sizes {}, mut t, mut context)?
+        execution.let_wait(true)
+        let before = waitrun_part(mut execution, mut t, mut context)?
+        let .Some(name) = taken else {
+            std.test.assert_msg(before.is_over, "a run with free locks waits")
+            return (before.rows, [])
+        }
+        std.test.assert_msg(before.is_blocked && !before.is_over, std.text.join(before.rows, "; "))
+        let still = waitrun_part(mut execution, mut t, mut context)?
+        std.test.assert_msg(still.is_blocked && still.rows.is_empty(), "a second look does something")
+        waitrun_given_back(name)?
+        waitrun_ended(mut t, memory, .Granted)
+        let after = waitrun_part(mut execution, mut t, mut context)?
+        std.test.assert_msg(after.is_over && !t.is_awaiting_lock(), "the wait is still open")
+        execution.close(mut t)
+        (before.rows, after.rows)
+    }
+}
+
+test "a chain of guarded calls and a volatile subquery that waits anywhere computes each part of the row once" {
+    provide { std.sys.Clock.Test } {
+        let (whole, _) = waitrun_chain_run(.None)?
+        let wanted: Vec<str> = []
+        let guarded: u64 = 0
+        for row in 0..std.num.min(whole.len(), WAITRUN_CHAIN_ROWS) {
+            let is_true = whole[row].split(",")[1] == "true"
+            if is_true { guarded += 1 }
+            let coin: str = if is_true { "true,${2 * row + 1},'',$guarded" } else { "false,${2 * row + 1},'',null" }
+            wanted.push("${row + 1},$coin,'',${row + 1},${2 * row + 2},'',${row + 1}")
+        }
+        std.test.assert_eq("without a wait", whole.len(), WAITRUN_CHAIN_ROWS)
+        std.test.assert_eq("without a wait", whole, wanted)
+        for group in [0i32, 1, 2] {
+            for row in [0u64, 3, WAITRUN_CHAIN_ROWS - 1] {
+                let name = storage.LockName.of_int4s(0, row.to_i32() + 1, group)
+                let (before, after) = waitrun_chain_run(.Some(name))?
+                std.test.assert_eq("group $group, row $row: the finished rows", before.len(), row)
+                let joined = before.clone()
+                joined.append_move(after)
+                std.test.assert_eq("group $group, row $row", joined, whole)
+            }
+        }
+    }
+}
+
+test "a call waits only where every operator above hands its rows on, and a free lock is taken everywhere" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        seqrun_taken_elsewhere(storage.LockName.of_int8(0, 7))?
+        for key in [7i64, 8] {
+            for may_wait in [true, false] {
+                let calls = seqrun_keys(rows_of([10]), .Take { mode: .Exclusive, term: .Transaction, waits: true }, [bound_of(key)])
+                for (label, operator, can_wait) in waitrun_places(calls) {
+                    let t = txn.ActiveTxn.begin(memory, txn.Settings {})
+                    defer txn.ActiveTxn.roll_back(move t)
+                    let context = fresh_context_with(1_048_576)?
+                    let execution = Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context)?
+                    execution.let_wait(may_wait)
+                    let part = waitrun_part(mut execution, mut t, mut context)?
+                    let is_free = key == 8
+                    std.test.assert_eq("$label: waits", part.is_blocked, !is_free && may_wait && can_wait)
+                    std.test.assert_eq("$label: refuses", part.rows == [WAITRUN_CANNOT_WAIT.clone()], !is_free && !(may_wait && can_wait))
+                    std.test.assert_eq("$label: answers", part.rows.len() == 1 && part.rows[0].starts_with("10"), is_free)
+                    execution.close(mut t)
+                    let left = t.end_locks()
+                    std.test.assert_msg(left.has_left(), "$label: neither the lock nor its place in the line is given up")
+                    let _ = left.leave_left(txn.Settings {})?
+                }
+            }
+        }
+    }
+}
