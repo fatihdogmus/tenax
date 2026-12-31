@@ -1,10 +1,21 @@
 namespace server
 
+@derive(Copy, Eq)
+priv enum TableConstraintKind { Check, NotNull, ForeignKey, Key }
+
+@derive(Copy)
+priv struct TableConstraintInfo {
+    kind: TableConstraintKind
+    index_oid: u32 = 0
+    no_inherit: bool = false
+    inh_count: i16 = 0
+}
+
 priv fn is_schema_change(body: parser.StatementBody) -> bool {
     body is .CreateSchema(_) | .CreateTable(_) | .CreateTableAs(_) | .CreateIndex(_) | .CreateEnum(_)
         | .CreateRange(_) | .CreateFunction(_) | .CreateOpClass(_) | .CreateSequence(_) | .AlterSequence(_)
-        | .Drop(_) | .Truncate(_) | .AlterTable(_) | .RenameColumn(_) | .RenameTable(_) | .RenameIndex(_)
-        | .RenameSequence(_) | .SetTableSchema(_) | .SetSequenceSchema(_)
+        | .Drop(_) | .Truncate(_) | .AlterTable(_) | .RenameColumn(_) | .RenameConstraint(_) | .RenameTable(_)
+        | .RenameIndex(_) | .RenameSequence(_) | .SetTableSchema(_) | .SetSequenceSchema(_)
         | .CreateView(_) | .RenameView(_) | .SetViewSchema(_)
 }
 
@@ -42,6 +53,7 @@ priv fn change_tag(body: parser.StatementBody) -> str {
             "ALTER TABLE"
         },
         .RenameColumn(wanted) => if wanted.is_view { "ALTER VIEW" } else { "ALTER TABLE" },
+        .RenameConstraint(_) => "ALTER TABLE",
         .RenameTable(_) | .SetTableSchema(_) => "ALTER TABLE",
         _ => "",
     }
@@ -109,6 +121,7 @@ priv fn apply_schema_change(
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
+    lent.t.show_writes()
     match body {
         .CreateSchema(wanted) => {
             make_schema(mut b, mut lent, command, wanted)?
@@ -173,6 +186,10 @@ priv fn apply_schema_change(
         },
         .RenameColumn(wanted) => {
             rename_column(mut b, mut lent, command, wanted)?
+            .None
+        },
+        .RenameConstraint(wanted) => {
+            rename_constraint(mut b, mut lent, command, wanted)?
             .None
         },
         .RenameView(wanted) => {
@@ -246,14 +263,16 @@ priv fn make_table(mut b: Backend, mut lent: SessionTransaction, command: u32, w
         let table_columns = if with_defaults is .Ok(columns) { columns.clone() } else { plain.columns.clone() }
         let own_checks = facts.with({ known =>
             binder.bind_table_checks(
-                wanted.clone(), table_columns.clone(), parent_relations.clone(), still_around, known,
+                wanted.clone(), table_columns.clone(), place.schema_name.clone(), parent_relations.clone(),
+                still_around, known,
             )
         })
         let bound_checks: Result<Vec<catalog.CheckConstraint>, wire.Report> = match own_checks.refusal.clone() {
             .Some(report) => .Err(report),
             .None => facts.with({ known =>
                 try binder.like_checks(
-                    name.clone(), table_columns.clone(), own_checks.checks.clone(), sources.clone(), still_around, known,
+                    name.clone(), place.schema_name.clone(), table_columns.clone(), own_checks.checks.clone(),
+                    sources.clone(), still_around, known,
                 )
             }),
         }
@@ -426,9 +445,13 @@ priv fn created_table(
     schema: u32,
 ) -> binder.FoundTable needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
     let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
-        binder.created_found_table(held, mut uses, oid, schema)
+        try binder.created_found_table(held, mut uses, oid, schema)
     }) catch { error => fail store_report(error) }
-    let .Some(found) = looked else { fail server_error("XX001", "the created table is missing") }
+    let present = match move looked {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let .Some(found) = present else { fail server_error("XX001", "the created table is missing") }
     found
 }
 
@@ -554,6 +577,130 @@ priv fn rename_column(mut b: Backend, mut lent: SessionTransaction, command: u32
         fail wire.Report { detail: .Some(detail), ..server_error("42809", message) }
     }
     rename_column_tree(mut b, mut lent, command, wanted, found, edges)?
+}
+
+priv fn missing_table_constraint(name: str, table: str) -> wire.Report {
+    server_error("42704", "constraint \"$name\" for table \"$table\" does not exist")
+}
+
+priv fn find_table_constraint(
+    mut lent: SessionTransaction,
+    oid: u32,
+    relation: catalog.Relation,
+    name: str,
+) -> Option<TableConstraintInfo> needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    if find_tree_constraint(.Check, relation, name) is .Some(found) {
+        return .Some(TableConstraintInfo {
+            kind: .Check, no_inherit: found.no_inherit, inh_count: found.inh_count,
+        })
+    }
+    if find_tree_constraint(.NotNull, relation, name) is .Some(found) {
+        return .Some(TableConstraintInfo {
+            kind: .NotNull, no_inherit: found.no_inherit, inh_count: found.inh_count,
+        })
+    }
+    if relation.foreign_keys.any({ one => one.name == name }) {
+        return .Some(TableConstraintInfo { kind: .ForeignKey })
+    }
+    let looked = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.find_constraint_index(held, mut uses, oid, name.clone())
+    }) catch { error => fail store_report(error) }
+    let found_index = match move looked {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    if found_index is .Some(index) && (index.is_primary || index.is_constraint) {
+        return .Some(TableConstraintInfo { kind: .Key, index_oid: index.oid })
+    }
+    Option.None
+}
+
+priv fn rename_one_constraint(
+    mut lent: SessionTransaction,
+    command: u32,
+    oid: u32,
+    from: str,
+    to: str,
+    table: str,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let renamed = lent.held.rename_constraint(mut lent.t, command, oid, from, to) catch {
+        error => fail change_report(error),
+    }
+    if !renamed { fail missing_table_constraint(from, table) }
+}
+
+priv fn rename_inherited_constraint(
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    wanted: parser.RenameConstraint,
+    kind: TreeConstraintKind,
+    no_inherit: bool,
+    inh_count: i16,
+    edges: Vec<catalog.InheritEdge>,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let tree = tree_oids(found, false)
+    if !no_inherit {
+        if wanted.is_only {
+            if !direct_children(found.oid, edges).is_empty() {
+                let message = "inherited constraint \"${wanted.from}\" must be renamed in child tables too"
+                fail server_error("42P16", message)
+            }
+        } else {
+            for child in found.descendants.clone() {
+                let child_relation = current_relation(mut lent, child.oid)?
+                let .Some(child_constraint) =
+                    find_tree_constraint(kind, child_relation, wanted.from) else {
+                        fail missing_table_constraint(wanted.from, child_relation.name)
+                    }
+                let expected = tree_parents(child.oid, tree, edges)
+                if !child_constraint.no_inherit && child_constraint.inh_count > expected {
+                    fail server_error("42P16", "cannot rename inherited constraint \"${wanted.from}\"")
+                }
+                rename_one_constraint(
+                    mut lent, command, child.oid, wanted.from, wanted.to, child_relation.name,
+                )?
+            }
+        }
+        if inh_count > 0 {
+            fail server_error("42P16", "cannot rename inherited constraint \"${wanted.from}\"")
+        }
+    }
+    let relation = current_relation(mut lent, found.oid)?
+    rename_one_constraint(mut lent, command, found.oid, wanted.from, wanted.to, relation.name)?
+}
+
+priv fn rename_constraint(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    wanted: parser.RenameConstraint,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let edges = inherit_edges(mut lent)?
+    let .Some(found) = altered_target(
+        mut b, mut lent, wanted.table, wanted.is_missing_ok, "ALTER TABLE", false, edges,
+    )? else { return }
+    let relation = current_relation(mut lent, found.oid)?
+    let .Some(constraint) =
+        find_table_constraint(mut lent, found.oid, relation, wanted.from)? else {
+            fail missing_table_constraint(wanted.from, relation.name)
+        }
+    match constraint.kind {
+        .Key => {
+            lent.held.rename_relation(mut lent.t, command, constraint.index_oid, wanted.to) catch {
+                error => fail change_report(error),
+            }
+        },
+        .ForeignKey => rename_one_constraint(
+            mut lent, command, found.oid, wanted.from, wanted.to, relation.name,
+        )?,
+        .Check => rename_inherited_constraint(
+            mut lent, command, found, wanted, .Check, constraint.no_inherit, constraint.inh_count, edges,
+        )?,
+        .NotNull => rename_inherited_constraint(
+            mut lent, command, found, wanted, .NotNull, constraint.no_inherit, constraint.inh_count, edges,
+        )?,
+    }
 }
 
 priv fn move_table_schema(

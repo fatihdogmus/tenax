@@ -76,7 +76,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit run test_setup boolean` | Runs only these. Most tests need `test_setup` first |
 | `testkit/out/testkit run --suite isolation` | Runs PostgreSQL's isolation tests instead |
 | `testkit/out/testkit run --suite hermitage` | Runs the Hermitage scenarios, and the [serial-order check](#the-serial-order-check) |
-| `testkit/out/testkit run --suite adapted` | The same for PostgreSQL's isolation tests that were adapted for Tenax, in `isolation/` |
+| `testkit/out/testkit run --suite adapted` | The same for the isolation tests that were adapted for Tenax, in `isolation/` |
 | `testkit/out/testkit run --suite borrowed` | Runs the [scenarios borrowed from other databases](../docs/testing.md#borrowed-scenarios) |
 | `testkit/out/testkit run --tenax PROGRAM` | Runs the regression tests [against Tenax](#the-regression-tests-against-tenax), or with `--suite borrowed` those scenarios |
 | `testkit/out/testkit run --suite hermitage --tenax PROGRAM` | Runs an isolation suite [against Tenax](#the-stricter-rule-for-tenax): `isolation`, `hermitage` or `adapted` |
@@ -262,7 +262,8 @@ For Tenax only one order counts, [that of the commits](../docs/decisions/0060-ju
 4. Every conflict needs a reason: after the first statement of the failed transaction and before the failure, another session has committed a write.
    Otherwise the answer is `needless conflict`.
 5. A transaction that wrote and used an object which another session's committed schema change altered in the meantime must have failed with a conflict;
-   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object.
+   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object. `lock-table` uses the same rule
+   for table locks: its `LOCK TABLE` counts as a change of the writes of the table.
 
 `isolation` is different: the specs in `tenax_isolation.toml` must print PostgreSQL's text byte for byte. The list also says what the others wait for.
 
@@ -664,7 +665,7 @@ testkit/out/testkit replay --tenax testkit/out/tenax
 testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and two or three more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and a few more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. Half of the cases have constraints instead, with two or three tables and two or three sessions: a second `UNIQUE` column and a unique expression or partial index, foreign keys with every action, a table that references itself, several foreign keys on one child, `ON CONFLICT DO NOTHING` and `DO UPDATE`, multi-row writes, several writes in one `WITH`, savepoints that roll back, and sessions that meet on a parent row, a child row or a unique value. These statements are drawn so that PostgreSQL and Tenax cannot fail one for two different reasons. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
 
 Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change.
 
@@ -672,11 +673,11 @@ PostgreSQL gets the same tables, and each committed transaction runs as a whole 
 
 Each failed case prints one line: the seed and number that repeat it, all statements with their sessions, and both answers. It succeeds only if every case agrees and `tenax` ended cleanly. It creates the database `tenax_replay` and drops it at the end, and each case's own tables are dropped on both servers.
 
-The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows. A run of fewer than 1,000 drawn cases only prints the count. All adapted isolation tests with `--causes` are held to the same file.
+The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows: cases without constraints and cases with them are held to their own number, each scaled by the drawn cases of its kind, while a run of fewer than 1,000 drawn cases only prints the counts, and all adapted isolation tests with `--causes` are held to the same file. With `--tenax testkit/out/testkit`, `--causes` makes Tenax name the cause of every conflict, fails if a conflict has no cause or a cause has no commit behind it, prints a line that counts the causes by kind of place, and cannot be used together with `--mistake`.
 
 `--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The cases are cut into four parts that follow each other and run at the same time, each with its own sessions and its own database on both servers: `tenax_replay`, `tenax_replay_2`, `tenax_replay_3` and `tenax_replay_4`. Their numbers and judging are those of one list of all cases. In each part the table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case, in `tenax_replay` alone.
 
-With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once.
+With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases, including the reference key and children key of a foreign key. `lost-entry` and `lost-cascade` show that a missing index entry and a missed referential action are noticed in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once. Under a mistake, Tenax may refuse the first rows of a case; the difference then shows in the tables.
 
 ## A server for tests
 
@@ -692,11 +693,15 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--retry-once` | Refuses the first commit of every statement that may be repeated, so that the server must repeat it |
 | `--mistake stale-read` | After a commit of user rows, one new transaction does not see it |
 | `--mistake needless-conflict` | Every third commit of user rows fails with a conflict that nothing caused |
-| `--mistake lost-range` | FoundationDB never hears which rows and index entries of user tables were read |
+| `--mistake lost-range` | FoundationDB never hears which rows, index entries and foreign-key keys of user tables were read |
 | `--mistake lost-schema-range` | FoundationDB never hears which versions and names of the catalog a transaction used |
 | `--mistake wide-range` | A read of one row conflicts with every write to its table, and a read of an index entry with every write to its index |
 | `--mistake lost-write` | Now and then a commit is acknowledged without one row that it wrote to a user table |
+| `--mistake lost-entry` | Now and then a commit is acknowledged without one index entry that it wrote to a user index |
+| `--mistake lost-cascade` | Now and then a commit is acknowledged without what a referential action wrote to a child table |
 | `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
+
+`lost-cascade` sees keys and values, not statements. It takes the writes to a table as those of a referential action if the table has a foreign key to another table with `CASCADE`, `SET NULL` or `SET DEFAULT`, and every row of it that the commit writes referred, in what was committed before, to a parent key that the same commit takes away, and is now deleted or refers elsewhere. Every eighth commit with such a table loses that table's rows and index entries. A table that references itself is not struck for that key. This is right unless a transaction itself deletes or moves a child of a parent that it also removes; then its own writes can be lost, which is a mistake too.
 
 A line of the file has the `read_version` of the failed transaction, `is_renewal` if it only wanted to renew its snapshot, and `ranges`: each range that
 conflicted, with its place in words and the `commits_of_this_server` that wrote into it later. `explained` is `false` if there is no such commit.
@@ -1426,7 +1431,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `waiting.toml`: the covered core files and the core statements that do not pass yet, with their milestone.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
-- `hermitage/`: the Hermitage scenarios. `isolation/`: PostgreSQL's isolation tests, adapted for Tenax.
+- `hermitage/`: the Hermitage scenarios. `isolation/`: the isolation tests of PostgreSQL and YugabyteDB, adapted for Tenax.
 - `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.

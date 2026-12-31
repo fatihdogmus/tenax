@@ -1,6 +1,9 @@
-# Adapted PostgreSQL isolation specs
+# Adapted isolation specs
 
-These are adapted copies of isolation test specs from PostgreSQL 18.6. They live under the PostgreSQL License; see COPYRIGHT.
+These are adapted copies of isolation test specs from PostgreSQL 18.6, under the PostgreSQL License (see COPYRIGHT), and of
+`fk-relationship` and `check-constraint-locking` from YugabyteDB
+(commit `4a76dd6331da1e5fc2bcb563e4aefc50b549833d`, Copyright (c) YugabyteDB, Inc., Apache License 2.0, see `LICENSE`).
+The first line of each spec describes its source.
 
 ## What was changed
 
@@ -19,8 +22,11 @@ These are adapted copies of isolation test specs from PostgreSQL 18.6. They live
 - update-conflict-out writes each permutation on one line with its comments above.
 - A session final shows all rows of all tables, ordered completely; several tables use one SELECT with a constant table column, UNION ALL, text casts, and ORDER BY column number.
 - Permutations are written out explicitly with BEGIN steps first and final last.
+- From YugabyteDB, `SET yb_transaction_priority_lower_bound`, `SET yb_transaction_priority_upper_bound` and `SET yb_max_query_layer_retries` are removed, and `PRIMARY KEY((product_id) HASH, date_added)` becomes `PRIMARY KEY (product_id, date_added)`.
+- fk-relationship and check-constraint-locking keep the trailing reads as their final and read only their own table; check-constraint-locking drops the leading read before BEGIN and keeps the read inside the transaction for the repeatable-read and read-committed permutations.
+- A step that waits for a lock in PostgreSQL stays in place. PostgreSQL waits and then completes or fails; Tenax does not wait and reports `40001`, and the serial-order judge accepts a conflict with a reason.
 
 ## Files
 
-- `specs/`: the adapted specs.
-- `expected/`: what PostgreSQL 18.6 prints for each adapted spec, recorded from the oracle.
+- `specs/`: the adapted specs, and `lock-table.spec`, which is our own: PostgreSQL has no such spec.
+- `expected/`: what PostgreSQL 18.6 prints for each spec, recorded from the oracle.
