@@ -1,0 +1,197 @@
+namespace planner
+
+priv fn lockplan_call(oid: u32, type: plan.ColumnType, move arguments: Vec<plan.Expression>) -> plan.Expression {
+    let function = plan.Function { oid, is_strict: true, volatility: .Volatile, is_leakproof: false }
+    plan.Expression.Call(plan.Call { function, arguments, type })
+}
+
+priv fn lockplan_lock(move key: plan.Expression) -> plan.Expression { lockplan_call(2880, TEST_VOID, [key]) }
+
+priv fn lockplan_try(move key: plan.Expression) -> plan.Expression { lockplan_call(2882, TEST_BOOL, [key]) }
+
+priv fn lockplan_planned(query: plan.Query) -> plan.Operator fails { wire.Report } {
+    let context = planning_context()?
+    planned_now(query, plan.ValueList.new(), mut context)?
+}
+
+priv fn lockplan_label(call: plan.SequenceCall) -> str {
+    match call {
+        .Lock { call: lock, .. } => {
+            let keys = std.text.join(lock.arguments.map({ argument => argument.describe() }), ", ")
+            "${lock.name}($keys)"
+        },
+        .Next { .. } => "nextval",
+        .Set { .. } | .Current { .. } | .Last { .. } | .Value { .. } => "another sequence call",
+    }
+}
+
+priv fn lockplan_lifted(operator: plan.Operator) -> Vec<plan.SequenceCall> {
+    let .Project(project) = operator else { return [] }
+    let .SequenceCalls(calls) = project.below else { return [] }
+    calls.calls.clone()
+}
+
+priv fn lockplan_numbers_rise(calls: Vec<plan.SequenceCall>) -> bool {
+    for at in 1..calls.len() {
+        if calls[at].clone().number() <= calls[at - 1].clone().number() { return false }
+    }
+    true
+}
+
+priv fn lockplan_reading(move source: plan.Source, value: plan.Expression) -> plan.Query {
+    plan.Query { sources: [source], targets: [plan.Target { number: 90, value: value.clone() }] }
+}
+
+test "a select-list lock call becomes a SequenceCalls operator below the project" {
+    let query = plan.Query { targets: [plan.Target { number: 1, value: lockplan_lock(long_of(7)) }] }
+    let wanted = plan.Operator.Project(plan.Project {
+        below: plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] }),
+            calls: [plan.SequenceCall.Lock {
+                number: 2,
+                call: plan.LockCall {
+                    name: "pg_advisory_lock",
+                    action: .Take { mode: .Exclusive, term: .Session, waits: true },
+                    arguments: [long_of(7)],
+                },
+            }],
+        }),
+        columns: [plan.Computed {
+            number: 1,
+            value: plan.Expression.Column { number: 2, type: TEST_VOID, at: .None },
+        }],
+        is_volatile: true,
+    })
+    std.test.assert_eq("plan", lockplan_planned(query)?, wanted)
+}
+
+test "lock calls and nextval are lifted in the order of the select list, also from inside an expression" {
+    let reached = verify.ReachTracker.new()
+    for goal in ["no session call", "a lock call before nextval", "nextval before a lock call", "a wrapped call"] {
+        reached.expect(.Sometimes, goal)
+    }
+    verify.property(name: "lifted lock calls", seed: 2_880, trials: 600) { mut t =>
+        let targets: Vec<plan.Target> = []
+        let wanted: Vec<str> = []
+        let count = 1 + t.pick(5)
+        for at in 0..count {
+            let key = long_of(at.to_i64())
+            let shown = key.describe()
+            let value: plan.Expression = match t.pick(6) {
+                0 => key.clone(),
+                1 => {
+                    wanted.push("pg_advisory_lock($shown)")
+                    lockplan_lock(key.clone())
+                },
+                2 => {
+                    wanted.push("pg_try_advisory_lock($shown)")
+                    lockplan_try(key.clone())
+                },
+                3 => {
+                    wanted.push("pg_try_advisory_lock($shown)")
+                    let _ = reached.sometimes("a wrapped call", true)
+                    negation_of(lockplan_try(key.clone()))
+                },
+                4 => {
+                    wanted.push("nextval")
+                    seqplan_nextval(seqplan_sequence())
+                },
+                _ => {
+                    wanted.push("pg_advisory_unlock_all()")
+                    lockplan_call(2892, TEST_VOID, [])
+                },
+            }
+            targets.push(plan.Target { number: (at + 1).to_u32(), value })
+        }
+        let _ = reached.sometimes("no session call", wanted.is_empty())
+        if wanted.len() > 1 {
+            let first_is_next = wanted[0] == "nextval"
+            let last_is_next = wanted[wanted.len() - 1] == "nextval"
+            let _ = reached.sometimes("a lock call before nextval", !first_is_next && last_is_next)
+            let _ = reached.sometimes("nextval before a lock call", first_is_next && !last_is_next)
+        }
+        match try lockplan_planned(plan.Query { targets }) {
+            .Ok(operator) => {
+                let calls = lockplan_lifted(operator)
+                calls.map({ call => lockplan_label(call) }) == wanted && lockplan_numbers_rise(calls)
+            },
+            .Err(report) => {
+                t.show("report", report_text(report))
+                false
+            },
+        }
+    }
+    reached.assert_all()
+}
+
+test "a lock call next to nextval is described with its name and keys" {
+    let query = plan.Query {
+        targets: [
+            plan.Target { number: 1, value: lockplan_lock(long_of(7)) },
+            plan.Target { number: 2, value: seqplan_nextval(seqplan_sequence()) },
+        ],
+    }
+    let shown = lockplan_planned(query)?.describe()
+    let wanted = "SequenceCalls #3 = pg_advisory_lock('\\x0000000000000007':20), #4 = nextval(42)"
+    std.test.assert_msg(shown.contains(wanted), shown)
+}
+
+test "planning never computes a lock call, and drops only one with a NULL key, as PostgreSQL does" {
+    let written = lockplan_try(long_of(1))
+    let context = planning_context()?
+    std.test.assert_eq("simplified", simplified_now(written, plan.ValueList.new(), mut context)?, written)
+    let none = plan.Query { targets: [plan.Target { number: 1, value: lockplan_try(null_of(TEST_INT8)) }] }
+    let shown = lockplan_planned(none)?.describe()
+    std.test.assert_msg(!shown.contains("SequenceCalls") && !shown.contains("2882"), shown)
+}
+
+test "a lock call in a subquery whose column nobody reads is still made" {
+    let inner = plan.Query { targets: [plan.Target { number: 10, value: lockplan_lock(long_of(1)) }] }
+    let source = plan.Source.Query(plan.QuerySource { numbers: [20], query: inner })
+    let shown = lockplan_planned(lockplan_reading(source, long_of(5)))?.describe()
+    std.test.assert_msg(shown.contains("pg_advisory_lock('\\x0000000000000001':20)"), shown)
+}
+
+test "a lock call stays when the reading query takes only the other column of its subquery" {
+    let innermost = plan.Query {
+        targets: [
+            plan.Target { number: 10, value: lockplan_lock(long_of(1)) },
+            plan.Target { number: 11, value: long_of(2) },
+        ],
+    }
+    let below = plan.Source.Query(plan.QuerySource { numbers: [20, 21], query: innermost })
+    let middle = lockplan_reading(below, column_of(21, TEST_INT8))
+    let source = plan.Source.Query(plan.QuerySource { numbers: [40], query: middle })
+    let shown = lockplan_planned(lockplan_reading(source, column_of(40, TEST_INT8)))?.describe()
+    std.test.assert_msg(shown.contains("pg_advisory_lock('\\x0000000000000001':20)"), shown)
+}
+
+test "lock calls in VALUES whose column nobody reads are still made, row by row" {
+    let rows: Vec<Vec<plan.Expression>> = [[lockplan_try(long_of(1))], [lockplan_try(long_of(2))]]
+    let kept_rows: Vec<Vec<Vec<plan.Expression>>> = [[rows[0].clone()], rows.clone()]
+    for kept in kept_rows {
+        let count = kept.len()
+        let source = plan.Source.Values(plan.ValuesSource { numbers: [10], rows: kept.clone() })
+        let shown = lockplan_planned(lockplan_reading(source, long_of(5)))?.describe()
+        for key in 1..=count {
+            let wanted = "pg_try_advisory_lock('\\x000000000000000$key':20)"
+            std.test.assert_msg(shown.contains(wanted), shown)
+        }
+    }
+}
+
+test "a plan says that a lock key names an object of the catalog" {
+    let named = via_text_of(text_value("pg_class"), plan.ColumnType { oid: 2205 })
+    let operator = plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] }),
+        calls: [plan.SequenceCall.Lock {
+            number: 1,
+            call: plan.LockCall {
+                name: "pg_advisory_unlock",
+                action: .Release { mode: .Exclusive },
+                arguments: [relabel_of(named, TEST_INT8)],
+            },
+        }],
+    })
+    assert operator.names_an_object()
+}

@@ -86,7 +86,33 @@ Row-locking clauses conflict instead of waiting.
 * `NOWAIT` and `SKIP LOCKED` raise `0A000`, because silently ignoring them would break job queues.
 * **`SKIP LOCKED` has an opt-in:** `SET tenax.skip_locked = for_update` treats the clause like plain `FOR UPDATE`. It does **not** skip: workers that ask for the next job at the same time get the same one, and all but one fail with `40001` at `COMMIT`. The data stays right, but more workers do not make a queue faster, and work outside the database may be done twice. The user documentation must say so. `NOWAIT` has no opt-in.
 * Rows that a scan only read ahead, and that were not returned or passed over by `OFFSET`, never cause a conflict. Nor do rows kept for a half-read [portal or cursor](execution.md#executor) over a single scan of the table's own keys, unless they change before a renewal of the snapshot; other plans count all that they read.
-* **`LOCK TABLE` does not wait either.** If a transaction does something that another one's lock on the table forbids, the one that commits later fails with `40001`.
+
+### LOCK TABLE
+
+A table lock is a set of conflict ranges on keys behind the table's [schema key](storage.md#key-layout), and `table_lock_rule` in `pkg/txn/table_lock.blood` says which mode touches which.
+
+**What a client gets**
+
+* Every mode answers at once.
+* If `COMMIT` succeeds, nobody has committed a change since `LOCK TABLE` that the mode forbids.
+* Whoever commits first wins. A transaction that does what another one's lock forbids, or that loses to such a commit, gets `40001` and has to be repeated.
+* From `SHARE UPDATE EXCLUSIVE` up, a transaction that only locked and read is checked too, also a `READ ONLY` one. Its `COMMIT` can fail, and others can fail because of it: one that ran beside it, did what the mode forbids and commits after it.
+* A view is locked itself, with every table and view in it, at every depth, in the same mode. A table is locked with its children, unless `ONLY` is written.
+
+**What it does not get**
+
+* **No turn.** Under steady writes, a transaction that locks in `SHARE` or a stronger mode can lose again and again, because every writer that commits first makes it fail. In PostgreSQL it waits once and then wins.
+* **Nobody is kept out** while the transaction runs. Do not use what you read under the lock outside the database before `COMMIT` has succeeded. For work outside the database, such as sending a mail or letting only one worker run, take an [advisory lock](#advisory-locks), not `LOCK TABLE`.
+* The modes below `SHARE UPDATE EXCLUSIVE` promise nothing to a transaction that changes nothing, because it is not checked at `COMMIT`.
+
+**Differences from PostgreSQL**
+
+* `LOCK TABLE` does not renew the [view of the data](#isolation-and-the-view-of-the-data). If the transaction has read before, it keeps that view: it does not see what others have committed since, and such a change counts like one made after the lock. As the first statement, `LOCK TABLE` begins the view.
+* A transaction that only read the locked table, locked its rows with `FOR SHARE` or `FOR KEY SHARE`, or checked a foreign key against it can commit first without failing the lock's transaction, whatever the mode. In PostgreSQL `EXCLUSIVE` keeps out those row locks and checks, and `ACCESS EXCLUSIVE` the readers too.
+* A transaction that only reads, and took no mode from `SHARE UPDATE EXCLUSIVE` up, never fails at its commit, also after an `ACCESS EXCLUSIVE` lock that ran beside it has committed. This and the point above both fit one order of the transactions.
+* A `FOR UPDATE` or `FOR NO KEY UPDATE` that commits first makes a `SHARE` or stronger lock that ran beside it fail, also in the modes that do not conflict with it in PostgreSQL.
+* After `ROLLBACK TO SAVEPOINT` the lock's conflict ranges stay, which can only cause a needless `40001`. A schema change that was rolled back disturbs nobody.
+* `NOWAIT`, and a lock on a catalog table, raise `0A000`.
 
 ## Advisory locks
 
@@ -95,10 +121,13 @@ Records: [ADR-0074](decisions/0074-advisory-locks-lock.md), [ADR-0079](decisions
 An advisory lock (`pg_advisory_lock(42)`) is a lock on a number that only the application understands. It is the only lock in Tenax that waits. It holds for all servers of the cluster, and is kept in FoundationDB. A model in [`testkit prove`](../testkit/README.md#proofs) comes before the code.
 
 * **Each owner has a key of its own** under the lock, with the 16 random bytes of its server's [record](server.md#the-server-number) and its session. Taking and releasing a lock are small transactions of their own.
-* **The fence:** while a session holds a lock, each of its writing transactions reads the owner's key in its final FoundationDB transaction, with a read-conflict range. If the key is missing, or gives less than the session believes to hold, the commit is refused before anything is written, and the session ends with `57P01`. Whoever removes the key makes all commits fail that the old owner still has under way. The conflict range alone is not enough: a transaction whose view begins after the loss finds no change since then, and would commit. Transactions of sessions without such a lock do nothing extra.
-* **The lock of a dead server** is removed by the next session that wants it, once the server has no record any more. After a crash that takes 30 to 45 seconds. After an ordinary stop the lock is free at once. A server that cannot trust its number any more, or finds its record gone or taken, ends its sessions that hold or wait for advisory locks. Normally it does so before others may take the locks.
-* **Waiting:** sessions stand in line, and the first one is served first. One task per server watches for all of them, so a waiting session holds neither a thread nor a place among the running statements. A cancel request, `statement_timeout`, `lock_timeout` and a lost client end the wait.
-* **`lock_timeout`** (`55P03`) limits only this wait, because nothing else waits for a lock.
+* **The fence:** while a session holds a lock, each of its writing transactions reads the owner's key in its final FoundationDB transaction, with a read-conflict range. If the key is missing, or gives less than the session believes to hold, the commit is refused before anything is written, and the session ends with `57P01`. Whoever removes the key makes all commits fail that the old owner still has under way. The conflict range alone is not enough: a transaction whose view begins after the loss finds no change since then, and would commit. After a conflict, a fenced commit reads the keys of its locks again, and answers `57P01` if one is missing or gives too little, otherwise `40001`. Transactions of sessions without such a lock do nothing extra.
+* **The lock of a dead server** is removed by the next session that wants it, once the server has no record any more. After a crash that takes 30 to 45 seconds. After an ordinary stop the lock is free at once. What nobody asks for, the other servers remove a little later. A server that cannot trust its number any more, or finds its record gone or taken, ends its sessions that hold or wait for advisory locks. Normally it does so before others may take the locks.
+* **If a lock cannot be given back,** because FoundationDB does not answer, the session ends with `57P01`, and its server goes on trying until the lock is free. A client that has just been told that its transaction is committed or rolled back hears this right after it, so it never takes a lock for free that is not. `pg_advisory_unlock` then fails and does not answer `true`.
+* **Waiting:** sessions stand in line, and the first one is served first. One task per server watches for all of them, so a waiting session holds neither a thread nor a place among the running statements. If the news of a lock gets lost, the wait only lasts a few seconds longer, because the task looks at every wait again. A cancel request, `statement_timeout`, `lock_timeout` and a lost client end the wait.
+* **Where a call can stand:** wherever `nextval()` can, and it is made [as often](execution.md#expressions-that-can-fail), as in PostgreSQL. So `SELECT id FROM jobs WHERE pg_try_advisory_lock(id) LIMIT 1` tries one job after the other and stops at the first free one. With an `ORDER BY` that needs a sort it tries all jobs first, also in PostgreSQL. Both kinds of call raise `0A000` in the `ON` of an outer join, when compared with a subquery (`IN`, `ANY`), in `ON CONFLICT`, and in the `LIMIT` of a query with row locks. A lock call also does in the argument of a function in the select list that returns rows.
+* **Where a call can wait:** in a select list whose rows go to the client as soon as they are made, also [after a sort or `DISTINCT ON`](execution.md#expressions-that-can-fail). In a condition, in a subquery of an expression, or if something keeps or writes the rows after the call, such as a sort by its result, `DISTINCT`, a cursor, `INSERT`, `CREATE TABLE AS` or `COPY`, a call that would have to wait raises `0A000`, and one that gets its lock at once works. Rows from before the wait stay valid: no call is made twice.
+* **`lock_timeout`** (`55P03`) limits only this wait, because nothing else waits for a lock. It counts for each wait anew. The client hears of the one that ended first, this or `statement_timeout`, and of `lock_timeout` if both ended at the same moment.
 * **A circle** of sessions that wait for each other is found after `deadlock_timeout`. Exactly one of them fails, with `40P01`. A session waits for the owners and also for those who stand in front of it, so a circle can close through a place in the line.
 * **The view of the data:** taking a lock does not begin it. If the transaction has read before, its snapshot is [renewed](#renewing-the-snapshot) by a helper that is sent after the lock was granted, so that it sees what the last owner has committed. If something it has read has changed, the helper is refused, and the transaction is [lost](#a-lost-snapshot) and fails with `40001`, even if it has only read. The snapshot is renewed too after the session has given back one of two modes, because that changes the owner's key.
 * **The fence protects only data in Tenax.** Work outside the database can be done twice if a server is cut off and the application does not notice.
