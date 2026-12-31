@@ -1,0 +1,368 @@
+namespace server
+
+@derive(Copy, Eq, Show)
+priv enum CopyBatchKind {
+    ByteaHex
+    ByteaEscape
+    JsonbNumber
+    TextSpecial
+}
+
+@derive(Copy, Eq, Show)
+priv enum CopyBatchFormat {
+    Text
+    Csv
+    Binary
+}
+
+priv const COPY_BATCH_KINDS: [CopyBatchKind; 4] = [.ByteaHex, .ByteaEscape, .JsonbNumber, .TextSpecial]
+priv const COPY_BATCH_FORMATS: [CopyBatchFormat; 3] = [.Text, .Csv, .Binary]
+priv const COPY_BATCH_SIZES: [u64; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 600]
+priv const COPY_BATCH_LIMITS: [u64; 6] = [512, 1_000, 2_000, 4_000, 8_000, 20_000]
+priv const COPY_BATCH_ROOMS: [u64; 8] = [0, 1, 64, 300, 1_000, 4_000, 20_000, 16_777_216]
+priv const COPY_BATCH_GOALS: [str; 3] = ["all rows fit", "a row is refused", "a pause"]
+priv const COPY_BINARY_HEADER_BYTES: u64 = 19
+priv const COPY_BINARY_TRAILER_BYTES: u64 = 2
+
+priv fn copy_batch_options(format: CopyBatchFormat) -> str {
+    match format {
+        .Text => "",
+        .Csv => " WITH (FORMAT csv)",
+        .Binary => " WITH (FORMAT binary)",
+    }
+}
+
+priv fn copy_batch_sql_type(kind: CopyBatchKind) -> str {
+    match kind {
+        .ByteaHex | .ByteaEscape => "bytea",
+        .JsonbNumber => "jsonb",
+        .TextSpecial => "text",
+    }
+}
+
+priv fn copy_batch_setting(kind: CopyBatchKind) -> Option<str> {
+    match kind {
+        .ByteaHex => .Some("hex"),
+        .ByteaEscape => .Some("escape"),
+        _ => .None,
+    }
+}
+
+priv fn copy_batch_value(kind: CopyBatchKind, size: u64) -> str {
+    match kind {
+        .ByteaHex | .ByteaEscape => "decode(repeat('00ff', $size), 'hex')",
+        .JsonbNumber => "'1e$size'::jsonb",
+        .TextSpecial => "repeat(chr(92) || chr(9), $size)",
+    }
+}
+
+priv fn copy_batch_problem(mut t: std.Tape, mut writer: Client, mut reached: verify.ReachTracker) -> str
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let kind = COPY_BATCH_KINDS[t.pick(COPY_BATCH_KINDS.len())]
+    let format = COPY_BATCH_FORMATS[t.pick(COPY_BATCH_FORMATS.len())]
+    let limit = COPY_BATCH_LIMITS[t.pick(COPY_BATCH_LIMITS.len())]
+    let room = COPY_BATCH_ROOMS[t.pick(COPY_BATCH_ROOMS.len())]
+    let rows = 1 + t.pick(5)
+    let dropped = writer.ask("DROP TABLE IF EXISTS copy_batch_prop")
+    if !dropped.ends_with("DROP TABLE | idle") { return "DROP TABLE answers $dropped" }
+    let made = writer.ask("CREATE TABLE copy_batch_prop (id int4 PRIMARY KEY, v ${copy_batch_sql_type(kind)})")
+    if made != "CREATE TABLE | idle" { return "CREATE TABLE answers $made" }
+    let values = ""
+    for id in 1..=rows {
+        let size = COPY_BATCH_SIZES[t.pick(COPY_BATCH_SIZES.len())]
+        let separator = if id == 1 { "" } else { ", " }
+        values.push("$separator($id, ${copy_batch_value(kind, size)})")
+    }
+    let inserted = writer.ask("INSERT INTO copy_batch_prop VALUES $values")
+    if inserted != "INSERT 0 $rows | idle" { return "INSERT answers $inserted" }
+    let setting = copy_batch_setting(kind)
+    if setting is .Some(name) {
+        let set_writer = writer.ask("SET bytea_output = $name")
+        if set_writer != "SET | idle" { return "SET bytea_output answers $set_writer" }
+    }
+    let options = copy_batch_options(format)
+    let full_query = "COPY copy_batch_prop (v) TO STDOUT$options"
+    let (whole, whole_tag, _, _) = copy_to_bytes(mut writer, full_query)
+    if whole_tag != "COPY $rows" { return "the default limit answers $whole_tag" }
+    let payloads: Vec<Vec<u8>> = []
+    let header: Vec<u8> = []
+    if format is .Binary {
+        if whole.len() < COPY_BINARY_HEADER_BYTES + COPY_BINARY_TRAILER_BYTES {
+            return "the binary answer is too short"
+        }
+        header = whole[0..COPY_BINARY_HEADER_BYTES].to_vec()
+        let at: u64 = COPY_BINARY_HEADER_BYTES
+        while at < whole.len() - COPY_BINARY_TRAILER_BYTES {
+            let start = at
+            let count = std.bytes.load_u16_be(whole.view_of(), at).to_u64()
+            at += 2
+            for _ in 0..count {
+                let length = std.bytes.load_u32_be(whole.view_of(), at)
+                at += 4
+                if length == std.u32.MAX {
+                    return "a binary row holds a null in a drawn value"
+                }
+                at += length.to_u64()
+            }
+            if at > whole.len() - COPY_BINARY_TRAILER_BYTES { return "a binary row crosses the end" }
+            payloads.push(whole[start..at].to_vec())
+        }
+    } else {
+        let start: u64 = 0
+        for at in 0..whole.len() {
+            if whole[at] == '\n' {
+                payloads.push(whole[start..at + 1].to_vec())
+                start = at + 1
+            }
+        }
+        if start != whole.len() { return "a text row does not end with a newline" }
+    }
+    if payloads.len() != rows { return "the default limit answer has ${payloads.len()} rows" }
+    let first_bad: Option<u64> = .None
+    for at in 0..payloads.len() {
+        if payloads[at].len() > limit && first_bad is .None { first_bad = .Some(at) }
+    }
+    let prefix: Vec<u8> = []
+    if first_bad is .Some(at) {
+        if format is .Binary && at > 0 { prefix.push_bytes(header.view_of()) }
+        for before in 0..at { prefix.push_bytes(payloads[before].view_of()) }
+    }
+    let caller = slow_caller(limit)
+    caller.connection.give_room(room)
+    if setting is .Some(name) {
+        let set_slow = caller.say(query_bytes("SET bytea_output = $name"))
+        if set_slow != "SET | ready I" { return "the slow SET bytea_output answers $set_slow" }
+    }
+    let read = read_in_pieces(mut caller, query_bytes(full_query))
+    for frame in frames_in(caller.heard, 0) {
+        if frame.kind == 'd' && frame.body.is_empty() { return "an empty CopyData frame was sent" }
+    }
+    let shown = heard_beside_copied(caller.heard)
+    let copied = copied_bytes(caller.heard)
+    let out_of_memory = "ERROR 53200 out of memory detail The answer of one statement can have at most ${limit} bytes."
+    if first_bad is .Some(_) {
+        if shown != "H | $out_of_memory | ready I" {
+            return "$kind with $format, limit $limit, room $room answers $shown"
+        }
+        if copied != prefix { return "$kind with $format, limit $limit, room $room sends other bytes before the refusal" }
+        let _ = reached.sometimes("a row is refused", true)
+    } else {
+        if shown != "H | c | COPY $rows | ready I" {
+            return "$kind with $format, limit $limit, room $room answers $shown"
+        }
+        if copied != whole { return "$kind with $format, limit $limit, room $room sends other bytes" }
+        let _ = reached.sometimes("all rows fit", true)
+    }
+    if read.pauses > 0 { let _ = reached.sometimes("a pause", true) }
+    caller.connection.lose_client()
+    if sessions_holding() != 0 { return "a transaction is left open" }
+    ""
+}
+
+test "drawn COPY TO rows stop at the first row that does not fit, at every drawn room" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let reached = verify.ReachTracker.new()
+    for goal in COPY_BATCH_GOALS { reached.expect(.Sometimes, goal) }
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let writer = select_client(cache.database)?
+            verify.property(name: "COPY TO pieces at the room", trials: 48, seed: 7_703) { mut t =>
+                let problem = copy_batch_problem(mut t, mut writer, mut reached)
+                if !problem.is_empty() { t.show("problem", problem) }
+                problem.is_empty()
+            }
+        }
+    }
+    reached.assert_all()
+}
+
+test "a COPY of rows that fit passes every small result buffer for text, CSV, binary and a file" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), std.sys.MemFs, Databases.ServerFiles } {
+            let writer = select_client(cache.database)?
+            std.test.assert_eq_str("table", writer.ask("CREATE TABLE co (id int4 PRIMARY KEY, b bytea, j jsonb)"), "CREATE TABLE | idle")
+            std.test.assert_eq_str(
+                "rows",
+                writer.ask("INSERT INTO co SELECT g, decode(repeat('00ff', 50), 'hex'), '1e2000'::jsonb FROM generate_series(1, 20) AS g"),
+                "INSERT 0 20 | idle",
+            )
+            std.test.assert_eq_str("setting", writer.ask("SET bytea_output = escape"), "SET | idle")
+            let limit: u64 = 8_000
+            let room: u64 = 3_000
+            let cases: Vec<(str, str)> = [
+                ("text", ""),
+                ("csv", " WITH (FORMAT csv)"),
+                ("binary", " WITH (FORMAT binary)"),
+            ]
+            for at in 0..cases.len() {
+                let name = cases[at].0.clone()
+                let options = cases[at].1.clone()
+                let query = "COPY co TO STDOUT$options"
+                let (whole, tag, _, _) = copy_to_bytes(mut writer, query)
+                std.test.assert_eq_str("$name tag", tag, "COPY 20")
+                let caller = slow_caller(limit)
+                caller.connection.give_room(room)
+                std.test.assert_eq_str("$name setting", caller.say(query_bytes("SET bytea_output = escape")), "SET | ready I")
+                let read = read_in_pieces(mut caller, query_bytes(query))
+                std.test.assert_eq_str(name, heard_beside_copied(caller.heard), "H | c | COPY 20 | ready I")
+                std.test.assert_eq("$name bytes", copied_bytes(caller.heard), whole.clone())
+                std.test.assert_msg(read.pauses > 0, "$name pauses only ${read.pauses} times")
+                caller.connection.lose_client()
+                let saved = writer.backend.context.memory_limit
+                writer.backend.context.memory_limit = limit
+                let path = "/co_${name}"
+                let wrote = writer.ask("COPY co TO '$path'$options")
+                writer.backend.context.memory_limit = saved
+                std.test.assert_eq_str("$name file tag", wrote, "COPY 20 | idle")
+                std.test.assert_eq("$name file bytes", copy_memory_read(path), whole)
+            }
+        }
+    }
+}
+
+test "no step of a COPY TO answer holds more than the room, one row and frames" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            std.test.assert_eq_str("table", client.ask("CREATE TABLE co (id int4 PRIMARY KEY, b bytea, j jsonb)"), "CREATE TABLE | idle")
+            std.test.assert_eq_str(
+                "rows",
+                client.ask("INSERT INTO co SELECT g, decode(repeat('00ff', 50), 'hex'), '1e2000'::jsonb FROM generate_series(1, 20) AS g"),
+                "INSERT 0 20 | idle",
+            )
+            std.test.assert_eq_str("setting", client.ask("SET bytea_output = escape"), "SET | idle")
+            let queries: [str; 3] = [
+                "COPY co TO STDOUT",
+                "COPY co TO STDOUT WITH (FORMAT csv)",
+                "COPY co TO STDOUT WITH (FORMAT binary)",
+            ]
+            let expected: Vec<Vec<u8>> = []
+            for at in 0..queries.len() {
+                let (whole, tag, _, _) = copy_to_bytes(mut client, queries[at].clone())
+                std.test.assert_eq_str("tag", tag, "COPY 20")
+                expected.push(whole)
+            }
+            let limit: u64 = 8_000
+            client.backend.context.memory_limit = limit
+            let rooms: [u64; 6] = [0, 1, 500, 3_000, 7_999, 20_000]
+            for at in 0..queries.len() {
+                for room_at in 0..rooms.len() {
+                    let room = rooms[room_at]
+                    client.backend.give_room(room)
+                    let _ = provide { types.Zones.Drawn } { client.backend.run(.Parse { query: queries[at].clone() }, false) }
+                    let bytes: Vec<u8> = []
+                    let steps: Vec<u64> = []
+                    let longest: u64 = 0
+                    let is_done = false
+                    while !is_done {
+                        let answer = provide { types.Zones.Drawn } { client.backend.run(.RunParsed { index: 0 }, false) }
+                        let Answer { events, has_more, .. } = answer
+                        let step_bytes: u64 = 0
+                        for event in events {
+                            match event {
+                                .CopyData(chunks) => {
+                                    for chunk in chunks {
+                                        std.test.assert_msg(!chunk.is_empty(), "an empty CopyData chunk")
+                                        step_bytes += chunk.len() + COPY_FRAME_BYTES
+                                        longest = std.num.max(longest, chunk.len())
+                                        bytes.push_bytes(chunk.view_of())
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                        steps.push(step_bytes)
+                        is_done = !has_more
+                    }
+                    client.backend.roll_back(false)
+                    std.test.assert_msg(bytes == expected[at], "room $room sends other bytes")
+                    std.test.assert_msg(steps.len() > 1, "room $room gives one step")
+                    for step in steps {
+                        std.test.assert_msg(
+                            step <= room + longest + COPY_FRAME_BYTES + 7,
+                            "a step has $step bytes with room $room and longest row $longest",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a batch with trouble is reported after all its rows, even when a pause falls inside the batch" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let caller = slow_caller(20_000)
+            caller.connection.give_room(250)
+            let query = "COPY (SELECT repeat('x', 100) || (100 / (11 - g))::text FROM generate_series(1, 11) AS s(g)) TO STDOUT"
+            let read = read_in_pieces(mut caller, query_bytes(query))
+            std.test.assert_msg(read.pauses >= 1, "the pause falls before the batch ends: ${read.pauses}")
+            std.test.assert_eq_str("frames", heard_beside_copied(caller.heard), "H | ERROR 22012 division by zero | ready I")
+            let lines = ""
+            for g in 1..=10u64 {
+                let printed = 100 / (11 - g)
+                lines.push("${std.text.repeat("x", 100)}$printed\n")
+            }
+            std.test.assert_eq_str("rows before the error", std.text.from_utf8_lossy(copied_bytes(caller.heard)), lines)
+            std.test.assert_eq_str("next", caller.say(query_bytes("SELECT 1")), ONE_ROW)
+            caller.connection.lose_client()
+        }
+    }
+}
+
+test "the rest of a paused batch prints the names of its objects as they are when it goes on" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(reg_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let writer = select_client(cache.database)?
+            expect_talk(mut writer, [
+                ("CREATE TABLE first (a int4)", "CREATE TABLE | idle"),
+                ("CREATE TABLE second (a int4)", "CREATE TABLE | idle"),
+                ("CREATE TABLE names2 (id int4 PRIMARY KEY, r regclass, x text)", "CREATE TABLE | idle"),
+                (
+                    "INSERT INTO names2 VALUES (1, 'first', repeat('x', 5000)), (2, 'first', repeat('x', 5000)), (3, 'first', repeat('x', 5000)), (4, 'second', repeat('x', 5000)), (5, 'second', repeat('x', 5000)), (6, 'second', repeat('x', 5000))",
+                    "INSERT 0 6 | idle",
+                ),
+            ])
+            let query = "COPY (SELECT r, x FROM names2) TO STDOUT"
+            let caller = slow_caller(PAUSED_BUFFER)
+            caller.connection.give_room(15_000)
+            std.test.assert_msg(pauses_after(mut caller, query_bytes(query)), "it does not pause")
+            std.test.assert_eq("rows before the pause", copied_frames(caller.heard), 3)
+            expect_talk(mut writer, [("ALTER TABLE second RENAME TO newer", "ALTER TABLE | idle")])
+            pass_seconds(7)
+            let is_paused = true
+            while is_paused {
+                run_next_piece(mut caller)
+                is_paused = runs_until_pause(mut caller)
+            }
+            let lines = ""
+            for id in 1..=6u64 {
+                let name = if id <= 3 { "first" } else { "newer" }
+                lines.push("$name\t${std.text.repeat("x", 5000)}\n")
+            }
+            std.test.assert_eq_str("names", std.text.from_utf8_lossy(copied_bytes(caller.heard)), lines)
+            std.test.assert_eq_str("end", heard_beside_copied(caller.heard), "H | c | COPY 6 | ready I")
+            caller.connection.lose_client()
+        }
+    }
+}
