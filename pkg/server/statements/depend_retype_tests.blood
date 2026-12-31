@@ -1,0 +1,540 @@
+namespace server
+
+priv const DRT_DEFAULT_COLUMNS: str =
+    "(table_name:19/64 with a table,refobjsubid:23/4 with a table,deptype:18/1 with a table)"
+
+priv const DRT_CHECK_COLUMNS: str =
+    "(table_name:19/64 with a table,conname:19/64 with a table,refobjsubid:23/4 with a table,deptype:18/1 with a table)"
+
+priv const DRT_INHERIT_COLUMNS: str =
+    "(table_name:19/64 with a table,conname:19/64 with a table,conislocal:16/1 with a table,coninhcount:21/2 with a table)"
+
+priv const DRT_ORPHAN_CHECKS_QUERY: str =
+    "SELECT count(*) FROM pg_depend d LEFT JOIN pg_constraint k ON k.oid = d.objid WHERE d.classid = 'pg_constraint'::regclass AND k.oid IS NULL"
+
+priv const DRT_ZERO_COUNT: str = "(count:20/8) | [0] | SELECT 1 | idle"
+
+priv struct DrtCheckRow {
+    oid: u32
+    name: str
+    conkey: str
+}
+
+priv fn drt_defaults_query(tables: str) -> str {
+    "SELECT c.relname AS table_name, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a' AND c.relname IN ($tables) ORDER BY c.relname, d.refobjsubid, d.deptype"
+}
+
+priv fn drt_all_default_deps_query(names: str) -> str {
+    "SELECT c.relname AS table_name, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass AND c.relname IN ($names) ORDER BY c.relname, d.refobjsubid, d.deptype"
+}
+
+priv fn drt_checks_query(tables: str) -> str {
+    "SELECT c.relname AS table_name, k.conname, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid JOIN pg_constraint k ON k.oid = d.objid WHERE d.classid = 'pg_constraint'::regclass AND d.refclassid = 'pg_class'::regclass AND k.contype = 'c' AND c.relname IN ($tables) ORDER BY c.relname, k.conname, d.refobjsubid, d.deptype"
+}
+
+priv fn drt_inherit_query(tables: str) -> str {
+    "SELECT c.relname AS table_name, k.conname, k.conislocal, k.coninhcount FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE c.relname IN ($tables) AND k.contype = 'c' ORDER BY c.relname, k.conname"
+}
+
+priv fn drt_int2_array_text(bytes: [u8]) -> str fails { types.Damaged } {
+    if bytes.len() < 20 || (bytes.len() - 20) % 6 != 0 {
+        fail types.Damaged { reason: "an int2 array of pg_constraint" }
+    }
+    let count = (bytes.len() - 20) / 6
+    let parts: Vec<str> = []
+    for index in 0..count {
+        let size = std.bytes.load_u32_be(bytes, 20 + index * 6)
+        if size != 2 { fail types.Damaged { reason: "an int2 array element of pg_constraint" } }
+        let number = std.bytes.load_u16_be(bytes, 24 + index * 6)
+        parts.push("$number")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn drt_check_rows(
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    table_name: str,
+) -> Vec<DrtCheckRow>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let table_oid = dct_oid(cache, table_name)
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, .Catalog { database: cache.database, table: catalog.PG_CONSTRAINT })
+    storage.push_key_column(mut prefix, .Oid(table_oid), storage.KeyOrder {})
+    let rows: Vec<DrtCheckRow> = []
+    for entry in dct_entries(renewals, storage.prefix_span(prefix))? {
+        let cells = storage.read_row(entry.value)?
+        let index: u64 = 0
+        let oid: u32 = 0
+        let name = ""
+        let is_check = false
+        let conkey = "NULL"
+        while cells.next()? is .Some(cell) {
+            if index == 0 && cell is .Stored(bytes) { oid = std.bytes.load_u32_be(bytes, 0) }
+            if index == 1 && cell is .Stored(bytes) { name = std.text.from_utf8_lossy(bytes) }
+            if index == 3 && cell is .Stored(bytes) { is_check = bytes.len() == 1 && bytes[0] == 'c' }
+            if index == 20 {
+                conkey = match cell {
+                    .Null => "NULL",
+                    .Stored(bytes) => drt_int2_array_text(bytes)?,
+                }
+            }
+            index += 1
+        }
+        if is_check { rows.push(DrtCheckRow { oid, name, conkey }) }
+    }
+    rows.sort_by({ a, b => a.name.cmp(b.name) })
+    rows
+}
+
+priv fn drt_conkeys_text(rows: [DrtCheckRow]) -> str {
+    let parts: Vec<str> = []
+    for row in rows { parts.push("${row.name}=${row.conkey}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn drt_oid_of(rows: [DrtCheckRow], name: str) -> u32 {
+    for row in rows {
+        if row.name == name { return row.oid }
+    }
+    0
+}
+
+priv fn drt_reference_rows_for_constraint(
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    table_oid: u32,
+    constraint_oid: u32,
+) -> u64
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, .Catalog { database: cache.database, table: catalog.PG_DEPEND_REFERENCE })
+    storage.push_key_column(mut prefix, .Oid(catalog.PG_CLASS), storage.KeyOrder {})
+    storage.push_key_column(mut prefix, .Oid(table_oid), storage.KeyOrder {})
+    let count: u64 = 0
+    for entry in dct_entries(renewals, storage.prefix_span(prefix))? {
+        let cells = storage.read_row(entry.value)?
+        let index: u64 = 0
+        let dep_class: u32 = 0
+        let dep_object: u32 = 0
+        while cells.next()? is .Some(cell) {
+            if index == 3 && cell is .Stored(bytes) { dep_class = std.bytes.load_u32_be(bytes, 0) }
+            if index == 4 && cell is .Stored(bytes) { dep_object = std.bytes.load_u32_be(bytes, 0) }
+            index += 1
+        }
+        if dep_class == catalog.PG_CONSTRAINT && dep_object == constraint_oid { count += 1 }
+    }
+    count
+}
+
+priv fn drt_assert_no_depend_rows(
+    mut client: Client,
+    cache: catalog.Cache,
+    renewals: txn.Renewals,
+    table_oid: u32,
+    oids: [u32],
+    label: str,
+)
+    needs {
+        parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption,
+        std.test.Asserts,
+    }
+    fails { txn.Error, types.Damaged, storage.UnknownFormat }
+{
+    for oid in oids {
+        std.test.assert_msg(oid != 0, "$label: check oid missing")
+        let sql = "SELECT count(*) FROM pg_depend WHERE classid = 'pg_constraint'::regclass AND objid = $oid"
+        std.test.assert_eq_str("$label pg_depend $oid", client.ask(sql), DRT_ZERO_COUNT)
+        let refs = drt_reference_rows_for_constraint(cache, renewals, table_oid, oid)?
+        std.test.assert_eq("$label pg_depend_reference $oid", refs, 0)
+    }
+    std.test.assert_eq_str("$label orphan checks", client.ask(DRT_ORPHAN_CHECKS_QUERY), DRT_ZERO_COUNT)
+}
+
+test "ALTER COLUMN TYPE keeps pg_depend rows and conkey for defaults and CHECKs without and with USING" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let defaults = "$DRT_DEFAULT_COLUMNS | [rt1,1,a] | SELECT 1 | idle"
+            let check_rows: Vec<str> = [
+                "[rt1,c0,0,a]",
+                "[rt1,c1,1,a]", "[rt1,c1,1,n]",
+                "[rt1,c2,1,a]", "[rt1,c2,1,n]", "[rt1,c2,2,a]", "[rt1,c2,2,n]",
+                "[rt1,c3,2,a]", "[rt1,c3,2,n]",
+            ]
+            let checks = "$DRT_CHECK_COLUMNS | ${std.text.join(check_rows, " | ")} | SELECT 9 | idle"
+            let wanted_conkeys = "c0=NULL, c1={1}, c2={2,1}, c3={2}"
+            expect_talk(mut client, [
+                (
+                    "CREATE TABLE rt1 (a int DEFAULT 1, b int, CONSTRAINT c1 CHECK (a > 0), CONSTRAINT c2 CHECK (b > a), CONSTRAINT c3 CHECK (b > 0), CONSTRAINT c0 CHECK (true))",
+                    "CREATE TABLE | idle",
+                ),
+                (drt_defaults_query("'rt1'"), defaults.clone()),
+                (drt_checks_query("'rt1'"), checks.clone()),
+            ])
+            let table_oid = dct_oid(cache, "rt1")
+            let before = drt_check_rows(cache, renewals, "rt1")?
+            std.test.assert_eq_str("before conkeys", drt_conkeys_text(before), wanted_conkeys)
+            let old_c1 = drt_oid_of(before, "c1")
+            let old_c2 = drt_oid_of(before, "c2")
+            let live = drt_reference_rows_for_constraint(cache, renewals, table_oid, old_c2)?
+            std.test.assert_eq("pg_depend_reference of c2", live, 4)
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rt1 ALTER COLUMN a TYPE bigint", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rt1'"), defaults.clone()),
+                (drt_checks_query("'rt1'"), checks.clone()),
+            ])
+            let after_plain = drt_check_rows(cache, renewals, "rt1")?
+            std.test.assert_eq_str("after plain conkeys", drt_conkeys_text(after_plain), wanted_conkeys)
+            let mid_c1 = drt_oid_of(after_plain, "c1")
+            let mid_c2 = drt_oid_of(after_plain, "c2")
+            std.test.assert_msg(mid_c1 != old_c1 && mid_c2 != old_c2, "rewritten CHECKs got new OIDs")
+            drt_assert_no_depend_rows(mut client, cache, renewals, table_oid, [old_c1, old_c2], "after plain")?
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rt1 ALTER COLUMN a TYPE numeric USING a::numeric + 1", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rt1'"), defaults),
+                (drt_checks_query("'rt1'"), checks),
+            ])
+            let after_using = drt_check_rows(cache, renewals, "rt1")?
+            std.test.assert_eq_str("after using conkeys", drt_conkeys_text(after_using), wanted_conkeys)
+            let end_c1 = drt_oid_of(after_using, "c1")
+            let end_c2 = drt_oid_of(after_using, "c2")
+            let end_c0 = drt_oid_of(after_using, "c0")
+            let end_c3 = drt_oid_of(after_using, "c3")
+            std.test.assert_msg(end_c1 != mid_c1 && end_c2 != mid_c2, "USING CHECKs got new OIDs")
+            drt_assert_no_depend_rows(
+                mut client, cache, renewals, table_oid, [old_c1, old_c2, mid_c1, mid_c2], "after using",
+            )?
+
+            expect_talk(mut client, [
+                ("DROP TABLE rt1", "DROP TABLE | idle"),
+                (drt_defaults_query("'rt1'"), "$DRT_DEFAULT_COLUMNS | SELECT 0 | idle"),
+                (drt_checks_query("'rt1'"), "$DRT_CHECK_COLUMNS | SELECT 0 | idle"),
+            ])
+            drt_assert_no_depend_rows(
+                mut client, cache, renewals, table_oid,
+                [old_c1, old_c2, mid_c1, mid_c2, end_c0, end_c1, end_c2, end_c3], "after drop",
+            )?
+        }
+    }
+}
+
+test "changing two columns named by the same CHECK in one ALTER TABLE keeps pg_depend and conkey" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let defaults = "$DRT_DEFAULT_COLUMNS | [rt2,1,a] | [rt2,2,a] | SELECT 2 | idle"
+            let check_rows: Vec<str> = [
+                "[rt2,c_a,1,a]", "[rt2,c_a,1,n]",
+                "[rt2,c_ab,1,a]", "[rt2,c_ab,1,n]", "[rt2,c_ab,2,a]", "[rt2,c_ab,2,n]",
+            ]
+            let checks = "$DRT_CHECK_COLUMNS | ${std.text.join(check_rows, " | ")} | SELECT 6 | idle"
+            let wanted_conkeys = "c_a={1}, c_ab={2,1}"
+            expect_talk(mut client, [
+                (
+                    "CREATE TABLE rt2 (a int DEFAULT 1, b int DEFAULT 2, CONSTRAINT c_ab CHECK (b > a), CONSTRAINT c_a CHECK (a > 0))",
+                    "CREATE TABLE | idle",
+                ),
+                (drt_defaults_query("'rt2'"), defaults.clone()),
+                (drt_checks_query("'rt2'"), checks.clone()),
+            ])
+            let table_oid = dct_oid(cache, "rt2")
+            let before = drt_check_rows(cache, renewals, "rt2")?
+            std.test.assert_eq_str("before conkeys", drt_conkeys_text(before), wanted_conkeys)
+            let old_a = drt_oid_of(before, "c_a")
+            let old_ab = drt_oid_of(before, "c_ab")
+
+            expect_talk(mut client, [
+                (
+                    "ALTER TABLE rt2 ALTER COLUMN a TYPE bigint, ALTER COLUMN b TYPE numeric USING b::numeric + 1",
+                    "ALTER TABLE | idle",
+                ),
+                (drt_defaults_query("'rt2'"), defaults),
+                (drt_checks_query("'rt2'"), checks),
+            ])
+            let after = drt_check_rows(cache, renewals, "rt2")?
+            std.test.assert_eq_str("after conkeys", drt_conkeys_text(after), wanted_conkeys)
+            let new_a = drt_oid_of(after, "c_a")
+            let new_ab = drt_oid_of(after, "c_ab")
+            std.test.assert_msg(new_a != old_a && new_ab != old_ab, "both CHECKs got new OIDs")
+            drt_assert_no_depend_rows(mut client, cache, renewals, table_oid, [old_a, old_ab], "after two-col")?
+
+            expect_talk(mut client, [
+                ("DROP TABLE rt2", "DROP TABLE | idle"),
+            ])
+            drt_assert_no_depend_rows(
+                mut client, cache, renewals, table_oid, [old_a, old_ab, new_a, new_ab], "after drop",
+            )?
+        }
+    }
+}
+
+test "ALTER COLUMN TYPE on a parent keeps inherited CHECK pg_depend rows and conkey on parent and child" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let defaults_one = "$DRT_DEFAULT_COLUMNS | [rtc,1,a] | [rtp,1,a] | SELECT 2 | idle"
+            let checks_one_rows: Vec<str> = [
+                "[rtc,pck,1,a]", "[rtc,pck,1,n]",
+                "[rtc,pck2,1,a]", "[rtc,pck2,1,n]", "[rtc,pck2,2,a]", "[rtc,pck2,2,n]",
+                "[rtp,pck,1,a]", "[rtp,pck,1,n]",
+                "[rtp,pck2,1,a]", "[rtp,pck2,1,n]", "[rtp,pck2,2,a]", "[rtp,pck2,2,n]",
+            ]
+            let checks_one = "$DRT_CHECK_COLUMNS | ${std.text.join(checks_one_rows, " | ")} | SELECT 12 | idle"
+            let inherit_one = "$DRT_INHERIT_COLUMNS | [rtc,pck,f,1] | [rtc,pck2,f,1] | [rtp,pck,t,0] | [rtp,pck2,t,0] | SELECT 4 | idle"
+
+            let defaults_two = "$DRT_DEFAULT_COLUMNS | [rtc2,3,a] | [rtp2,1,a] | SELECT 2 | idle"
+            let checks_two_rows: Vec<str> = [
+                "[rtc2,p2_a,3,a]", "[rtc2,p2_a,3,n]",
+                "[rtc2,p2_ab,2,a]", "[rtc2,p2_ab,2,n]", "[rtc2,p2_ab,3,a]", "[rtc2,p2_ab,3,n]",
+                "[rtp2,p2_a,1,a]", "[rtp2,p2_a,1,n]",
+                "[rtp2,p2_ab,1,a]", "[rtp2,p2_ab,1,n]", "[rtp2,p2_ab,2,a]", "[rtp2,p2_ab,2,n]",
+            ]
+            let checks_two = "$DRT_CHECK_COLUMNS | ${std.text.join(checks_two_rows, " | ")} | SELECT 12 | idle"
+            let inherit_two = "$DRT_INHERIT_COLUMNS | [rtc2,p2_a,t,1] | [rtc2,p2_ab,t,1] | [rtp2,p2_a,t,0] | [rtp2,p2_ab,t,0] | SELECT 4 | idle"
+
+            expect_talk(mut client, [
+                ("CREATE TABLE rtp (a int DEFAULT 1, b int, CONSTRAINT pck CHECK (a > 0), CONSTRAINT pck2 CHECK (b > a))", "CREATE TABLE | idle"),
+                ("CREATE TABLE rtc (extra text) INHERITS (rtp)", "CREATE TABLE | idle"),
+                ("CREATE TABLE rtp2 (a int DEFAULT 1, b int, CONSTRAINT p2_a CHECK (a > 0), CONSTRAINT p2_ab CHECK (b > a))", "CREATE TABLE | idle"),
+                ("CREATE TABLE rtc2 (extra text, b int, a int DEFAULT 1, CONSTRAINT p2_a CHECK (a > 0), CONSTRAINT p2_ab CHECK (b > a))", "CREATE TABLE | idle"),
+                ("ALTER TABLE rtc2 INHERIT rtp2", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rtp', 'rtc'"), defaults_one.clone()),
+                (drt_checks_query("'rtp', 'rtc'"), checks_one.clone()),
+                (drt_inherit_query("'rtp', 'rtc'"), inherit_one.clone()),
+                (drt_defaults_query("'rtp2', 'rtc2'"), defaults_two.clone()),
+                (drt_checks_query("'rtp2', 'rtc2'"), checks_two.clone()),
+                (drt_inherit_query("'rtp2', 'rtc2'"), inherit_two.clone()),
+            ])
+            let rtp_oid = dct_oid(cache, "rtp")
+            let rtc_oid = dct_oid(cache, "rtc")
+            let rtp2_oid = dct_oid(cache, "rtp2")
+            let rtc2_oid = dct_oid(cache, "rtc2")
+            let before_rtp = drt_check_rows(cache, renewals, "rtp")?
+            let before_rtc = drt_check_rows(cache, renewals, "rtc")?
+            let before_rtp2 = drt_check_rows(cache, renewals, "rtp2")?
+            let before_rtc2 = drt_check_rows(cache, renewals, "rtc2")?
+            std.test.assert_eq_str("before rtp", drt_conkeys_text(before_rtp), "pck={1}, pck2={2,1}")
+            std.test.assert_eq_str("before rtc", drt_conkeys_text(before_rtc), "pck={1}, pck2={2,1}")
+            std.test.assert_eq_str("before rtp2", drt_conkeys_text(before_rtp2), "p2_a={1}, p2_ab={2,1}")
+            std.test.assert_eq_str("before rtc2", drt_conkeys_text(before_rtc2), "p2_a={3}, p2_ab={2,3}")
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rtp ALTER COLUMN a TYPE bigint", "ALTER TABLE | idle"),
+                ("ALTER TABLE rtp2 ALTER COLUMN a TYPE bigint", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rtp', 'rtc'"), defaults_one),
+                (drt_checks_query("'rtp', 'rtc'"), checks_one),
+                (drt_inherit_query("'rtp', 'rtc'"), inherit_one),
+                (drt_defaults_query("'rtp2', 'rtc2'"), defaults_two),
+                (drt_checks_query("'rtp2', 'rtc2'"), checks_two),
+                (drt_inherit_query("'rtp2', 'rtc2'"), inherit_two),
+            ])
+            let after_rtp = drt_check_rows(cache, renewals, "rtp")?
+            let after_rtc = drt_check_rows(cache, renewals, "rtc")?
+            let after_rtp2 = drt_check_rows(cache, renewals, "rtp2")?
+            let after_rtc2 = drt_check_rows(cache, renewals, "rtc2")?
+            std.test.assert_eq_str("after rtp", drt_conkeys_text(after_rtp), "pck={1}, pck2={2,1}")
+            std.test.assert_eq_str("after rtc", drt_conkeys_text(after_rtc), "pck={1}, pck2={2,1}")
+            std.test.assert_eq_str("after rtp2", drt_conkeys_text(after_rtp2), "p2_a={1}, p2_ab={2,1}")
+            std.test.assert_eq_str("after rtc2", drt_conkeys_text(after_rtc2), "p2_a={3}, p2_ab={2,3}")
+
+            let old_rtp_oids = [drt_oid_of(before_rtp, "pck"), drt_oid_of(before_rtp, "pck2")]
+            let old_rtc_oids = [drt_oid_of(before_rtc, "pck"), drt_oid_of(before_rtc, "pck2")]
+            let old_rtp2_oids = [drt_oid_of(before_rtp2, "p2_a"), drt_oid_of(before_rtp2, "p2_ab")]
+            let old_rtc2_oids = [drt_oid_of(before_rtc2, "p2_a"), drt_oid_of(before_rtc2, "p2_ab")]
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtp_oid, old_rtp_oids, "after rtp")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtc_oid, old_rtc_oids, "after rtc")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtp2_oid, old_rtp2_oids, "after rtp2")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtc2_oid, old_rtc2_oids, "after rtc2")?
+
+            let new_rtp_oids = [drt_oid_of(after_rtp, "pck"), drt_oid_of(after_rtp, "pck2")]
+            let new_rtc_oids = [drt_oid_of(after_rtc, "pck"), drt_oid_of(after_rtc, "pck2")]
+            let new_rtp2_oids = [drt_oid_of(after_rtp2, "p2_a"), drt_oid_of(after_rtp2, "p2_ab")]
+            let new_rtc2_oids = [drt_oid_of(after_rtc2, "p2_a"), drt_oid_of(after_rtc2, "p2_ab")]
+            expect_talk(mut client, [
+                ("DROP TABLE rtc, rtp, rtc2, rtp2", "DROP TABLE | idle"),
+            ])
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtp_oid, new_rtp_oids, "drop rtp")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtc_oid, new_rtc_oids, "drop rtc")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtp2_oid, new_rtp2_oids, "drop rtp2")?
+            drt_assert_no_depend_rows(mut client, cache, renewals, rtc2_oid, new_rtc2_oids, "drop rtc2")?
+        }
+    }
+}
+
+test "DROP COLUMN after ALTER COLUMN TYPE drops the rewritten CHECKs and leaves the others intact" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let kept_other: Vec<str> = [
+                "[rtdc1,c_a,1,a]", "[rtdc1,c_a,1,n]",
+                "[rtdc1,c_c,3,a]", "[rtdc1,c_c,3,n]",
+                "[rtdc1,c_none,0,a]",
+            ]
+            let kept_changed: Vec<str> = [
+                "[rtdc2,c_b,2,a]", "[rtdc2,c_b,2,n]",
+                "[rtdc2,c_none,0,a]",
+            ]
+            expect_talk(mut client, [
+                (
+                    "CREATE TABLE rtdc1 (a int DEFAULT 1, b int, c int, CONSTRAINT c_a CHECK (a > 0), CONSTRAINT c_ab CHECK (b > a), CONSTRAINT c_b CHECK (b > 0), CONSTRAINT c_c CHECK (c > 0), CONSTRAINT c_none CHECK (true))",
+                    "CREATE TABLE | idle",
+                ),
+                ("ALTER TABLE rtdc1 ALTER COLUMN a TYPE numeric", "ALTER TABLE | idle"),
+                ("ALTER TABLE rtdc1 ALTER COLUMN a TYPE bigint USING a::bigint", "ALTER TABLE | idle"),
+            ])
+            let oid1 = dct_oid(cache, "rtdc1")
+            let before_drop_b = drt_check_rows(cache, renewals, "rtdc1")?
+            std.test.assert_eq_str(
+                "before drop b",
+                drt_conkeys_text(before_drop_b),
+                "c_a={1}, c_ab={2,1}, c_b={2}, c_c={3}, c_none=NULL",
+            )
+            let dropped_ab1 = drt_oid_of(before_drop_b, "c_ab")
+            let dropped_b1 = drt_oid_of(before_drop_b, "c_b")
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rtdc1 DROP COLUMN b", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rtdc1'"), "$DRT_DEFAULT_COLUMNS | [rtdc1,1,a] | SELECT 1 | idle"),
+                (drt_checks_query("'rtdc1'"), "$DRT_CHECK_COLUMNS | ${std.text.join(kept_other, " | ")} | SELECT 5 | idle"),
+            ])
+            let after_drop_b = drt_check_rows(cache, renewals, "rtdc1")?
+            std.test.assert_eq_str("after drop b", drt_conkeys_text(after_drop_b), "c_a={1}, c_c={3}, c_none=NULL")
+            drt_assert_no_depend_rows(mut client, cache, renewals, oid1, [dropped_ab1, dropped_b1], "after drop b")?
+
+            expect_talk(mut client, [
+                (
+                    "CREATE TABLE rtdc2 (a int DEFAULT 1, b int, CONSTRAINT c_a CHECK (a > 0), CONSTRAINT c_ab CHECK (b > a), CONSTRAINT c_b CHECK (b > 0), CONSTRAINT c_none CHECK (true))",
+                    "CREATE TABLE | idle",
+                ),
+                ("ALTER TABLE rtdc2 ALTER COLUMN a TYPE bigint", "ALTER TABLE | idle"),
+            ])
+            let oid2 = dct_oid(cache, "rtdc2")
+            let before_drop_a = drt_check_rows(cache, renewals, "rtdc2")?
+            std.test.assert_eq_str(
+                "before drop a",
+                drt_conkeys_text(before_drop_a),
+                "c_a={1}, c_ab={2,1}, c_b={2}, c_none=NULL",
+            )
+            let dropped_a2 = drt_oid_of(before_drop_a, "c_a")
+            let dropped_ab2 = drt_oid_of(before_drop_a, "c_ab")
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rtdc2 DROP COLUMN a", "ALTER TABLE | idle"),
+                (drt_defaults_query("'rtdc2'"), "$DRT_DEFAULT_COLUMNS | SELECT 0 | idle"),
+                (drt_checks_query("'rtdc2'"), "$DRT_CHECK_COLUMNS | ${std.text.join(kept_changed, " | ")} | SELECT 3 | idle"),
+            ])
+            let after_drop_a = drt_check_rows(cache, renewals, "rtdc2")?
+            std.test.assert_eq_str("after drop a", drt_conkeys_text(after_drop_a), "c_b={2}, c_none=NULL")
+            drt_assert_no_depend_rows(mut client, cache, renewals, oid2, [dropped_a2, dropped_ab2], "after drop a")?
+        }
+    }
+}
+
+test "DROP SEQUENCE after ALTER COLUMN TYPE reports and cascades to the rewritten default" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(every_boot())?
+        defer catalog.Cache.release(move cache)
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let hint = "hint Use DROP ... CASCADE to drop the dependent objects too. | idle"
+            let seq_deps = "$DRT_DEFAULT_COLUMNS | [rtd,1,a] | [rts,0,n] | SELECT 2 | idle"
+            let rtd_checks = "$DRT_CHECK_COLUMNS | [rtd,rtd_a,1,a] | [rtd,rtd_a,1,n] | SELECT 2 | idle"
+            expect_talk(mut client, [
+                ("CREATE SEQUENCE rts", "CREATE SEQUENCE | idle"),
+                ("CREATE TABLE rtd (a int DEFAULT nextval('rts'), CONSTRAINT rtd_a CHECK (a > 0))", "CREATE TABLE | idle"),
+                (drt_all_default_deps_query("'rtd', 'rts'"), seq_deps.clone()),
+                (drt_checks_query("'rtd'"), rtd_checks.clone()),
+            ])
+            let before = drt_check_rows(cache, renewals, "rtd")?
+            std.test.assert_eq_str("before conkey", drt_conkeys_text(before), "rtd_a={1}")
+            let old_oid = drt_oid_of(before, "rtd_a")
+            let table_oid = dct_oid(cache, "rtd")
+
+            expect_talk(mut client, [
+                ("ALTER TABLE rtd ALTER COLUMN a TYPE bigint", "ALTER TABLE | idle"),
+                (drt_all_default_deps_query("'rtd', 'rts'"), seq_deps),
+                (drt_checks_query("'rtd'"), rtd_checks.clone()),
+                (
+                    "DROP SEQUENCE rts",
+                    "ERROR 2BP01 cannot drop sequence rts because other objects depend on it detail default value for column a of table rtd depends on sequence rts $hint",
+                ),
+                (
+                    "DROP SEQUENCE rts CASCADE",
+                    "NOTICE 00000 drop cascades to default value for column a of table rtd | DROP SEQUENCE | idle",
+                ),
+                (drt_all_default_deps_query("'rtd', 'rts'"), "$DRT_DEFAULT_COLUMNS | SELECT 0 | idle"),
+                (drt_checks_query("'rtd'"), rtd_checks),
+            ])
+            let after = drt_check_rows(cache, renewals, "rtd")?
+            std.test.assert_eq_str("after conkey", drt_conkeys_text(after), "rtd_a={1}")
+            drt_assert_no_depend_rows(mut client, cache, renewals, table_oid, [old_oid], "after seq cascade")?
+
+            let ser_deps = "$DRT_DEFAULT_COLUMNS | [rt_ser,1,a] | [rt_ser_a_seq,0,n] | SELECT 2 | idle"
+            expect_talk(mut client, [
+                ("CREATE TABLE rt_ser (a serial)", "CREATE TABLE | idle"),
+                (drt_all_default_deps_query("'rt_ser', 'rt_ser_a_seq'"), ser_deps.clone()),
+                ("ALTER TABLE rt_ser ALTER COLUMN a TYPE numeric", "ALTER TABLE | idle"),
+                (drt_all_default_deps_query("'rt_ser', 'rt_ser_a_seq'"), ser_deps),
+                (
+                    "DROP SEQUENCE rt_ser_a_seq",
+                    "ERROR 2BP01 cannot drop sequence rt_ser_a_seq because other objects depend on it detail default value for column a of table rt_ser depends on sequence rt_ser_a_seq $hint",
+                ),
+                (
+                    "DROP SEQUENCE rt_ser_a_seq CASCADE",
+                    "NOTICE 00000 drop cascades to default value for column a of table rt_ser | DROP SEQUENCE | idle",
+                ),
+                (drt_all_default_deps_query("'rt_ser', 'rt_ser_a_seq'"), "$DRT_DEFAULT_COLUMNS | SELECT 0 | idle"),
+            ])
+        }
+    }
+}
