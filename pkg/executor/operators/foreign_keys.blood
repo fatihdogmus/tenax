@@ -71,6 +71,7 @@ pub struct PendingForeignKeys {
     priv moved_children: Vec<Vec<u8>> = []
     priv moved_seen: Set<Vec<u8>> = Set.new()
     priv parent_groups: Vec<PendingParentGroup> = []
+    priv queued_actions: Vec<ForeignKeyAction> = []
     priv action_has_run: bool = false
 }
 
@@ -86,6 +87,7 @@ pub struct ForeignKeyAction {
     pub action: plan.ForeignKeyAction
     pub new_values: plan.ValueList
     pub ranges: Vec<storage.Span>
+    pub row_seqs: Vec<u64>
     pub lost_keys: Vec<ForeignKeyLostKey>
 }
 
@@ -99,6 +101,18 @@ priv struct FkViolation {
 priv struct FoundChild {
     lost: u64
     row_key: Vec<u8>
+}
+
+priv struct CascadeFoundRow {
+    row_key: Vec<u8>
+    place: u64
+    table: storage.RowPlace
+    group: u64
+}
+
+priv struct CascadeScan {
+    rows: Vec<CascadeFoundRow>
+    drops: Vec<(u64, u64)>
 }
 
 @derive(Copy, Eq)
@@ -130,9 +144,11 @@ pub fn PendingForeignKeys.is_empty(pending: PendingForeignKeys) -> bool {
         && pending.child_groups.is_empty()
         && pending.moved_children.is_empty()
         && pending.parent_groups.is_empty()
+        && pending.queued_actions.is_empty()
 }
 
 pub fn PendingForeignKeys.has_action(pending: PendingForeignKeys) -> bool {
+    if !pending.queued_actions.is_empty() { return true }
     for group in pending.parent_groups {
         let action = fk_parent_action(group)
         if (action is .Cascade) || (action is .SetNull) || (action is .SetDefault) { return true }
@@ -155,14 +171,19 @@ pub fn PendingForeignKeys.has_deferrable(pending: PendingForeignKeys) -> bool {
 pub fn PendingForeignKeys.merge(
     mut dst: PendingForeignKeys,
     move src: PendingForeignKeys,
+    row_seqs: Vec<u64>,
     mut context: builtins.Context,
 ) fails { wire.Report } {
     if src.is_empty() { return }
     if src.action_has_run { dst.action_has_run = true }
-    let offset = dst.next_row_seq - 1
-    dst.next_row_seq += src.next_row_seq - 1
+    let has_row_seqs = !row_seqs.is_empty()
+    let offset = if has_row_seqs { 0 } else { dst.next_row_seq - 1 }
+    if !has_row_seqs { dst.next_row_seq += src.next_row_seq - 1 }
     if src.earliest_match_full is .Some(mf) {
-        let shifted = PendingMatchFull { row_seq: fk_merged_row_seq(mf.row_seq, offset), ..mf.clone() }
+        let shifted = PendingMatchFull {
+            row_seq: fk_merged_row_seq(mf.row_seq, offset, row_seqs),
+            ..mf.clone()
+        }
         fk_note_match_full(mut dst, shifted)
     }
     for key in src.moved_children {
@@ -177,7 +198,7 @@ pub fn PendingForeignKeys.merge(
             group.child_layout, group.child_columns, group.fk,
         )
         for entry in group.entries {
-            let shifted_seq = fk_merged_row_seq(entry.row_seq, offset)
+            let shifted_seq = fk_merged_row_seq(entry.row_seq, offset, row_seqs)
             match entry.encoded.clone() {
                 .Some(encoded) => {
                     if !dst.child_groups[idx].seen.contains(encoded.clone()) {
@@ -205,7 +226,7 @@ pub fn PendingForeignKeys.merge(
                 dst.parent_groups[idx].seen.insert(entry.encoded.clone(), place)
                 dst.bytes += entry.encoded.len() + fk_raw_bytes(entry.raw_values)
                     + fk_raw_bytes(entry.new_raw_values) + FK_ENTRY_OVERHEAD
-                let shifted_seq = fk_merged_row_seq(entry.row_seq, offset)
+                let shifted_seq = fk_merged_row_seq(entry.row_seq, offset, row_seqs)
                 dst.parent_groups[idx].entries.push(PendingParentEntry { row_seq: shifted_seq, ..entry.clone() })
             }
         }
@@ -213,8 +234,10 @@ pub fn PendingForeignKeys.merge(
     context.expect_room(dst.bytes)?
 }
 
-priv fn fk_merged_row_seq(row_seq: u64, offset: u64) -> u64 {
-    if row_seq == 0 { 0 } else { row_seq + offset }
+priv fn fk_merged_row_seq(row_seq: u64, offset: u64, row_seqs: [u64]) -> u64 {
+    if row_seq == 0 { return 0 }
+    if !row_seqs.is_empty() { return row_seqs[row_seq - 1] }
+    row_seq + offset
 }
 
 priv fn fk_raw_bytes(raw: Vec<Vec<u8>>) -> u64 {
@@ -1673,6 +1696,113 @@ priv fn fk_new_values_list(
     .Ok(list)
 }
 
+priv fn fk_cascade_scan(
+    pending: PendingForeignKeys,
+    events: [FkEvent],
+    run_end: u64,
+    sizes: Sizes,
+    input: types.InputSettings,
+    mut t: txn.ActiveTxn,
+) -> Result<CascadeScan, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let rows: Vec<CascadeFoundRow> = []
+    let row_at: Map<Vec<u8>, u64> = Map.new()
+    let drops: Vec<(u64, u64)> = []
+    let seen_groups: Set<u64> = Set.new()
+    for at in 0..run_end {
+        let event = events[at]
+        let group = match event.kind {
+            .Parent { group, .. } => group,
+            _ => continue,
+        }
+        if !seen_groups.insert(group) { continue }
+        let entries: Vec<PendingParentEntry> = []
+        let places: Vec<u64> = []
+        for other in at..run_end {
+            let later = events[other]
+            match later.kind {
+                .Parent { group: g, entry: e } => if g == group {
+                    entries.push(pending.parent_groups[group].entries[e].clone())
+                    places.push(other)
+                    drops.push((group, e))
+                },
+                _ => (),
+            }
+        }
+        let one_group = pending.parent_groups[group].clone()
+        let attempted = try fk_scan_action_children(
+            one_group.reference, entries, sizes, input, mut t,
+        )
+        let outcome = match attempted {
+            .Err(error) => fail error,
+            .Ok(outcome) => outcome,
+        }
+        let found = match outcome {
+            .Ok(found) => found,
+            .Err(report) => return .Err(report),
+        }
+        for one in found {
+            let place = places[one.lost]
+            match row_at.lookup(one.row_key.clone()) {
+                .Some(idx) => {
+                    if place < rows[idx].place {
+                        rows[idx].place = place
+                        rows[idx].group = group
+                    }
+                },
+                .None => {
+                    let idx = rows.len()
+                    row_at.insert(one.row_key.clone(), idx)
+                    rows.push(CascadeFoundRow {
+                        row_key: one.row_key.clone(),
+                        place,
+                        table: one_group.reference.child_place,
+                        group,
+                    })
+                },
+            }
+        }
+    }
+    rows.sort_by({ a, b =>
+        if a.place != b.place { a.place.cmp(b.place) } else { std.bytes.cmp(a.row_key, b.row_key) }
+    })
+    .Ok(CascadeScan { rows, drops })
+}
+
+priv fn fk_cascade_actions(
+    mut pending: PendingForeignKeys,
+    rows: Vec<CascadeFoundRow>,
+) -> Vec<ForeignKeyAction> {
+    let actions: Vec<ForeignKeyAction> = []
+    for row in rows {
+        let found_action = actions.find_index({ action => action.reference.child_place == row.table })
+        let action_idx = match found_action {
+            .Some(at) => at,
+            .None => {
+                let group = pending.parent_groups[row.group].clone()
+                actions.push(ForeignKeyAction {
+                    reference: group.reference.clone(),
+                    parent_table: group.parent_table.clone(),
+                    is_delete: true,
+                    action: .Cascade,
+                    new_values: plan.ValueList.new(),
+                    ranges: [],
+                    row_seqs: [],
+                    lost_keys: [],
+                })
+                actions.len() - 1
+            },
+        }
+        let seq = pending.next_row_seq
+        pending.next_row_seq += 1
+        actions[action_idx].ranges.push(storage.whole_row_span(row.row_key))
+        actions[action_idx].row_seqs.push(seq)
+    }
+    actions
+}
+
 priv fn fk_scan_action_children(
     reference: plan.ReferencingKey,
     entries: Vec<PendingParentEntry>,
@@ -1757,6 +1887,7 @@ pub fn next_foreign_key_action(
     fails { txn.Error }
 {
     fk_declare_moved(mut pending, mut t)?
+    if pending.queued_actions.try_remove(0) is .Some(action) { return .Ok(.Some(action)) }
     let output = builtins.output_settings(context.styles, context.zone)
     let input = context.input_settings()
     loop {
@@ -1828,56 +1959,25 @@ pub fn next_foreign_key_action(
             continue
         }
         if run_kind is .DeleteCascade {
-            let drops: Vec<(u64, u64)> = []
-            let seen_groups: Set<u64> = Set.new()
-            for at in 0..run_end {
-                let event = events[at]
-                let group = match event.kind {
-                    .Parent { group, .. } => group,
-                    _ => continue,
-                }
-                if !seen_groups.insert(group) { continue }
-                let indices: Vec<u64> = []
-                for other in at..run_end {
-                    let later = events[other]
-                    match later.kind {
-                        .Parent { group: g, entry: e } => if g == group { indices.push(e) },
-                        _ => (),
-                    }
-                }
-                let one_group = pending.parent_groups[group].clone()
-                let entries: Vec<PendingParentEntry> = []
-                for idx in indices.clone() { entries.push(one_group.entries[idx].clone()) }
-                let attempted = try fk_scan_action_children(
-                    one_group.reference, entries, sizes, input, mut t,
-                )
-                let outcome = match attempted {
-                    .Err(error) => fail error,
-                    .Ok(outcome) => outcome,
-                }
-                let found = match outcome {
-                    .Ok(found) => found,
-                    .Err(report) => return .Err(report),
-                }
-                if !found.is_empty() {
-                    for idx in indices { drops.push((group, idx)) }
-                    fk_remove_parent_entries(mut pending, drops)
-                    pending.action_has_run = true
-                    let action = ForeignKeyAction {
-                        reference: one_group.reference.clone(),
-                        parent_table: one_group.parent_table.clone(),
-                        is_delete: true,
-                        action: .Cascade,
-                        new_values: plan.ValueList.new(),
-                        ranges: fk_action_ranges(found),
-                        lost_keys: [],
-                    }
-                    return .Ok(.Some(action))
-                }
-                for idx in indices { drops.push((group, idx)) }
+            let attempted = try fk_cascade_scan(pending, events, run_end, sizes, input, mut t)
+            let outcome = match attempted {
+                .Err(error) => fail error,
+                .Ok(outcome) => outcome,
             }
+            let scan = match outcome {
+                .Ok(scan) => scan,
+                .Err(report) => return .Err(report),
+            }
+            let drops = scan.drops.clone()
+            if scan.rows.is_empty() {
+                fk_remove_parent_entries(mut pending, drops)
+                continue
+            }
+            let actions = fk_cascade_actions(mut pending, scan.rows)
             fk_remove_parent_entries(mut pending, drops)
-            continue
+            pending.action_has_run = true
+            pending.queued_actions = actions
+            return .Ok(pending.queued_actions.try_remove(0))
         }
         let group = match first.kind {
             .Parent { group, .. } => group,
@@ -1940,6 +2040,7 @@ pub fn next_foreign_key_action(
                     action: action_kind,
                     new_values: values,
                     ranges: ranges_by_pos[pos].clone(),
+                    row_seqs: [],
                     lost_keys,
                 }
                 return .Ok(.Some(action))
@@ -1955,6 +2056,9 @@ pub fn next_foreign_key_action(
         }
         fk_remove_parent_entries(mut pending, drops)
         pending.action_has_run = true
+        if action_kind is .SetNull {
+            found.sort_by({ a, b => a.lost.cmp(b.lost) })
+        }
         let action = ForeignKeyAction {
             reference: one_group.reference.clone(),
             parent_table: one_group.parent_table.clone(),
@@ -1962,6 +2066,7 @@ pub fn next_foreign_key_action(
             action: action_kind,
             new_values: plan.ValueList.new(),
             ranges: fk_action_ranges(found),
+            row_seqs: [],
             lost_keys: [],
         }
         return .Ok(.Some(action))
