@@ -280,7 +280,7 @@ A row of a catalog table is a row like any other. Its key columns are those of P
 * **`pg_depend`** is keyed by all of its seven columns, because PostgreSQL has no unique key there.
 * **`pg_rewrite`** is keyed by `ev_class` and `rulename`, so that the rules of a relation lie together.
 * **`pg_attrdef`** is keyed by `adrelid` and `adnum`, so that the defaults of a relation lie together. Its `adbin` holds the SQL text of the default.
-* **`pg_constraint`** is keyed by `conrelid` and `conname`, so that the constraints of a relation lie together.
+* **`pg_constraint`** is keyed by `conrelid` and `conname`, so that the constraints of a relation lie together. A database made before primary keys and NOT NULL constraints had rows here keeps working without them, and no such row is added later.
 * **`pg_description`** is keyed by `objoid`, `classoid` and `objsubid`; **`pg_shdescription`** by `objoid` and `classoid`. The latter belongs to the cluster and is shared by all databases.
 * **`pg_inherits`** stores `inhseqno` as `int4`, as PostgreSQL does, in the row and in its key.
 
