@@ -21,9 +21,11 @@ Problems with the Blood language, its compiler, library or tools that made us wr
   its folder first in `PATH`.
 * **In the interpreter, a value that `Shared.with_mutex` has lent stays in memory until the test ends,** also after `release_mutex`. `with_mutex` takes the
   address of the value's slot, the collector keeps every cell whose address was taken (`exposed` in `compiler/eval/value/gc.blood`), and `release_mutex` does not
-  empty the slot. This is read from Blood's source, not measured alone: simulations that make a world in every trial ended with `VM byte cap spent (67108864)`, but
-  they had other costs too. Smallest program, not tried yet: a test that repeats `Shared.new_mutex` with a large `Vec`, one `with_mutex` and `release_mutex`.
-  Instead, `storage.release_sim_world` in `pkg/storage/sim/sim_world.blood` puts an empty world in place of the used one before it releases it.
+  empty the slot. Smallest program: a test with a `std.Tape` (without one, a test that uses `Shared` runs natively) that repeats `Shared.new_mutex` with a
+  `Vec<u64>` of 10,000 values, one `with_mutex` that reads its length, and `release_mutex`. It passes with 830 rounds and ends with
+  `VM byte cap spent (67108864)` with 840, which is where whole copies of 80,000 bytes fill the 64 MiB. 2,000 rounds pass without the `with_mutex`, and also with a
+  second `with_mutex` that puts an empty `Vec` in its place before the release. Instead, `storage.release_sim_world` in `pkg/storage/sim/sim_world.blood` puts an
+  empty world in place of the used one before it releases it.
 * **A token of `verify.property` or `verify.check` may not repeat a failure that depends on the order of tasks,** because neither seeds the scheduler.
   [#4429](https://github.com/anomalyco/blood/issues/4429) repaired this only for `verify.simulate`. Smallest program: the first test of that issue, with
   `verify.check` in place of `verify.simulate`. Instead, each trial begins with `std.tasks.fiber_seed` and a number from the tape.
