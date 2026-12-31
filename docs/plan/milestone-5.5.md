@@ -16,7 +16,7 @@ Drivers, ORMs and `psql` read the catalog with queries of their own before an ap
 * **`COMMENT`, `DISCARD ALL` and `DEALLOCATE ALL`** ([seven more applications](../choices.md#seven-more-applications)).
 * **`psql` meta-commands** (`\d`, `\dt`, `\di`, `\d <table>`) and the `pg_catalog` helper functions they depend on (`pg_get_expr`, `format_type`, `pg_get_indexdef`, etc.).
 * **Expressions of indexes and `CHECK` constraints stored with the casts that PostgreSQL adds,** which `pg_get_indexdef` shows.
-* **The views of the catalog** that applications read: `information_schema.columns`, `information_schema.sequences`, `pg_indexes`, and [the functions seen in the logs](../audit/application-sql.md#other-things-to-know), such as `to_regproc` and `pg_get_keywords`.
+* **The views of the catalog** that applications read: `information_schema.columns`, `information_schema.sequences`, `pg_indexes`, `pg_settings`, and [the functions seen in the logs](../audit/application-sql.md#other-things-to-know), such as `to_regproc` and `pg_get_keywords`.
 * **Advisory locks that really lock** ([how](../transactions.md#advisory-locks)), with `LOCK TABLE` and `lock_timeout`. The model comes first. Redmine takes such a lock at its first start, so [Milestone 7.2](milestone-7.2.md) cannot begin without them.
 
 ## Exit criteria
@@ -26,3 +26,4 @@ Drivers, ORMs and `psql` read the catalog with queries of their own before an ap
 * [ ] Generated JSON texts, valid and invalid, give the same output or error as PostgreSQL 18 for `json` and `jsonb`, in text and binary form. Everything that computes with them is `0A000`.
 * [x] A simulated cluster under faults never has two sessions that both hold the same advisory lock and both commit, and no lock outlives its session for good. A session that waits for a lock holds no thread.
 * [ ] `rollback()` in psycopg, and `\d` and `\gdesc` in `psql`, pass in the [driver programs](../../testkit/README.md#real-drivers).
+* [ ] `pg_settings` gives the same rows as on PostgreSQL 18, except for the differences that the comparison names.
