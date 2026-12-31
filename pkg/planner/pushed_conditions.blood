@@ -72,19 +72,43 @@ priv fn unique_keys_of(table: plan.TableSource) -> Vec<Vec<u32>> {
     keys
 }
 
-priv fn key_side_is(side: plan.Expression, key_number: u32, other: plan.Expression, right_numbers: Vec<u32>) -> bool {
-    let .Some((number, _)) = join_key_column(side) else { return false }
-    if number != key_number { return false }
-    if !is_computed_alone(other) { return false }
-    !other.columns().any({ number => right_numbers.contains(number) })
+priv fn compares_floats(part: plan.Expression) -> Option<(plan.Expression, plan.Expression)> {
+    let .Call(call) = part else { return .None }
+    if !is_equality_operator(call.function.oid) || call.arguments.len() != 2 { return .None }
+    let first_type = call.arguments[0].result_type()
+    let second_type = call.arguments[1].result_type()
+    let is_float_pair = (first_type.oid == FLOAT4_TYPE && second_type.oid == FLOAT8_TYPE)
+        || (first_type.oid == FLOAT8_TYPE && second_type.oid == FLOAT4_TYPE)
+    if !is_float_pair { return .None }
+    Option.Some((call.arguments[0].clone(), call.arguments[1].clone()))
 }
 
-priv fn key_fixed_by(parts: Vec<plan.Expression>, key_number: u32, right_numbers: Vec<u32>) -> bool {
+priv fn key_side_is(
+    side: plan.Expression,
+    key_number: u32,
+    other: plan.Expression,
+    right_numbers: Vec<u32>,
+    subqueries: Vec<plan.Subquery>,
+) -> bool {
+    let .Some((number, _)) = join_key_column(side) else { return false }
+    if number != key_number { return false }
+    if other.is_volatile() || builtins.has_set_returning_call(other) { return false }
+    !part_dependencies(other, subqueries).any({ number => right_numbers.contains(number) })
+}
+
+priv fn key_fixed_by(
+    parts: Vec<plan.Expression>,
+    key_number: u32,
+    right_numbers: Vec<u32>,
+    subqueries: Vec<plan.Subquery>,
+) -> bool {
     for part in parts {
-        let .Some((first, second)) = compared_by_key(part) else { continue }
+        let pair = compared_by_key(part)
+        if pair is .None { pair = compares_floats(part) }
+        let .Some((first, second)) = pair else { continue }
         if !key_bytes_decide(part) { continue }
-        if key_side_is(first, key_number, second, right_numbers) { return true }
-        if key_side_is(second, key_number, first, right_numbers) { return true }
+        if key_side_is(first, key_number, second, right_numbers, subqueries) { return true }
+        if key_side_is(second, key_number, first, right_numbers, subqueries) { return true }
     }
     false
 }
@@ -93,9 +117,13 @@ priv fn keys_fixed_by(
     parts: Vec<plan.Expression>,
     keys: Vec<Vec<u32>>,
     right_numbers: Vec<u32>,
+    subqueries: Vec<plan.Subquery>,
 ) -> bool {
     for key in keys {
-        if !key.is_empty() && key.all({ number => key_fixed_by(parts, number, right_numbers) }) { return true }
+        if !key.is_empty()
+            && key.all({ number => key_fixed_by(parts, number, right_numbers, subqueries) }) {
+            return true
+        }
     }
     false
 }
@@ -120,7 +148,7 @@ priv fn query_unique_keys(query: plan.Query) -> Vec<Vec<u32>> {
     keys
 }
 
-priv fn left_join_removable(join: plan.JoinSource) -> bool {
+priv fn left_join_removable(join: plan.JoinSource, subqueries: Vec<plan.Subquery>) -> bool {
     let .Some(condition) = join.condition.clone() else { return false }
     let parts = top_parts(as_condition(condition))
     let right_numbers = source_numbers(join.right)
@@ -132,7 +160,7 @@ priv fn left_join_removable(join: plan.JoinSource) -> bool {
         .Query(nested) if nested.query.pull_up is .Allowed => query_unique_keys(nested.query),
         _ => [],
     }
-    keys_fixed_by(parts, keys, right_numbers)
+    keys_fixed_by(parts, keys, right_numbers, subqueries)
 }
 
 priv fn removed_has_effect(join: plan.JoinSource, subqueries: Vec<plan.Subquery>) -> bool {
@@ -159,7 +187,7 @@ priv fn source_without_left_joins(
     let left_outer = source_outer_numbers(join.left)
     let right_used = source_numbers(join.right).any({ number => used.contains(number) })
     let can_remove = join.kind is .Left && !right_used && removed_has_effect(join, subqueries)
-        && left_join_removable(join)
+        && left_join_removable(join, subqueries)
     if can_remove {
         let left = source_without_left_joins(join.left, move used, subqueries)
         return match move left {
@@ -319,25 +347,38 @@ priv fn push_into_member(part: plan.Expression, numbers: Vec<u32>, member: plan.
     Option.Some(pushed_query(member, move mapped))
 }
 
+priv fn push_into_join_sides(
+    join: plan.JoinSource,
+    part: plan.Expression,
+    subqueries: Vec<plan.Subquery>,
+    enters_left: bool,
+    enters_right: bool,
+) -> Option<plan.JoinSource> {
+    let read = part.columns()
+    let left_numbers = source_numbers(join.left)
+    let right_numbers = source_numbers(join.right)
+    if enters_left && holds_all(left_numbers, read) {
+        let .Some(left) = push_into_source(join.left, part, subqueries) else { return .None }
+        return Option.Some(plan.JoinSource { left, ..join.clone() })
+    }
+    if enters_right && holds_all(right_numbers, read) {
+        let .Some(right) = push_into_source(join.right, part, subqueries) else { return .None }
+        return Option.Some(plan.JoinSource { right, ..join.clone() })
+    }
+    Option.None
+}
+
 priv fn push_into_join(
     join: plan.JoinSource,
     part: plan.Expression,
     subqueries: Vec<plan.Subquery>,
 ) -> Option<plan.Source> {
-    let read = part.columns()
-    let left_numbers = source_numbers(join.left)
-    let right_numbers = source_numbers(join.right)
-    let can_enter_left = join.kind is .Inner || join.kind is .Left || join.kind is .Semi || join.kind is .Anti
-    let can_enter_right = join.kind is .Inner
-    if can_enter_left && holds_all(left_numbers, read) {
-        let .Some(left) = push_into_source(join.left, part, subqueries) else { return .None }
-        return Option.Some(plan.Source.Join(plan.JoinSource { left, ..join.clone() }))
+    let enters_left = join.kind is .Inner || join.kind is .Left || join.kind is .Semi || join.kind is .Anti
+    let enters_right = join.kind is .Inner
+    match push_into_join_sides(join, part, subqueries, enters_left, enters_right) {
+        .Some(updated) => Option.Some(plan.Source.Join(updated)),
+        .None => Option.None,
     }
-    if can_enter_right && holds_all(right_numbers, read) {
-        let .Some(right) = push_into_source(join.right, part, subqueries) else { return .None }
-        return Option.Some(plan.Source.Join(plan.JoinSource { right, ..join.clone() }))
-    }
-    Option.None
 }
 
 priv fn push_into_source(
@@ -394,11 +435,104 @@ priv fn push_into_sources(
     Option.None
 }
 
-priv fn with_pushed_conditions(query: plan.Query) -> Option<plan.Query> {
-    let .Some(written) = query.filter else { return .None }
-    if !query.sources.any({ source => is_volatile_source(source) }) { return .None }
-    let parts = top_parts(written)
-    if !parts.any({ part => can_push_part(part, query.subqueries) }) { return .None }
+priv fn push_join_on(
+    join: plan.JoinSource,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<plan.JoinSource> {
+    let .Some(on) = join.condition.clone() else { return .None }
+    let enters_left = join.kind is .Inner
+    let enters_right = join.kind is .Inner || join.kind is .Left
+    let current = join.clone()
+    let kept: Vec<plan.Expression> = []
+    let changed = false
+    for part in top_parts(on) {
+        let pushed = false
+        if can_push_part(part, subqueries) {
+            match push_into_join_sides(current, part, subqueries, enters_left, enters_right) {
+                .Some(updated) => {
+                    current = updated
+                    pushed = true
+                },
+                .None => (),
+            }
+        }
+        if pushed {
+            changed = true
+        } else {
+            kept.push(part.clone())
+        }
+    }
+    if !changed { return .None }
+    Option.Some(plan.JoinSource { condition: parts_condition(kept), ..current })
+}
+
+priv fn push_join_conditions(
+    source: plan.Source,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<plan.Source> {
+    let .Join(written) = source.clone() else { return .None }
+    let left = push_join_conditions(written.left, subqueries)
+    let right = push_join_conditions(written.right, subqueries)
+    let child_changed = left is .Some(_) || right is .Some(_)
+    let left_source = match left {
+        .Some(updated) => updated,
+        .None => written.left.clone(),
+    }
+    let right_source = match right {
+        .Some(updated) => updated,
+        .None => written.right.clone(),
+    }
+    let joined = plan.JoinSource {
+        kind: written.kind,
+        left: left_source,
+        right: right_source,
+        condition: written.condition.clone(),
+    }
+    let on_changed = push_join_on(joined, subqueries)
+    if !child_changed && on_changed is .None { return .None }
+    match on_changed {
+        .Some(updated) => Option.Some(plan.Source.Join(updated)),
+        .None => Option.Some(plan.Source.Join(joined)),
+    }
+}
+
+priv fn push_join_conditions_of_sources(
+    sources: Vec<plan.Source>,
+    subqueries: Vec<plan.Subquery>,
+) -> (Vec<plan.Source>, bool) {
+    let updated: Vec<plan.Source> = []
+    let changed = false
+    for source in sources {
+        let original = source.clone()
+        match push_join_conditions(source, subqueries) {
+            .Some(one) => {
+                changed = true
+                updated.push(one)
+            },
+            .None => updated.push(original),
+        }
+    }
+    (updated, changed)
+}
+
+priv fn reduced_for_push(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Vec<plan.Source> needs { types.Zones, types.StopSign } {
+    let known = query_row_sources(query, parameters, mut context)
+    let filtering: Filtering = Filtering.KeepsAll
+    if query.filter is .Some(written) { filtering = Filtering.Checks(written.clone()) }
+    let needed = columns_the_filter_needs(filtering, known)
+    [with_fewer_outer_joins(source, needed, known) for source in query.sources]
+}
+
+priv fn push_filter_conditions(
+    query: plan.Query,
+    reduced: Vec<plan.Source>,
+) -> (Vec<plan.Source>, Option<plan.Expression>, bool) {
+    let parts: Vec<plan.Expression> = []
+    if query.filter is .Some(written) { parts = top_parts(written) }
     let pushed_sources: Option<Vec<plan.Source>> = .None
     let kept: Vec<plan.Expression> = []
     for part in parts {
@@ -407,7 +541,7 @@ priv fn with_pushed_conditions(query: plan.Query) -> Option<plan.Query> {
             let attempt = if pushed_sources is .Some(current) {
                 push_into_sources(current, part, query.subqueries)
             } else {
-                push_into_sources(query.sources, part, query.subqueries)
+                push_into_sources(reduced, part, query.subqueries)
             }
             match move attempt {
                 .Some(updated) => {
@@ -419,13 +553,24 @@ priv fn with_pushed_conditions(query: plan.Query) -> Option<plan.Query> {
         }
         if !pushed { kept.push(part.clone()) }
     }
-    let .Some(sources) = pushed_sources else { return .None }
-    let filter: Option<plan.Expression> = if kept.is_empty() {
-        .None
-    } else if kept.len() == 1 {
-        .Some(kept[0].clone())
-    } else {
-        .Some(plan.Expression.And { parts: kept, at: .None })
+    let filter_pushed = pushed_sources is .Some(_)
+    let sources = match move pushed_sources {
+        .Some(updated) => updated,
+        .None => reduced,
     }
+    let filter = if filter_pushed { parts_condition(kept) } else { query.filter.clone() }
+    (sources, filter, filter_pushed)
+}
+
+priv fn with_pushed_conditions(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<plan.Query> needs { types.Zones, types.StopSign } {
+    if !query.sources.any({ source => is_volatile_source(source) }) { return .None }
+    let reduced = reduced_for_push(query, parameters, mut context)
+    let (filtered_sources, filter, filter_pushed) = push_filter_conditions(query, reduced)
+    let (sources, join_pushed) = push_join_conditions_of_sources(filtered_sources, query.subqueries)
+    if !filter_pushed && !join_pushed { return .None }
     Option.Some(plan.Query { sources, filter, ..query.clone() })
 }
