@@ -1,0 +1,484 @@
+namespace server
+
+priv const WHOLE_LOCKS: u64 = 4
+priv const WHOLE_LOCK_DATABASE: u32 = 5
+priv const WHOLE_LOCK_SLICE: u64 = 25_000_000
+priv const WHOLE_LOCK_LOOK: u64 = 10_000_000
+priv const WHOLE_LOCK_BEFORE_THE_END: u64 = 100_000_000
+priv const WHOLE_LOCK_OWN: str = "own "
+priv const WHOLE_LOCK_COUNT: str = "count "
+
+priv struct WholeLockNews {
+    client: u64
+    number: u64
+    end: txn.LockWaitEnd
+}
+
+priv struct WholeLockBoard {
+    number: Option<u16> = .None
+    until: u64 = 0
+    ends: u64 = 0
+    beats: u64 = 0
+    ended: Vec<WholeLockNews> = []
+}
+
+@derive(Eq, Show)
+priv struct WholeLockWrite {
+    key: Vec<u8>
+    value: Option<Vec<u8>>
+}
+
+@derive(Copy, Eq, Show)
+priv enum WholeLockAnswer { Nothing, Committed, Refused, LostLock, SettledCommitted, SettledNot, Unresolved }
+
+@derive(Eq, Show)
+priv struct WholeLockClaim {
+    session: u64
+    home: u64
+    holds: Vec<WholeLockHold>
+    told: WholeLockAnswer = .Nothing
+}
+
+@derive(Eq, Show)
+priv struct WholeLockCircle {
+    session: u64
+    members: Vec<u64>
+}
+
+priv struct WholeLockLog {
+    writes: Map<u64, Vec<WholeLockWrite>>
+    claims: Vec<WholeLockClaim> = []
+    circles: Vec<WholeLockCircle> = []
+    stuck: Vec<u64> = []
+}
+
+priv struct WholeLockSession {
+    session: u64
+    home: u64
+    fate: StageFate
+    locks: txn.SessionLocks
+    seen_ends: u64
+    holds: Vec<WholeLockHold> = []
+    watched: Option<u64> = .None
+    is_heedless: bool = false
+    has_failed: bool = false
+    has_lost_number: bool = false
+    is_over: bool = false
+}
+
+priv fn whole_lock_name(lock: u64) -> storage.LockName { storage.LockName.of_int8(WHOLE_LOCK_DATABASE, lock.to_i64()) }
+
+priv fn whole_lock_own_key(session: u64) -> Vec<u8> { std.bytes.of_str("${WHOLE_LOCK_OWN}${session}") }
+
+priv fn whole_lock_count_key(lock: u64) -> Vec<u8> { std.bytes.of_str("${WHOLE_LOCK_COUNT}${lock}") }
+
+priv fn whole_lock_number(found: Option<Vec<u8>>) -> u64 {
+    let .Some(bytes) = found else { return 0 }
+    let text = std.bytes.to_str(bytes) ?? "?"
+    std.num.parse_u64(text) ?? std.u64.MAX
+}
+
+priv fn is_whole_lock_entry(key: [u8]) -> bool {
+    let locks = storage.all_locks_span()
+    let waits = storage.all_lock_waits_span()
+    std.bytes.starts_with(key, locks.begin) || std.bytes.starts_with(key, waits.begin)
+}
+
+priv fn is_whole_lock_key(key: [u8]) -> bool {
+    if std.bytes.starts_with(key, WHOLE_LOCK_OWN) || std.bytes.starts_with(key, WHOLE_LOCK_COUNT) { return true }
+    is_numbered_like(key, storage.server_key(1)) || is_whole_lock_entry(key)
+}
+
+priv fn note_whole_lock_write(
+    log: std.sync.Shared<std.sync.Mutex<WholeLockLog>>,
+    transaction: u64,
+    key: [u8],
+    value: Option<Vec<u8>>,
+) {
+    if !is_whole_lock_key(key) { return }
+    log.with_mutex { mut held =>
+        held.writes.push_entry(transaction, WholeLockWrite { key: key.to_vec(), value: value.clone() })
+    }
+}
+
+priv layer WholeLockNotes(log: std.sync.Shared<std.sync.Mutex<WholeLockLog>>, fate: StageFate): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn begin_unless(options: storage.Begin, interrupts: storage.Interrupts, key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        stay_paused(fate)
+        if is_crashed(fate) { fail storage.KvError { code: OPERATION_CANCELLED } }
+        storage.KvStore.begin_unless(options, interrupts, key)?
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        note_whole_lock_write(log, tx.id, key, .Some(value.to_vec()))
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        note_whole_lock_write(log, tx.id, key, .None)
+        storage.KvStore.clear(tx, key)
+    }
+    fn commit_unless(move tx: storage.Transaction, interrupts: storage.Interrupts, key: u64) -> Option<storage.Commit>
+        fails { storage.CommitError }
+    {
+        stay_paused(fate)
+        if is_crashed(fate) {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError { error: storage.KvError { code: OPERATION_CANCELLED }, conflicts: [] }
+        }
+        storage.KvStore.commit_unless(move tx, interrupts, key)?
+    }
+    ..
+}
+
+priv fn hear_whole_lock_news(mut board: WholeLockBoard, home: u64, news: ClusterNews) -> Option<txn.LockServer> {
+    match news {
+        .Number { number, until } => {
+            if board.number is .Some(before) && before != number { board.ends += 1 }
+            board.number = .Some(number)
+            board.until = until
+            board.beats += 1
+            return .Some(txn.LockServer { start_id: stage_start_id(home), number, until })
+        },
+        .NumberLost => { board.ends += 1 },
+        .LockWaitEnded { client, number, end } => {
+            board.ended.push(WholeLockNews { client, number, end: end.clone() })
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv layer WholeLockTold(
+    board: std.sync.Shared<std.sync.Mutex<WholeLockBoard>>,
+    renewals: txn.Renewals,
+    home: u64,
+    fate: StageFate,
+): ClusterTold needs { ClusterTold } {
+    fn tell(move news: ClusterNews) {
+        stay_paused(fate)
+        if std.tasks.fiber_now() >= fate.ends_at { return }
+        let kept = board.with_mutex { mut held => hear_whole_lock_news(mut held, home, news) }
+        if kept is .Some(server) { renewals.keep_lock_server(server) }
+        if news is .Number { .. } | .Trouble { .. } { ClusterTold.tell(move news) }
+    }
+}
+
+priv fn run_whole_lock_task(run: WholeRun, server: WholeServer, setup: WholeSetup, home: u64, task: u64)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let sizes = whole_sizes(setup, home)
+    let fate = setup.stage.fates[home]
+    provide { WholeLockNotes(run.locks, fate), WholeLockTold(server.board, server.renewals, home, fate) } {
+        match task {
+            0 => keep_number(sizes, server.gate, stage_start_id(home), server.stop),
+            1 => pass_on_requests(sizes, server.gate, server.requests),
+            2 => keep_house(sizes, server.gate, whole_house_settings(setup, home), server.stop),
+            4 => keep_locks(sizes, server.gate, server.desk),
+            _ => renew_whole(server, setup),
+        }
+    }
+}
+
+priv fn must_whole_lock_session_end(server: WholeServer, mut s: WholeLockSession, is_waiting: bool) -> bool
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    if std.tasks.fiber_now() >= s.fate.ends_at { s.is_over = true }
+    if s.is_over { return true }
+    let (ends, until) = server.board.with_mutex { mut board => (board.ends, board.until) }
+    let has_no_number = ends != s.seen_ends || now >= until
+    s.seen_ends = ends
+    if has_no_number && !s.is_heedless && (is_waiting || !s.holds.is_empty()) {
+        s.has_lost_number = true
+        s.is_over = true
+    }
+    s.is_over
+}
+
+priv fn rest_whole_lock_session(server: WholeServer, mut s: WholeLockSession, until: u64) needs { std.sys.Clock } {
+    while std.tasks.fiber_now() < until {
+        if must_whole_lock_session_end(server, mut s, false) { return }
+        let left = std.u64.saturating_sub(until, std.tasks.fiber_now())
+        std.tasks.fiber_sleep(std.num.min(WHOLE_LOCK_SLICE, left))
+    }
+}
+
+priv fn whole_lock_beats(server: WholeServer) -> u64 { server.board.with_mutex { mut board => board.beats } }
+
+priv fn await_whole_lock_beat(server: WholeServer, mut s: WholeLockSession) needs { std.sys.Clock } {
+    let before = whole_lock_beats(server)
+    while whole_lock_beats(server) == before && !must_whole_lock_session_end(server, mut s, false) {
+        std.tasks.fiber_sleep(WHOLE_LOCK_LOOK)
+    }
+}
+
+priv fn write_whole_lock_number(mut t: txn.ActiveTxn, key: [u8], number: u64)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let command = t.begin_command()
+    t.write(command, key, .Set(std.bytes.of_str("$number")))?
+    t.end_command(command)
+}
+
+priv fn count_whole_lock(mut t: txn.ActiveTxn, lock: u64) needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    let key = whole_lock_count_key(lock)
+    let read = t.start_get(key, .Latest)?
+    let before = whole_lock_number(t.take_value(read)?)
+    write_whole_lock_number(mut t, key, before + 1)?
+}
+
+priv fn forget_whole_lock_hold(mut s: WholeLockSession, hold: WholeLockHold) {
+    if s.holds.find_index({ held => held == hold }) is .Some(at) { let _ = s.holds.try_remove(at) }
+}
+
+priv fn forget_whole_transaction_holds(mut s: WholeLockSession) { s.holds.retain({ held => held.is_session }) }
+
+priv fn fail_whole_lock_step(mut s: WholeLockSession, error: txn.Error) {
+    s.has_failed = true
+    if error is .LockLost { s.is_over = true }
+}
+
+priv fn do_whole_lock_step(server: WholeServer, mut s: WholeLockSession, mut t: txn.ActiveTxn, step: WholeLockDo)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    match step {
+        .Until(at) => rest_whole_lock_session(server, mut s, at),
+        .Rest(ms) => rest_whole_lock_session(server, mut s, std.tasks.fiber_now() + ms * MILLISECOND),
+        .AfterBeat => await_whole_lock_beat(server, mut s),
+        .Heedless => { s.is_heedless = true },
+        .Look => {
+            let _ = t.open_view()?
+        },
+        .Count(lock) => count_whole_lock(mut t, lock)?,
+        .GiveBack(hold) => {
+            forget_whole_lock_hold(mut s, hold)
+            let _ = t.release_advisory_lock(whole_lock_name(hold.lock), hold.mode)?
+        },
+        .Take { .. } | .Commit | .CommitAt(_) | .RollBack => (),
+    }
+}
+
+priv fn watch_whole_lock(server: WholeServer, setup: WholeSetup, mut s: WholeLockSession, awaited: txn.AwaitedLock)
+    needs { std.sys.Clock }
+{
+    if s.watched == .Some(awaited.number) { return }
+    s.watched = .Some(awaited.number)
+    server.desk.await_lock(LockWatch {
+        client: s.session,
+        number: awaited.number,
+        seat: awaited.seat,
+        name: awaited.name,
+        mode: awaited.mode,
+        held: awaited.held,
+        deadlock_timeout: setup.search_circles_after,
+        since: std.sys.Clock.now(),
+    })
+}
+
+priv fn stop_watching_whole_lock(server: WholeServer, mut s: WholeLockSession) {
+    if std.mem.take(mut s.watched) is .Some(number) { server.desk.stop_awaiting(s.session, number) }
+}
+
+priv fn heard_whole_lock_end(server: WholeServer, client: u64, number: u64) -> Option<txn.LockWaitEnd> {
+    server.board.with_mutex { mut board =>
+        let found: Option<txn.LockWaitEnd> = .None
+        for news in board.ended {
+            if news.client == client && news.number == number { found = .Some(news.end.clone()) }
+        }
+        board.ended.retain({ news => news.client != client })
+        found
+    }
+}
+
+priv fn await_whole_lock(
+    run: WholeRun,
+    server: WholeServer,
+    setup: WholeSetup,
+    mut s: WholeLockSession,
+    resting: txn.RestingTxn,
+    until: Option<u64>,
+) -> Option<txn.LockWaitEnd> needs { std.sys.Clock } {
+    let .Some(awaited) = resting.awaited_lock() else { return .None }
+    let session = s.session
+    let last = s.fate.ends_at - WHOLE_LOCK_BEFORE_THE_END
+    watch_whole_lock(server, setup, mut s, awaited)
+    while !must_whole_lock_session_end(server, mut s, true) {
+        let heard = heard_whole_lock_end(server, session, awaited.number)
+        if heard is .Some(_) { return heard }
+        let now = std.tasks.fiber_now()
+        if until is .Some(end) && now >= end { return .None }
+        if now >= last && !s.fate.has_crash {
+            run.locks.with_mutex { mut held => held.stuck.push(session) }
+            return .None
+        }
+        std.tasks.fiber_sleep(WHOLE_LOCK_LOOK)
+    }
+    .None
+}
+
+priv fn note_whole_lock_take(
+    run: WholeRun,
+    mut s: WholeLockSession,
+    hold: WholeLockHold,
+    told: Result<txn.AdvisoryTake, txn.Error>,
+) {
+    match told {
+        .Ok(.Taken) => s.holds.push(hold),
+        .Ok(.Deadlock(circle)) => {
+            let session = s.session
+            let members = circle.map({ link => link.holder.session })
+            run.locks.with_mutex { mut held => held.circles.push(WholeLockCircle { session, members: members.clone() }) }
+            s.has_failed = true
+        },
+        .Ok(_) => { s.has_failed = true },
+        .Err(error) => fail_whole_lock_step(mut s, error),
+    }
+}
+
+priv fn take_whole_lock(
+    run: WholeRun,
+    server: WholeServer,
+    setup: WholeSetup,
+    mut s: WholeLockSession,
+    move t: txn.ActiveTxn,
+    hold: WholeLockHold,
+    timeout_ms: Option<u64>,
+) -> txn.ActiveTxn needs { storage.KvStore, std.sys.Clock } {
+    let awake = move t
+    let command = awake.begin_command()
+    let term: txn.LockTerm = if hold.is_session { .Session } else { .Transaction { command } }
+    let until: Option<u64> = if timeout_ms is .Some(ms) { .Some(std.tasks.fiber_now() + ms * MILLISECOND) } else { .None }
+    let told = try awake.take_advisory_lock(whole_lock_name(hold.lock), hold.mode, term, true)
+    while told is .Ok(.Waits) {
+        let resting = awake.rest()
+        let heard = await_whole_lock(run, server, setup, mut s, resting, until)
+        if heard is .Some(end) { resting.end_lock_wait(end.clone()) }
+        awake = resting.wake()
+        if heard is .None {
+            awake.stop_awaiting_lock()
+            break
+        }
+        told = try awake.take_awaited_lock()
+    }
+    stop_watching_whole_lock(server, mut s)
+    awake.end_command(command)
+    note_whole_lock_take(run, mut s, hold, told)
+    move awake
+}
+
+priv fn claim_whole_locks(run: WholeRun, s: WholeLockSession) -> u64 {
+    let claim = WholeLockClaim { session: s.session, home: s.home, holds: s.holds.clone() }
+    run.locks.with_mutex { mut held =>
+        held.claims.push(claim.clone())
+        held.claims.len() - 1
+    }
+}
+
+priv fn settle_whole_lock_commit(setup: WholeSetup, move end: txn.CommitEnd) -> WholeLockAnswer
+    needs { storage.KvStore, std.sys.Clock }
+{
+    match move end {
+        .Committed(_) => .Committed,
+        .Refused(error) => if error is .LockLost { .LostLock } else { .Refused },
+        .Unknown(token) => {
+            let until = std.sys.Clock.now() + setup.settings.patience_ms * MILLISECOND
+            match (try token.resolve(setup.settings, until)) {
+                .Ok(resolution) => if resolution is .Committed { .SettledCommitted } else { .SettledNot },
+                .Err(_) => .Unresolved,
+            }
+        },
+    }
+}
+
+priv fn commit_whole_locks(
+    run: WholeRun,
+    server: WholeServer,
+    setup: WholeSetup,
+    mut s: WholeLockSession,
+    move t: txn.ActiveTxn,
+    at: Option<u64>,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random } {
+    let ending = move t
+    let claim = claim_whole_locks(run, s)
+    if (try write_whole_lock_number(mut ending, whole_lock_own_key(s.session), claim)) is .Err(error) {
+        fail_whole_lock_step(mut s, error)
+        return roll_back_whole_locks(mut s, move ending)
+    }
+    if at is .Some(moment) { rest_whole_lock_session(server, mut s, moment) }
+    if s.is_over { return roll_back_whole_locks(mut s, move ending) }
+    let end = ending.commit_keeping_locks(mut s.locks)
+    forget_whole_transaction_holds(mut s)
+    let told = settle_whole_lock_commit(setup, move end)
+    run.locks.with_mutex { mut held => held.claims[claim].told = told }
+    if told is .LostLock | .Unresolved { s.is_over = true }
+}
+
+priv fn roll_back_whole_locks(mut s: WholeLockSession, move t: txn.ActiveTxn) needs { storage.KvStore } {
+    let ending = move t
+    s.locks = ending.end_locks()
+    ending.roll_back()
+    forget_whole_transaction_holds(mut s)
+}
+
+priv fn leave_whole_locks(server: WholeServer, setup: WholeSetup, mut s: WholeLockSession) needs { storage.KvStore, std.sys.Clock } {
+    if is_crashed(s.fate) { return }
+    if s.has_lost_number { s.locks.lose() }
+    if (try s.locks.leave_left(setup.settings)) is .Err(_) { s.is_over = true }
+    let owed = s.locks.take_owed()
+    if !owed.is_empty() { server.desk.finish_locks(owed) }
+}
+
+priv fn ends_whole_lock_transaction(step: WholeLockDo) -> bool { step is .Commit | .CommitAt(_) | .RollBack }
+
+priv fn play_whole_lock_transaction(run: WholeRun, server: WholeServer, setup: WholeSetup, mut s: WholeLockSession, from: u64) -> u64
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let script = setup.lock_scripts[s.session].clone()
+    let end = from
+    while end < script.len() && !ends_whole_lock_transaction(script[end]) { end += 1 }
+    let t = txn.ActiveTxn.begin(server.renewals, setup.settings)
+    t.carry_locks(std.mem.replace<txn.SessionLocks>(mut s.locks, txn.SessionLocks.new(0, 0)))
+    s.has_failed = false
+    for at in from..end {
+        if s.has_failed || must_whole_lock_session_end(server, mut s, false) { break }
+        if script[at] is .Take { hold, timeout_ms } {
+            let before = move t
+            t = take_whole_lock(run, server, setup, mut s, move before, hold, timeout_ms)
+        } else if (try do_whole_lock_step(server, mut s, mut t, script[at])) is .Err(error) {
+            fail_whole_lock_step(mut s, error)
+        }
+    }
+    let has_end = end < script.len() && !(script[end] is .RollBack)
+    if has_end && !s.has_failed && !s.is_over {
+        let at: Option<u64> = if script[end] is .CommitAt(moment) { .Some(moment) } else { .None }
+        commit_whole_locks(run, server, setup, mut s, move t, at)
+    } else {
+        roll_back_whole_locks(mut s, move t)
+    }
+    leave_whole_locks(server, setup, mut s)
+    end + 1
+}
+
+priv fn serve_whole_lock_session(run: WholeRun, server: WholeServer, setup: WholeSetup, seat: WholeSeat)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let s = WholeLockSession {
+        session: seat.session,
+        home: seat.home,
+        fate: seat.fate,
+        locks: txn.SessionLocks.new(WHOLE_LOCK_DATABASE, seat.session),
+        seen_ends: server.board.with_mutex { mut board => board.ends },
+    }
+    provide { WholeLockNotes(run.locks, seat.fate) } {
+        let at: u64 = 0
+        while at < setup.lock_scripts[seat.session].len() && !must_whole_lock_session_end(server, mut s, false) {
+            at = play_whole_lock_transaction(run, server, setup, mut s, at)
+        }
+        s.locks.release_all_session()
+        leave_whole_locks(server, setup, mut s)
+    }
+}

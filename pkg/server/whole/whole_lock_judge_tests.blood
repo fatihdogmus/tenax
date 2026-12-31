@@ -1,0 +1,522 @@
+namespace server
+
+priv const WHOLE_LOCK_HEIR: str = "a lock went from a dead server to a waiter"
+priv const WHOLE_LOCK_TIDIED: str = "tidying removed an entry of a dead server that nobody asked for"
+priv const WHOLE_LOCK_FENCED: str = "a commit was refused because the entry of its lock was gone"
+priv const WHOLE_LOCK_CAME_BACK: str = "a server came back while another one had its lock"
+priv const WHOLE_LOCK_ONE_CIRCLE: str = "a circle over two servers ended with one error"
+priv const WHOLE_LOCK_DOUBT_LANDED: str = "a commit under a lock with an unknown end had landed"
+priv const WHOLE_LOCK_DOUBT_LOST: str = "a commit under a lock with an unknown end had not landed"
+priv const WHOLE_LOCK_FINISHED: str = "the lock task finished a release that had failed"
+
+priv const WHOLE_LOCK_NOT_ITS_OWN: str = "which it did not own"
+priv const WHOLE_LOCK_ROBBED: str = "although its server was still there"
+priv const WHOLE_LOCK_SHARED_OUT: str = "belongs to sessions that exclude each other"
+priv const WHOLE_LOCK_MISCOUNTED: str = "does not follow the one before"
+priv const WHOLE_LOCK_STAYS: str = "stays in the store for good"
+priv const WHOLE_LOCK_WAITS_ON: str = "still waits at the end"
+priv const WHOLE_LOCK_TOLD_WRONG: str = "was told something else than what landed"
+priv const WHOLE_LOCK_NOT_NOTED: str = "the notes and the store differ at the end"
+
+@derive(Copy, Eq, Show)
+priv struct WholeLockAway {
+    home: u64
+    from: u64
+    back: u64
+}
+
+@derive(Eq, Show)
+priv struct WholeLockLanding {
+    place: u64
+    at: u64
+    writes: Vec<WholeLockWrite>
+}
+
+@derive(Eq, Show)
+priv struct WholeLockRow {
+    key: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct WholeLockStory {
+    stage: StageStory
+    homes: Vec<u64>
+    aways: Vec<WholeLockAway> = []
+    landings: Vec<WholeLockLanding>
+    claims: Vec<WholeLockClaim> = []
+    circles: Vec<WholeLockCircle> = []
+    stuck: Vec<u64> = []
+    last: Vec<WholeLockRow>
+}
+
+priv struct WholeLockState {
+    rows: Vec<WholeLockRow>
+    locks: Vec<txn.LockEntries>
+}
+
+@derive(Copy)
+priv struct WholeLockTaken {
+    lock: u64
+    home: u64
+}
+
+priv struct WholeLockReplay {
+    state: WholeLockState
+    landed: Vec<u64>
+    taken: Vec<WholeLockTaken> = []
+    has_returned: Vec<bool>
+    problems: Vec<str> = []
+    reached: Vec<str> = []
+}
+
+priv fn tell_whole_lock_story(run: WholeRun, setup: WholeSetup, started: u64) -> WholeLockStory {
+    let (landed, rows) = run.world.with_mutex { mut w => (w.landings(), w.contents()) }
+    let stage = tell_stage_story(landed, run.stage, setup.stage, started)
+    if !(setup.theme is .Locks(.Anything)) { stage.left = whole_left_over(rows) }
+    let aways: Vec<WholeLockAway> = []
+    for home in 0..setup.stage.fates.len() {
+        let fate = setup.stage.fates[home]
+        if fate.paused_for > 0 { aways.push(WholeLockAway { home, from: fate.paused_at, back: fate.paused_at + fate.paused_for }) }
+    }
+    for cut in setup.cuts { aways.push(WholeLockAway { home: cut.home, from: cut.from, back: cut.to }) }
+    let last: Vec<WholeLockRow> = []
+    for at in 0..rows.len() {
+        if is_whole_lock_key(rows.key(at)) { last.push(WholeLockRow { key: rows.key(at).to_vec(), value: rows.value(at).to_vec() }) }
+    }
+    let held = run.locks.with_mutex { mut log => std.mem.replace<WholeLockLog>(mut log, WholeLockLog { writes: Map.new() }) }
+    let landings: Vec<WholeLockLanding> = []
+    for one in landed {
+        let .Some(writes) = held.writes.lookup(one.transaction) else { continue }
+        landings.push(WholeLockLanding { place: one.server, at: started + one.at_ns, writes })
+    }
+    WholeLockStory {
+        stage,
+        homes: setup.homes.clone(),
+        aways,
+        landings,
+        claims: held.claims.clone(),
+        circles: held.circles.clone(),
+        stuck: held.stuck.clone(),
+        last,
+    }
+}
+
+priv fn whole_lock_holder(home: u64, session: u64) -> storage.LockHolder {
+    storage.LockHolder { start_id: stage_start_id(home), session }
+}
+
+priv fn home_of_whole_holder(holder: storage.LockHolder) -> u64 { holder.start_id[15].to_u64() }
+
+priv fn whole_lock_value(rows: Vec<WholeLockRow>, key: [u8]) -> Option<Vec<u8>> {
+    for row in rows {
+        if std.bytes.eq(row.key, key) { return .Some(row.value.clone()) }
+    }
+    .None
+}
+
+priv fn whole_lock_entry(row: WholeLockRow) -> Option<storage.LockEntry> {
+    let entry = storage.read_lock_entry(row.key, row.value) catch {
+        types.Damaged { .. } => return .None,
+        storage.UnknownFormat { .. } => return .None,
+    }
+    .Some(entry)
+}
+
+priv fn whole_lock_of(key: [u8]) -> Option<u64> {
+    let name = storage.read_lock_name(key) catch { types.Damaged { .. } => return .None }
+    for lock in 0..WHOLE_LOCKS {
+        if name == whole_lock_name(lock) { return .Some(lock) }
+    }
+    .None
+}
+
+priv fn whole_lock_state(move rows: Vec<WholeLockRow>) -> WholeLockState {
+    let locks: Vec<txn.LockEntries> = []
+    for _ in 0..WHOLE_LOCKS { locks.push(txn.LockEntries {}) }
+    for row in rows {
+        let .Some(entry) = whole_lock_entry(row) else { continue }
+        let .Some(lock) = whole_lock_of(row.key) else { continue }
+        match entry {
+            .Owner(owner) => locks[lock].owners.push(owner),
+            .Waiter(waiter) => locks[lock].line.push(waiter),
+        }
+    }
+    WholeLockState { rows, locks }
+}
+
+priv fn whole_lock_state_after(before: WholeLockState, writes: Vec<WholeLockWrite>) -> WholeLockState {
+    let rows = before.rows.clone()
+    for write in writes {
+        rows.retain({ row => row.key != write.key })
+        if write.value is .Some(value) { rows.push(WholeLockRow { key: write.key.clone(), value: value.clone() }) }
+    }
+    rows.sort_by({ a, b => std.bytes.cmp(a.key, b.key) })
+    whole_lock_state(rows)
+}
+
+priv fn is_whole_holder_gone(state: WholeLockState, holder: storage.LockHolder, server: u16) -> bool {
+    txn.is_lock_server_gone(whole_lock_value(state.rows, storage.server_key(server)), holder)
+}
+
+priv fn whole_lock_claim_in(story: WholeLockStory, landing: WholeLockLanding) -> Option<u64> {
+    for write in landing.writes {
+        if !std.bytes.starts_with(write.key, WHOLE_LOCK_OWN) { continue }
+        let claim = whole_lock_number(write.value)
+        if claim < story.claims.len() { return .Some(claim) }
+    }
+    .None
+}
+
+priv fn judge_whole_lock_commit(story: WholeLockStory, landing: WholeLockLanding, mut r: WholeLockReplay) {
+    let .Some(claim) = whole_lock_claim_in(story, landing) else { return }
+    r.landed[claim] += 1
+    let made = story.claims[claim]
+    let holder = whole_lock_holder(made.home, made.session)
+    for hold in made.holds {
+        let owner = r.state.locks[hold.lock].owner(holder)
+        if owner is .Some(own) && txn.has_lock_mode(own.modes, hold.mode) { continue }
+        r.problems.push("claim $claim landed at ${landing.at} under lock ${hold.lock}, ${WHOLE_LOCK_NOT_ITS_OWN}")
+    }
+}
+
+priv fn judge_whole_lock_counts(landing: WholeLockLanding, mut r: WholeLockReplay) {
+    for write in landing.writes {
+        if !std.bytes.starts_with(write.key, WHOLE_LOCK_COUNT) { continue }
+        let before = whole_lock_number(whole_lock_value(r.state.rows, write.key))
+        let now = whole_lock_number(write.value)
+        if now == before + 1 { continue }
+        r.problems.push("the count $now that landed at ${landing.at} ${WHOLE_LOCK_MISCOUNTED}, $before")
+    }
+}
+
+priv fn judge_whole_lock_removal(
+    story: WholeLockStory,
+    landing: WholeLockLanding,
+    lock: u64,
+    holder: storage.LockHolder,
+    server: u16,
+    mut r: WholeLockReplay,
+) {
+    let home = home_of_whole_holder(holder)
+    let own_place = story.stage.fates.len() + holder.session
+    if landing.place == home || landing.place == own_place { return }
+    r.taken.push(WholeLockTaken { lock, home })
+    if is_whole_holder_gone(r.state, holder, server) { return }
+    r.problems.push(
+        "place ${landing.place} took lock $lock from session ${holder.session} at ${landing.at} ${WHOLE_LOCK_ROBBED}",
+    )
+}
+
+priv fn note_whole_lock_handover(
+    story: WholeLockStory,
+    landing: WholeLockLanding,
+    before: txn.LockEntries,
+    after: txn.LockEntries,
+    gone: storage.LockOwner,
+    mut r: WholeLockReplay,
+) {
+    let home = home_of_whole_holder(gone.holder)
+    let is_task = landing.place < story.stage.fates.len()
+    let is_dead = story.stage.fates[home].has_crash && landing.at >= story.stage.fates[home].ends_at
+    let has_heir = before.line.any({ waiter =>
+        home_of_whole_holder(waiter.holder) != home && after.owner(waiter.holder) is .Some(_)
+    })
+    if is_dead && has_heir { r.reached.push(WHOLE_LOCK_HEIR.clone()) }
+    if is_dead && is_task && landing.place != home && before.line.is_empty() { r.reached.push(WHOLE_LOCK_TIDIED.clone()) }
+    if landing.place == home && !is_whole_holder_gone(r.state, gone.holder, gone.server) {
+        r.reached.push(WHOLE_LOCK_FINISHED.clone())
+    }
+}
+
+priv fn judge_whole_lock_changes(story: WholeLockStory, landing: WholeLockLanding, after: WholeLockState, mut r: WholeLockReplay) {
+    for lock in 0..WHOLE_LOCKS {
+        let before = r.state.locks[lock].clone()
+        for owner in before.owners {
+            if after.locks[lock].owner(owner.holder) is .Some(_) { continue }
+            judge_whole_lock_removal(story, landing, lock, owner.holder, owner.server, mut r)
+            note_whole_lock_handover(story, landing, before, after.locks[lock], owner, mut r)
+        }
+        for waiter in before.line {
+            let is_let_in = after.locks[lock].owner(waiter.holder) is .Some(_)
+            if is_let_in || after.locks[lock].waiter(waiter.holder) is .Some(_) { continue }
+            judge_whole_lock_removal(story, landing, lock, waiter.holder, waiter.server, mut r)
+        }
+        let owners = after.locks[lock].owners.clone()
+        if owners.len() > 1 && owners.any({ owner => owner.modes.exclusive }) {
+            r.problems.push("after ${landing.at} lock $lock ${WHOLE_LOCK_SHARED_OUT}: $owners")
+        }
+    }
+}
+
+priv fn note_whole_lock_returns(story: WholeLockStory, now: u64, mut r: WholeLockReplay) {
+    for at in 0..story.aways.len() {
+        let away = story.aways[at]
+        if r.has_returned[at] || now < away.back { continue }
+        r.has_returned[at] = true
+        for one in r.taken.clone() {
+            let has_other = r.state.locks[one.lock].owners.any({ owner => home_of_whole_holder(owner.holder) != away.home })
+            if one.home == away.home && has_other { r.reached.push(WHOLE_LOCK_CAME_BACK.clone()) }
+        }
+    }
+}
+
+priv fn is_whole_doubt(told: WholeLockAnswer) -> bool { told is .SettledCommitted | .SettledNot | .Unresolved }
+
+priv fn judge_whole_lock_answers(story: WholeLockStory, mut r: WholeLockReplay) {
+    for claim in 0..story.claims.len() {
+        let made = story.claims[claim]
+        let landed = r.landed[claim]
+        let is_right = match made.told {
+            .Committed | .SettledCommitted => landed == 1,
+            .Nothing | .Refused | .LostLock | .SettledNot => landed == 0,
+            .Unresolved => landed <= 1,
+        }
+        if !is_right { r.problems.push("claim $claim ${WHOLE_LOCK_TOLD_WRONG}: ${made.told}, and it landed $landed times") }
+        if made.told is .LostLock { r.reached.push(WHOLE_LOCK_FENCED.clone()) }
+        if made.holds.is_empty() || !is_whole_doubt(made.told) { continue }
+        r.reached.push(if landed == 0 { WHOLE_LOCK_DOUBT_LOST.clone() } else { WHOLE_LOCK_DOUBT_LANDED.clone() })
+    }
+}
+
+priv fn is_lone_whole_circle(story: WholeLockStory, circle: WholeLockCircle) -> bool {
+    let home = story.homes[circle.session]
+    let is_wide = circle.members.any({ member => story.homes[member] != home })
+    let told = story.circles.count({ other => other.members.any({ member => circle.members.contains(member) }) })
+    is_wide && told == 1
+}
+
+priv fn judge_whole_lock_end(story: WholeLockStory, mut r: WholeLockReplay) {
+    for row in story.last {
+        if is_whole_lock_entry(row.key) { r.problems.push("the entry ${shown_key(row.key)} ${WHOLE_LOCK_STAYS}") }
+    }
+    for session in story.stuck { r.problems.push("session $session ${WHOLE_LOCK_WAITS_ON}") }
+    if r.state.rows != story.last { r.problems.push(WHOLE_LOCK_NOT_NOTED.clone()) }
+    judge_whole_lock_answers(story, mut r)
+    if story.circles.any({ circle => is_lone_whole_circle(story, circle) }) { r.reached.push(WHOLE_LOCK_ONE_CIRCLE.clone()) }
+}
+
+priv fn replay_whole_locks(story: WholeLockStory) -> WholeLockReplay {
+    let r = WholeLockReplay {
+        state: whole_lock_state([]),
+        landed: Vec.filled(story.claims.len(), 0u64),
+        has_returned: Vec.filled(story.aways.len(), false),
+    }
+    for landing in story.landings {
+        note_whole_lock_returns(story, landing.at, mut r)
+        let after = whole_lock_state_after(r.state, landing.writes)
+        judge_whole_lock_commit(story, landing, mut r)
+        judge_whole_lock_counts(landing, mut r)
+        judge_whole_lock_changes(story, landing, after, mut r)
+        r.state = after
+    }
+    judge_whole_lock_end(story, mut r)
+    let stage = stage_problem(story.stage)
+    if !stage.is_empty() { r.problems.push(stage) }
+    r
+}
+
+priv fn judge_whole_locks(story: WholeLockStory, goals: [str]) -> WholeEnd {
+    let replay = replay_whole_locks(story)
+    let end = WholeEnd { problems: replay.problems.clone(), missed: [], details: [] }
+    for goal in goals {
+        if !replay.reached.contains(goal) { end.missed.push("the run did not reach this: $goal") }
+    }
+    if end.problems.is_empty() && end.missed.is_empty() { return end }
+    for claim in 0..story.claims.len() { end.details.push("claim $claim: ${story.claims[claim]}") }
+    end.details.push("circles ${story.circles}, stuck ${story.stuck}, aways ${story.aways}")
+    end.details.push("troubles ${story.stage.troubles}")
+    for landing in story.landings { end.details.push("landing $landing") }
+    end
+}
+
+priv fn whole_lock_put(key: Vec<u8>, value: Vec<u8>) -> WholeLockWrite {
+    WholeLockWrite { key: key.clone(), value: .Some(value.clone()) }
+}
+
+priv fn whole_lock_gone(key: Vec<u8>) -> WholeLockWrite { WholeLockWrite { key: key.clone(), value: .None } }
+
+priv fn whole_lock_owner(home: u64, session: u64) -> WholeLockWrite {
+    let modes = storage.LockModes { exclusive: true }
+    whole_lock_put(
+        storage.lock_owner_key(whole_lock_name(0), whole_lock_holder(home, session)),
+        storage.lock_owner_value(home.to_u16() + 1, modes),
+    )
+}
+
+priv fn whole_lock_line(is_standing: bool) -> Vec<WholeLockWrite> {
+    let place = storage.LockPlace { class: 1, ticket: 1 }
+    let holder = whole_lock_holder(1, 1)
+    let line = storage.lock_waiter_key(whole_lock_name(0), place)
+    let wait = storage.lock_wait_key(holder)
+    if !is_standing { return [whole_lock_gone(line), whole_lock_gone(wait)] }
+    [
+        whole_lock_put(line, storage.lock_waiter_value(holder, 2, .Exclusive)),
+        whole_lock_put(wait, storage.lock_wait_value(whole_lock_name(0), place)),
+    ]
+}
+
+priv fn whole_lock_commit(claim: u64, session: u64) -> Vec<WholeLockWrite> {
+    [
+        whole_lock_put(whole_lock_own_key(session), std.bytes.of_str("$claim")),
+        whole_lock_put(whole_lock_count_key(0), std.bytes.of_str("${claim + 1}")),
+    ]
+}
+
+priv fn whole_lock_record(home: u64) -> WholeLockWrite {
+    whole_lock_put(storage.server_key(home.to_u16() + 1), storage.server_record_value(stage_start_id(home), 1))
+}
+
+priv fn whole_lock_landed(place: u64, at: u64, writes: Vec<WholeLockWrite>) -> WholeLockLanding {
+    WholeLockLanding { place, at, writes: writes.clone() }
+}
+
+priv fn settled_whole_lock_story(move story: WholeLockStory) -> WholeLockStory {
+    let state = whole_lock_state([])
+    for landing in story.landings { state = whole_lock_state_after(state, landing.writes) }
+    WholeLockStory { last: state.rows.clone(), ..story }
+}
+
+priv fn right_whole_lock_story() -> WholeLockStory {
+    let hold = whole_lock_hold(0, true)
+    let passed_on = whole_lock_line(false)
+    passed_on.push(whole_lock_gone(whole_lock_owner(0, 0).key))
+    passed_on.push(whole_lock_owner(1, 1))
+    settled_whole_lock_story(WholeLockStory {
+        stage: StageStory {
+            fates: [StageFate { starts_at: 0, ends_at: 100, has_crash: true }, StageFate { starts_at: 0, ends_at: 900 }],
+        },
+        homes: [0, 1, 1],
+        landings: [
+            whole_lock_landed(0, 1, [whole_lock_record(0)]), whole_lock_landed(1, 2, [whole_lock_record(1)]),
+            whole_lock_landed(2, 10, [whole_lock_owner(0, 0)]), whole_lock_landed(2, 20, whole_lock_commit(0, 0)),
+            whole_lock_landed(3, 30, whole_lock_line(true)),
+            whole_lock_landed(1, 200, [whole_lock_gone(storage.server_key(1))]), whole_lock_landed(1, 210, passed_on),
+            whole_lock_landed(3, 220, whole_lock_commit(1, 1)),
+            whole_lock_landed(3, 230, [whole_lock_gone(whole_lock_owner(1, 1).key)]),
+            whole_lock_landed(1, 902, [whole_lock_gone(storage.server_key(2))]),
+        ],
+        claims: [
+            WholeLockClaim { session: 0, home: 0, holds: [hold], told: .Committed },
+            WholeLockClaim { session: 1, home: 1, holds: [hold], told: .Committed },
+        ],
+        last: [],
+    })
+}
+
+priv fn check_whole_lock_judge(what: str, story: WholeLockStory, wanted: str) needs { std.test.Asserts } {
+    let problems = replay_whole_locks(story).problems.clone()
+    let is_right = if wanted.is_empty() { problems.is_empty() } else { problems.any({ problem => problem.contains(wanted) }) }
+    std.test.assert_msg(is_right, "$what: the judge said $problems, not '$wanted'")
+}
+
+priv fn check_whole_lock_reaches(what: str, story: WholeLockStory, wanted: [str]) needs { std.test.Asserts } {
+    let reached = replay_whole_locks(story).reached.clone()
+    for goal in [
+        WHOLE_LOCK_HEIR, WHOLE_LOCK_TIDIED, WHOLE_LOCK_FENCED, WHOLE_LOCK_CAME_BACK, WHOLE_LOCK_ONE_CIRCLE,
+        WHOLE_LOCK_DOUBT_LANDED, WHOLE_LOCK_DOUBT_LOST, WHOLE_LOCK_FINISHED,
+    ] {
+        let is_wanted = wanted.any({ one => one == goal })
+        std.test.assert_msg(reached.contains(goal) == is_wanted, "$what reached $reached")
+    }
+}
+
+test "the judge of the locks accepts a right story and sees that a lock went from a dead server to a waiter" {
+    check_whole_lock_judge("a right story", right_whole_lock_story(), "")
+    check_whole_lock_reaches("a right story", right_whole_lock_story(), [WHOLE_LOCK_HEIR])
+}
+
+test "the judge of the locks finds a commit that landed after its session had lost the lock" {
+    let story = right_whole_lock_story()
+    story.landings[3] = whole_lock_landed(3, 20, whole_lock_commit(1, 1))
+    story.landings[7] = whole_lock_landed(2, 220, whole_lock_commit(0, 0))
+    check_whole_lock_judge("commits in the wrong order", story, WHOLE_LOCK_NOT_ITS_OWN)
+    let bare = right_whole_lock_story()
+    let _ = bare.landings.try_remove(2)
+    check_whole_lock_judge("a commit without an entry", settled_whole_lock_story(move bare), WHOLE_LOCK_NOT_ITS_OWN)
+}
+
+test "the judge of the locks finds a lock that was taken from a server that was still there" {
+    let story = right_whole_lock_story()
+    let _ = story.landings.try_remove(5)
+    check_whole_lock_judge("a robbed server", settled_whole_lock_story(move story), WHOLE_LOCK_ROBBED)
+}
+
+test "the judge of the locks finds two owners that exclude each other" {
+    let story = right_whole_lock_story()
+    story.landings[6].writes.retain({ write => write.key != whole_lock_owner(0, 0).key })
+    check_whole_lock_judge("two owners", settled_whole_lock_story(move story), WHOLE_LOCK_SHARED_OUT)
+}
+
+test "the judge of the locks finds a lost count" {
+    let story = right_whole_lock_story()
+    story.landings[7].writes[1] = whole_lock_put(whole_lock_count_key(0), std.bytes.of_str("1"))
+    check_whole_lock_judge("a lost count", settled_whole_lock_story(move story), WHOLE_LOCK_MISCOUNTED)
+}
+
+test "the judge of the locks finds entries that stay, sessions that wait on and writes that nobody noted" {
+    let kept = right_whole_lock_story()
+    let _ = kept.landings.try_remove(8)
+    check_whole_lock_judge("a kept lock", settled_whole_lock_story(move kept), WHOLE_LOCK_STAYS)
+    let waiting = right_whole_lock_story()
+    waiting.stuck = [2]
+    check_whole_lock_judge("an endless wait", waiting, "session 2 still waits at the end")
+    let unnoted = right_whole_lock_story()
+    unnoted.last = []
+    check_whole_lock_judge("a write without a note", unnoted, WHOLE_LOCK_NOT_NOTED)
+}
+
+test "the judge of the locks finds answers that do not fit what landed" {
+    for told in [WholeLockAnswer.Nothing, WholeLockAnswer.Refused, WholeLockAnswer.LostLock, WholeLockAnswer.SettledNot] {
+        let story = right_whole_lock_story()
+        story.claims[1].told = told
+        check_whole_lock_judge("a landed commit that was told $told", story, WHOLE_LOCK_TOLD_WRONG)
+    }
+    for told in [WholeLockAnswer.Committed, WholeLockAnswer.SettledCommitted] {
+        let story = right_whole_lock_story()
+        story.claims.push(WholeLockClaim { session: 2, home: 1, holds: [], told })
+        check_whole_lock_judge("a lost commit that was told $told", story, WHOLE_LOCK_TOLD_WRONG)
+    }
+    let open = right_whole_lock_story()
+    open.claims[1].told = .Unresolved
+    check_whole_lock_judge("a commit whose end stayed unknown", open, "")
+}
+
+test "the judge of the locks sees commits with an unknown end and refused ones" {
+    let story = right_whole_lock_story()
+    let hold = whole_lock_hold(0, true)
+    story.claims[0].told = .SettledCommitted
+    check_whole_lock_reaches("a doubt that had landed", story, [WHOLE_LOCK_HEIR, WHOLE_LOCK_DOUBT_LANDED])
+    story.claims[0].told = .Committed
+    story.claims.push(WholeLockClaim { session: 2, home: 1, holds: [hold], told: .SettledNot })
+    check_whole_lock_reaches("a doubt that was lost", story, [WHOLE_LOCK_HEIR, WHOLE_LOCK_DOUBT_LOST])
+    story.claims[2].told = .LostLock
+    check_whole_lock_reaches("a refused commit", story, [WHOLE_LOCK_HEIR, WHOLE_LOCK_FENCED])
+}
+
+test "the judge of the locks sees who removed an entry, and why" {
+    let tidied = right_whole_lock_story()
+    tidied.landings[6].writes = [whole_lock_gone(whole_lock_owner(0, 0).key)]
+    let _ = tidied.landings.try_remove(4)
+    tidied.landings.truncate(6)
+    tidied.claims.truncate(1)
+    check_whole_lock_reaches("a tidied lock", tidied, [WHOLE_LOCK_TIDIED])
+    let finished = right_whole_lock_story()
+    finished.landings[8].place = 1
+    check_whole_lock_reaches("a release by the lock task", finished, [WHOLE_LOCK_HEIR, WHOLE_LOCK_FINISHED])
+}
+
+test "the judge of the locks sees a server that comes back too late, and a circle with one error" {
+    let back = right_whole_lock_story()
+    back.stage.fates[0] = StageFate { starts_at: 0, ends_at: 900, paused_at: 100, paused_for: 115 }
+    back.aways = [WholeLockAway { home: 0, from: 100, back: 215 }]
+    check_whole_lock_reaches("a server that came back", back, [WHOLE_LOCK_CAME_BACK])
+    back.aways[0].back = 235
+    check_whole_lock_reaches("a server that came back after the lock was free", back, [])
+    let circle = right_whole_lock_story()
+    circle.circles = [WholeLockCircle { session: 0, members: [0, 1] }]
+    check_whole_lock_reaches("a circle", circle, [WHOLE_LOCK_HEIR, WHOLE_LOCK_ONE_CIRCLE])
+    circle.circles.push(WholeLockCircle { session: 1, members: [1, 0] })
+    check_whole_lock_reaches("a circle with two errors", circle, [WHOLE_LOCK_HEIR])
+    circle.circles = [WholeLockCircle { session: 1, members: [1, 2] }]
+    check_whole_lock_reaches("a circle within one server", circle, [WHOLE_LOCK_HEIR])
+}
