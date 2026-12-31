@@ -772,7 +772,7 @@ testkit/out/testkit drivers --tenax testkit/out/tenax jdbc psycopg
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax).
 
-It takes a few minutes. The programs and their drivers are in the image `tenax-drivers:2`, so nothing is installed on your computer. After a change
+It takes a few minutes. The programs and their drivers are in the image `tenax-drivers:3`, so nothing is installed on your computer. After a change
 in `testkit/drivers/`, build the image again.
 
 | File in `testkit/out/drivers/` | Contents |
@@ -782,7 +782,9 @@ in `testkit/drivers/`, build the image again.
 
 Every program prints the same 25 sections: five about the login, then simple queries, several statements in one text, parameters, `NULL`, a statement
 that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, a table in text and binary form, savepoints,
-a transaction that lost its snapshot, isolation levels, application name, time zone, cancel, query timeout and a second connection. A program that
+a transaction that lost its snapshot, isolation levels, application name, time zone, cancel, query timeout and a second connection. The JDBC program
+prints one more section, `metadata`, for `DatabaseMetaData`: `getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`,
+`getExportedKeys`, `getMaxColumnsInIndex`, `getSchemas` and `getTypeInfo`. A program that
 leaves one out, prints one twice or empty, ends early or writes to standard error counts as failed, also if it does so against both servers.
 
 To run one program alone, against any server on this computer: `docker compose run --rm drivers /drivers/psql 127.0.0.1 15418`.
@@ -791,7 +793,7 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
-| JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
+| JDBC: the type of `pg_sleep`'s `void` column in `cancel` and `query timeout` | A query on `pg_type` | Milestone 5 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
 | psql: `\d` | Queries on the catalog | Milestone 5 |
 
