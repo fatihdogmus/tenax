@@ -150,10 +150,10 @@ For more seeds, use the command above with `pkg/server/whole/whole_simulation_te
 
 ### The simulation of constraints
 
-The files in `pkg/server/constraints/` run sessions on several servers that add, move and delete parents and children and change both columns of one `CHECK` rule, with faults and renewals. A plain model, written from PostgreSQL's rules, replays the landed transactions in the order of their landings.
+The files in `pkg/server/constraints/` run sessions on several servers that add, move and delete parents and children and change both columns of one `CHECK` rule, with faults and renewals. In some runs the foreign keys are deferrable, and the sessions also use `SET CONSTRAINTS`. A plain model, written from PostgreSQL's rules, replays the landed transactions in the order of their landings.
 
-* **It finds** an answer other than the model's, a stored row that breaks a constraint, a wrong report of a commit, and a `40001` although no committed transaction wrote a [key](transactions.md#foreign-keys) that the failed one may have relied on. Some tests drop or add a conflict range and require this to be found.
-* **What it cannot see:** one statement runs at a time, so two statements never read or check at the same moment, and only a fault makes a commit land late. Keys are single integer columns, and statements name rows by their primary key. It does not judge which of several broken rules is reported. `MATCH FULL`, deferred constraints, schema changes and the wire protocol are not in it.
+* **It finds** an answer other than the model's, a stored row that breaks a constraint, a wrong report of a commit, and a `40001` although no committed transaction wrote a [key](transactions.md#foreign-keys) that the failed one may have relied on. Some tests drop or add a conflict range, or build a mistake into the deferred checks, and require this to be found.
+* **What it cannot see:** one statement runs at a time, so two statements never read or check at the same moment, and only a fault makes a commit land late. Keys are single integer columns, and statements name rows by their primary key. It does not judge which of several broken rules is reported. A `40001` is excused by the keys of a deferred check from the statement that queued it, also if the check never runs. `MATCH FULL`, schema changes and the wire protocol are not in it.
 
 ## Comparison modes
 
