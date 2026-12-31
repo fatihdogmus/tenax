@@ -106,6 +106,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 * **`DISCARD PLANS`** checks its context and does nothing else because Tenax keeps no cached plans, so a kept statement with a literal whose reading depends on a setting, or like `'now'`, keeps its bound value.
 * **A JSON text** may nest at most 15,000 arrays and objects, and fails with PostgreSQL's `54001` beyond that. PostgreSQL's limit follows from `max_stack_depth`, and is slightly lower with its default.
+* **Temporary schemas** are not in `pg_namespace`, so `pg_is_other_temp_schema` is false for every schema.
 
 Not supported yet, and refused with `0A000`:
 
