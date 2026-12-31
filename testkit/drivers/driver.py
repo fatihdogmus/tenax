@@ -350,7 +350,86 @@ def commit(conn):
         conn.execute("SELECT 1/0")
     show(conn.execute("COMMIT"))
     show_transaction(conn)
+    with planned_failure():
+        conn.execute("SELECT 1/0")
+    show_transaction(conn)
+    trace = start_trace(conn)
+    conn.rollback()
+    end_trace(conn, trace)
+    show_transaction(conn)
+    show(conn.execute("SELECT 1 AS after_autocommit_rollback"))
     conn.autocommit = False
+    rollback_cases(conn)
+
+
+def rollback_cases(conn):
+    forget("psycopg_rollback")
+    show(conn.execute("CREATE TABLE psycopg_rollback (id int4 PRIMARY KEY, label text)"))
+    conn.commit()
+
+    show(conn.execute("INSERT INTO psycopg_rollback VALUES (1, 'undone')"))
+    show_transaction(conn)
+    conn.rollback()
+    show_transaction(conn)
+    show(conn.execute("SELECT id, label FROM psycopg_rollback ORDER BY id"))
+    conn.commit()
+
+    show(conn.execute("INSERT INTO psycopg_rollback VALUES (2, 'undone after error')"))
+    with planned_failure():
+        conn.execute("SELECT 1/0")
+    show_transaction(conn)
+    conn.rollback()
+    show_transaction(conn)
+    show(conn.execute("SELECT id, label FROM psycopg_rollback ORDER BY id"))
+    conn.commit()
+
+    with planned_failure():
+        with plain_login() as failing:
+            show(failing.execute("INSERT INTO psycopg_rollback VALUES (3, 'undone by with')"))
+            show_transaction(failing)
+            failing.execute("SELECT 1/0")
+    print(f"closed {failing.closed}")
+    show(conn.execute("SELECT id, label FROM psycopg_rollback ORDER BY id"))
+    conn.commit()
+
+    try:
+        with plain_login() as aborted:
+            show(aborted.execute("INSERT INTO psycopg_rollback VALUES (4, 'undone by python error')"))
+            show_transaction(aborted)
+            raise RuntimeError("stop")
+    except RuntimeError as error:
+        print(f"python error {error}")
+    print(f"closed {aborted.closed}")
+    show(conn.execute("SELECT id, label FROM psycopg_rollback ORDER BY id"))
+    conn.commit()
+
+    prepared = login()
+    trace = start_trace(prepared)
+    show(prepared.execute("SELECT %s::int4 + 1 AS n", (1,), prepare=True))
+    prepared.rollback()
+    show_transaction(prepared)
+    show(prepared.execute("SELECT %s::int4 + 1 AS n", (2,), prepare=True))
+    prepared.commit()
+    end_trace(prepared, trace)
+    prepared.close()
+
+    with conn.cursor("c1") as cursor:
+        cursor.execute("VALUES (1), (2)")
+        show_columns(cursor)
+        show_row(cursor.fetchone())
+        show_transaction(conn)
+        conn.rollback()
+        show_transaction(conn)
+    show(conn.execute("SELECT 1 AS after_cursor_rollback"))
+    conn.commit()
+    with conn.cursor("c1") as cursor:
+        cursor.execute("SELECT 2 AS reused_cursor")
+        show_columns(cursor)
+        show_row(cursor.fetchone())
+        conn.commit()
+
+    show(conn.execute("DROP TABLE psycopg_rollback"))
+    conn.commit()
 
 
 TABLE_ROWS = (
