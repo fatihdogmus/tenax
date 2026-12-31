@@ -293,7 +293,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | What counts | How much |
 |---|---|
 | Parsing a text | An upper bound, reserved before the parser sees the text. It follows the number of words and signs, not the length: a list like `a,a,a,...` counts about 400 times its text, a long constant only a few times. |
-| A JSON text when it is checked or built | For `json` its text. For `jsonb` the stored value while it grows, which is about its text, or three times that when the first room was too small. If an object has a key twice or its keys not in the stored order, the value is held twice while it is built again, plus about 20 bytes for each key of the objects open at once |
+| A JSON text or an array when it is checked, built or written | For `json` its text. For `jsonb` the stored value while it grows, which is about its text, or three times that when the first room was too small. If an object has a key twice or its keys not in the stored order, the value is held twice while it is built again, plus about 20 bytes for each key of the objects open at once. An array holds its stored form while it grows, and its printed text or binary form while it is written |
 | The statement while it runs, and as long as it is prepared | The same amount. |
 | A portal | Half of that, its parameters, and the rows that it has read and not sent |
 | A running or paused statement | The rows it has made, and all that its [operators](execution.md#executor) hold, such as a sort, and the answers in its [read queue](execution.md#the-read-queue), also those that are still on their way |
