@@ -28,7 +28,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | P | A throwaway slice from `psql` to FoundationDB that answers the riskiest questions | Done ([old text](https://github.com/tenax-db/tenax/blob/3289b66/docs/PLAN.md#phase-0-prototype)) |
 | **Phase 1: MVP** | **Passes all of Tier A. Needs nothing of Tier B except what [`test_setup`](../audit/tier-a-dependencies.md#what-test_setup-needs) and real applications need** | |
 | 0 | Workspace, regression runner, audit of the tests | Done ([old text](https://github.com/tenax-db/tenax/blob/3289b66/docs/PLAN.md#milestone-0-workspace-oracle-harness--dependency-audit)) |
-| [1](milestone-1.md) | Wire protocol, sessions, the server | Done, except one criterion that needs Milestone 5 |
+| [1](milestone-1.md) | Wire protocol, sessions, the server | Done |
 | [2](milestone-2.md) | Storage, transactions, catalog, simulation of several servers | Done |
 | [**3**](milestone-3.md) | **Core SQL** | |
 | [3.1](milestone-3.1.md) | One table: create, write, read, change, delete | Done |
@@ -42,7 +42,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [**5**](milestone-5.md) | **A relational database** | |
 | [5.1](milestone-5.1.md) | Indexes, `UNIQUE`, `ON CONFLICT` | Done |
 | [5.2](milestone-5.2.md) | Joins, grouping, subqueries, `WITH` | |
-| [5.3](milestone-5.3.md) | `CHECK` and foreign keys, also deferred ones | |
+| [5.3](milestone-5.3.md) | `CHECK` and foreign keys, also deferred ones | Done |
 | [5.4](milestone-5.4.md) | Sequences, views, prepared statements | Done |
 | [5.5](milestone-5.5.md) | What applications need: some of arrays, stored JSON, driver metadata, advisory locks | |
 | [5.6](milestone-5.6.md) | Recorded applications and the main benchmarks | |
