@@ -4,6 +4,7 @@ priv struct DetachedCheck {
     table: u32
     name: str
     text: str
+    comment: Option<str> = .None
 }
 
 priv struct Detached {
@@ -21,12 +22,15 @@ priv struct DetachedIndex {
     is_primary: bool
     is_constraint: bool
     key: Vec<u16>
+    comment: Option<str> = .None
+    constraint_comment: Option<str> = .None
 }
 
 priv struct DetachedForeignKey {
     child: u32
     key: catalog.ForeignKey
     parent_index: str
+    comment: Option<str> = .None
 }
 
 priv struct PlannedType {
@@ -359,13 +363,16 @@ priv fn run_type_pass(
 }
 
 priv fn detach_checks(
+    mut lent: SessionTransaction,
     relation: catalog.Relation,
     target: u32,
     name: str,
     mut detached: Detached,
-) needs { parser_ffi.SqlParser, Databases, types.Zones } fails { wire.Report } {
+) needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report } {
     let check_names = binder.checks_using_column(relation.checks, name)
     if check_names.is_empty() { return }
+    let temporary = lent.held.is_temporary_schema(relation.schema)
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     for check_name in check_names {
@@ -383,7 +390,10 @@ priv fn detach_checks(
             .Ok(found) => found,
             .Err(report) => fail report,
         }
-        detached.checks.push(DetachedCheck { table: target, name: check_name.clone(), text })
+        let comment = lent.held.stored_description(
+            mut lent.t, check.oid, catalog.PG_CONSTRAINT, 0, temporary,
+        ) catch { error => fail store_report(error) }
+        detached.checks.push(DetachedCheck { table: target, name: check_name.clone(), text, comment })
     }
 }
 
@@ -402,7 +412,7 @@ priv fn detach_from_column(
 {
     let relation = current_relation(mut lent, target)?
     let .Some(column) = live_named(relation, name) else { return }
-    detach_checks(relation, target, name, mut detached)?
+    detach_checks(mut lent, relation, target, name, mut detached)?
     let indexes: Vec<plan.FoundIndex> = []
     for index in current_indexes(mut lent, target)? {
         if binder.is_rebuilt_for(index, column.number, name)? { indexes.push(index.clone()) }
@@ -455,10 +465,14 @@ priv fn detach_foreign_key(
     for index in current_indexes(mut lent, key.parent)? {
         if index.oid == key.parent_index { parent_index = index.name.clone() }
     }
+    let temporary = lent.held.is_temporary_schema(relation.schema)
+    let comment = lent.held.stored_description(
+        mut lent.t, oid, catalog.PG_CONSTRAINT, 0, temporary,
+    ) catch { error => fail store_report(error) }
     let _ = lent.held.drop_foreign_key(mut lent.t, command, child, key.name) catch {
         error => fail change_report(error),
     }
-    detached.foreign_keys.push(DetachedForeignKey { child, key, parent_index })
+    detached.foreign_keys.push(DetachedForeignKey { child, key, parent_index, comment })
 }
 
 priv fn shown_index_definition(
@@ -515,7 +529,24 @@ priv fn detach_index(
         .Ok(found) => found,
         .Err(report) => fail report,
     }
-    let reloptions = current_relation(mut lent, index.oid)?.reloptions.clone()
+    let old_index = current_relation(mut lent, index.oid)?
+    let reloptions = old_index.reloptions.clone()
+    let temporary = lent.held.is_temporary_schema(old_index.schema)
+    let comment = lent.held.stored_description(
+        mut lent.t, index.oid, catalog.PG_CLASS, 0, temporary,
+    ) catch { error => fail store_report(error) }
+    let constraint_comment: Option<str> = match old_index.body {
+        .Index { constraint, .. } => {
+            if constraint == 0 {
+                .None
+            } else {
+                lent.held.stored_description(
+                    mut lent.t, constraint, catalog.PG_CONSTRAINT, 0, temporary,
+                ) catch { error => fail store_report(error) }
+            }
+        },
+        _ => .None,
+    }
     let key: Vec<u16> = []
     if holds_the_key {
         for part in index.layout.parts {
@@ -538,6 +569,8 @@ priv fn detach_index(
         is_primary: index.is_primary,
         is_constraint: index.is_constraint,
         key,
+        comment,
+        constraint_comment,
     })
 }
 
@@ -613,6 +646,18 @@ priv fn restore_check(
         ..check.clone()
     }
     lent.held.add_check(mut lent.t, oids, command, table, rebound) catch { error => fail change_report(error) }
+    if detached.comment is .Some(text) {
+        let after = current_relation(mut lent, table)?
+        let .Some(added) = find_check(after, detached.name) else {
+            fail server_error(
+                "XX001", "the check constraint \"${detached.name}\" of relation \"${after.name}\" is missing"
+            )
+        }
+        let temporary = lent.held.is_temporary_schema(after.schema)
+        lent.held.set_description(
+            mut lent.t, command, added.oid, catalog.PG_CONSTRAINT, 0, .Some(text.clone()), temporary,
+        ) catch { error => fail change_report(error) }
+    }
 }
 
 priv fn bind_restored_index(
@@ -672,13 +717,40 @@ priv fn create_restored_index(
     }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    if !detached.is_primary {
+    let created: u32 = if !detached.is_primary {
         add_altered_index(mut b, mut lent, oids, command, table, index, mut pending)?
-        return
+    } else {
+        let made = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+        if !detached.key.is_empty() {
+            key_altered_rows(mut b, mut lent, command, found, detached.table, detached.key, .Some(made), mut pending)?
+        }
+        made
     }
-    let created = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
-    if !detached.key.is_empty() {
-        key_altered_rows(mut b, mut lent, command, found, detached.table, detached.key, .Some(created), mut pending)?
+    restore_index_comments(mut lent, command, table.is_temporary, created, detached)?
+}
+
+priv fn restore_index_comments(
+    mut lent: SessionTransaction,
+    command: u32,
+    is_temporary: bool,
+    index_oid: u32,
+    detached: DetachedIndex,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    if detached.comment is .Some(text) {
+        lent.held.set_description(
+            mut lent.t, command, index_oid, catalog.PG_CLASS, 0, .Some(text.clone()), is_temporary,
+        ) catch { error => fail change_report(error) }
+    }
+    if detached.constraint_comment is .Some(text) {
+        let relation = current_relation(mut lent, index_oid)?
+        match relation.body {
+            .Index { constraint, .. } => if constraint != 0 {
+                lent.held.set_description(
+                    mut lent.t, command, constraint, catalog.PG_CONSTRAINT, 0, .Some(text.clone()), is_temporary,
+                ) catch { error => fail change_report(error) }
+            },
+            _ => (),
+        }
     }
 }
 
@@ -718,6 +790,11 @@ priv fn restore_foreign_key(
     defer catalog.OidSource.release(move oids)
     let oid = lent.held.add_foreign_key(mut lent.t, oids, command, detached.child, wanted) catch {
         error => fail change_report(error),
+    }
+    if detached.comment is .Some(text) {
+        lent.held.set_description(
+            mut lent.t, command, oid, catalog.PG_CONSTRAINT, 0, .Some(text.clone()), child.is_temporary,
+        ) catch { error => fail change_report(error) }
     }
     if detached.key.is_validated { pending.add_foreign_key(detached.child, oid) }
 }

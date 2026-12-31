@@ -109,6 +109,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **`DISCARD PLANS`** checks its context and does nothing else because Tenax keeps no cached plans, so a kept statement with a literal whose reading depends on a setting, or like `'now'`, keeps its bound value.
 * **A JSON text** may nest at most 15,000 arrays and objects, and fails with PostgreSQL's `54001` beyond that. PostgreSQL's limit follows from `max_stack_depth`, and is slightly lower with its default.
 * **Temporary schemas** are not in `pg_namespace`, so `pg_is_other_temp_schema` is false for every schema.
+* **Built-in descriptions** are missing: `pg_description` has no rows for PostgreSQL's own objects, so `obj_description('pg_class'::regclass)` is NULL.
 * **The views of `information_schema`** show every object, whatever the user may do with it, until privileges exist. Their columns have base types instead of the domains of `information_schema`, until domains exist ([Milestone 11.1](plan/milestone-11.1.md)). A database has the built-in views of the version that created it: later ones are missing there.
 * **Built-in views and the schema `information_schema`** cannot be dropped. PostgreSQL allows it to superusers.
 
