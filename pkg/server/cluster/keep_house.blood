@@ -1,5 +1,7 @@
 namespace server
 
+priv const SERVER_START_BYTES: u64 = 17
+
 priv struct SeenServer {
     value: Vec<u8>
     since: u64
@@ -8,6 +10,12 @@ priv struct SeenServer {
 priv struct ServerWatch {
     seen: Map<u16, SeenServer>
     looked_at: u64 = 0
+    has_lost_one: bool = false
+}
+
+priv struct LockTidying {
+    at: Option<u64> = Option.None
+    from: Option<Vec<u8>> = Option.None
 }
 
 pub fn keep_house(sizes: ClusterSizes, gate: FormatGate, markers: txn.Settings, stop: std.sync.WaitFlag)
@@ -15,6 +23,7 @@ pub fn keep_house(sizes: ClusterSizes, gate: FormatGate, markers: txn.Settings, 
 {
     if !gate.wait_for_start(sizes, stop) { return }
     let watch = ServerWatch { seen: Map.new() }
+    let tidying = LockTidying {}
     let look_at = std.sys.Clock.now()
     let sweep_at = look_at + (std.rand.below(std.rand.Bound(sizes.sweep_every)) ?? sizes.sweep_every)
     while !stop.is_set() && !gate.is_refused() {
@@ -22,13 +31,37 @@ pub fn keep_house(sizes: ClusterSizes, gate: FormatGate, markers: txn.Settings, 
         if now >= look_at {
             look_at = now + sizes.look_for_dead_every
             remove_dead_servers(sizes, gate, mut watch)
+            if std.mem.replace(mut watch.has_lost_one, false) { begin_tidying(mut tidying, sizes, now) }
         }
         if now >= sweep_at && !gate.is_refused() {
             sweep_at = now + sizes.sweep_every
             sweep_old_markers(gate, markers)
         }
+        if tidying.at is .Some(due) && now >= due && !gate.is_refused() { tidy_page(mut tidying, sizes, gate, markers) }
         let next = std.num.min(look_at, sweep_at)
+        if tidying.at is .Some(due) { next = std.num.min(next, due) }
         let _ = stop.wait_timeout(std.u64.saturating_sub(next, std.sys.Clock.now()))
+    }
+}
+
+priv fn begin_tidying(mut t: LockTidying, sizes: ClusterSizes, now: u64) needs { std.sys.Random } {
+    t.from = .None
+    if t.at is .Some(_) { return }
+    t.at = .Some(now + (std.rand.below(std.rand.Bound(sizes.tidy_locks_within)) ?? sizes.tidy_locks_within))
+}
+
+priv fn tidy_page(mut t: LockTidying, sizes: ClusterSizes, gate: FormatGate, markers: txn.Settings)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock }
+{
+    let once = txn.Settings { patience_ms: 0, ..markers.clone() }
+    let tidied = try txn.tidy_locks(t.from, once)
+    t.at = .Some(std.sys.Clock.now() + sizes.tidy_next_locks_after)
+    match move tidied {
+        .Ok(next) => {
+            if next is .None { t.at = .None }
+            t.from = next
+        },
+        .Err(error) => tell_txn_error(gate, .Locks, error),
     }
 }
 
@@ -53,9 +86,10 @@ priv fn look_for_dead(sizes: ClusterSizes, mut watch: ServerWatch) -> Vec<Server
     fails { storage.KvError }
 {
     let begun = std.sys.Clock.now()
-    if begun - watch.looked_at > sizes.longest_gap_between_looks { watch.seen = Map.new() }
     let records = read_server_records(sizes)?
     let answered = std.sys.Clock.now()
+    if watch.misses_one_in(records) { watch.has_lost_one = true }
+    if begun - watch.looked_at > sizes.longest_gap_between_looks { watch.seen = Map.new() }
     let seen: Map<u16, SeenServer> = Map.new()
     let dead: Vec<ServerRecord> = []
     for record in move records {
@@ -68,17 +102,23 @@ priv fn look_for_dead(sizes: ClusterSizes, mut watch: ServerWatch) -> Vec<Server
     dead
 }
 
+priv fn ServerWatch.misses_one_in(watch: ServerWatch, records: Vec<ServerRecord>) -> bool {
+    let still_there: u64 = 0
+    for record in records {
+        if watch.seen.get_view(record.number) is .Some(before) && is_of_same_start(before.value, record.value) { still_there += 1 }
+    }
+    still_there < watch.seen.len()
+}
+
+priv fn is_of_same_start(before: [u8], now: [u8]) -> bool {
+    std.bytes.starts_with(now, before[0..std.num.min(before.len(), SERVER_START_BYTES)])
+}
+
 priv fn seen_since(watch: ServerWatch, record: ServerRecord) -> Option<u64> {
     let .Some(before) = watch.seen.get_view(record.number) else { return .None }
     if std.bytes.eq(before.value, record.value) { .Some(before.since) } else { .None }
 }
 
 priv fn sweep_old_markers(gate: FormatGate, markers: txn.Settings) needs { storage.KvStore, ClusterTold, std.sys.Clock } {
-    if (try txn.sweep_markers(markers)) is .Err(error) {
-        match error {
-            .UnknownFormat(found) => gate.refuse(found.version),
-            .Store(failed) => tell_cluster_trouble(.Markers, failed),
-            other => ClusterTold.tell(.Trouble { work: .Markers, problem: "$other" }),
-        }
-    }
+    if (try txn.sweep_markers(markers)) is .Err(error) { tell_txn_error(gate, .Markers, error) }
 }

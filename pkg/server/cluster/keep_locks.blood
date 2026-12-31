@@ -1,0 +1,310 @@
+namespace server
+
+priv const NO_LOCK_WATCH: u64 = 0
+
+@derive(Copy, Eq, Show)
+pub enum LockTurn { GoOn, Idle, Over }
+
+@derive(Copy, Eq, Show)
+priv enum LockDuty {
+    Watch
+    Look(u64)
+    Search(u64)
+    Tell(u64)
+    Release
+}
+
+@derive(Copy, Eq, Show)
+priv struct DueLockDuty {
+    at: u64
+    duty: LockDuty
+}
+
+priv struct KeptLockWait {
+    watch: LockWatch
+    tag: u64
+    watch_at: Option<u64>
+    look_at: u64
+    search_at: u64
+    left_for: Vec<txn.LockLink>
+    end: Option<txn.LockWaitEnd>
+}
+
+pub struct LockKeeper {
+    priv sizes: ClusterSizes
+    priv settings: txn.Settings
+    priv waits: Vec<KeptLockWait>
+    priv left: Vec<txn.LeftLock>
+    priv release_at: u64
+    priv last_tag: u64
+    priv closes_at: Option<u64>
+}
+
+pub fn keep_locks(sizes: ClusterSizes, gate: FormatGate, desk: LockDesk)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let keeper = LockKeeper.new(sizes)
+    let watchers = Vec.new_linear<storage.Watcher>()
+    while !gate.is_refused() {
+        match keeper.take_turn(gate, desk, mut watchers) {
+            .GoOn => (),
+            .Idle => desk.wait(),
+            .Over => break,
+        }
+    }
+    for watcher in move watchers { storage.KvStore.close_watcher(move watcher) }
+}
+
+pub fn LockKeeper.new(sizes: ClusterSizes) -> LockKeeper {
+    LockKeeper {
+        sizes: sizes.clone(),
+        settings: txn.Settings { store_timeout_ms: sizes.store_timeout_ms, patience_ms: 0, ..txn.Settings {} },
+        waits: [],
+        left: [],
+        release_at: 0,
+        last_tag: NO_LOCK_WATCH,
+        closes_at: .None,
+    }
+}
+
+pub fn LockKeeper.take_turn(mut k: LockKeeper, gate: FormatGate, desk: LockDesk, mut watchers: Vec<storage.Watcher>) -> LockTurn
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    k.take_errands(desk)
+    if k.closes_at is .Some(end) && (k.left.is_empty() || std.sys.Clock.now() >= end) { return .Over }
+    if k.waits.is_empty() { close_lock_watcher(mut watchers) } else if !watchers.is_empty() { k.take_changes(watchers[0]) }
+    let .Some(next) = k.next_duty() else { return .Idle }
+    let now = std.sys.Clock.now()
+    if next.at > now {
+        k.rest(next.at - now, watchers)
+    } else {
+        k.do_duty(gate, desk, mut watchers, next.duty)
+    }
+    .GoOn
+}
+
+priv fn roughly_after(now: u64, time: u64) -> u64 needs { std.sys.Random } {
+    now + time + (std.rand.below(std.rand.Bound(time / 4 + 1)) ?? 0)
+}
+
+priv fn close_lock_watcher(mut watchers: Vec<storage.Watcher>) needs { storage.KvStore } {
+    let old = watchers.try_remove(0)
+    if move old is .Some(watcher) { storage.KvStore.close_watcher(move watcher) }
+}
+
+priv fn LockKeeper.take_errands(mut k: LockKeeper, desk: LockDesk) needs { std.sys.Clock, std.sys.Random } {
+    let LockErrands { begun, left, is_closed } = desk.take_errands()
+    let now = std.sys.Clock.now()
+    for watch in move begun {
+        if k.waits.any({ wait => wait.watch.client == watch.client && wait.watch.number == watch.number }) { continue }
+        let search_at = std.u64.saturating_add(watch.since, watch.deadlock_timeout)
+        let look_at = roughly_after(now, k.sizes.look_at_lock_waits_every)
+        k.waits.push(KeptLockWait { watch, tag: NO_LOCK_WATCH, watch_at: .Some(now), look_at, search_at, left_for: [], end: .None })
+    }
+    for lock in left { k.left.push(lock) }
+    k.waits.retain({ wait => desk.is_awaited(wait.watch.client, wait.watch.number) })
+    if is_closed && k.closes_at is .None { k.closes_at = .Some(now + k.sizes.give_up_for) }
+}
+
+priv fn LockKeeper.take_changes(mut k: LockKeeper, watcher: storage.Watcher)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    while storage.KvStore.wait_change(watcher, 0) is .Some(change) { k.note_change(change) }
+}
+
+priv fn LockKeeper.note_change(mut k: LockKeeper, change: storage.Change) needs { ClusterTold, std.sys.Clock, std.sys.Random } {
+    let .Some(at) = k.waits.find_index({ wait => wait.tag == change.tag }) else { return }
+    k.waits[at].tag = NO_LOCK_WATCH
+    if k.waits[at].end is .Some(_) { return }
+    let now = std.sys.Clock.now()
+    if change.error is .Some(error) {
+        tell_cluster_trouble(.Locks, error)
+        k.waits[at].watch_at = .Some(roughly_after(now, k.sizes.look_at_lock_waits_every))
+    } else {
+        k.waits[at].look_at = now
+    }
+}
+
+priv fn LockKeeper.next_duty(k: LockKeeper) -> Option<DueLockDuty> {
+    let first: Option<DueLockDuty> = .None
+    if !k.left.is_empty() { first = .Some(DueLockDuty { at: k.release_at, duty: .Release }) }
+    for at in 0..k.waits.len() {
+        let own = next_duty_of_wait(k.waits[at], at)
+        if first is .Some(earlier) && earlier.at <= own.at { continue }
+        first = .Some(own)
+    }
+    first
+}
+
+priv fn next_duty_of_wait(wait: KeptLockWait, at: u64) -> DueLockDuty {
+    if wait.end is .Some(_) { return DueLockDuty { at: wait.look_at, duty: .Tell(at) } }
+    if wait.watch_at is .Some(due) && due <= wait.look_at && due <= wait.search_at { return DueLockDuty { at: due, duty: .Watch } }
+    if wait.search_at < wait.look_at {
+        DueLockDuty { at: wait.search_at, duty: .Search(at) }
+    } else {
+        DueLockDuty { at: wait.look_at, duty: .Look(at) }
+    }
+}
+
+priv fn LockKeeper.rest(mut k: LockKeeper, time: u64, watchers: Vec<storage.Watcher>)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let most = std.num.min(time, k.sizes.look_for_new_lock_waits_every)
+    if watchers.is_empty() { return std.sys.Clock.sleep(std.time.nanos(most)) }
+    let rest_ms = std.num.max(most / MILLISECOND, 1).to_u32()
+    if storage.KvStore.wait_change(watchers[0], rest_ms) is .Some(change) { k.note_change(change) }
+}
+
+priv fn LockKeeper.do_duty(mut k: LockKeeper, gate: FormatGate, desk: LockDesk, mut watchers: Vec<storage.Watcher>, duty: LockDuty)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    match duty {
+        .Watch => k.watch_waits(gate, mut watchers),
+        .Look(at) => k.look(gate, desk, at),
+        .Search(at) => k.search(gate, desk, at),
+        .Tell(at) => k.tell(desk, at),
+        .Release => k.release(gate),
+    }
+}
+
+priv fn LockKeeper.time_after_error(k: LockKeeper, gate: FormatGate, error: txn.Error) -> u64 needs { ClusterTold, std.sys.Clock } {
+    tell_txn_error(gate, .Locks, error)
+    std.sys.Clock.now() + (if error is .Store(_) { k.sizes.retry_pause } else { k.sizes.look_at_lock_waits_every })
+}
+
+priv fn LockKeeper.look(mut k: LockKeeper, gate: FormatGate, desk: LockDesk, at: u64)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let watch = k.waits[at].watch.clone()
+    if !desk.is_awaited(watch.client, watch.number) { return }
+    match (try txn.look_at_lock(watch.seat, watch.name, watch.mode, watch.held, k.settings)) {
+        .Ok(.Granted) => k.end_wait(desk, at, .Granted),
+        .Ok(.Lost) => {
+            if k.waits[at].left_for.is_empty() { k.end_wait(desk, at, .Lost) } else { k.waits[at].search_at = 0 }
+        },
+        .Ok(.Waits) => {
+            let now = std.sys.Clock.now()
+            k.waits[at].look_at = roughly_after(now, k.sizes.look_at_lock_waits_every)
+            if k.waits[at].tag == NO_LOCK_WATCH && k.waits[at].watch_at is .None { k.waits[at].watch_at = .Some(now) }
+        },
+        .Err(error) => { k.waits[at].look_at = k.time_after_error(gate, error) },
+    }
+}
+
+priv fn LockKeeper.search(mut k: LockKeeper, gate: FormatGate, desk: LockDesk, at: u64)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let watch = k.waits[at].watch.clone()
+    if !desk.is_awaited(watch.client, watch.number) { return }
+    let left_for = std.mem.take(mut k.waits[at].left_for)
+    let found = try txn.search_lock_circle(watch.seat, watch.name, watch.mode, watch.held, mut left_for, k.settings)
+    k.waits[at].left_for = left_for
+    match move found {
+        .Ok(.NoCircle) => {
+            k.waits[at].search_at = roughly_after(std.sys.Clock.now(), k.sizes.search_lock_circles_every)
+        },
+        .Ok(.Granted) => k.end_wait(desk, at, .Granted),
+        .Ok(.Lost) => k.end_wait(desk, at, .Lost),
+        .Ok(.Deadlock { circle }) => k.end_wait(desk, at, .Deadlock { circle }),
+        .Err(error) => { k.waits[at].search_at = k.time_after_error(gate, error) },
+    }
+}
+
+priv fn LockKeeper.end_wait(mut k: LockKeeper, desk: LockDesk, at: u64, move end: txn.LockWaitEnd)
+    needs { ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    k.waits[at].end = .Some(end)
+    k.tell(desk, at)
+}
+
+priv fn LockKeeper.tell(mut k: LockKeeper, desk: LockDesk, at: u64) needs { ClusterTold, std.sys.Clock, std.sys.Random } {
+    let client = k.waits[at].watch.client
+    let number = k.waits[at].watch.number
+    if !desk.is_awaited(client, number) { return }
+    if k.waits[at].end is .Some(end) { ClusterTold.tell(.LockWaitEnded { client, number, end: end.clone() }) }
+    k.waits[at].look_at = roughly_after(std.sys.Clock.now(), k.sizes.look_at_lock_waits_every)
+}
+
+priv fn LockKeeper.watch_waits(mut k: LockKeeper, gate: FormatGate, mut watchers: Vec<storage.Watcher>)
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+{
+    let now = std.sys.Clock.now()
+    let fresh: Vec<u64> = []
+    let keys: Vec<Vec<u8>> = []
+    for at in 0..k.waits.len() {
+        let is_due = k.waits[at].end is .None && k.waits[at].watch_at is .Some(due) && due <= now
+        if !is_due || fresh.len() == k.sizes.lock_waits_watched_at_once { continue }
+        fresh.push(at)
+        keys.push(storage.lock_wait_key(k.waits[at].watch.seat.holder))
+    }
+    let first_tag = k.last_tag + 1
+    k.last_tag += keys.len()
+    match (try set_lock_watches(k.sizes, mut watchers, first_tag, keys)) {
+        .Ok(stands) => {
+            for place in 0..fresh.len() {
+                let at = fresh[place]
+                k.waits[at].watch_at = .None
+                if stands[place] { k.waits[at].tag = first_tag + place } else { k.waits[at].look_at = now }
+            }
+        },
+        .Err(error) => {
+            tell_cluster_error(gate, .Locks, error)
+            for at in fresh { k.waits[at].watch_at = .Some(roughly_after(now, k.sizes.look_at_lock_waits_every)) }
+        },
+    }
+}
+
+priv fn set_lock_watches(sizes: ClusterSizes, mut watchers: Vec<storage.Watcher>, first_tag: u64, keys: Vec<Vec<u8>>) -> Vec<bool>
+    needs { storage.KvStore }
+    fails { ClusterError }
+{
+    if watchers.is_empty() {
+        match (try storage.KvStore.open_watcher()) {
+            .Ok(opened) => watchers.push_linear(move opened),
+            .Err(error) => fail ClusterError.Store(error),
+        }
+    }
+    let tx = begin_cluster(sizes)?
+    match (try watch_who_stands(tx, watchers[0], first_tag, keys)) {
+        .Ok(stands) => {
+            commit_cluster(move tx) catch { error => fail ClusterError.Store(error) }
+            stands
+        },
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            fail ClusterError.Store(error)
+        },
+    }
+}
+
+priv fn watch_who_stands(tx: storage.Transaction, watcher: storage.Watcher, first_tag: u64, keys: Vec<Vec<u8>>) -> Vec<bool>
+    needs { storage.KvStore }
+    fails { storage.KvError }
+{
+    let values = read_values(tx, keys)?
+    let stands: Vec<bool> = []
+    for at in 0..keys.len() {
+        let is_standing = values[at] is .Some(_)
+        if is_standing { storage.KvStore.watch(tx, watcher, first_tag + at, keys[at]) }
+        stands.push(is_standing)
+    }
+    stands
+}
+
+priv fn LockKeeper.release(mut k: LockKeeper, gate: FormatGate) needs { storage.KvStore, ClusterTold, std.sys.Clock } {
+    let .Some(lock) = k.left.try_remove(0) else { return }
+    let end = try finish_lock(lock, k.settings)
+    k.release_at = std.sys.Clock.now()
+    if end is .Err(error) {
+        tell_txn_error(gate, .Locks, error)
+        k.left.push(lock)
+        k.release_at += k.sizes.release_locks_again_every
+    }
+}
+
+priv fn finish_lock(lock: txn.LeftLock, settings: txn.Settings) needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    match lock {
+        .Release { holder, name } => txn.leave_lock(holder, name, storage.LockModes {}, settings)?,
+        .LetIn { name } => txn.tidy_lock(name, settings)?,
+    }
+}

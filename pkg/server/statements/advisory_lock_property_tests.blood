@@ -1,0 +1,305 @@
+namespace server
+
+priv const LOCKPROP_SEED: u64 = 23_520
+priv const LOCKPROP_TRIALS: u64 = 96
+priv const LOCKPROP_KEPT: str = "a session lock is held after ROLLBACK"
+priv const LOCKPROP_ENDED: str = "the end of a block gives up a transaction lock"
+priv const LOCKPROP_UNDONE: str = "ROLLBACK TO gives up a transaction lock"
+priv const LOCKPROP_FAILED: str = "a failed statement gives up a transaction lock"
+priv const LOCKPROP_BOTH: str = "one lock is held in both modes"
+priv const LOCKPROP_WARNED: str = "an unlock of a lock that is not held warns"
+priv const LOCKPROP_ALL: str = "pg_advisory_unlock_all gives up a session lock"
+priv const LOCKPROP_GOALS: [str; 7] = [
+    LOCKPROP_KEPT,
+    LOCKPROP_ENDED,
+    LOCKPROP_UNDONE,
+    LOCKPROP_FAILED,
+    LOCKPROP_BOTH,
+    LOCKPROP_WARNED,
+    LOCKPROP_ALL,
+]
+
+@derive(Copy, Eq, Show)
+priv struct LockpropTaking {
+    key: u64
+    is_exclusive: bool
+    level: Option<u64>
+}
+
+@derive(Show)
+priv struct LockpropModel {
+    in_block: bool = false
+    has_failed: bool = false
+    savepoints: u64 = 0
+    takings: Vec<LockpropTaking> = []
+}
+
+@derive(Copy, Show)
+priv enum LockpropAction {
+    Begin
+    Commit
+    Rollback
+    Savepoint
+    RollbackTo(u64)
+    Release(u64)
+    Take { key: u64, is_exclusive: bool, is_session: bool, is_try: bool }
+    Unlock { key: u64, is_exclusive: bool }
+    UnlockAll
+    Fail
+    TakeThenFail { key: u64, is_exclusive: bool }
+}
+
+priv fn lockprop_draw(mut t: std.Tape, m: LockpropModel) -> LockpropAction {
+    if m.has_failed { return lockprop_draw_after_failure(mut t, m) }
+    let key = t.pick(2)
+    let is_exclusive = t.bool()
+    let is_try = t.bool()
+    let session_take: LockpropAction = .Take { key, is_exclusive, is_session: true, is_try }
+    let block_take: LockpropAction = .Take { key, is_exclusive, is_session: false, is_try }
+    let unlock: LockpropAction = .Unlock { key, is_exclusive }
+    let take_then_fail: LockpropAction = .TakeThenFail { key, is_exclusive }
+    if !m.in_block {
+        return match t.pick(10) {
+            0 | 1 | 2 | 3 => .Begin,
+            4 | 5 => session_take,
+            6 => block_take,
+            7 => unlock,
+            8 => .UnlockAll,
+            _ => take_then_fail,
+        }
+    }
+    let has_savepoint = m.savepoints > 0
+    if !m.has_lock_since_savepoint() && t.bool() { return block_take }
+    let newest = m.newest_lock_level()
+    if newest > 0 && t.pick(4) == 0 { return .RollbackTo(t.pick(newest)) }
+    if m.has_session_lock() && t.pick(8) == 0 { return .Rollback }
+    match t.pick(18) {
+        0 => .Commit,
+        1 => .Rollback,
+        2 => .Savepoint,
+        3 | 4 | 5 => if has_savepoint { .RollbackTo(t.pick(m.savepoints)) } else { .Savepoint },
+        6 => if has_savepoint { .Release(t.pick(m.savepoints)) } else { .Savepoint },
+        7 | 8 => session_take,
+        9 | 10 | 11 => block_take,
+        12 => unlock,
+        13 | 14 => .UnlockAll,
+        15 | 16 => .Fail,
+        _ => take_then_fail,
+    }
+}
+
+priv fn lockprop_draw_after_failure(mut t: std.Tape, m: LockpropModel) -> LockpropAction {
+    let choice = t.pick(3)
+    if choice == 0 && m.savepoints > 0 { return .RollbackTo(t.pick(m.savepoints)) }
+    if choice == 1 { .Commit } else { .Rollback }
+}
+
+priv fn lockprop_status(m: LockpropModel) -> str {
+    if !m.in_block { return "idle" }
+    if m.has_failed { "failed" } else { "open" }
+}
+
+priv fn LockpropModel.row(m: LockpropModel, value: str) -> str { "[${value}] | SELECT 1 | ${lockprop_status(m)}" }
+
+priv fn LockpropModel.has_session_lock(m: LockpropModel) -> bool { m.takings.any({ taking => taking.level is .None }) }
+
+priv fn LockpropModel.has_block_lock(m: LockpropModel) -> bool { m.takings.any({ taking => taking.level is .Some(_) }) }
+
+priv fn LockpropModel.has_lock_since_savepoint(m: LockpropModel) -> bool {
+    let current = m.savepoints
+    m.takings.any({ taking => taking.level is .Some(taken) && taken == current })
+}
+
+priv fn LockpropModel.newest_lock_level(m: LockpropModel) -> u64 {
+    let newest: u64 = 0
+    for taking in m.takings {
+        if taking.level is .Some(taken) { newest = std.num.max(newest, taken) }
+    }
+    newest
+}
+
+priv fn lockprop_modes(m: LockpropModel, key: u64) -> storage.LockModes {
+    storage.LockModes {
+        shared: m.takings.any({ taking => taking.key == key && !taking.is_exclusive }),
+        exclusive: m.takings.any({ taking => taking.key == key && taking.is_exclusive }),
+    }
+}
+
+priv fn LockpropModel.drop_from(mut m: LockpropModel, level: u64) -> bool {
+    let before = m.takings.len()
+    m.takings.retain({ taking => !(taking.level is .Some(taken) && taken >= level) })
+    m.takings.len() < before
+}
+
+priv fn LockpropModel.end_block(mut m: LockpropModel) {
+    let _ = m.drop_from(0)
+    m.in_block = false
+    m.has_failed = false
+    m.savepoints = 0
+}
+
+priv fn LockpropModel.fail_statement(mut m: LockpropModel, mut reached: verify.ReachTracker) -> str {
+    let gave_up = m.drop_from(m.savepoints)
+    let _ = reached.sometimes(LOCKPROP_FAILED, m.in_block && gave_up)
+    m.has_failed = m.in_block
+    "ERROR 22012 division by zero | ${lockprop_status(m)}"
+}
+
+priv fn LockpropModel.take(mut m: LockpropModel, key: u64, is_exclusive: bool, is_session: bool, mut reached: verify.ReachTracker) {
+    if !is_session && !m.in_block { return }
+    let level: Option<u64> = if is_session { .None } else { .Some(m.savepoints) }
+    m.takings.push(LockpropTaking { key, is_exclusive, level })
+    let modes = lockprop_modes(m, key)
+    let _ = reached.sometimes(LOCKPROP_BOTH, modes.shared && modes.exclusive)
+}
+
+priv fn lockprop_shared(is_exclusive: bool) -> str { if is_exclusive { "" } else { "_shared" } }
+
+priv fn lockprop_apply(mut m: LockpropModel, action: LockpropAction, mut reached: verify.ReachTracker) -> (str, str) {
+    match action {
+        .Begin => {
+            m.in_block = true
+            ("BEGIN", "BEGIN | open")
+        },
+        .Commit => {
+            let tag = if m.has_failed { "ROLLBACK" } else { "COMMIT" }
+            let _ = reached.sometimes(LOCKPROP_ENDED, m.has_block_lock())
+            m.end_block()
+            ("COMMIT", "${tag} | idle")
+        },
+        .Rollback => {
+            let _ = reached.sometimes(LOCKPROP_ENDED, m.has_block_lock())
+            let _ = reached.sometimes(LOCKPROP_KEPT, m.has_session_lock())
+            m.end_block()
+            ("ROLLBACK", "ROLLBACK | idle")
+        },
+        .Savepoint => {
+            let name = m.savepoints
+            m.savepoints += 1
+            ("SAVEPOINT s${name}", "SAVEPOINT | open")
+        },
+        .RollbackTo(at) => {
+            let gave_up = m.drop_from(at + 1)
+            let _ = reached.sometimes(LOCKPROP_UNDONE, gave_up)
+            m.savepoints = at + 1
+            m.has_failed = false
+            ("ROLLBACK TO s${at}", "ROLLBACK | open")
+        },
+        .Release(at) => {
+            for taking in mut m.takings {
+                if taking.level is .Some(taken) && taken > at { taking.level = .Some(at) }
+            }
+            m.savepoints = at
+            ("RELEASE s${at}", "RELEASE | open")
+        },
+        .Take { key, is_exclusive, is_session, is_try } => {
+            m.take(key, is_exclusive, is_session, mut reached)
+            let tried: str = if is_try { "try_" } else { "" }
+            let term: str = if is_session { "" } else { "xact_" }
+            let value: str = if is_try { "t" } else { "" }
+            let query: str = "SELECT pg_${tried}advisory_${term}lock${lockprop_shared(is_exclusive)}(${key + 1})"
+            (query, m.row(value))
+        },
+        .Unlock { key, is_exclusive } => {
+            let query: str = "SELECT pg_advisory_unlock${lockprop_shared(is_exclusive)}(${key + 1})"
+            let found = m.takings.find_index({ taking =>
+                taking.key == key && taking.is_exclusive == is_exclusive && taking.level is .None
+            })
+            if found is .Some(at) {
+                let _ = m.takings.try_remove(at)
+                return (query, m.row("t"))
+            }
+            let _ = reached.sometimes(LOCKPROP_WARNED, true)
+            let warning = if is_exclusive { LOCKRUN_NOT_EXCLUSIVE } else { LOCKRUN_NOT_SHARED }
+            (query, "${warning} | ${m.row("f")}")
+        },
+        .UnlockAll => {
+            let _ = reached.sometimes(LOCKPROP_ALL, m.has_session_lock())
+            m.takings.retain({ taking => taking.level is .Some(_) })
+            ("SELECT pg_advisory_unlock_all()", m.row(""))
+        },
+        .Fail => (LOCKRUN_DIVIDES.clone(), m.fail_statement(mut reached)),
+        .TakeThenFail { key, is_exclusive } => {
+            m.take(key, is_exclusive, true, mut reached)
+            let call: str = "pg_advisory_lock${lockprop_shared(is_exclusive)}(${key + 1})"
+            let query: str = "SELECT ${call}, 1 / (x - x) FROM generate_series(1, 1) AS v(x)"
+            (query, m.fail_statement(mut reached))
+        },
+    }
+}
+
+priv fn lockprop_step(
+    mut t: std.Tape,
+    mut client: Client,
+    mut model: LockpropModel,
+    action: LockpropAction,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    database: u32,
+    mut reached: verify.ReachTracker,
+) -> bool needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    let (query, wanted) = lockprop_apply(mut model, action, mut reached)
+    let answer = lockrun_answer(mut client, query)
+    if answer != wanted {
+        t.show("query", query)
+        t.show("answer", answer)
+        t.show("wanted", wanted)
+        return false
+    }
+    for key in 0..2 {
+        let name = storage.LockName.of_int8(database, (key + 1).to_i64())
+        let modes = lockprop_modes(model, key)
+        let entry: Option<Vec<u8>> = if modes.shared || modes.exclusive {
+            .Some(storage.lock_owner_value(LOCKRUN_NUMBER, modes))
+        } else {
+            .None
+        }
+        let stored = lockrun_stored(world, storage.lock_owner_key(name, lockrun_holder(LOCKRUN_ONE)))
+        if stored != entry {
+            t.show("query", query)
+            t.show("key", key + 1)
+            t.show("model", model)
+            t.show("stored", stored)
+            return false
+        }
+    }
+    true
+}
+
+priv fn lockprop_trial(mut t: std.Tape, prepared: PreparedDatabase, mut reached: verify.ReachTracker) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption }
+    fails { catalog.Error, wire.Report, storage.KvError, storage.CommitError }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+            lockrun_numbered()?
+            let client = lockrun_client(cache.database, LOCKRUN_ONE)?
+            let model = LockpropModel {}
+            let opening: Vec<LockpropAction> = if t.bool() { [.Begin, .Savepoint] } else { [] }
+            for action in opening {
+                if !lockprop_step(mut t, mut client, mut model, action, world, cache.database, mut reached) { return false }
+            }
+            for _ in 0..4 + t.pick(21) {
+                let action = lockprop_draw(mut t, model)
+                if !lockprop_step(mut t, mut client, mut model, action, world, cache.database, mut reached) { return false }
+            }
+            true
+        }
+    }
+}
+
+test "drawn takes, releases, transactions, savepoints and errors leave the entries that a plain model says" {
+    let reached = verify.ReachTracker.new()
+    for goal in LOCKPROP_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        verify.property(name: "advisory locks in one session", seed: LOCKPROP_SEED, trials: LOCKPROP_TRIALS) { mut t =>
+            lockprop_trial(mut t, prepared, mut reached) ?? false
+        }
+    }
+    reached.assert_all()
+}
