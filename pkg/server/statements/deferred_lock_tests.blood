@@ -1,0 +1,256 @@
+namespace server
+
+priv const LOCKDEFER_TRY: str = "SELECT pg_try_advisory_xact_lock(42)"
+priv const LOCKDEFER_TRY_SESSION: str = "SELECT pg_try_advisory_xact_lock(43)"
+
+priv struct LockdeferFailure {
+    name: str
+    taking: Vec<(str, str)>
+    held: storage.LockModes
+    failing: str
+    status: str
+    session_lock: storage.LockModes = storage.LockModes {}
+    afterwards: Vec<(str, str)> = []
+}
+
+priv struct LockdeferWatched {
+    lock: Vec<u8>
+    parent_rows: Vec<u8>
+    child_rows: Vec<u8>
+}
+
+priv fn lockdefer_failures() -> Vec<LockdeferFailure> {
+    let orphan: (str, str) = ("INSERT INTO c VALUES (1, 9)", "INSERT 0 1 | open")
+    let begin: (str, str) = ("BEGIN", "BEGIN | open")
+    let exclusive: (str, str) = ("SELECT pg_advisory_xact_lock(42)", LOCKRUN_IN_BLOCK)
+    [
+        LockdeferFailure {
+            name: "COMMIT",
+            taking: [begin.clone(), exclusive.clone(), orphan.clone()],
+            held: LOCKRUN_EXCLUSIVE,
+            failing: "COMMIT",
+            status: "idle",
+        },
+        LockdeferFailure {
+            name: "COMMIT with a session lock too",
+            taking: [
+                begin.clone(), exclusive.clone(), ("SELECT pg_advisory_lock(43)", LOCKRUN_IN_BLOCK), orphan.clone(),
+            ],
+            held: LOCKRUN_EXCLUSIVE,
+            failing: "COMMIT",
+            status: "idle",
+            session_lock: LOCKRUN_EXCLUSIVE,
+        },
+        LockdeferFailure {
+            name: "COMMIT with a shared lock",
+            taking: [begin.clone(), ("SELECT pg_advisory_xact_lock_shared(42)", LOCKRUN_IN_BLOCK), orphan.clone()],
+            held: LOCKRUN_SHARED,
+            failing: "COMMIT",
+            status: "idle",
+        },
+        LockdeferFailure {
+            name: "SET CONSTRAINTS, before ROLLBACK",
+            taking: [begin.clone(), exclusive.clone(), orphan.clone()],
+            held: LOCKRUN_EXCLUSIVE,
+            failing: "SET CONSTRAINTS ALL IMMEDIATE",
+            status: "failed",
+            afterwards: [("ROLLBACK", "ROLLBACK | idle")],
+        },
+        LockdeferFailure {
+            name: "a savepoint before the lock",
+            taking: [begin.clone(), ("SAVEPOINT s", "SAVEPOINT | open"), exclusive.clone(), orphan.clone()],
+            held: LOCKRUN_EXCLUSIVE,
+            failing: "SET CONSTRAINTS ALL IMMEDIATE",
+            status: "failed",
+            afterwards: [
+                ("ROLLBACK TO s", "ROLLBACK | open"),
+                ("INSERT INTO c VALUES (2, 1)", "INSERT 0 1 | open"),
+                ("COMMIT", "COMMIT | idle"),
+                ("SELECT count(*) FROM c", "[1] | SELECT 1 | idle"),
+            ],
+        },
+        LockdeferFailure {
+            name: "COMMIT AND CHAIN",
+            taking: [begin, exclusive, orphan],
+            held: LOCKRUN_EXCLUSIVE,
+            failing: "COMMIT AND CHAIN",
+            status: "idle",
+        },
+    ]
+}
+
+priv fn lockdefer_note(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, note: str) {
+    notes.with_mutex { mut held => held.push(note.clone()) }
+}
+
+priv fn lockdefer_state(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, watched: LockdeferWatched) -> str {
+    let stored = world.with_mutex { mut w => w.contents() }
+    let has_child = false
+    for at in 0..stored.len() {
+        if keyed_is_under(watched.child_rows, stored.key(at)) { has_child = true }
+    }
+    let child = if has_child { "stored" } else { "not stored" }
+    let entry = if lockrun_stored(world, watched.lock).is_some() { "stored" } else { "gone" }
+    "the child is $child, the entry is $entry"
+}
+
+priv fn lockdefer_reads_under(prefix: [u8], read: storage.Read) -> bool {
+    match read {
+        .Get { key, .. } => keyed_is_under(prefix, key),
+        .Range { span, .. } => keyed_is_under(prefix, span.begin),
+        .Size => false,
+    }
+}
+
+priv layer LockdeferWatch(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    watched: LockdeferWatched,
+    notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): storage.KvStore needs { storage.KvStore } {
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        if lockdefer_reads_under(watched.parent_rows, read) {
+            lockdefer_note(notes, "the parent is looked up: ${lockdefer_state(world, watched)}")
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let before = lockdefer_state(world, watched)
+        let landed = storage.KvStore.commit(move tx)?
+        if landed is .Some(_) {
+            lockdefer_note(notes, "a commit: before it $before, after it ${lockdefer_state(world, watched)}")
+        }
+        landed
+    }
+    ..
+}
+
+priv fn lockdefer_until_the_first_commit(notes: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    for note in notes {
+        if seen.is_empty() || seen[seen.len() - 1] != note { seen.push(note.clone()) }
+        if note.starts_with("a commit") { break }
+    }
+    seen
+}
+
+test "a deferred check that fails gives back the transaction lock and keeps the session lock" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        for case in lockdefer_failures() {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                    lockrun_numbered()?
+                    let one = lockrun_client(cache.database, LOCKRUN_ONE)?
+                    let two = lockrun_client(cache.database, LOCKRUN_TWO)?
+                    let name = storage.LockName.of_int8(cache.database, 42)
+                    let session = storage.LockName.of_int8(cache.database, 43)
+                    dfk_tables(mut one)
+                    expect_locking(mut one, case.taking)
+                    expect_entry(world, "${case.name}: held", name, LOCKRUN_ONE, case.held)
+                    expect_locking(mut two, [(LOCKDEFER_TRY, LOCKRUN_FALSE)])
+                    expect_locking(mut one, [(case.failing.clone(), "${dfk_orphan("9")} | ${case.status}")])
+                    expect_no_entry(world, "${case.name}: after the failure", name, LOCKRUN_ONE)
+                    expect_entry(world, "${case.name}: the session lock", session, LOCKRUN_ONE, case.session_lock)
+                    let for_session = if case.session_lock.exclusive { LOCKRUN_FALSE } else { LOCKRUN_TRUE }
+                    expect_locking(mut two, [
+                        (LOCKDEFER_TRY, LOCKRUN_TRUE),
+                        (LOCKDEFER_TRY_SESSION, for_session.clone()),
+                    ])
+                    expect_locking(mut one, case.afterwards)
+                    expect_no_entry(world, "${case.name}: at the end", name, LOCKRUN_ONE)
+                    expect_entry(world, "${case.name}: the session lock at the end", session, LOCKRUN_ONE, case.session_lock)
+                }
+            }
+        }
+    }
+}
+
+test "a deferred check that passes runs under the lock, and the data commit itself gives the lock back" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move notes)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                lockrun_numbered()?
+                let one = lockrun_client(cache.database, LOCKRUN_ONE)?
+                let two = lockrun_client(cache.database, LOCKRUN_TWO)?
+                let name = storage.LockName.of_int8(cache.database, 42)
+                dfk_tables(mut one)
+                let parent = keyed_found(mut one.backend, "p")?
+                let child = keyed_found(mut one.backend, "c")?
+                let watched = LockdeferWatched {
+                    lock: storage.lock_owner_key(name, lockrun_holder(LOCKRUN_ONE)),
+                    parent_rows: keyed_prefix(cache.database, parent),
+                    child_rows: keyed_prefix(cache.database, child),
+                }
+                expect_locking(mut one, [
+                    ("BEGIN", "BEGIN | open"),
+                    ("SELECT pg_advisory_xact_lock(42)", LOCKRUN_IN_BLOCK),
+                    ("INSERT INTO c VALUES (1, 1)", "INSERT 0 1 | open"),
+                ])
+                expect_locking(mut two, [(LOCKDEFER_TRY, LOCKRUN_FALSE)])
+                provide { LockdeferWatch(world, watched, notes) } {
+                    expect_locking(mut one, [("COMMIT", "COMMIT | idle")])
+                }
+                let noted = notes.with_mutex { mut held => held.clone() }
+                std.test.assert_eq("what the store saw", lockdefer_until_the_first_commit(noted), [
+                    "the parent is looked up: the child is not stored, the entry is stored",
+                    "a commit: before it the child is not stored, the entry is stored, after it the child is stored, the entry is gone",
+                ])
+                expect_no_entry(world, "after COMMIT", name, LOCKRUN_ONE)
+                expect_locking(mut two, [(LOCKDEFER_TRY, LOCKRUN_TRUE)])
+            }
+        }
+    }
+}
+
+test "a COMMIT with a passing deferred check and an unknown end gives back the transaction lock" {
+    let cases: Vec<(storage.SimCommitFault, str, str)> = [
+        (.UnknownButDone, "COMMIT | idle", "[1] | SELECT 1 | idle"),
+        (.UnknownAndLost, "ERROR 40001 could not serialize access due to concurrent update | idle", "[0] | SELECT 1 | idle"),
+    ]
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        for (fault, wanted, rows) in cases {
+            let world = prepared.trial_world(storage.SimPlan { faults: [.FailedCommit { server: 1, commit: 2, how: fault }] })
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                    lockrun_numbered()?
+                    let one = lockrun_client(cache.database, LOCKRUN_ONE)?
+                    let two = lockrun_client(cache.database, LOCKRUN_TWO)?
+                    let name = storage.LockName.of_int8(cache.database, 42)
+                    dfk_tables(mut two)
+                    provide { storage.SimKvStore(world, 1) } {
+                        expect_locking(mut one, [
+                            ("BEGIN", "BEGIN | open"),
+                            ("SELECT pg_advisory_xact_lock(42)", LOCKRUN_IN_BLOCK),
+                            ("INSERT INTO c VALUES (1, 1)", "INSERT 0 1 | open"),
+                        ])
+                        let before = world.with_mutex { mut w => w.counts() }
+                        std.test.assert_eq("$fault before COMMIT", before.unknown_but_done + before.unknown_and_lost, 0)
+                        expect_locking(mut one, [("COMMIT", wanted.clone())])
+                    }
+                    let counts = world.with_mutex { mut w => w.counts() }
+                    std.test.assert_eq("$fault in COMMIT", counts.unknown_but_done + counts.unknown_and_lost, 1)
+                    expect_no_entry(world, "$fault", name, LOCKRUN_ONE)
+                    expect_locking(mut two, [(LOCKDEFER_TRY, LOCKRUN_TRUE), ("SELECT count(*) FROM c", rows.clone())])
+                }
+            }
+        }
+    }
+}

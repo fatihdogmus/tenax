@@ -14,10 +14,10 @@ The protocol for foreign keys was proven in Milestone 2 ([rules](../transactions
 
 ## Exit criteria
 
-* [ ] In the core files about constraints and foreign keys, every core statement passes in order-aware mode that needs only features built by now, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
-* [ ] Generated statements that insert, move and delete several related rows at once give the same rows and the same first error as PostgreSQL 18. They include the same key twice, `ON CONFLICT`, several changes in one `WITH`, and cascades that meet in one row.
-* [ ] Generated SQL of several sessions, with unique and foreign keys, cascades, `ON CONFLICT` and savepoints, agrees with its replay on PostgreSQL. The check fails when an index entry, a cascade or a conflict range is left out on purpose.
-* [ ] Multi-node Blood DST passes for constraints: sessions add, move and delete parents and children, and update different columns of one `CHECK` rule, under faults. No child is ever left without its parent, no stored row breaks a `CHECK` or `NOT NULL` rule, and adding a child never fails because a parent's other columns changed. Deleting a parent never fails because children of other parents changed, also without an index on the foreign key.
-* [ ] Generated statements with deferred foreign keys, savepoints and `SET CONSTRAINTS` give the same rows and errors as PostgreSQL 18. The check fails when a check that was rolled back still runs, and when one that is due is forgotten.
-* [ ] The data checker finds a child without its parent that was made on purpose, and finds nothing after every regression file, simulation and cluster test.
-* [ ] The entry of `foreign_key` in `testkit/given_up.toml`, which waits for foreign keys on temporary tables, is gone.
+* [x] In the core files about constraints and foreign keys, every core statement passes in order-aware mode that needs only features built by now, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
+* [x] Generated statements that insert, move and delete several related rows at once give the same rows and the same first error as PostgreSQL 18. They include the same key twice, `ON CONFLICT`, several changes in one `WITH`, and cascades that meet in one row.
+* [x] Generated SQL of several sessions, with unique and foreign keys, cascades, `ON CONFLICT` and savepoints, agrees with its replay on PostgreSQL. The check fails when an index entry, a cascade or a conflict range is left out on purpose.
+* [x] Multi-node Blood DST passes for constraints: sessions add, move and delete parents and children, and update different columns of one `CHECK` rule, under faults. No child is ever left without its parent, no stored row breaks a `CHECK` or `NOT NULL` rule, and adding a child never fails because a parent's other columns changed. Deleting a parent never fails because children of other parents changed, also without an index on the foreign key.
+* [x] Generated statements with deferred foreign keys, savepoints and `SET CONSTRAINTS` give the same rows and errors as PostgreSQL 18. The check fails when a check that was rolled back still runs, and when one that is due is forgotten.
+* [x] The data checker finds a child without its parent that was made on purpose, and finds nothing after every regression file, simulation and cluster test.
+* [x] The entry of `foreign_key` in `testkit/given_up.toml`, which waits for foreign keys on temporary tables, is gone.
