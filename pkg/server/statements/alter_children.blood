@@ -92,14 +92,9 @@ priv fn drop_one_column(
     relation: catalog.Relation,
     name: str,
     number: u16,
-    at: u32,
     behavior: catalog.DropBehavior,
     path: Vec<u32>,
 ) -> Vec<catalog.Dependent> needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
-    let parent_referenced = relation.referencing.any({ reference => reference.parent_columns.contains(number) })
-    if !parent_referenced && binder.is_key_column(relation, number) {
-        fail wire.Report { position: .Some(at), ..unsupported("dropping a primary key column") }
-    }
     let checks = binder.checks_using_column(relation.checks, name)
     lent.held.drop_column(mut lent.t, command, oid, number, checks, behavior, path) catch {
         error => fail change_report(error),
@@ -110,7 +105,6 @@ priv fn drop_column_children(
     mut lent: SessionTransaction,
     command: u32,
     parent: u32,
-    at: u32,
     name: str,
     recurse: bool,
     edges: Vec<catalog.InheritEdge>,
@@ -120,7 +114,9 @@ priv fn drop_column_children(
     let dropped: Vec<catalog.Dependent> = []
     for child in direct_children(parent, edges) {
         let relation = current_relation(mut lent, child)?
-        let .Some(column) = live_named(relation, name) else { continue }
+        let .Some(column) = live_named(relation, name) else {
+            fail server_error("XX001", "the column \"$name\" of relation \"${relation.name}\" is missing")
+        }
         if !recurse {
             lent.held.set_column_inheritance(
                 mut lent.t, command, child, column.number, true, column.inh_count - 1
@@ -128,13 +124,9 @@ priv fn drop_column_children(
             continue
         }
         if column.inh_count == 1 && !column.is_local {
-            let nested = drop_column_children(
-                mut lent, command, child, at, name, true, edges, behavior, path
-            )?
+            let nested = drop_column_children(mut lent, command, child, name, true, edges, behavior, path)?
             dropped.append_move(nested)
-            let own = drop_one_column(
-                mut lent, command, child, relation, name, column.number, at, behavior, path
-            )?
+            let own = drop_one_column(mut lent, command, child, relation, name, column.number, behavior, path)?
             dropped.append_move(own)
         } else {
             lent.held.set_column_inheritance(
@@ -168,9 +160,6 @@ priv fn rename_column_tree(
     if column.inh_count > 0 {
         fail server_error("42P16", "cannot rename inherited column \"${wanted.from}\"")
     }
-    if binder.checks_use_column(relation.checks, wanted.from) {
-        fail unsupported("a column with a CHECK constraint")
-    }
     if !wanted.is_only {
         let tree = tree_oids(found, false)
         for child in found.descendants.clone() {
@@ -180,19 +169,18 @@ priv fn rename_column_tree(
             if child_column.inh_count > tree_parents(child.oid, tree, edges) {
                 fail server_error("42P16", "cannot rename inherited column \"${wanted.from}\"")
             }
-            if binder.checks_use_column(child_relation.checks, wanted.from) {
-                fail unsupported("a column with a CHECK constraint")
-            }
             lent.held.rename_column(mut lent.t, command, child.oid, child_number, wanted.to) catch {
                 error => fail change_report(error),
             }
             rename_in_index_texts(mut lent, command, child.oid, wanted.from, wanted.to)?
+            rename_in_check_texts(mut lent, command, child.oid, wanted.from, wanted.to)?
         }
     }
     lent.held.rename_column(mut lent.t, command, oid, number, wanted.to) catch {
         error => fail change_report(error),
     }
     rename_in_index_texts(mut lent, command, oid, wanted.from, wanted.to)?
+    rename_in_check_texts(mut lent, command, oid, wanted.from, wanted.to)?
 }
 
 priv fn rename_in_index_texts(mut lent: SessionTransaction, command: u32, table: u32, from: str, to: str)
@@ -209,10 +197,21 @@ priv fn rename_in_index_texts(mut lent: SessionTransaction, command: u32, table:
     }
 }
 
-priv struct PendingCheckScan {
-    table: binder.FoundTable
-    relation: catalog.Relation
-    check: binder.BoundCheck
+priv fn rename_in_check_texts(mut lent: SessionTransaction, command: u32, table: u32, from: str, to: str)
+    needs { parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, table)?
+    let used = binder.checks_using_column(relation.checks, from)
+    for check in relation.checks.clone() {
+        if !used.contains(check.name.clone()) { continue }
+        let texts = plan.IndexTexts { expressions: .Some(check.text.clone()), predicate: .None }
+        let renamed = binder.renamed_index_texts(texts, from, to)?.expressions ?? ""
+        if renamed == check.text { continue }
+        lent.held.set_check_text(
+            mut lent.t, command, table, check.name, renamed,
+        ) catch { error => fail change_report(error) }
+    }
 }
 
 priv fn find_check(relation: catalog.Relation, name: str) -> Option<catalog.CheckConstraint> {
@@ -282,7 +281,7 @@ priv fn add_check_tree(
     edges: Vec<catalog.InheritEdge>,
     schemas: Vec<plan.BoundName>,
     facts: std.sync.Shared<catalog.BuiltIns>,
-    mut scans: Vec<PendingCheckScan>,
+    mut pending: Pending,
 )
     needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
@@ -296,7 +295,8 @@ priv fn add_check_tree(
         provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
             facts.with({ known =>
                 try binder.bind_check_for_alter(
-                    relation.clone(), taken.clone(), given_name.clone(), value.clone(), around, known,
+                    relation.clone(), table.schema.clone(), taken.clone(), given_name.clone(), value.clone(),
+                    around, known,
                 )
             })
         }
@@ -306,7 +306,7 @@ priv fn add_check_tree(
         .Ok(found) => found,
         .Err(report) => {
             let answer = stored_function_refusal(mut lent, expression_body(value), report, surroundings(b)?)?
-            fail answer
+            fail wire.Report { position: .None, ..answer }
         },
     }
     let chosen_name = bound.name.clone()
@@ -407,58 +407,36 @@ priv fn add_check_tree(
     lent.held.add_check(mut lent.t, oids, command, target_oid, check) catch {
         error => fail change_report(error),
     }
-    if is_enforced && !not_valid { scans.push(PendingCheckScan { table, relation, check: bound }) }
+    if is_enforced && !not_valid { pending.checks.push((target_oid, chosen_name.clone())) }
     let children = constraint_children(target_oid, no_inherit, recurse, false, edges)?
     if no_inherit { return }
     for child in children {
         add_check_tree(
             mut b, mut lent, command, oids, root, child, .Some(chosen_name.clone()),
             value, false, not_valid, is_enforced, recurse, false, edges, schemas, facts,
-            mut scans,
+            mut pending,
         )?
     }
 }
 
 priv fn validate_check_tree(
-    mut b: Backend,
     mut lent: SessionTransaction,
     command: u32,
     found: binder.FoundTable,
     name: str,
     is_only: bool,
-    expression: parser.Expression,
-    schemas: Vec<plan.BoundName>,
-    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut pending: Pending,
 )
-    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     for target in tree_oids(found, is_only) {
-        let table = fresh_found(mut lent, found, target)?
-        let relation = table.relation.clone()
-        let .Some(check) = find_check(relation, name) else { continue }
+        let relation = current_relation(mut lent, target)?
+        let .Some(check) = find_check(relation, name) else {
+            fail server_error("XX001", "the check constraint \"$name\" of relation \"${relation.name}\" is missing")
+        }
         if check.is_validated { continue }
-        let bound_result = {
-            let scan_around = surroundings(b)?
-            scan_around.schemas = schemas.clone()
-            facts.with({ known =>
-                try binder.bind_relation_check(
-                    relation.clone(), [], .Some(name.clone()), expression.clone(), scan_around, known, false,
-                )
-            })
-        }
-        let bound = match move bound_result {
-            .Ok(value) => value,
-            .Err(report) => fail report,
-        }
-        let query = {
-            let scan_around = surroundings(b)?
-            scan_around.schemas = schemas.clone()
-            binder.check_rows_query(table, relation, scan_around, bound)
-        }
-        if finds_a_row(mut b, mut lent, query)? {
-            fail violated_check_row(table, name)
-        }
+        pending.checks.push((target, name.clone()))
         lent.held.set_check_validated(mut lent.t, command, target, name, true) catch {
             error => fail change_report(error),
         }
@@ -534,6 +512,7 @@ priv fn set_tree_inheritance(
     name: str,
     is_local: bool,
     inh_count: i16,
+    no_inherit: bool,
 ) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
     match kind {
         .Check => {
@@ -542,7 +521,10 @@ priv fn set_tree_inheritance(
             }
         },
         .NotNull => {
-            lent.held.set_not_null_inheritance(mut lent.t, command, target_oid, name, is_local, inh_count) catch {
+            lent.held.set_not_null_inheritance(
+                mut lent.t, command, target_oid, name,
+                catalog.NotNullInheritance { is_local, inh_count, no_inherit },
+            ) catch {
                 error => fail change_report(error),
             }
         },
@@ -596,7 +578,7 @@ priv fn drop_constraint_tree(
             } else {
                 set_tree_inheritance(
                     kind, mut lent, command, child, child_found.name, child_found.is_local,
-                    child_found.inh_count - 1,
+                    child_found.inh_count - 1, child_found.no_inherit,
                 )?
             }
         } else {
@@ -604,6 +586,7 @@ priv fn drop_constraint_tree(
             let next_local = if next_count == 0 { true } else { child_found.is_local }
             set_tree_inheritance(
                 kind, mut lent, command, child, child_found.name, next_local, next_count,
+                child_found.no_inherit,
             )?
         }
     }
@@ -624,8 +607,83 @@ priv fn drop_check_tree(
     drop_constraint_tree(.Check, mut lent, command, target_oid, name, recurse, recursing, edges)?
 }
 
+priv fn alter_not_null_inheritance(
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    relation: catalog.Relation,
+    constraint: catalog.NotNullConstraint,
+    no_inherit: bool,
+    edges: Vec<catalog.InheritEdge>,
+    mut pending: Pending,
+)
+    needs { Databases, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    if no_inherit == constraint.no_inherit { return }
+    if no_inherit && constraint.inh_count > 0 {
+        let message = "cannot alter inherited constraint \"${constraint.name}\" on relation \"${relation.name}\""
+        fail server_error("55000", message)
+    }
+    lent.held.set_not_null_inheritance(
+        mut lent.t, command, oid, constraint.name,
+        catalog.NotNullInheritance {
+            is_local: constraint.is_local, inh_count: constraint.inh_count, no_inherit,
+        },
+    ) catch { error => fail change_report(error) }
+    let .Some(column) = relation.columns.get_cloned(constraint.column.to_u64() - 1) else {
+        fail server_error("XX001", "the not-null constraint data is damaged")
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    for child in direct_children(oid, edges) {
+        let child_relation = current_relation(mut lent, child)?
+        let .Some(child_column) = live_named(child_relation, column.name) else {
+            let message = "column \"${column.name}\" of relation \"${child_relation.name}\" does not exist"
+            fail server_error("42703", message)
+        }
+        match catalog.not_null_on_column(child_relation, child_column.number) {
+            .Some(child_constraint) => {
+                if no_inherit {
+                    if child_constraint.inh_count <= 0 {
+                        fail server_error("XX001", "the not-null constraint data is damaged")
+                    }
+                    lent.held.set_not_null_inheritance(
+                        mut lent.t, command, child, child_constraint.name,
+                        catalog.NotNullInheritance {
+                            is_local: true, inh_count: child_constraint.inh_count - 1,
+                            no_inherit: child_constraint.no_inherit,
+                        },
+                    ) catch { error => fail change_report(error) }
+                    continue
+                }
+                if child_constraint.no_inherit {
+                    let message = "cannot change NO INHERIT status of NOT NULL constraint \"${child_constraint.name}\" on relation \"${child_relation.name}\""
+                    fail server_error("0A000", message)
+                }
+                if child_constraint.inh_count >= 32_767 { fail server_error("54000", "too many inheritance parents") }
+                lent.held.set_not_null_inheritance(
+                    mut lent.t, command, child, child_constraint.name,
+                    catalog.NotNullInheritance {
+                        is_local: child_constraint.is_local, inh_count: child_constraint.inh_count + 1,
+                        no_inherit: child_constraint.no_inherit,
+                    },
+                ) catch { error => fail change_report(error) }
+            },
+            .None => {
+                if no_inherit { fail server_error("XX001", "the not-null constraint data is damaged") }
+                add_not_null_tree(
+                    mut lent, command, oids, found, child,
+                    .Some(constraint.name.clone()), column.name, false, false, true, false, true,
+                    false, edges, mut pending,
+                )?
+            },
+        }
+    }
+}
+
 priv fn add_not_null_tree(
-    mut b: Backend,
     mut lent: SessionTransaction,
     command: u32,
     oids: catalog.OidSource,
@@ -640,11 +698,9 @@ priv fn add_not_null_tree(
     is_set_not_null: bool,
     only_is_silent: bool,
     edges: Vec<catalog.InheritEdge>,
-    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut pending: Pending,
 )
-    needs {
-        parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption
-    }
+    needs { storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     let table = fresh_found(mut lent, root, target_oid)?
@@ -677,13 +733,20 @@ priv fn add_not_null_tree(
                 }
                 if !existing.is_local {
                     lent.held.set_not_null_inheritance(
-                        mut lent.t, command, target_oid, existing.name, true, existing.inh_count,
+                        mut lent.t, command, target_oid, existing.name,
+                        catalog.NotNullInheritance {
+                            is_local: true, inh_count: existing.inh_count, no_inherit: existing.no_inherit,
+                        },
                     ) catch { error => fail change_report(error) }
                 }
                 return
             }
             lent.held.set_not_null_inheritance(
-                mut lent.t, command, target_oid, existing.name, existing.is_local, existing.inh_count + 1,
+                mut lent.t, command, target_oid, existing.name,
+                catalog.NotNullInheritance {
+                    is_local: existing.is_local, inh_count: existing.inh_count + 1,
+                    no_inherit: existing.no_inherit,
+                },
             ) catch { error => fail change_report(error) }
             return
         },
@@ -713,15 +776,7 @@ priv fn add_not_null_tree(
             }
         },
     }
-    if !not_valid {
-        let around = surroundings(b)?
-        let nulls = facts.with({ known =>
-            binder.null_check_query(table.clone(), relation.clone(), around, number, known)
-        })
-        if finds_a_row(mut b, mut lent, nulls)? {
-            fail contained_nulls(table, column.name)
-        }
-    }
+    if !not_valid { pending.add_not_null(target_oid, number) }
     let constraint = catalog.NotNullConstraint {
         name: chosen.clone(),
         column: number,
@@ -735,29 +790,32 @@ priv fn add_not_null_tree(
     }
     for child in children {
         add_not_null_tree(
-            mut b, mut lent, command, oids, root, child, .Some(chosen.clone()), column_name,
-            false, not_valid, recurse, false, is_set_not_null, false, edges, facts,
+            mut lent, command, oids, root, child, .Some(chosen.clone()), column_name,
+            false, not_valid, recurse, false, is_set_not_null, false, edges, mut pending,
         )?
     }
 }
 
 priv fn validate_not_null_tree(
-    mut b: Backend,
     mut lent: SessionTransaction,
     command: u32,
     found: binder.FoundTable,
     column_name: str,
     root_constraint: catalog.NotNullConstraint,
     is_only: bool,
-    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut pending: Pending,
 )
-    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    needs { storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
     if root_constraint.is_validated { return }
     if is_only && !root_constraint.no_inherit {
         for descendant in found.descendants.clone() {
-            let .Some(column) = live_named(descendant.relation, column_name) else { continue }
+            let .Some(column) = live_named(descendant.relation, column_name) else {
+                fail server_error(
+                    "XX001", "the column \"$column_name\" of relation \"${descendant.relation.name}\" is missing"
+                )
+            }
             if catalog.not_null_on_column(descendant.relation, column.number) is .Some(_) {
                 fail server_error("42P16", "constraint must be validated on child tables too")
             }
@@ -766,16 +824,14 @@ priv fn validate_not_null_tree(
     for target in tree_oids(found.clone(), is_only || root_constraint.no_inherit) {
         let table = fresh_found(mut lent, found, target)?
         let relation = table.relation.clone()
-        let .Some(column) = live_named(relation, column_name) else { continue }
-        let .Some(constraint) = catalog.not_null_on_column(relation, column.number) else { continue }
-        if constraint.is_validated { continue }
-        let around = surroundings(b)?
-        let nulls = facts.with({ known =>
-            binder.null_check_query(table.clone(), relation.clone(), around, column.number, known)
-        })
-        if finds_a_row(mut b, mut lent, nulls)? {
-            fail contained_nulls(table, column.name)
+        let .Some(column) = live_named(relation, column_name) else {
+            fail server_error("XX001", "the column \"$column_name\" of relation \"${relation.name}\" is missing")
         }
+        let .Some(constraint) = catalog.not_null_on_column(relation, column.number) else {
+            fail server_error("XX001", "the not-null constraint data is damaged")
+        }
+        if constraint.is_validated { continue }
+        pending.add_not_null(target, column.number)
         lent.held.set_not_null_validated(mut lent.t, command, target, constraint.name, true) catch {
             error => fail change_report(error),
         }

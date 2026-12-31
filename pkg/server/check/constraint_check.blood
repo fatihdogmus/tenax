@@ -1,0 +1,728 @@
+namespace server
+
+priv struct DcChildKey {
+    table_oid: u32
+    encoded: Vec<u8>
+    row_key: Vec<u8>
+}
+
+priv struct DcFkGroup {
+    oid: u32
+    name: str
+    parent_index_layout: storage.IndexLayout
+    parent_columns: Vec<u16>
+    parent_values: Vec<Vec<u8>> = []
+    child_keys: Vec<DcChildKey> = []
+}
+
+priv struct DcConstraintState {
+    groups: Vec<DcFkGroup> = []
+    catalog_checked: Set<u32> = Set.new()
+}
+
+priv struct DcBoundCheck {
+    name: str
+    condition: Option<plan.Expression> = .None
+    problem: Option<str> = .None
+}
+
+priv struct DcBoundCast {
+    at: u64
+    expression: plan.Expression
+}
+
+priv struct DcBoundChildFk {
+    oid: u32
+    name: str
+    parent_oid: u32
+    columns: Vec<u16>
+    parent_columns: Vec<u16>
+    parent_index_layout: storage.IndexLayout
+    match_full: bool
+    casts: Vec<DcBoundCast> = []
+    problem: Option<str> = .None
+}
+
+priv struct DcBoundParentRef {
+    oid: u32
+    name: str
+    parent_columns: Vec<u16>
+    parent_index_layout: storage.IndexLayout
+    problem: Option<str> = .None
+}
+
+priv struct DcBoundConstraints {
+    checks: Vec<DcBoundCheck> = []
+    children: Vec<DcBoundChildFk> = []
+    parents: Vec<DcBoundParentRef> = []
+}
+
+priv struct DcTableCheck {
+    name: str
+    ready: builtins.Ready
+}
+
+priv struct DcFkCast {
+    at: u64
+    ready: builtins.Ready
+}
+
+priv struct DcChildFkRun {
+    group: u64
+    columns: Vec<u16>
+    match_full: bool
+    casts: Vec<DcFkCast> = []
+}
+
+@derive(Copy)
+priv struct DcParentRefRun {
+    group: u64
+}
+
+priv struct DcTableConstraints {
+    checks: Vec<DcTableCheck> = []
+    children: Vec<DcChildFkRun> = []
+    parents: Vec<DcParentRefRun> = []
+    needs_source: bool = false
+}
+
+priv fn dc_new_constraint_state() -> DcConstraintState {
+    DcConstraintState {}
+}
+
+priv fn dc_column_type(column: catalog.Column) -> plan.ColumnType {
+    plan.ColumnType { oid: column.type_oid, modifier: column.modifier, collation: column.collation }
+}
+
+priv fn dc_same_kind(from: plan.ColumnType, to: plan.ColumnType) -> bool {
+    if from.oid == to.oid { return true }
+    if (from.oid == 1114 && to.oid == 1184) || (from.oid == 1184 && to.oid == 1114) { return false }
+    match (plan.stored_kind(from), plan.stored_kind(to)) {
+        (.Char { .. }, .Char { .. }) => true,
+        (.Numeric { .. }, .Numeric { .. }) => true,
+        (left, right) => left == right,
+    }
+}
+
+priv fn dc_relation_column(relation: catalog.Relation, number: u16) -> Option<catalog.Column> {
+    for column in relation.columns {
+        if column.number == number { return .Some(column.clone()) }
+    }
+    .None
+}
+
+priv fn dc_quoted_identifier(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn dc_relation_of(c: catalog.TxnCatalog, oid: u32) -> Option<catalog.Relation> {
+    let uses = catalog.new_uses()
+    let .Some(version) = c.object(oid, mut uses) else { return .None }
+    let found = version.with({ object =>
+        match object.content {
+            .Relation(relation) => .Some(relation.clone()),
+            .Schema(_) => .None,
+        }
+    })
+    std.sync.Shared.release<catalog.ObjectVersion>(move version)
+    found
+}
+
+priv fn dc_index_layout_of(c: catalog.TxnCatalog, index_oid: u32) -> Option<storage.IndexLayout> {
+    let .Some(relation) = dc_relation_of(c, index_oid) else { return .None }
+    match relation.body {
+        .Index { layout, .. } => .Some(layout.clone()),
+        _ => .None,
+    }
+}
+
+priv fn dc_index_columns_ok(
+    layout: storage.IndexLayout,
+    parent_columns: Vec<u16>,
+) -> bool {
+    if layout.parts.is_empty() { return false }
+    for part in layout.parts {
+        let .Column(target) = part.source else { return false }
+        if dc_column_position(parent_columns, target) is .None { return false }
+    }
+    true
+}
+
+priv fn dc_column_position(columns: [u16], target: u16) -> Option<u64> {
+    for at in 0..columns.len() {
+        if columns[at] == target { return .Some(at) }
+    }
+    .None
+}
+
+priv fn dc_bind_check(
+    relation: catalog.Relation,
+    check: catalog.CheckConstraint,
+    around: binder.Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> DcBoundCheck needs { types.Zones, parser_ffi.SqlParser } {
+    let outcome: Result<binder.BoundCheck, wire.Report> = try {
+        let written = parser.expression(check.text)?
+        .Ok(binder.bind_relation_check(
+            relation, "", [], .Some(check.name.clone()), written, around, built_ins, false,
+        )?)
+    } catch { report => .Err(report) }
+    match move outcome {
+        .Err(report) => {
+            DcBoundCheck {
+                name: check.name.clone(),
+                problem: .Some("cannot bind the check: ${dc_report_text(report)}"),
+            }
+        },
+        .Ok(bound) => {
+            if !binder.is_immutable(bound.condition.clone()) {
+                DcBoundCheck { name: check.name.clone(), problem: .None }
+            } else {
+                DcBoundCheck { name: check.name.clone(), condition: .Some(bound.condition.clone()) }
+            }
+        },
+    }
+}
+
+priv fn dc_bind_child_fk(
+    c: catalog.TxnCatalog,
+    database: u32,
+    table_oid: u32,
+    relation: catalog.Relation,
+    fk: catalog.ForeignKey,
+    around: binder.Surroundings,
+    built_ins: catalog.BuiltIns,
+) -> DcBoundChildFk needs { types.Zones, parser_ffi.SqlParser } {
+    let .Some(parent_relation) = dc_relation_of(c, fk.parent) else {
+        return DcBoundChildFk {
+            oid: fk.oid,
+            name: fk.name.clone(),
+            parent_oid: fk.parent,
+            columns: fk.columns.clone(),
+            parent_columns: fk.parent_columns.clone(),
+            parent_index_layout: storage.IndexLayout { parts: [] },
+            match_full: fk.match_full,
+            problem: .Some("the parent table ${fk.parent} is missing"),
+        }
+    }
+    let .Some(layout) = dc_index_layout_of(c, fk.parent_index) else {
+        return DcBoundChildFk {
+            oid: fk.oid,
+            name: fk.name.clone(),
+            parent_oid: fk.parent,
+            columns: fk.columns.clone(),
+            parent_columns: fk.parent_columns.clone(),
+            parent_index_layout: storage.IndexLayout { parts: [] },
+            match_full: fk.match_full,
+            problem: .Some("the parent index ${fk.parent_index} is missing"),
+        }
+    }
+    let cast_at: Vec<u64> = []
+    let cast_texts: Vec<str> = []
+    for at in 0..fk.columns.len() {
+        let .Some(child_column) = dc_relation_column(relation, fk.columns[at]) else {
+            return DcBoundChildFk {
+                oid: fk.oid,
+                name: fk.name.clone(),
+                parent_oid: fk.parent,
+                columns: fk.columns.clone(),
+                parent_columns: fk.parent_columns.clone(),
+                parent_index_layout: layout.clone(),
+                match_full: fk.match_full,
+                problem: .Some("a column of the foreign key is missing"),
+            }
+        }
+        let .Some(parent_column) = dc_relation_column(parent_relation, fk.parent_columns[at]) else {
+            return DcBoundChildFk {
+                oid: fk.oid,
+                name: fk.name.clone(),
+                parent_oid: fk.parent,
+                columns: fk.columns.clone(),
+                parent_columns: fk.parent_columns.clone(),
+                parent_index_layout: layout.clone(),
+                match_full: fk.match_full,
+                problem: .Some("a referenced column of the foreign key is missing"),
+            }
+        }
+        if !dc_same_kind(dc_column_type(child_column), dc_column_type(parent_column)) {
+            let label = binder.display_type(parent_column.type_oid, built_ins)
+            cast_texts.push("${dc_quoted_identifier(child_column.name)}::$label")
+            cast_at.push(at)
+        }
+    }
+    let casts: Vec<DcBoundCast> = []
+    if !cast_texts.is_empty() {
+        let written = plan.WrittenIndex {
+            name: "check",
+            place: storage.IndexPlace { database, table: table_oid, index: 0 },
+            layout: storage.IndexLayout { parts: [] },
+            texts: plan.IndexTexts { expressions: .Some(std.text.join(cast_texts, ", ")) },
+        }
+        let outcome: Result<plan.WrittenIndex, wire.Report> = try {
+            .Ok(binder.bind_written_index(written, relation, around, built_ins)?)
+        } catch { report => .Err(report) }
+        match move outcome {
+            .Err(report) => {
+                return DcBoundChildFk {
+                    oid: fk.oid,
+                    name: fk.name.clone(),
+                    parent_oid: fk.parent,
+                    columns: fk.columns.clone(),
+                    parent_columns: fk.parent_columns.clone(),
+                    parent_index_layout: layout.clone(),
+                    match_full: fk.match_full,
+                    problem: .Some("cannot bind the conversion: ${dc_report_text(report)}"),
+                }
+            },
+            .Ok(bound) => {
+                for at in 0..cast_at.len() {
+                    casts.push(DcBoundCast { at: cast_at[at], expression: bound.expressions[at].clone() })
+                }
+            },
+        }
+    }
+    if !dc_index_columns_ok(layout, fk.parent_columns) {
+        return DcBoundChildFk {
+            oid: fk.oid,
+            name: fk.name.clone(),
+            parent_oid: fk.parent,
+            columns: fk.columns.clone(),
+            parent_columns: fk.parent_columns.clone(),
+            parent_index_layout: layout.clone(),
+            match_full: fk.match_full,
+            problem: .Some("the parent index does not consist of the referenced columns"),
+        }
+    }
+    DcBoundChildFk {
+        oid: fk.oid,
+        name: fk.name.clone(),
+        parent_oid: fk.parent,
+        columns: fk.columns.clone(),
+        parent_columns: fk.parent_columns.clone(),
+        parent_index_layout: layout,
+        match_full: fk.match_full,
+        casts,
+    }
+}
+
+priv fn dc_bind_parent_ref(
+    c: catalog.TxnCatalog,
+    ref: catalog.ForeignKeyRef,
+) -> DcBoundParentRef {
+    let .Some(layout) = dc_index_layout_of(c, ref.parent_index) else {
+        return DcBoundParentRef {
+            oid: ref.oid,
+            name: ref.name.clone(),
+            parent_columns: ref.parent_columns.clone(),
+            parent_index_layout: storage.IndexLayout { parts: [] },
+            problem: .Some("the parent index ${ref.parent_index} is missing"),
+        }
+    }
+    if !dc_index_columns_ok(layout, ref.parent_columns) {
+        return DcBoundParentRef {
+            oid: ref.oid,
+            name: ref.name.clone(),
+            parent_columns: ref.parent_columns.clone(),
+            parent_index_layout: layout.clone(),
+            problem: .Some("the parent index does not consist of the referenced columns"),
+        }
+    }
+    DcBoundParentRef {
+        oid: ref.oid,
+        name: ref.name.clone(),
+        parent_columns: ref.parent_columns.clone(),
+        parent_index_layout: layout,
+    }
+}
+
+priv fn dc_bind_table_constraints(
+    c: catalog.TxnCatalog,
+    database: u32,
+    table_oid: u32,
+    relation: catalog.Relation,
+    built_ins: catalog.BuiltIns,
+) -> DcBoundConstraints needs { types.Zones, parser_ffi.SqlParser } {
+    let zone = types.Zone.gmt()
+    let around = dc_surroundings(database, zone)
+    let bound = DcBoundConstraints {}
+    for check in relation.checks.clone() {
+        if !check.is_enforced || !check.is_validated { continue }
+        bound.checks.push(dc_bind_check(relation, check, around, built_ins))
+    }
+    for fk in relation.foreign_keys.clone() {
+        if !fk.is_enforced || !fk.is_validated { continue }
+        bound.children.push(dc_bind_child_fk(c, database, table_oid, relation, fk, around, built_ins))
+    }
+    for ref in relation.referencing.clone() {
+        if !ref.is_enforced { continue }
+        bound.parents.push(dc_bind_parent_ref(c, ref))
+    }
+    bound
+}
+
+priv fn dc_find_group(groups: [DcFkGroup], oid: u32) -> Option<u64> {
+    for at in 0..groups.len() {
+        if groups[at].oid == oid { return .Some(at) }
+    }
+    .None
+}
+
+priv fn dc_ensure_group(
+    mut state: DcConstraintState,
+    oid: u32,
+    name: str,
+    parent_index_layout: storage.IndexLayout,
+    parent_columns: Vec<u16>,
+) -> u64 {
+    if dc_find_group(state.groups, oid) is .Some(at) {
+        return at
+    }
+    state.groups.push(DcFkGroup {
+        oid,
+        name: name.clone(),
+        parent_index_layout: parent_index_layout.clone(),
+        parent_columns: parent_columns.clone(),
+    })
+    state.groups.len() - 1
+}
+
+priv fn dc_apply_table_constraints(
+    mut state: DcConstraintState,
+    bound: DcBoundConstraints,
+    input: [u32],
+    mut report: DcReport,
+    mut context: builtins.Context,
+) -> DcTableConstraints needs { types.StopSign } {
+    let table = DcTableConstraints {}
+    let check_input: Vec<u32> = []
+    for at in 0..input.len() { check_input.push((at + 1).to_u32()) }
+    for at in 0..bound.checks.len() {
+        let name = bound.checks[at].name.clone()
+        if bound.checks[at].problem is .Some(problem) {
+            dc_push_constraint(mut report, name, problem)
+            continue
+        }
+        let .Some(condition) = bound.checks[at].condition.clone() else { continue }
+        let ready_result: Result<builtins.Ready, wire.Report> = try {
+            .Ok(builtins.ready(condition, check_input, mut context)?)
+        } catch { report_wire => .Err(report_wire) }
+        match move ready_result {
+            .Err(report_wire) => {
+                dc_push_constraint(mut report, name, "cannot prepare the check: ${dc_report_text(report_wire)}")
+            },
+            .Ok(ready) => {
+                table.checks.push(DcTableCheck { name, ready })
+            },
+        }
+    }
+    for at in 0..bound.children.len() {
+        let child = bound.children[at].clone()
+        if child.problem is .Some(problem) {
+            dc_push_constraint(mut report, child.name, problem)
+            continue
+        }
+        let group = dc_ensure_group(
+            mut state,
+            child.oid,
+            child.name,
+            child.parent_index_layout,
+            child.parent_columns,
+        )
+        let run = DcChildFkRun { group, columns: child.columns.clone(), match_full: child.match_full }
+        let failed = for cast_at in 0..child.casts.len() {
+            let ready_result: Result<builtins.Ready, wire.Report> = try {
+                .Ok(builtins.ready(child.casts[cast_at].expression.clone(), input, mut context)?)
+            } catch { report_wire => .Err(report_wire) }
+            match move ready_result {
+                .Err(report_wire) => {
+                    dc_push_constraint(
+                        mut report,
+                        child.name,
+                        "cannot prepare the conversion: ${dc_report_text(report_wire)}",
+                    )
+                    break true
+                },
+                .Ok(ready) => {
+                    run.casts.push(DcFkCast { at: child.casts[cast_at].at, ready })
+                },
+            }
+        } else {
+            false
+        }
+        if failed { continue }
+        if !run.casts.is_empty() { table.needs_source = true }
+        table.children.push(run)
+    }
+    for at in 0..bound.parents.len() {
+        let parent = bound.parents[at].clone()
+        if parent.problem is .Some(problem) {
+            dc_push_constraint(mut report, parent.name, problem)
+            continue
+        }
+        let group = dc_ensure_group(
+            mut state,
+            parent.oid,
+            parent.name,
+            parent.parent_index_layout,
+            parent.parent_columns,
+        )
+        table.parents.push(DcParentRefRun { group })
+    }
+    if !table.checks.is_empty() { table.needs_source = true }
+    table
+}
+
+priv fn dc_report_at(reports: [DcReport], oid: u32) -> Option<u64> {
+    for at in 0..reports.len() {
+        if reports[at].table_oid == oid { return .Some(at) }
+    }
+    .None
+}
+
+priv fn dc_finish_constraints(mut state: DcConstraintState, mut reports: Vec<DcReport>) {
+    for at in 0..state.groups.len() {
+        if state.groups[at].child_keys.is_empty() { continue }
+        state.groups[at].parent_values.sort_by({ a, b => std.bytes.cmp(a, b) })
+        state.groups[at].child_keys.sort_by({ a, b => std.bytes.cmp(a.encoded, b.encoded) })
+        let name = state.groups[at].name.clone()
+        let parents = state.groups[at].parent_values.len()
+        let parent_at: u64 = 0
+        for key_at in 0..state.groups[at].child_keys.len() {
+            let key = state.groups[at].child_keys[key_at].clone()
+            while parent_at < parents {
+                if std.bytes.cmp(state.groups[at].parent_values[parent_at], key.encoded) is .Less {
+                    parent_at += 1
+                } else {
+                    break
+                }
+            }
+            let found = parent_at < parents
+                && std.bytes.eq(state.groups[at].parent_values[parent_at], key.encoded)
+            if found { continue }
+            if dc_report_at(reports, key.table_oid) is .Some(report_at) {
+                dc_push_constraint_at(
+                    mut reports,
+                    report_at,
+                    name,
+                    "row ${std.enc.hex_str(key.row_key)} has no parent",
+                )
+            }
+        }
+    }
+}
+
+priv fn dc_cast_at(casts: [DcFkCast], at: u64) -> Option<u64> {
+    for slot in 0..casts.len() {
+        if casts[slot].at == at { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn dc_check_constraints_row(
+    mut state: DcConstraintState,
+    table: DcTableConstraints,
+    values: plan.ValueList,
+    base: [u8],
+    source: plan.Batch,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+    mut report: DcReport,
+) needs { types.Zones, types.StopSign } {
+    let hex = std.enc.hex_str(base)
+    for at in 0..table.checks.len() {
+        let output = plan.ValueList.new()
+        let outcome: Result<(), wire.Report> = try {
+            .Ok(table.checks[at].ready.evaluate(parameters, source, 0, mut output, mut context)?)
+        } catch { report_wire => .Err(report_wire) }
+        match move outcome {
+            .Err(report_wire) => {
+                dc_push_constraint(
+                    mut report,
+                    table.checks[at].name.clone(),
+                    "the check of row $hex could not be computed: ${dc_report_text(report_wire)}",
+                )
+            },
+            .Ok(_) => {
+                if output.len() > 0 && output.at(output.len() - 1) is .Bool(false) {
+                    dc_push_constraint(mut report, table.checks[at].name.clone(), "row $hex breaks the check")
+                }
+            },
+        }
+    }
+    for at in 0..table.children.len() {
+        let group = table.children[at].group
+        let name = state.groups[group].name.clone()
+        let parent_columns = state.groups[group].parent_columns.clone()
+        if parent_columns.len() != table.children[at].columns.len() {
+            dc_push_constraint(mut report, name, "row $hex could not be compared with its parent")
+            continue
+        }
+        let nulls = dc_null_count(values, table.children[at].columns)
+        if nulls == table.children[at].columns.len() { continue }
+        if nulls > 0 {
+            if table.children[at].match_full {
+                dc_push_constraint(
+                    mut report,
+                    name,
+                    "row $hex has both NULL and non-NULL columns with MATCH FULL",
+                )
+            }
+            continue
+        }
+        let cast_results = plan.ValueList.new()
+        let cast_failed = for cast_at in 0..table.children[at].casts.len() {
+            let output = plan.ValueList.new()
+            let outcome: Result<(), wire.Report> = try {
+                .Ok(table.children[at].casts[cast_at].ready.evaluate(
+                    parameters, source, 0, mut output, mut context,
+                )?)
+            } catch { report_wire => .Err(report_wire) }
+            match move outcome {
+                .Err(_) => break true,
+                .Ok(_) => {
+                    cast_results.push(output.at(output.len() - 1))
+                },
+            }
+        } else {
+            false
+        }
+        if cast_failed {
+            dc_push_constraint(mut report, name, "row $hex has no parent")
+            continue
+        }
+        let key_values: Vec<types.Value> = []
+        for column_at in 0..table.children[at].columns.len() {
+            match dc_cast_at(table.children[at].casts, column_at) {
+                .Some(slot) => key_values.push(cast_results.at(slot)),
+                .None => key_values.push(dc_value_at(values, table.children[at].columns[column_at])),
+            }
+        }
+        let layout = state.groups[group].parent_index_layout.clone()
+        let encoded: Vec<u8> = []
+        let encoded_ok = for part in layout.parts {
+            let .Column(target) = part.source else { break false }
+            let .Some(position) = dc_column_position(parent_columns, target) else { break false }
+            storage.push_key_column(mut encoded, key_values[position], part.order)
+        } else {
+            true
+        }
+        if !encoded_ok {
+            dc_push_constraint(mut report, name, "row $hex could not be compared with its parent")
+            continue
+        }
+        state.groups[group].child_keys.push(DcChildKey {
+            table_oid: dc_report_oid(report),
+            encoded,
+            row_key: base.to_vec(),
+        })
+    }
+    for at in 0..table.parents.len() {
+        let group = table.parents[at].group
+        let layout = state.groups[group].parent_index_layout.clone()
+        let parent_columns = state.groups[group].parent_columns.clone()
+        let encoded: Vec<u8> = []
+        let encoded_ok = for part in layout.parts {
+            let .Column(target) = part.source else { break false }
+            let .Some(position) = dc_column_position(parent_columns, target) else { break false }
+            storage.push_key_column(mut encoded, dc_value_at(values, parent_columns[position]), part.order)
+        } else {
+            true
+        }
+        if !encoded_ok { continue }
+        state.groups[group].parent_values.push(encoded)
+    }
+}
+
+priv fn dc_null_count(values: plan.ValueList, columns: [u16]) -> u64 {
+    let count: u64 = 0
+    for column in columns {
+        if dc_value_at(values, column) is .Null { count += 1 }
+    }
+    count
+}
+
+priv fn dc_ref_matches(fk: catalog.ForeignKey, child: u32, ref: catalog.ForeignKeyRef) -> bool {
+    fk.name == ref.name
+        && ref.child == child
+        && fk.columns == ref.columns
+        && fk.parent_columns == ref.parent_columns
+        && fk.parent_index == ref.parent_index
+        && fk.on_delete == ref.on_delete
+        && fk.on_update == ref.on_update
+        && fk.set_columns == ref.set_columns
+        && fk.match_full == ref.match_full
+        && fk.is_enforced == ref.is_enforced
+}
+
+priv fn dc_ref_with_oid(refs: [catalog.ForeignKeyRef], oid: u32) -> Option<catalog.ForeignKeyRef> {
+    for ref in refs {
+        if ref.oid == oid { return .Some(ref.clone()) }
+    }
+    .None
+}
+
+priv fn dc_fk_with_oid(keys: [catalog.ForeignKey], oid: u32) -> Option<catalog.ForeignKey> {
+    for key in keys {
+        if key.oid == oid { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn dc_check_catalog_for_table(
+    c: catalog.TxnCatalog,
+    table_oid: u32,
+    relation: catalog.Relation,
+    mut state: DcConstraintState,
+    mut report: DcReport,
+) {
+    for fk in relation.foreign_keys.clone() {
+        if state.catalog_checked.contains(fk.oid) { continue }
+        let _ = state.catalog_checked.insert(fk.oid)
+        let .Some(parent) = dc_relation_of(c, fk.parent) else {
+            dc_push_constraint(mut report, fk.name, "the parent table ${fk.parent} is missing")
+            continue
+        }
+        let .Some(ref) = dc_ref_with_oid(parent.referencing.clone(), fk.oid) else {
+            dc_push_constraint(
+                mut report,
+                fk.name,
+                "the parent table ${parent.name} (${fk.parent}) does not list it in referencing",
+            )
+            continue
+        }
+        if !dc_ref_matches(fk, table_oid, ref) {
+            dc_push_constraint(
+                mut report,
+                fk.name,
+                "the parent table ${parent.name} (${fk.parent}) lists it differently in referencing",
+            )
+        }
+    }
+    for reference in relation.referencing.clone() {
+        if state.catalog_checked.contains(reference.oid) { continue }
+        let _ = state.catalog_checked.insert(reference.oid)
+        let .Some(child) = dc_relation_of(c, reference.child) else {
+            dc_push_constraint(
+                mut report,
+                reference.name,
+                "the child table ${reference.child} is missing",
+            )
+            continue
+        }
+        let .Some(fk) = dc_fk_with_oid(child.foreign_keys.clone(), reference.oid) else {
+            dc_push_constraint(
+                mut report,
+                reference.name,
+                "the child table ${child.name} (${reference.child}) does not list it in foreign_keys",
+            )
+            continue
+        }
+        if fk.parent != table_oid || !dc_ref_matches(fk, reference.child, reference) {
+            dc_push_constraint(
+                mut report,
+                reference.name,
+                "the child table ${child.name} (${reference.child}) lists it differently in foreign_keys",
+            )
+        }
+    }
+}
