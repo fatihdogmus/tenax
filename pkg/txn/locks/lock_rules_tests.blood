@@ -1,0 +1,611 @@
+namespace txn
+
+priv const PG_SHARED: u8 = 1
+priv const PG_EXCLUSIVE: u8 = 2
+priv const PG_HOLDERS: u64 = 4
+priv const SEARCH_HOLDERS: u64 = 5
+
+priv const LOCK_GOALS: [str; 13] = [
+    "a request is granted", "an attempt is refused", "a request waits behind others", "a deadlock at once",
+    "a holder waits in front of the others", "a holder takes the other mode past a waiting session", "a request waits although nobody holds the lock against it",
+    "a request is repeated", "a waiting session gives up", "a session keeps one of two modes", "a release lets two sessions in",
+    "a commit leaves the settling to others", "a waiting session finds that it has the lock",
+]
+
+@derive(Copy, Eq)
+priv struct PgWaiter {
+    who: u64
+    mode: u8
+}
+
+@derive(Eq)
+priv struct PgLock {
+    granted: [u8; 4] = [0, 0, 0, 0]
+    queue: Vec<PgWaiter> = []
+}
+
+@derive(Copy, Eq)
+priv enum PgAnswer { Granted, NotAvailable, Queued, Deadlock }
+
+priv struct LockStory {
+    real: LockEntries = LockEntries {}
+    reference: PgLock = PgLock {}
+    reached: Vec<str> = []
+}
+
+priv fn pg_conflicts(mode: u8) -> u8 { if mode == PG_SHARED { PG_EXCLUSIVE } else { PG_SHARED | PG_EXCLUSIVE } }
+
+priv fn pg_check_conflicts(lock: PgLock, who: u64, mode: u8) -> bool {
+    for other in 0..PG_HOLDERS {
+        if other != who && (lock.granted[other] & pg_conflicts(mode)) != 0 { return true }
+    }
+    false
+}
+
+priv fn pg_join_wait_queue(mut lock: PgLock, who: u64, mode: u8, waits: bool) -> PgAnswer {
+    let my_held_locks = lock.granted[who]
+    let ahead_requests: u8 = 0
+    let insert_before = lock.queue.len()
+    for at in 0..lock.queue.len() {
+        if my_held_locks == 0 { break }
+        let waiter = lock.queue[at]
+        if (pg_conflicts(waiter.mode) & my_held_locks) != 0 {
+            if (pg_conflicts(mode) & lock.granted[waiter.who]) != 0 { return if waits { .Deadlock } else { .NotAvailable } }
+            if (pg_conflicts(mode) & ahead_requests) == 0 && !pg_check_conflicts(lock, who, mode) {
+                lock.granted[who] |= mode
+                return .Granted
+            }
+            insert_before = at
+            break
+        }
+        ahead_requests |= waiter.mode
+    }
+    if !waits { return .NotAvailable }
+    let queue: Vec<PgWaiter> = []
+    for at in 0..lock.queue.len() {
+        if at == insert_before { queue.push(PgWaiter { who, mode }) }
+        queue.push(lock.queue[at])
+    }
+    if insert_before == lock.queue.len() { queue.push(PgWaiter { who, mode }) }
+    lock.queue = queue
+    .Queued
+}
+
+priv fn pg_lock_acquire(mut lock: PgLock, who: u64, mode: u8, waits: bool) -> PgAnswer {
+    let wait_mask: u8 = 0
+    for waiter in lock.queue { wait_mask |= waiter.mode }
+    if (pg_conflicts(mode) & wait_mask) != 0 || pg_check_conflicts(lock, who, mode) {
+        return pg_join_wait_queue(mut lock, who, mode, waits)
+    }
+    lock.granted[who] |= mode
+    .Granted
+}
+
+priv fn pg_lock_wakeup(mut lock: PgLock) {
+    let ahead_requests: u8 = 0
+    let asleep: Vec<PgWaiter> = []
+    let queue = lock.queue.clone()
+    for waiter in queue {
+        if (pg_conflicts(waiter.mode) & ahead_requests) == 0 && !pg_check_conflicts(lock, waiter.who, waiter.mode) {
+            lock.granted[waiter.who] |= waiter.mode
+        } else {
+            ahead_requests |= waiter.mode
+            asleep.push(waiter)
+        }
+    }
+    lock.queue = asleep
+}
+
+priv fn pg_lock_release(mut lock: PgLock, who: u64, kept: u8) {
+    lock.granted[who] &= kept
+    lock.queue.retain({ waiter => waiter.who != who })
+    pg_lock_wakeup(mut lock)
+}
+
+priv fn pg_waits(lock: PgLock, who: u64) -> Option<u8> {
+    for waiter in lock.queue {
+        if waiter.who == who { return .Some(waiter.mode) }
+    }
+    .None
+}
+
+priv fn pg_mode(mode: storage.LockMode) -> u8 { if mode == .Shared { PG_SHARED } else { PG_EXCLUSIVE } }
+
+priv fn mode_of_pg(mode: u8) -> storage.LockMode { if mode == PG_SHARED { .Shared } else { .Exclusive } }
+
+priv fn modes_of_pg(mask: u8) -> storage.LockModes {
+    storage.LockModes { shared: (mask & PG_SHARED) != 0, exclusive: (mask & PG_EXCLUSIVE) != 0 }
+}
+
+priv fn drawn_holder(who: u64) -> storage.LockHolder {
+    let start_id: [u8; 16] = b"the start of no0"
+    start_id[15] = (who % 2).to_u8()
+    storage.LockHolder { start_id, session: who / 2 }
+}
+
+priv fn drawn_server(who: u64) -> u16 { (who % 2).to_u16() + 1 }
+
+priv fn drawn_owner(who: u64, modes: storage.LockModes) -> storage.LockOwner {
+    storage.LockOwner { holder: drawn_holder(who), server: drawn_server(who), modes }
+}
+
+priv fn drawn_request(who: u64, mode: storage.LockMode, held: u8, waits: bool) -> LockRequest {
+    LockRequest { holder: drawn_holder(who), server: drawn_server(who), mode, held: modes_of_pg(held), waits }
+}
+
+priv fn lock_story_differs(story: LockStory) -> str {
+    let owners: u64 = 0
+    for who in 0..PG_HOLDERS {
+        let modes = modes_of_pg(story.reference.granted[who])
+        if story.reference.granted[who] == 0 { continue }
+        owners += 1
+        if !story.real.owners.contains(drawn_owner(who, modes)) { return "holder $who should have $modes" }
+    }
+    if owners != story.real.owners.len() { return "somebody has the lock who should not" }
+    if story.real.line.len() != story.reference.queue.len() { return "the line has the wrong length" }
+    for at in 0..story.reference.queue.len() {
+        let waiter = story.real.line[at]
+        let wanted = story.reference.queue[at]
+        if waiter.holder != drawn_holder(wanted.who) || waiter.server != drawn_server(wanted.who) { return "holder ${wanted.who} should stand at $at" }
+        if pg_mode(waiter.mode) != wanted.mode { return "holder ${wanted.who} waits for the wrong mode" }
+        if at == 0 { continue }
+        let before = story.real.line[at - 1].place
+        let is_later = before.class < waiter.place.class || before.class == waiter.place.class && before.ticket < waiter.place.ticket
+        if !is_later { return "the places do not follow the line" }
+    }
+    ""
+}
+
+priv fn note_lock_request(mut story: LockStory, who: u64, mode: u8, before: PgLock, answer: PgAnswer) {
+    let held = before.granted[who]
+    match answer {
+        .Granted => {
+            story.reached.push("a request is granted")
+            if held != 0 && !before.queue.is_empty() { story.reached.push("a holder takes the other mode past a waiting session") }
+        },
+        .NotAvailable => story.reached.push("an attempt is refused"),
+        .Queued => {
+            story.reached.push("a request waits behind others")
+            if held != 0 && !before.queue.is_empty() { story.reached.push("a holder waits in front of the others") }
+            if !pg_check_conflicts(before, who, mode) { story.reached.push("a request waits although nobody holds the lock against it") }
+        },
+        .Deadlock => story.reached.push("a deadlock at once"),
+    }
+}
+
+priv fn lock_story_takes(mut story: LockStory, who: u64, mode: u8, waits: bool) -> str {
+    let before = story.reference.clone()
+    let request = drawn_request(who, mode_of_pg(mode), before.granted[who], waits)
+    let has_obstacle = !story.real.obstacles(request.holder, request.mode).is_empty()
+    let answer = story.real.take(request)
+    let wanted = pg_lock_acquire(mut story.reference, who, mode, waits)
+    note_lock_request(mut story, who, mode, before, wanted)
+    let is_right = match wanted {
+        .Granted => answer == .Granted,
+        .NotAvailable => answer == .Refused,
+        .Queued => answer is .Waits(_),
+        .Deadlock => answer == .Deadlock,
+    }
+    if !is_right { return "the answer to holder $who is $answer" }
+    if has_obstacle == (wanted == .Granted) { return "a request is granted exactly if nothing stands in the way" }
+    let repeated = story.real.clone()
+    let is_same = repeated.take(request) == answer && repeated == story.real
+    if is_same { "" } else { "a repeated request changes something" }
+}
+
+priv fn lock_story_leaves(mut story: LockStory, who: u64, kept: u8, settles: bool) -> str {
+    let before = story.reference.clone()
+    let waiting = before.queue.len()
+    if pg_waits(before, who) is .Some(_) { story.reached.push("a waiting session gives up") }
+    if before.granted[who] == (PG_SHARED | PG_EXCLUSIVE) && (kept == PG_SHARED || kept == PG_EXCLUSIVE) { story.reached.push("a session keeps one of two modes") }
+    if settles {
+        story.real.leave(drawn_holder(who), modes_of_pg(kept))
+    } else {
+        story.real.reduce(drawn_holder(who), modes_of_pg(kept))
+        story.reached.push("a commit leaves the settling to others")
+        story.real.settle()
+    }
+    pg_lock_release(mut story.reference, who, kept)
+    if story.reference.queue.len() + 2 <= waiting && !(pg_waits(before, who) is .Some(_)) { story.reached.push("a release lets two sessions in") }
+    for other in 0..PG_HOLDERS {
+        if other == who { continue }
+        let .Some(mode) = pg_waits(before, other) else { continue }
+        let found = story.real.look(drawn_holder(other), mode_of_pg(mode), modes_of_pg(before.granted[other]))
+        let still_waits = pg_waits(story.reference, other) is .Some(_)
+        if !still_waits { story.reached.push("a waiting session finds that it has the lock") }
+        if found != (if still_waits { LockLook.Waits } else { LockLook.Granted }) { return "holder $other finds $found" }
+    }
+    ""
+}
+
+priv fn lock_story_repeats(mut story: LockStory, who: u64, mode: u8) -> str {
+    let before = story.real.clone()
+    let answer = story.real.take(drawn_request(who, mode_of_pg(mode), story.reference.granted[who], true))
+    story.reached.push("a request is repeated")
+    if answer is .Waits(_) && story.real == before { "" } else { "a repeated request does not find its place" }
+}
+
+priv fn pg_drawn_mode(mut t: std.Tape) -> u8 { if t.pick(2) == 0 { PG_SHARED } else { PG_EXCLUSIVE } }
+
+priv fn lock_story_asks(mut story: LockStory, requests: Vec<PgWaiter>) -> str {
+    for request in requests {
+        let broken = lock_story_takes(mut story, request.who, request.mode, true)
+        if broken == "" { broken = lock_story_differs(story) }
+        if broken != "" { return broken }
+    }
+    ""
+}
+
+priv fn lock_story_ends(mut story: LockStory, who: u64) -> str {
+    let broken = lock_story_leaves(mut story, who, 0, true)
+    if broken != "" { broken } else { lock_story_differs(story) }
+}
+
+priv fn lock_story_meets_the_rare(mut t: std.Tape, mut story: LockStory) -> str {
+    let first = t.pick(PG_HOLDERS)
+    let second = (first + 1) % PG_HOLDERS
+    let third = (first + 2) % PG_HOLDERS
+    let fourth = (first + 3) % PG_HOLDERS
+    let requests: Vec<PgWaiter> = [
+        PgWaiter { who: first, mode: PG_SHARED }, PgWaiter { who: second, mode: PG_SHARED },
+        PgWaiter { who: third, mode: PG_EXCLUSIVE }, PgWaiter { who: fourth, mode: PG_SHARED },
+        PgWaiter { who: first, mode: PG_EXCLUSIVE }, PgWaiter { who: second, mode: PG_EXCLUSIVE },
+    ]
+    let broken = lock_story_asks(mut story, requests)
+    if broken == "" { broken = lock_story_ends(mut story, second) }
+    if broken == "" { broken = lock_story_ends(mut story, third) }
+    let again: Vec<PgWaiter> = [PgWaiter { who: second, mode: PG_SHARED }]
+    if broken == "" { broken = lock_story_asks(mut story, again) }
+    if broken == "" { broken = lock_story_ends(mut story, first) }
+    broken
+}
+
+priv fn lock_story_goes_on(mut t: std.Tape, mut story: LockStory) -> str {
+    let who = t.pick(PG_HOLDERS)
+    let held = story.reference.granted[who]
+    let broken = if pg_waits(story.reference, who) is .Some(mode) {
+        match t.pick(3) {
+            0 => lock_story_repeats(mut story, who, mode),
+            1 => lock_story_leaves(mut story, who, held, true),
+            _ => lock_story_leaves(mut story, who, 0, true),
+        }
+    } else {
+        let mode = pg_drawn_mode(mut t)
+        let wanted = if (held & mode) == 0 { mode } else { (PG_SHARED | PG_EXCLUSIVE) & ~mode }
+        if (held & wanted) == 0 && t.pick(4) != 3 {
+            let waits = t.pick(3) != 2
+            lock_story_takes(mut story, who, wanted, waits)
+        } else {
+            let kept = held & t.pick(4).to_u8()
+            let settles = t.bool()
+            lock_story_leaves(mut story, who, kept, settles)
+        }
+    }
+    if broken != "" { broken } else { lock_story_differs(story) }
+}
+
+test "a lock gives every session the answer and the place that PostgreSQL gives it" {
+    let reached = verify.ReachTracker.new()
+    for goal in LOCK_GOALS { reached.expect(.Sometimes, goal) }
+    verify.property(name: "locks", seed: 7901, trials: 4000) { mut t =>
+        let story = LockStory {}
+        let broken = if t.pick(8) == 7 { lock_story_meets_the_rare(mut t, mut story) } else { "" }
+        for _ in 0..t.pick(24) {
+            if broken != "" { break }
+            broken = lock_story_goes_on(mut t, mut story)
+        }
+        for goal in LOCK_GOALS { let _ = reached.sometimes(goal, story.reached.contains(goal)) }
+        if broken != "" { t.show("broken", broken) }
+        broken == ""
+    }
+    reached.assert_all()
+}
+
+priv fn lock_story_begins(mut t: std.Tape, mut story: LockStory) -> str {
+    for _ in 0..4 + t.pick(12) {
+        let broken = lock_story_goes_on(mut t, mut story)
+        if broken != "" { return broken }
+    }
+    ""
+}
+
+priv fn pg_wanted_mode(lock: PgLock, who: u64) -> u8 {
+    pg_waits(lock, who) ?? (if (lock.granted[who] & PG_EXCLUSIVE) == 0 { PG_EXCLUSIVE } else { PG_SHARED })
+}
+
+priv fn pg_would_wait(lock: PgLock, who: u64, mode: u8) -> bool {
+    if (lock.granted[who] & mode) != 0 { return false }
+    if pg_waits(lock, who) is .Some(_) { return true }
+    let asked = lock.clone()
+    pg_lock_acquire(mut asked, who, mode, true) != .Granted
+}
+
+priv fn lock_story_with_newcomers(mut t: std.Tape, mut story: LockStory, who: u64) -> str {
+    let turn = t.pick(3)
+    let blocker = (who + 1 + turn) % PG_HOLDERS
+    let newcomer = (who + 1 + (turn + 1) % 3) % PG_HOLDERS
+    let last = (who + 1 + (turn + 2) % 3) % PG_HOLDERS
+    let requests: Vec<PgWaiter> = [
+        PgWaiter { who, mode: PG_SHARED }, PgWaiter { who: blocker, mode: PG_SHARED },
+        PgWaiter { who: blocker, mode: PG_EXCLUSIVE }, PgWaiter { who: newcomer, mode: PG_SHARED },
+    ]
+    if t.bool() { requests.push(PgWaiter { who: last, mode: pg_drawn_mode(mut t) }) }
+    lock_story_asks(mut story, requests)
+}
+
+test "a request has to wait exactly as long as some session stands in its way, also one that got the lock meanwhile" {
+    let several: u64 = 0
+    let newcomers: u64 = 0
+    verify.property(name: "obstacles of a lock", seed: 7902, trials: 3000) { mut t =>
+        let story = LockStory {}
+        let who = t.pick(PG_HOLDERS)
+        let broken = if t.pick(4) == 3 { lock_story_with_newcomers(mut t, mut story, who) } else { lock_story_begins(mut t, mut story) }
+        let mode = pg_wanted_mode(story.reference, who)
+        let first = story.real.obstacles(drawn_holder(who), mode_of_pg(mode))
+        let ended: u64 = 0
+        let has_newcomer = false
+        while broken == "" {
+            let obstacles = story.real.obstacles(drawn_holder(who), mode_of_pg(mode))
+            if obstacles.is_empty() == pg_would_wait(story.reference, who, mode) { broken = "PostgreSQL disagrees after $ended sessions have left" }
+            if broken != "" || obstacles.is_empty() { break }
+            let holder = obstacles[t.pick(obstacles.len())].holder()
+            if !first.any({ obstacle => obstacle.holder() == holder }) { has_newcomer = true }
+            broken = lock_story_ends(mut story, drawn_who(holder))
+            ended += 1
+        }
+        if ended > 1 { several += 1 }
+        if has_newcomer { newcomers += 1 }
+        if broken != "" { t.show("broken", broken) }
+        broken == ""
+    }
+    assert several > 100
+    assert newcomers > 0
+}
+
+priv fn pg_mask(modes: storage.LockModes) -> u8 {
+    let shared = if modes.shared { PG_SHARED } else { 0 }
+    let exclusive = if modes.exclusive { PG_EXCLUSIVE } else { 0 }
+    shared | exclusive
+}
+
+priv fn pg_without_the_removed(before: PgLock, after: LockEntries, dead: [u64; 2]) -> PgLock {
+    let lock = before.clone()
+    for other in dead {
+        let now = pg_mask(lock_modes_of(after, drawn_holder(other)))
+        let kept = before.granted[other] & now
+        let has_left_the_line = pg_waits(before, other) is .Some(mode) && (now & mode) == 0 && after.waiter(drawn_holder(other)) is .None
+        if kept != before.granted[other] || has_left_the_line { pg_lock_release(mut lock, other, kept) }
+    }
+    lock
+}
+
+priv fn lock_story_with_the_dead_in_line(mut t: std.Tape, mut story: LockStory, who: u64) -> str {
+    let dead = 1 - who % 2 + 2 * t.pick(2)
+    let requests: Vec<PgWaiter> = [PgWaiter { who, mode: PG_SHARED }, PgWaiter { who: dead, mode: PG_EXCLUSIVE }]
+    if t.bool() { requests.push(PgWaiter { who: (dead + 2) % PG_HOLDERS, mode: pg_drawn_mode(mut t) }) }
+    requests.push(PgWaiter { who: (who + 2) % PG_HOLDERS, mode: PG_SHARED })
+    let broken = lock_story_asks(mut story, requests)
+    for _ in 0..t.pick(3) {
+        if broken != "" { break }
+        broken = lock_story_goes_on(mut t, mut story)
+    }
+    broken
+}
+
+priv fn lock_story_with_a_dead_owner(mut t: std.Tape, mut story: LockStory, who: u64) -> str {
+    let dead = 1 - who % 2 + 2 * t.pick(2)
+    let requests: Vec<PgWaiter> = [PgWaiter { who: dead, mode: PG_EXCLUSIVE }]
+    if t.bool() { requests.push(PgWaiter { who: (dead + 2) % PG_HOLDERS, mode: pg_drawn_mode(mut t) }) }
+    requests.push(PgWaiter { who, mode: pg_drawn_mode(mut t) })
+    requests.push(PgWaiter { who: (who + 2) % PG_HOLDERS, mode: pg_drawn_mode(mut t) })
+    lock_story_asks(mut story, requests)
+}
+
+test "a request never waits for dead sessions, passes only what PostgreSQL lets it pass, and reads each server's record once" {
+    let passed: u64 = 0
+    let ahead_of_the_living: u64 = 0
+    let neighbours: u64 = 0
+    verify.property(name: "dead sessions in the way of a lock", seed: 7904, trials: 3000) { mut t =>
+        let story = LockStory {}
+        let who = t.pick(PG_HOLDERS)
+        let shape = t.pick(8)
+        let broken = match shape {
+            7 => lock_story_with_the_dead_in_line(mut t, mut story, who),
+            5 | 6 => lock_story_with_a_dead_owner(mut t, mut story, who),
+            _ => lock_story_begins(mut t, mut story),
+        }
+        let holder = drawn_holder(who)
+        let mode = pg_wanted_mode(story.reference, who)
+        let request = drawn_request(who, mode_of_pg(mode), story.reference.granted[who], true)
+        let stranger = 1 - who % 2
+        let records: Vec<LockServerRecord> = [
+            LockServerRecord { server: drawn_server(who), value: .Some(drawn_record(who)) },
+            LockServerRecord { server: drawn_server(stranger), value: .Some(drawn_record(stranger)) },
+        ]
+        let is_dead = shape >= 5 || t.pick(4) != 0
+        if is_dead { records[1].value = if t.bool() { .None } else { .Some(drawn_record(who)) } }
+        let at_once = story.real.clone()
+        if !at_once.settle_past_the_gone(holder, request.mode, records).is_empty() { broken = "a record is asked for although it is known" }
+        let in_steps = story.real.clone()
+        let known: Vec<LockServerRecord> = []
+        let unread = in_steps.settle_past_the_gone(holder, request.mode, known)
+        while broken == "" && !unread.is_empty() {
+            for server in unread {
+                if known.any({ record => record.server == server }) { broken = "the record of server $server is asked for twice" }
+                known.push(records[if server == drawn_server(who) { 0 } else { 1 }].clone())
+            }
+            unread = in_steps.settle_past_the_gone(holder, request.mode, known)
+        }
+        if broken == "" && in_steps != at_once { broken = "the order in which the records are read makes a difference" }
+        let before = story.reference.clone()
+        let without_the_removed = pg_without_the_removed(before, at_once, [stranger, stranger + 2])
+        let in_the_other_order = pg_without_the_removed(before, at_once, [stranger + 2, stranger])
+        let without_the_dead = before.clone()
+        if is_dead {
+            pg_lock_release(mut without_the_dead, stranger, 0)
+            pg_lock_release(mut without_the_dead, stranger + 2, 0)
+        }
+        let is_granted = at_once.take(request) == .Granted
+        let waits_for_the_living = pg_would_wait(without_the_dead, who, mode)
+        let is_too_early = pg_would_wait(without_the_removed, who, mode) || pg_would_wait(in_the_other_order, who, mode)
+        if broken == "" && !is_granted && !waits_for_the_living { broken = "the request waits for a dead session" }
+        if broken == "" && is_granted && is_too_early { broken = "PostgreSQL does not let the request past those that are left" }
+        if is_granted && pg_would_wait(before, who, mode) { passed += 1 }
+        if is_granted && waits_for_the_living { ahead_of_the_living += 1 }
+        let neighbour = (who + 2) % PG_HOLDERS
+        if is_dead && pg_waits(before, neighbour) is .Some(waited) {
+            neighbours += 1
+            at_once.leave(holder, storage.LockModes {})
+            let _ = at_once.settle_past_the_gone(drawn_holder(neighbour), mode_of_pg(waited), records)
+            let found = at_once.look(drawn_holder(neighbour), mode_of_pg(waited), modes_of_pg(before.granted[neighbour]))
+            if broken == "" && found != .Granted { broken = "holder $neighbour finds $found after holder $who has left" }
+        }
+        if broken != "" { t.show("broken", broken) }
+        broken == ""
+    }
+    assert passed > 100
+    assert ahead_of_the_living > 0
+    assert neighbours > 100
+}
+
+test "a holder goes ahead of a session that waits behind a dead one, and that session gets in at its next look" {
+    let shared = storage.LockModes { shared: true }
+    let entries = LockEntries { owners: [drawn_owner(0, shared)] }
+    assert entries.take(drawn_request(3, .Exclusive, 0, true)) is .Waits(_)
+    assert entries.take(drawn_request(2, .Shared, 0, true)) is .Waits(_)
+    let records: Vec<LockServerRecord> = [
+        LockServerRecord { server: 1, value: .Some(drawn_record(0)) }, LockServerRecord { server: 2, value: .None },
+    ]
+    let looked = entries.clone()
+    assert looked.settle_past_the_gone(drawn_holder(2), .Shared, records).is_empty()
+    assert looked.look(drawn_holder(2), .Shared, storage.LockModes {}) == .Granted
+    let nothing: Vec<LockServerRecord> = []
+    assert entries.settle_past_the_gone(drawn_holder(0), .Exclusive, nothing).is_empty()
+    assert entries.take(drawn_request(0, .Exclusive, PG_SHARED, true)) == .Granted
+    assert entries.look(drawn_holder(2), .Shared, storage.LockModes {}) == .Waits
+    entries.leave(drawn_holder(0), storage.LockModes {})
+    assert entries.settle_past_the_gone(drawn_holder(2), .Shared, records).is_empty()
+    assert entries.look(drawn_holder(2), .Shared, storage.LockModes {}) == .Granted
+}
+
+test "a request names the servers whose records it needs, and removes nobody before it has them" {
+    let shared = storage.LockModes { shared: true }
+    let entries = LockEntries { owners: [drawn_owner(0, shared), drawn_owner(1, shared)] }
+    let before = entries.clone()
+    let records: Vec<LockServerRecord> = []
+    let both: Vec<u16> = [1, 2]
+    assert entries.settle_past_the_gone(drawn_holder(2), .Exclusive, records) == both
+    records.push(LockServerRecord { server: 2, value: .None })
+    let first: Vec<u16> = [1]
+    assert entries.settle_past_the_gone(drawn_holder(2), .Exclusive, records) == first
+    assert entries == before
+    records.push(LockServerRecord { server: 1, value: .Some(drawn_record(0)) })
+    assert entries.settle_past_the_gone(drawn_holder(2), .Exclusive, records).is_empty()
+    let left: Vec<storage.LockOwner> = [drawn_owner(0, shared)]
+    assert entries.owners == left
+}
+
+test "a holder whose entry gives it less than it believes to have is told that the lock is lost" {
+    let entries = LockEntries { owners: [drawn_owner(0, storage.LockModes { shared: true })] }
+    assert entries.take(drawn_request(0, .Exclusive, PG_SHARED, true)) == .Granted
+    assert entries.take(drawn_request(1, .Exclusive, PG_SHARED, true)) == .Lost
+    assert entries.take(drawn_request(0, .Shared, PG_EXCLUSIVE, true)) == .Granted
+    let own = entries.owners[0]
+    entries.remove(.Owner(own))
+    assert entries.owners.is_empty()
+    assert entries.take(drawn_request(0, .Shared, PG_EXCLUSIVE, true)) == .Lost
+}
+
+test "a session that has the lock in another mode than the one it waited for has not been given it" {
+    let entries = LockEntries { owners: [drawn_owner(0, storage.LockModes { shared: true })] }
+    assert entries.look(drawn_holder(0), .Exclusive, storage.LockModes { shared: true }) == .Lost
+    assert entries.look(drawn_holder(0), .Shared, storage.LockModes {}) == .Granted
+    assert entries.look(drawn_holder(1), .Shared, storage.LockModes {}) == .Lost
+}
+
+test "a waiting session that has lost what it had before does not go on waiting" {
+    let entries = LockEntries { owners: [drawn_owner(0, storage.LockModes { shared: true }), drawn_owner(1, storage.LockModes { shared: true })] }
+    assert entries.take(drawn_request(0, .Exclusive, PG_SHARED, true)) is .Waits(_)
+    assert entries.look(drawn_holder(0), .Exclusive, storage.LockModes { shared: true }) == .Waits
+    entries.remove(.Owner(drawn_owner(0, storage.LockModes { shared: true })))
+    assert entries.look(drawn_holder(0), .Exclusive, storage.LockModes { shared: true }) == .Lost
+}
+
+test "the fence refuses a commit without the entry, and otherwise leaves what the session keeps" {
+    let tried: u64 = 0
+    for stored in 0..5u8 {
+        for held in 1..4u8 {
+            for kept in 0..4u8 {
+                if (kept & ~held) != 0 { continue }
+                tried += 1
+                let entry: Option<storage.LockOwner> = if stored == 0 { .None } else { .Some(drawn_owner(0, modes_of_pg(stored & 3))) }
+                let step = fence_lock(entry, modes_of_pg(held), modes_of_pg(kept))
+                let wanted: LockFence = if stored == 0 || (held & ~stored) != 0 {
+                    .Refuse
+                } else if (stored & 3) == kept {
+                    .GoOn
+                } else if kept == 0 {
+                    .Clear
+                } else {
+                    .Rewrite(drawn_owner(0, modes_of_pg(kept)))
+                }
+                assert step == wanted
+            }
+        }
+    }
+    assert tried == 40
+}
+
+priv fn drawn_record(who: u64) -> Vec<u8> { storage.server_record_value(drawn_holder(who).start_id, 77) }
+
+test "a server is gone if it has no record, or if its number has the record of another start" {
+    assert !is_lock_server_gone(.Some(drawn_record(0)), drawn_holder(0))
+    assert !is_lock_server_gone(.Some(drawn_record(2)), drawn_holder(0))
+    assert is_lock_server_gone(.Some(drawn_record(1)), drawn_holder(0))
+    assert is_lock_server_gone(.None, drawn_holder(0))
+}
+
+priv fn search_reaches_itself(edges: Vec<bool>) -> bool {
+    let reaches = edges.clone()
+    for middle in 0..SEARCH_HOLDERS {
+        for from in 0..SEARCH_HOLDERS {
+            for to in 0..SEARCH_HOLDERS {
+                let is_joined = reaches[from * SEARCH_HOLDERS + middle] && reaches[middle * SEARCH_HOLDERS + to]
+                if is_joined { reaches[from * SEARCH_HOLDERS + to] = true }
+            }
+        }
+    }
+    reaches[0]
+}
+
+priv fn drawn_who(holder: storage.LockHolder) -> u64 { holder.session * 2 + holder.start_id[15].to_u64() }
+
+test "the search for a circle finds one exactly if the session waits for itself" {
+    let circles: u64 = 0
+    let others: u64 = 0
+    verify.property(name: "circles of locks", seed: 7903, trials: 3000) { mut t =>
+        let edges: Vec<bool> = []
+        for from in 0..SEARCH_HOLDERS {
+            for to in 0..SEARCH_HOLDERS { edges.push(t.pick(3) == 0 && from != to) }
+        }
+        let search = LockSearch.begin(drawn_holder(0))
+        let is_circle = false
+        let asked: Vec<u64> = []
+        while !is_circle {
+            let .Some(holder) = search.next() else { break }
+            let from = drawn_who(holder)
+            asked.push(from)
+            let obstacles: Vec<LockObstacle> = []
+            for to in 0..SEARCH_HOLDERS {
+                if edges[from * SEARCH_HOLDERS + to] { obstacles.push(.Owner(drawn_owner(to, storage.LockModes { shared: true }))) }
+            }
+            is_circle = search.follow(obstacles)
+        }
+        if is_circle { circles += 1 } else { others += 1 }
+        let before_sorting = asked.len()
+        asked.sort()
+        asked.dedup()
+        is_circle == search_reaches_itself(edges) && asked.len() == before_sorting
+    }
+    assert circles > 300 && others > 300
+}

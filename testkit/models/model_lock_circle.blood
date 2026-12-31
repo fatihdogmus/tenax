@@ -1,0 +1,402 @@
+namespace testkit
+
+const CIRCLE_LOCKS: u8 = 3
+
+@derive(Copy, Eq, Hash)
+pub enum CircleRule { FailsForACircle, EndsEveryCircle, ToldOfTheCircle }
+
+pub fn CircleRule.text(rule: CircleRule) -> str {
+    match rule {
+        .FailsForACircle => "a session fails with a deadlock only while it stands in a circle",
+        .EndsEveryCircle => "somebody in every circle still has to look for it",
+        .ToldOfTheCircle => "a session that a search has taken out of the line is told of a deadlock",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CircleFault { None, TwoTransactions, OnlyOwnersAreAsked, GoesThroughTheDead, UnknownSearchCountsAsLost }
+
+@derive(Copy, Eq, Hash)
+pub enum CirclePhase { Idle, Waiting, Found, Unsure }
+
+@derive(Copy, Eq, Hash)
+pub struct CircleClient {
+    pub phase: CirclePhase = .Idle
+    pub lock: u8 = 0
+    pub mode: storage.LockMode = .Shared
+    pub has_searched: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CircleWrong {
+    Nothing
+    Broken { rule: CircleRule }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CircleWorld {
+    pub tables: [LockTable; 3] = [LockTable {}, LockTable {}, LockTable {}]
+    pub clients: [CircleClient; 3] = [CircleClient {}, CircleClient {}, CircleClient {}]
+    pub is_server_gone: bool = false
+    pub wrong: CircleWrong = .Nothing
+}
+
+@derive(Copy)
+pub enum CircleAct {
+    Take { s: u8, lock: u8, mode: storage.LockMode }
+    Release { s: u8, lock: u8 }
+    Look { s: u8 }
+    Search { s: u8, is_heard: bool }
+    LeaveLater { s: u8 }
+    AskAgain { s: u8 }
+    LoseServer
+}
+
+@derive(Copy)
+pub struct CircleModel {
+    pub sessions: u8 = 2
+    pub locks: u8 = 2
+    pub both_modes: bool = true
+    pub server_fails: bool = false
+    pub fault: CircleFault = .None
+}
+
+priv fn circle_bit(s: u8) -> u8 {
+    let first: u8 = 1
+    first << s
+}
+
+priv fn circle_breaks(w: CircleWorld, rule: CircleRule) -> CircleWorld {
+    let n = w
+    if w.wrong == .Nothing { n.wrong = .Broken(rule) }
+    n
+}
+
+priv fn circle_records(w: CircleWorld) -> [bool; 2] { [!w.is_server_gone, true] }
+
+priv fn circle_is_alive(w: CircleWorld, s: u8) -> bool { circle_records(w)[LOCK_HOMES[s]] }
+
+priv fn circle_stands_at(w: CircleWorld, s: u8) -> Option<u8> {
+    for lock in 0..CIRCLE_LOCKS {
+        if lock_waits_in(w.tables[lock], s) { return .Some(lock) }
+    }
+    .None
+}
+
+priv fn circle_waits_for(w: CircleWorld, s: u8, blocker: u8, owners_only: bool) -> bool {
+    let .Some(lock) = circle_stands_at(w, s) else { return false }
+    if !circle_is_alive(w, s) || !circle_is_alive(w, blocker) || s == blocker { return false }
+    let mode = w.clients[s].mode
+    if owners_only { return lock_modes_clash(w.tables[lock].owned[blocker], lock_only(mode)) }
+    lock_blocks(w.tables[lock], blocker, s, mode)
+}
+
+priv fn circle_closure(w: CircleWorld, owners_only: bool) -> [u8; 3] {
+    let waits: [u8; 3] = [0, 0, 0]
+    for s in 0..LOCK_SESSIONS {
+        for blocker in 0..LOCK_SESSIONS {
+            if circle_waits_for(w, s, blocker, owners_only) { waits[s] |= circle_bit(blocker) }
+        }
+    }
+    for _ in 0..LOCK_SESSIONS {
+        for s in 0..LOCK_SESSIONS {
+            let through = waits[s]
+            for blocker in 0..LOCK_SESSIONS {
+                if (waits[s] & circle_bit(blocker)) != 0 { through |= waits[blocker] }
+            }
+            waits[s] = through
+        }
+    }
+    waits
+}
+
+priv fn circle_holds(w: CircleWorld, s: u8) -> bool { (circle_closure(w, false)[s] & circle_bit(s)) != 0 }
+
+priv fn circle_asks(p: CircleModel, w: CircleWorld, obstacle: txn.LockObstacle) -> bool {
+    if p.fault == .OnlyOwnersAreAsked && obstacle is .Waiter(_) { return false }
+    p.fault == .GoesThroughTheDead || !lock_is_gone(circle_records(w), obstacle.holder())
+}
+
+priv fn circle_is_found(p: CircleModel, w: CircleWorld, s: u8) -> bool {
+    let search = txn.LockSearch.begin(lock_holder(s))
+    while search.next() is .Some(holder) {
+        let waiting = lock_session(holder)
+        let .Some(lock) = circle_stands_at(w, waiting) else { continue }
+        let obstacles = lock_entries(w.tables[lock]).obstacles(holder, w.clients[waiting].mode)
+        obstacles.retain({ obstacle => circle_asks(p, w, obstacle) })
+        if search.follow(obstacles) { return true }
+    }
+    false
+}
+
+priv fn circle_takes(w: CircleWorld, s: u8, lock: u8, mode: storage.LockMode) -> Option<CircleWorld> {
+    let held = w.tables[lock].owned[s]
+    if !circle_is_alive(w, s) || w.clients[s].phase != .Idle || txn.has_lock_mode(held, mode) { return .None }
+    let entries = lock_entries(w.tables[lock])
+    let _ = lock_settles_past_the_gone(mut entries, s, mode, circle_records(w), .ReadsTheRecord)
+    let answer = entries.take(txn.LockRequest { holder: lock_holder(s), server: LOCK_HOMES[s].to_u16() + 1, mode, held })
+    let n = w
+    n.tables[lock] = lock_table(entries)
+    match answer {
+        .Granted => (),
+        .Waits(_) => n.clients[s] = CircleClient { phase: .Waiting, lock, mode },
+        .Refused | .Lost => return .None,
+        .Deadlock => {
+            let imagined = n
+            let table = n.tables[lock]
+            table.line[table.waiting] = LockSeat { session: s, mode, is_holder: true }
+            table.waiting += 1
+            imagined.tables[lock] = table
+            imagined.clients[s] = CircleClient { phase: .Waiting, lock, mode }
+            if !circle_holds(imagined, s) { n = circle_breaks(n, .FailsForACircle) }
+        },
+    }
+    .Some(n)
+}
+
+priv fn circle_releases(w: CircleWorld, s: u8, lock: u8) -> Option<CircleWorld> {
+    if !circle_is_alive(w, s) || w.clients[s].phase != .Idle || lock_is_free_of(w.tables[lock], s) { return .None }
+    let entries = lock_entries(w.tables[lock])
+    entries.leave(lock_holder(s), storage.LockModes {})
+    let n = w
+    n.tables[lock] = lock_table(entries)
+    .Some(n)
+}
+
+priv fn circle_looks(w: CircleWorld, s: u8) -> Option<CircleWorld> {
+    let x = w.clients[s]
+    if !circle_is_alive(w, s) || x.phase != .Waiting { return .None }
+    let entries = lock_entries(w.tables[x.lock])
+    if lock_waits_in(w.tables[x.lock], s) { let _ = lock_settles_past_the_gone(mut entries, s, x.mode, circle_records(w), .ReadsTheRecord) }
+    let n = w
+    n.tables[x.lock] = lock_table(entries)
+    if entries.look(lock_holder(s), x.mode, storage.LockModes {}) == .Granted { n.clients[s] = CircleClient {} }
+    if n == w { .None } else { .Some(n) }
+}
+
+priv fn circle_leaves(w: CircleWorld, s: u8, phase: CirclePhase) -> CircleWorld {
+    let x = w.clients[s]
+    let entries = lock_entries(w.tables[x.lock])
+    entries.leave(lock_holder(s), w.tables[x.lock].owned[s])
+    let n = w
+    n.tables[x.lock] = lock_table(entries)
+    n.clients[s] = if phase == .Unsure { CircleClient { phase, ..x } } else { CircleClient {} }
+    if circle_holds(w, s) { n } else { circle_breaks(n, .FailsForACircle) }
+}
+
+priv fn circle_searches(p: CircleModel, w: CircleWorld, s: u8, is_heard: bool) -> Option<CircleWorld> {
+    let x = w.clients[s]
+    if !circle_is_alive(w, s) || x.phase != .Waiting || x.has_searched || !lock_waits_in(w.tables[x.lock], s) { return .None }
+    let n = w
+    if !circle_is_found(p, w, s) {
+        n.clients[s].has_searched = true
+        return if is_heard { .Some(n) } else { .None }
+    }
+    if p.fault != .TwoTransactions { return .Some(circle_leaves(w, s, if is_heard { .Idle } else { .Unsure })) }
+    n.clients[s].phase = .Found
+    if is_heard { .Some(n) } else { .None }
+}
+
+priv fn circle_asks_again(p: CircleModel, w: CircleWorld, s: u8) -> Option<CircleWorld> {
+    let x = w.clients[s]
+    if !circle_is_alive(w, s) || x.phase != .Unsure { return .None }
+    let n = w
+    n.clients[s] = CircleClient {}
+    let found = lock_entries(w.tables[x.lock]).look(lock_holder(s), x.mode, w.tables[x.lock].owned[s])
+    let is_told_the_truth = found == .Lost && p.fault != .UnknownSearchCountsAsLost
+    .Some(if is_told_the_truth { n } else { circle_breaks(n, .ToldOfTheCircle) })
+}
+
+priv fn circle_loses_server(p: CircleModel, w: CircleWorld) -> Option<CircleWorld> {
+    if !p.server_fails || w.is_server_gone { return .None }
+    let n = w
+    n.is_server_gone = true
+    for s in 0..LOCK_SESSIONS {
+        if LOCK_HOMES[s] == 0 { n.clients[s].has_searched = true }
+    }
+    .Some(n)
+}
+
+priv fn next_circle_world(p: CircleModel, w: CircleWorld, act: CircleAct) -> Option<CircleWorld> {
+    match act {
+        .Take { s, lock, mode } => circle_takes(w, s, lock, mode),
+        .Release { s, lock } => circle_releases(w, s, lock),
+        .Look(s) => circle_looks(w, s),
+        .Search { s, is_heard } => circle_searches(p, w, s, is_heard),
+        .LeaveLater(s) => if circle_is_alive(w, s) && w.clients[s].phase == .Found { .Some(circle_leaves(w, s, .Idle)) } else { .None },
+        .AskAgain(s) => circle_asks_again(p, w, s),
+        .LoseServer => circle_loses_server(p, w),
+    }
+}
+
+priv fn circle_is_unnoticed(w: CircleWorld) -> bool {
+    let waits = circle_closure(w, false)
+    for s in 0..LOCK_SESSIONS {
+        if (waits[s] & circle_bit(s)) == 0 { continue }
+        let is_looked_for = false
+        for member in 0..LOCK_SESSIONS {
+            let is_member = (waits[s] & circle_bit(member)) != 0 && (waits[member] & circle_bit(s)) != 0
+            if is_member && !w.clients[member].has_searched { is_looked_for = true }
+        }
+        if !is_looked_for { return true }
+    }
+    false
+}
+
+impl verify.Model<CircleWorld, CircleAct> for CircleModel {
+    fn init(_p: Self, mut out: Vec<CircleWorld>) { out.push(CircleWorld {}) }
+
+    fn actions(p: Self, _w: CircleWorld, mut out: Vec<CircleAct>) {
+        for s in 0..p.sessions {
+            for lock in 0..p.locks {
+                for mode in LOCK_MODES {
+                    if mode == .Exclusive || p.both_modes { out.push(.Take { s, lock, mode }) }
+                }
+                out.push(.Release { s, lock })
+            }
+            out.push(.Look(s))
+            out.push(.Search { s, is_heard: true })
+            out.push(.Search { s, is_heard: false })
+            out.push(.LeaveLater(s))
+            out.push(.AskAgain(s))
+        }
+        out.push(.LoseServer)
+    }
+
+    fn step(p: Self, w: CircleWorld, act: CircleAct) -> Option<CircleWorld> { next_circle_world(p, w, act) }
+
+    fn check(_p: Self, w: CircleWorld, mut broken: Vec<verify.FailureId>) {
+        if w.wrong is .Broken(rule) { broken.push(circle_broken(rule)) }
+        if circle_is_unnoticed(w) { broken.push(circle_broken(.EndsEveryCircle)) }
+    }
+}
+
+priv fn circle_broken(rule: CircleRule) -> verify.FailureId { verify.FailureId.invariant(rule.text(), .Custom("broken")) }
+
+const CIRCLE_SITUATIONS: [str; 6] = [
+    "two sessions wait for each other",
+    "three sessions wait in a circle",
+    "a circle closes only through a place in the line",
+    "one session in a circle has looked before the circle closed, and another one still has to",
+    "a search has taken its session out of the line, and the session does not know it",
+    "a session waits for one whose server is gone",
+]
+
+pub const CIRCLE_FAULTS: [(CircleFault, str, CircleRule); 4] = [
+    (.TwoTransactions, "a session looks for a circle in one transaction and leaves the line in another", .FailsForACircle),
+    (.OnlyOwnersAreAsked, "the search follows the owners, but not those who stand in front in the line", .EndsEveryCircle),
+    (.GoesThroughTheDead, "the search follows sessions whose server has no record", .FailsForACircle),
+    (.UnknownSearchCountsAsLost, "a session whose search has an unknown end takes its missing entry for a lost one", .ToldOfTheCircle),
+]
+
+priv fn circle_situation_holds(w: CircleWorld, situation: u64) -> bool {
+    let waits = circle_closure(w, false)
+    for s in 0..LOCK_SESSIONS {
+        let is_in_circle = (waits[s] & circle_bit(s)) != 0
+        let holds = match situation {
+            0 => is_in_circle && waits[s].popcount() == 2,
+            1 => is_in_circle && waits[s].popcount() == 3 && circle_stands_apart(w),
+            2 => is_in_circle && (circle_closure(w, true)[s] & circle_bit(s)) == 0,
+            3 => is_in_circle && w.clients[s].has_searched,
+            4 => w.clients[s].phase == .Unsure,
+            _ => w.is_server_gone && s != 0 && w.clients[s].phase == .Waiting && lock_blocks(w.tables[w.clients[s].lock], 0, s, w.clients[s].mode),
+        }
+        if holds { return true }
+    }
+    false
+}
+
+priv fn circle_stands_apart(w: CircleWorld) -> bool {
+    w.tables[0].waiting == 1 && w.tables[1].waiting == 1 && w.tables[2].waiting == 1
+}
+
+priv fn told_circle_act(w: CircleWorld, act: CircleAct, n: CircleWorld) -> str {
+    match act {
+        .Take { s, lock, mode } => {
+            let asks = "session $s asks for lock $lock ${lock_mode_text(mode)}"
+            if n.clients[s].phase == .Waiting { return "$asks, and waits" }
+            if n.tables[lock].owned[s] == w.tables[lock].owned[s] { "$asks, and is told of a deadlock at once" } else { "$asks, and gets it" }
+        },
+        .Release { s, lock } => "session $s releases lock $lock",
+        .Look(s) => if n.clients[s].phase == .Idle { "session $s looks, and has its lock" } else { "session $s looks, and still waits" },
+        .Search { s, is_heard } => {
+            let phase = n.clients[s].phase
+            if phase == .Waiting { return "session $s looks for a circle, and finds none" }
+            if phase == .Found { return "session $s finds a circle, and will leave the line in another transaction" }
+            if is_heard { "session $s finds a circle, leaves the line, and is told of a deadlock" } else { "session $s finds a circle and leaves the line, but the answer is lost" }
+        },
+        .LeaveLater(s) => "session $s leaves the line, and is told of a deadlock",
+        .AskAgain(s) => "session $s asks again how its search ended, and finds no entry of its own",
+        .LoseServer => "server 0 is dead, and its record is removed",
+    }
+}
+
+pub fn retell_circle(p: CircleModel, steps: Vec<CircleAct>) -> Vec<str> {
+    let w = CircleWorld {}
+    let lines: Vec<str> = []
+    for act in steps {
+        let .Some(n) = next_circle_world(p, w, act) else {
+            lines.push("this step cannot be retold")
+            return lines
+        }
+        lines.push(told_circle_act(w, act, n))
+        w = n
+    }
+    let tables = ["lock $lock: ${lock_table_text(w.tables[lock])}" for lock in 0..p.locks]
+    lines.push("END: ${std.text.join(tables, "; ")}")
+    lines
+}
+
+pub struct CircleRun {
+    pub name: str
+    pub model: CircleModel
+    pub max_states: u64
+}
+
+pub fn circle_trial(fault: CircleFault) -> CircleModel {
+    let needs_the_line = fault == .OnlyOwnersAreAsked
+    CircleModel { sessions: if needs_the_line { 3 } else { 2 }, both_modes: needs_the_line, server_fails: fault == .GoesThroughTheDead, fault }
+}
+
+priv fn circle_small_runs() -> Vec<CircleRun> {
+    let max_states: u64 = 2_000_000
+    [
+        CircleRun { name: "2 sessions, 2 locks, both modes, a server fails", model: CircleModel { server_fails: true }, max_states },
+        CircleRun { name: "3 sessions, 2 locks, both modes", model: CircleModel { sessions: 3 }, max_states },
+        CircleRun { name: "3 sessions, 3 locks, only exclusive", model: CircleModel { sessions: 3, locks: 3, both_modes: false }, max_states },
+    ]
+}
+
+priv fn circle_large_runs() -> Vec<CircleRun> {
+    let max_states: u64 = 40_000_000
+    [
+        CircleRun { name: "3 sessions, 2 locks, both modes, a server fails", model: CircleModel { sessions: 3, server_fails: true }, max_states },
+        CircleRun {
+            name: "3 sessions, 3 locks, only exclusive, a server fails",
+            model: CircleModel { sessions: 3, locks: 3, both_modes: false, server_fails: true },
+            max_states,
+        },
+    ]
+}
+
+pub fn run_circle_model(p: CircleModel, max_states: u64) -> ModelResult {
+    let explored = verify.spec<CircleModel, CircleWorld, CircleAct>(p).try_explore(.{ name: "circles", max_states: .Some(max_states) })
+    let states = explored.space.states_len()
+    let steps = explored.space.generated_edges()
+    match explored.verdict {
+        .Violated { id, detail: _, witness: .Trace { steps: trace, .. }, .. } => {
+            ModelResult { outcome: .Broken(id.op.clone()), states, steps, trace: retell_circle(p, trace) }
+        },
+        .Proved { .. } => {
+            let situations: Vec<ModelSituation> = [ModelSituation { name: name.clone() } for name in CIRCLE_SITUATIONS]
+            for i in 0..states {
+                let .Some(w) = explored.space.get_cloned(i) else { break }
+                for at in 0..situations.len() {
+                    if circle_situation_holds(w, at) { situations[at].states += 1 }
+                }
+            }
+            ModelResult { outcome: .Proved, states, steps, situations }
+        },
+        _ => ModelResult { outcome: .Unfinished, states, steps },
+    }
+}
