@@ -17,6 +17,7 @@ pub struct ConnectionStart {
     pub server_version: str
     pub settings: Vec<(str, str)>
     pub sizes: Sizes
+    pub client: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -26,6 +27,13 @@ pub enum Need {
     TransactionEnd
 }
 
+@derive(Eq, Show)
+pub struct LockWait {
+    pub number: u64
+    pub lock: txn.AwaitedLock
+    pub deadlock_timeout: u64
+}
+
 @derive(Eq)
 pub enum Step {
     Send(Vec<u8>)
@@ -33,6 +41,7 @@ pub enum Step {
     Reserve(u64)
     Run(Need)
     Pause(u64)
+    AwaitLock(LockWait)
     Cancel { process: i32, secret: Vec<u8> }
     FindDatabase(str)
     EnterDatabase(str, u32, u16)
@@ -69,6 +78,13 @@ priv enum Reservation {
     Granted(u64)
 }
 
+@derive(Copy)
+priv enum LockWaiting {
+    Nothing
+    Open
+    Ended
+}
+
 struct Served {
     session: wire.Session
     backend: Backend
@@ -87,6 +103,9 @@ struct Served {
     repeated: std.VecDeque<wire.ClientMessage>
     tries: u64
     retry_wait: RetryWait
+    lock_wait: LockWaiting
+    lock_waits: u64
+    timed_wait: u64
 }
 
 pub struct Connection {
@@ -109,10 +128,12 @@ pub struct Connection {
     priv is_lost: bool
     priv is_closed: bool
     priv has_temporary: bool
+    priv client: u64
+    priv left_locks: Vec<txn.LeftLock>
 }
 
 pub fn Connection.new(move start: ConnectionStart) -> Connection {
-    let ConnectionStart { login, process, secret, server_version, settings: own_settings, sizes } = move start
+    let ConnectionStart { login, process, secret, server_version, settings: own_settings, sizes, client } = move start
     Connection {
         process,
         secret,
@@ -133,10 +154,23 @@ pub fn Connection.new(move start: ConnectionStart) -> Connection {
         is_lost: false,
         is_closed: false,
         has_temporary: false,
+        client,
+        left_locks: [],
     }
 }
 
 pub fn Connection.session_info(c: Connection) -> Option<(u32, u16)> { c.session }
+
+pub fn Connection.holds_locks(c: Connection) -> bool { c.served is .Some(served) && served.backend.holds_locks() }
+
+pub fn Connection.take_left_locks(mut c: Connection) -> Vec<txn.LeftLock> { std.mem.take(mut c.left_locks) }
+
+pub fn Connection.end_with_locks(mut c: Connection) needs { Databases } {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    served.backend.lose_locks()
+    c.keep(served)
+    c.shut_down()
+}
 
 pub fn Connection.has_temporary(c: Connection) -> bool { c.has_temporary }
 
@@ -146,6 +180,7 @@ pub fn Connection.push(mut c: Connection, bytes: [u8]) {
 
 pub fn Connection.next(mut c: Connection) -> Step needs { Databases, Directory, types.Zones } {
     while true {
+        if c.has_left_locks() { return .Run(.TransactionEnd) }
         if !c.is_lost && c.outbox.ready().len() > 0 { return .Send(c.take_ready()) }
         if c.is_closed { return std.mem.take(mut c.cancel_request) ?? Step.Close }
         let waiting = c.advance()
@@ -239,6 +274,19 @@ pub fn Connection.resume(mut c: Connection) needs { Databases } {
     c.keep(served)
 }
 
+pub fn Connection.awaited_lock(c: Connection) -> Option<LockWait> {
+    if c.served is .Some(served) { served.open_lock_wait() } else { .None }
+}
+
+pub fn Connection.end_lock_wait(mut c: Connection, move end: txn.LockWaitEnd) needs { Databases } {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.lock_wait is .Open {
+        served.backend.end_lock_wait(end)
+        served.lock_wait = .Ended
+    }
+    c.keep(served)
+}
+
 pub fn Connection.tell_time(mut c: Connection, now: u64) needs { Databases } {
     let .Some(served) = std.mem.take(mut c.served) else { return }
     served.tell_time(now, mut c.outbox)
@@ -284,6 +332,10 @@ pub fn Connection.lose_client(mut c: Connection) needs { Databases } {
     if !c.tell_session(.ConnectionLost) { c.tell_login(.ConnectionLost, 0) }
 }
 
+priv fn Connection.has_left_locks(c: Connection) -> bool {
+    c.served is .Some(served) && served.backend.has_left_locks()
+}
+
 priv fn Connection.take_ready(mut c: Connection) -> Vec<u8> {
     let bytes: Vec<u8> = c.outbox.ready().to_vec()
     c.outbox.sent(bytes.len())
@@ -293,13 +345,19 @@ priv fn Connection.take_ready(mut c: Connection) -> Vec<u8> {
 priv fn Connection.keep(mut c: Connection, move served: Served) needs { Databases } {
     c.ends.append_move(std.mem.take(mut served.ends))
     c.has_temporary = served.backend.has_temporary()
+    if served.is_closed { served.backend.end_session_locks() }
+    c.left_locks.append_move(served.backend.take_owed_locks())
     if served.is_closed {
-        served.backend.end_memory()
-        c.is_closed = true
-    } else {
-        served.backend.settle_memory()
-        c.served = .Some(served)
+        if !served.backend.has_left_locks() {
+            served.backend.end_memory()
+            c.is_closed = true
+            return
+        }
+        served.stop_working()
     }
+    served.follow_lock_wait()
+    served.backend.settle_memory()
+    c.served = .Some(served)
 }
 
 priv fn Connection.tell_session(mut c: Connection, move event: wire.Event) -> bool needs { Databases } {
@@ -447,6 +505,7 @@ priv fn Connection.finish_open(
         superuser,
         process: c.process,
         server_version: c.server_version.clone(),
+        client: c.client,
     }
     let served = Served {
         session: wire.Session.new(),
@@ -466,6 +525,9 @@ priv fn Connection.finish_open(
         repeated: std.VecDeque.new(),
         tries: 1,
         retry_wait: .Over,
+        lock_wait: .Nothing,
+        lock_waits: 0,
+        timed_wait: 0,
     }
     served.begin_cycle()
     served.await_message()
@@ -512,6 +574,7 @@ priv fn Served.advance(
     mut outbox: wire.Outbox,
 ) -> Option<Step> needs { Databases } {
     if s.pause is .Some(pause) { return .Some(.Pause(pause)) }
+    if s.open_lock_wait() is .Some(wait) { return .Some(.AwaitLock(wait)) }
     if s.work is .Some(work) { return .Some(.Run(s.need_of(work))) }
     if s.repeated.pop_front() is .Some(message) {
         s.keep(message, outbox)
@@ -541,6 +604,29 @@ priv fn Served.advance(
     Option.None
 }
 
+priv fn Served.open_lock_wait(s: Served) -> Option<LockWait> {
+    if !(s.lock_wait is .Open) { return .None }
+    let .Some(lock) = s.backend.awaited_lock() else { return .None }
+    .Some(LockWait { number: s.lock_waits, lock, deadlock_timeout: s.backend.deadlock_timeout() })
+}
+
+priv fn Served.follow_lock_wait(mut s: Served) {
+    let .Some(lock) = s.backend.awaited_lock() else {
+        s.lock_wait = .Nothing
+        s.clocks.lock = .Stopped
+        return
+    }
+    if s.lock_wait is .Nothing {
+        s.lock_wait = .Open
+        s.lock_waits += 1
+    }
+    if lock.number != s.timed_wait {
+        s.timed_wait = lock.number
+        s.clocks.lock = .Stopped
+    }
+    if s.pause is .None { s.clocks.lock.enable(s.backend.lock_timeout()) }
+}
+
 priv fn Served.wanted_reservation(s: Served, reader: wire.Reader) -> Option<u64> {
     if !(s.reservation is .Unasked) { return .None }
     let .Some(size) = reader.announced() else { return .None }
@@ -555,7 +641,9 @@ priv fn Served.need_of(s: Served, work: wire.Work) -> Need {
 priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
 {
+    if s.backend.has_left_locks() { return s.give_up_left_locks(mut outbox) }
     let .Some(work) = std.mem.take(mut s.work) else { return }
+    s.lock_wait = .Nothing
     if !(s.need_of(work) is .TransactionEnd) { s.is_under_way = true }
     if work is .Commit { .. } && s.tries == 1 && s.backend.retries_once() && s.repeats(outbox) {
         return s.repeat(mut outbox)
@@ -574,6 +662,19 @@ priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
     }
     if answer.has_more { s.work = .Some(work) }
     s.take_answer(answer, mut outbox)
+    if s.backend.has_left_locks() { s.give_up_left_locks(mut outbox) }
+}
+
+priv fn Served.give_up_left_locks(mut s: Served, mut outbox: wire.Outbox)
+    needs { Databases, storage.KvStore, std.sys.Clock }
+{
+    if !s.backend.leave_left_locks() { let _ = s.feed(.Shutdown, mut outbox) }
+}
+
+priv fn Served.stop_working(mut s: Served) {
+    s.work = .None
+    s.pause = .None
+    s.clocks = SessionClocks {}
 }
 
 priv fn Served.end_late_work(mut s: Served, mut outbox: wire.Outbox) needs { Databases } {
@@ -584,8 +685,10 @@ priv fn Served.end_late_work(mut s: Served, mut outbox: wire.Outbox) needs { Dat
 priv fn Served.time_transaction(mut s: Served) { s.clocks.begin_transaction(s.backend.transaction_timeout()) }
 
 priv fn Served.clocks_that_count(s: Served) -> SessionClocks {
-    let is_ignored = s.clocks.transaction is .Running { .. } && s.backend.transaction_timeout() == 0
-    if is_ignored { SessionClocks { transaction: .Stopped, ..s.clocks } } else { s.clocks }
+    let counting = s.clocks.clone()
+    if counting.transaction is .Running { .. } && s.backend.transaction_timeout() == 0 { counting.transaction = .Stopped }
+    if !(s.lock_wait is .Open) { counting.lock = .Stopped }
+    counting
 }
 
 priv fn Served.await_message(mut s: Served) {
@@ -605,7 +708,7 @@ priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.
             return
         }
     }
-    if has_more && s.pause is .None { outbox.flush() }
+    if has_more && s.pause is .None && s.backend.awaited_lock() is .None { outbox.flush() }
 }
 
 priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outbox) -> bool needs { Databases } {
@@ -720,6 +823,10 @@ priv fn Served.tell_time(mut s: Served, now: u64, mut outbox: wire.Outbox) needs
     s.clocks.statement.begin(now)
     s.keep_first_limit()
     s.clocks.transaction.begin(now)
+    s.clocks.lock.begin(now)
+    if s.lock_wait is .Open && s.clocks.is_lock_first() && s.clocks.lock.runs_out(now) {
+        let _ = s.feed(.Cancel, mut outbox)
+    }
     if s.clocks.statement.runs_out(now) { let _ = s.feed(.Cancel, mut outbox) }
     if s.clocks.transaction.runs_out(now) {
         if s.backend.transaction_timeout() == 0 {
@@ -735,7 +842,13 @@ priv fn Served.tell_time(mut s: Served, now: u64, mut outbox: wire.Outbox) needs
 }
 
 priv fn Served.interrupt(mut s: Served, mut outbox: wire.Outbox) needs { Databases } {
-    let report = if s.clocks.statement is .RanOut { canceled_by_timeout() } else { canceled_by_user() }
+    let report = if s.clocks.lock is .RanOut {
+        canceled_by_lock_timeout()
+    } else if s.clocks.statement is .RanOut {
+        canceled_by_timeout()
+    } else {
+        canceled_by_user()
+    }
     let answer = if s.gives_up_work() { s.backend.give_up_work(report) } else { s.backend.interrupt(report) }
     s.take_answer(answer, mut outbox)
 }
