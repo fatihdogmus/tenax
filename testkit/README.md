@@ -652,6 +652,10 @@ What is not compared:
 
 - The order of rows from a table. The same rows must come, each as often.
 - What [wire scripts do not compare](#what-is-not-compared) either.
+- One warning of PostgreSQL about itself: `snapshot 0x... still active`. PostgreSQL 18.6 sends it at the end of a
+  transaction when a statement failed in a savepoint that had an unfinished portal. It holds an address in PostgreSQL's
+  memory, so no server can send the same. If Tenax sends it, it counts as a difference. The command prints how often it
+  was left out.
 - What differs on purpose, such as `version()` and some catalog tables. It is never drawn. `query_exclusions.blood` lists it with the reasons, and
   the command prints how many entries it has.
 
