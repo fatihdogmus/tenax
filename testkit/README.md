@@ -206,9 +206,10 @@ A refusal ("... is not supported yet") always counts for itself. The table of ca
 - psql runs with the flags, settings and environment of PostgreSQL's own runner, `pg_regress`.
 - A test may have several expected files, as in PostgreSQL. Any of them will do.
 - **Strict** means the output is the same byte for byte.
-- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top
-  and in the rows of `COPY table TO`, and only if everything else is the same. PostgreSQL's parser says
-  which queries those are. When in doubt, the comparison is strict.
+- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top,
+  in the rows of `COPY table TO`, and in an `EXECUTE` of a prepared query without `ORDER BY` at the top,
+  and only if everything else is the same. PostgreSQL's parser says which queries those are. When in
+  doubt, the comparison is strict.
 - A test always fails if psql fails, is killed or takes too long, even if the output looks right.
 - The runner refuses to start if a vendored file is not as PostgreSQL released it.
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
@@ -1389,7 +1390,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
   that is not fed by an ordered query; rows of `COPY table TO`, `COPY (query) TO` and `\copy` to stdout without `ORDER BY` count too.
-  `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  `EXECUTE` takes the order of the query it was prepared with; a name that nobody prepared in that file is compared strictly.
+  `EXPLAIN`, `FETCH` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much
