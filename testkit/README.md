@@ -262,7 +262,8 @@ For Tenax only one order counts, [that of the commits](../docs/decisions/0060-ju
 4. Every conflict needs a reason: after the first statement of the failed transaction and before the failure, another session has committed a write.
    Otherwise the answer is `needless conflict`.
 5. A transaction that wrote and used an object which another session's committed schema change altered in the meantime must have failed with a conflict;
-   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object.
+   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object. `lock-table` uses the same rule
+   for table locks: its `LOCK TABLE` counts as a change of the writes of the table.
 
 `isolation` is different: the specs in `tenax_isolation.toml` must print PostgreSQL's text byte for byte. The list also says what the others wait for.
 
