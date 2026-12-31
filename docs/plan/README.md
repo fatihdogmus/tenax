@@ -41,7 +41,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [4.3](milestone-4.3.md) | Moving data, large data, the first benchmarks | Done |
 | [**5**](milestone-5.md) | **A relational database** | |
 | [5.1](milestone-5.1.md) | Indexes, `UNIQUE`, `ON CONFLICT` | Done |
-| [5.2](milestone-5.2.md) | Joins, grouping, subqueries, `WITH` | |
+| [5.2](milestone-5.2.md) | Joins, grouping, subqueries, `WITH` | Done |
 | [5.3](milestone-5.3.md) | `CHECK` and foreign keys, also deferred ones | |
 | [5.4](milestone-5.4.md) | Sequences, views, prepared statements | Done |
 | [5.5](milestone-5.5.md) | What applications need: some of arrays, stored JSON, driver metadata, advisory locks | |
