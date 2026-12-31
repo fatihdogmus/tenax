@@ -50,6 +50,8 @@ A conflict range on the single global key would abort every running write transa
 * **Constants whose meaning depends on the session,** such as `'today'::date` or `'t'::regclass`, are stored with the value that they had when the view was made, as in PostgreSQL.
 * **`pg_get_viewdef` writes the query from its meaning, not from the stored text.** It shows the names that hold now.
 * The columns that a view uses are in `pg_depend`, under its rule in `pg_rewrite`, as in PostgreSQL. `DROP` and `ALTER TABLE` read them there.
+* **A CHECK, an index expression, an index predicate and a column default are stored as SQL text,** what the user wrote, with constants whose meaning depends on the session frozen to their values and `regclass` objects stored by OID. Such a text keeps its meaning while the types of its columns stay, because it may only call built-in functions.
+* **`ALTER COLUMN TYPE` writes such a text again from its meaning** under the types of that moment, with the implicit casts written out, and binds the result under the new types. A default is written from its value: an untyped literal takes the old type of its column without its length, and the value must be castable to the new type by assignment.
 
 ## Creating a cluster and a database
 
