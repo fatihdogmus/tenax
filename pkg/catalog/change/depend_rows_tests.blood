@@ -1,0 +1,492 @@
+namespace catalog
+
+priv enum DrDeed {
+    CreateTable { defaults: Vec<(u16, str)>, checks: Vec<(str, Vec<u16>)> }
+    SetDefault { table: u32, column: u16, definition: Option<str> }
+    AddColumn { table: u32, name: str, default: Option<str> }
+    DropColumn { table: u32, column: u16, checks: Vec<str> }
+    AddCheck { table: u32, name: str, columns: Vec<u16> }
+    DropCheck { table: u32, name: str }
+    RenameCheck { table: u32, old: str, to: str }
+    DropTable { table: u32 }
+}
+
+priv struct DrState {
+    table: u32
+    width: u16
+    live: Vec<u16>
+    checks: Vec<(str, Vec<u16>)>
+    next: u64 = 0
+}
+
+priv fn dr_do(mut c: TxnCatalog, mut t: txn.ActiveTxn, oids: OidSource, command: u32, deed: DrDeed)
+    -> u32 needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    match deed {
+        .CreateTable { defaults, checks } => {
+            let columns: Vec<NewColumn> = [
+                NewColumn { name: "a", type_oid: 23 },
+                NewColumn { name: "b", type_oid: 23 },
+                NewColumn { name: "c", type_oid: 23 },
+            ]
+            for (number, definition) in defaults {
+                columns[number.to_u64() - 1].default = .Some(definition.clone())
+            }
+            let stored: Vec<CheckConstraint> = []
+            for (name, columns_wanted) in checks {
+                stored.push(CheckConstraint { name: name.clone(), text: "(\"a\" > 0)", columns: columns_wanted.clone() })
+            }
+            c.create_table(mut t, oids, command, NewTable {
+                schema: PUBLIC_SCHEMA,
+                name: "dr_t",
+                columns,
+                key: [],
+                checks: stored,
+            })?
+        },
+        .SetDefault { table, column, definition } => {
+            c.set_column_default(mut t, oids, command, table, column, definition, [])?
+            0
+        },
+        .AddColumn { table, name, default } => {
+            c.add_column(mut t, oids, command, table, NewColumn {
+                name: name.clone(), type_oid: 23, default: default.clone(),
+            }, false)?
+            0
+        },
+        .DropColumn { table, column, checks } => {
+            let _ = c.drop_column(mut t, command, table, column, checks, .Cascade, [])?
+            0
+        },
+        .AddCheck { table, name, columns } => {
+            c.add_check(mut t, oids, command, table, CheckConstraint {
+                name: name.clone(), text: "(\"b\" > 0)", columns: columns.clone(),
+            })?
+            0
+        },
+        .DropCheck { table, name } => {
+            let _ = c.drop_check(mut t, command, table, name)?
+            0
+        },
+        .RenameCheck { table, old, to } => {
+            let _ = c.rename_constraint(mut t, command, table, old, to)?
+            0
+        },
+        .DropTable { table } => {
+            let _ = c.drop_relation(mut t, command, table, .Cascade)?
+            0
+        },
+    }
+}
+
+priv fn dr_apply(cache: Cache, oids: OidSource, deed: DrDeed) -> u32
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let command = t.begin_command()
+    let outcome: Result<u32, Error> = try dr_do(mut c, mut t, oids, command, deed)
+    t.end_command(command)
+    c.close()
+    match move outcome {
+        .Ok(done) => if cat_finish(move t, .Ok(())) == "committed" { done } else { fail damaged("a change was not committed") },
+        .Err(error) => {
+            let _ = cat_finish(move t, .Err(error.clone()))
+            fail error
+        },
+    }
+}
+
+priv fn dr_note_column(mut numbers: Vec<u16>, column: u16) {
+    if !numbers.contains(column) { numbers.push(column) }
+}
+
+priv fn dr_expected_check_columns(columns: Vec<u16>) -> Vec<u16> {
+    let named: Vec<u16> = []
+    for column in columns { dr_note_column(mut named, column) }
+    named.sort()
+    named
+}
+
+priv fn dr_expected_check_rows(row: ConstraintRow) -> Vec<DependRow> {
+    let rows: Vec<DependRow> = []
+    let named = dr_expected_check_columns(row.columns)
+    if named.is_empty() {
+        rows.push(DependRow {
+            class: PG_CONSTRAINT, object: row.oid, part: 0,
+            on_class: PG_CLASS, on_object: row.relation, on_part: 0, kind: AUTOMATIC_DEPENDENCY,
+        })
+        return rows
+    }
+    for column in named {
+        rows.push(DependRow {
+            class: PG_CONSTRAINT, object: row.oid, part: 0,
+            on_class: PG_CLASS, on_object: row.relation, on_part: column.to_i32(), kind: AUTOMATIC_DEPENDENCY,
+        })
+        rows.push(DependRow {
+            class: PG_CONSTRAINT, object: row.oid, part: 0,
+            on_class: PG_CLASS, on_object: row.relation, on_part: column.to_i32(), kind: NORMAL_DEPENDENCY,
+        })
+    }
+    rows
+}
+
+priv fn dr_same_rows(first: Vec<DependRow>, second: Vec<DependRow>) -> bool {
+    if first.len() != second.len() { return false }
+    for one in first.clone() {
+        if !second.any({ other => other == one }) { return false }
+    }
+    for one in second {
+        if !first.any({ other => other == one }) { return false }
+    }
+    true
+}
+
+priv fn dr_row_oid(row: Row) -> u32 fails { Error } {
+    row.oid(0) catch { types.Damaged { reason } => fail damaged(reason) }
+}
+
+priv fn dr_table_has(rows: Vec<Row>, oid: u32) -> bool fails { Error } {
+    for row in rows {
+        if dr_row_oid(row)? == oid { return true }
+    }
+    false
+}
+
+priv fn dr_invariant(world: Shared<Mutex<storage.SimWorld>>, database: u32) -> bool fails { Error } {
+    let dep_rows: Vec<Row> = cat_rows(world, database, PG_DEPEND)?
+    let ref_rows: Vec<Row> = cat_rows(world, database, PG_DEPEND_REFERENCE)?
+    let deps: Vec<DependRow> = []
+    for row in dep_rows.clone() { deps.push(read_depend(row) catch { types.Damaged { reason } => fail damaged(reason) }) }
+    let refs: Vec<DependRow> = []
+    for row in ref_rows.clone() { refs.push(read_reference(row) catch { types.Damaged { reason } => fail damaged(reason) }) }
+    if !dr_same_rows(deps, refs) { return false }
+
+    let default_rows: Vec<Row> = cat_rows(world, database, PG_ATTRDEF)?
+    for row in default_rows.clone() {
+        let stored = read_default(row) catch { types.Damaged { reason } => fail damaged(reason) }
+        let expected: Vec<DependRow> = [DependRow {
+            class: PG_ATTRDEF, object: stored.oid, part: 0,
+            on_class: PG_CLASS, on_object: stored.relation, on_part: stored.number.to_i32(),
+            kind: AUTOMATIC_DEPENDENCY,
+        }]
+        let actual = deps.clone().filter({ one => one.class == PG_ATTRDEF && one.object == stored.oid })
+        if !dr_same_rows(expected, actual) { return false }
+    }
+    let constraint_rows: Vec<Row> = cat_rows(world, database, PG_CONSTRAINT)?
+    for row in constraint_rows.clone() {
+        let stored = read_constraint(row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if stored.kind != 'c' { continue }
+        let expected = dr_expected_check_rows(stored)
+        let actual = deps.clone().filter({ one => one.class == PG_CONSTRAINT && one.object == stored.oid })
+        if !dr_same_rows(expected, actual) { return false }
+    }
+    for one in deps.clone() {
+        if one.class == PG_ATTRDEF {
+            if !dr_table_has(default_rows, one.object)? { return false }
+        } else if one.class == PG_CONSTRAINT {
+            if !dr_table_has(constraint_rows, one.object)? { return false }
+        } else if one.class == PG_CLASS {
+            let class_rows: Vec<Row> = cat_rows(world, database, PG_CLASS)?
+            if !dr_table_has(class_rows, one.object)? { return false }
+        } else {
+            return false
+        }
+        if one.on_class == PG_CLASS {
+            let class_rows: Vec<Row> = cat_rows(world, database, PG_CLASS)?
+            if !dr_table_has(class_rows, one.on_object)? { return false }
+            if one.on_part > 0 {
+                let attribute_rows: Vec<Row> = cat_rows(world, database, PG_ATTRIBUTE)?
+                let found = false
+                for row in attribute_rows {
+                    let attribute = read_attribute(row) catch { types.Damaged { reason } => fail damaged(reason) }
+                    if attribute.relation == one.on_object && attribute.number == one.on_part.to_u16() { found = true }
+                }
+                if !found { return false }
+            }
+        } else if one.on_class == PG_NAMESPACE {
+            let namespace_rows: Vec<Row> = cat_rows(world, database, PG_NAMESPACE)?
+            if !dr_table_has(namespace_rows, one.on_object)? { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dr_case_in_world(world: Shared<Mutex<storage.SimWorld>>, mut tape: std.Tape) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let cache = Cache.open(database, Settings {})?
+    defer Cache.release(move cache)
+    let defaults: Vec<(u16, str)> = []
+    let initial_columns: Vec<u16> = [1, 2, 3]
+    for column in initial_columns {
+        if tape.bool() { defaults.push((column, "1")) }
+    }
+    let ck_one: Vec<u16> = [1]
+    let ck_empty: Vec<u16> = []
+    let ck_pair: Vec<u16> = [2, 3]
+    let checks: Vec<(str, Vec<u16>)> = [
+        ("ck_one", ck_one),
+        ("ck_true", ck_empty),
+        ("ck_pair", ck_pair),
+    ]
+    let table = dr_apply(cache, oids, DrDeed.CreateTable { defaults, checks: checks.clone() })?
+    let state = DrState {
+        table,
+        width: 3,
+        live: [1, 2, 3],
+        checks,
+    }
+    if !dr_invariant(world, database)? { return false }
+    let drops = tape.pick(8) == 0
+    let steps = 1 + tape.pick(4)
+    for _ in 0..steps {
+        if state.live.is_empty() { return dr_invariant(world, database)? }
+        let kind = tape.pick(8)
+        match kind {
+            0 => {
+                let column = state.live[tape.pick(state.live.len())]
+                let definition: Option<str> = if tape.bool() { .Some("2") } else { .None }
+                let _ = dr_apply(cache, oids, DrDeed.SetDefault {
+                    table: state.table, column, definition,
+                })?
+            },
+            1 => {
+                if state.width >= 6 { continue }
+                let number = state.width + 1
+                let name = "x$number"
+                let default: Option<str> = if tape.bool() { .Some("4") } else { .None }
+                let _ = dr_apply(cache, oids, DrDeed.AddColumn {
+                    table: state.table, name, default,
+                })?
+                state.width = number
+                state.live.push(number)
+            },
+            2 => {
+                if state.live.len() <= 1 { continue }
+                let column = state.live[tape.pick(state.live.len())]
+                let dropped_checks = state.checks.clone().filter({ one => one.1.contains(column) })
+                let names = dropped_checks.map({ one => one.0.clone() })
+                let _ = dr_apply(cache, oids, DrDeed.DropColumn {
+                    table: state.table, column, checks: names,
+                })?
+                state.live = state.live.clone().filter({ number => number != column })
+                state.checks = state.checks.clone().filter({ one => !one.1.contains(column) })
+            },
+            3 => {
+                let name = "ac${state.next}"
+                state.next += 1
+                let columns: Vec<u16> = []
+                if tape.pick(3) != 0 {
+                    columns.push(state.live[tape.pick(state.live.len())])
+                    if tape.bool() && state.live.len() >= 2 {
+                        columns.push(state.live[tape.pick(state.live.len())])
+                    }
+                }
+                let _ = dr_apply(cache, oids, DrDeed.AddCheck {
+                    table: state.table, name: name.clone(), columns: columns.clone(),
+                })?
+                state.checks.push((name, columns))
+            },
+            4 => {
+                if state.checks.is_empty() { continue }
+                let at = tape.pick(state.checks.len())
+                let name = state.checks[at].0.clone()
+                let _ = dr_apply(cache, oids, DrDeed.DropCheck { table: state.table, name })?
+                let _ = state.checks.try_remove(at)
+            },
+            5 => {
+                if state.checks.is_empty() { continue }
+                let at = tape.pick(state.checks.len())
+                let old = state.checks[at].0.clone()
+                let to = "rc${state.next}"
+                state.next += 1
+                let _ = dr_apply(cache, oids, DrDeed.RenameCheck {
+                    table: state.table, old, to: to.clone(),
+                })?
+                state.checks[at].0 = to
+            },
+            6 => (),
+            _ => {
+                if !drops { continue }
+                let _ = dr_apply(cache, oids, DrDeed.DropTable { table: state.table })?
+                return dr_invariant(world, database)?
+            },
+        }
+        if !dr_invariant(world, database)? { return false }
+    }
+    true
+}
+
+priv fn dr_case(mut tape: std.Tape) -> bool needs { std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        match (try dr_case_in_world(world, mut tape)) {
+            .Ok(ok) => ok,
+            .Err(error) => {
+                std.test.assert_msg(false, "the depend rows case failed: $error")
+                false
+            },
+        }
+    }
+}
+
+test "every default and CHECK has exactly its pg_depend rows and every row names an existing object" {
+    let outer = cat_world([])
+    defer Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "depend rows", seed: 48_000, trials: 80) { mut tape => dr_case(mut tape) }
+    }
+}
+
+priv fn dr_clear_key(key: Vec<u8>) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.clear(tx, key)
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn dr_set_key(key: Vec<u8>, value: Vec<u8>) needs { storage.KvStore } fails { storage.KvError, storage.CommitError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.set(tx, key, value)
+    let _ = storage.KvStore.commit(move tx)?
+}
+
+priv fn dr_drop_committed(cache: Cache, oid: u32, behavior: DropBehavior) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let command = t.begin_command()
+    let did = try c.drop_relation(mut t, command, oid, behavior)
+    t.end_command(command)
+    c.close()
+    match did {
+        .Ok(_) => cat_finish(move t, .Ok(())),
+        .Err(error) => cat_finish(move t, .Err(error.clone())),
+    }
+}
+
+priv fn dr_drop_check_committed(cache: Cache, table: u32, name: str) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let command = t.begin_command()
+    let did = try c.drop_check(mut t, command, table, name)
+    t.end_command(command)
+    c.close()
+    match did {
+        .Ok(_) => cat_finish(move t, .Ok(())),
+        .Err(error) => cat_finish(move t, .Err(error.clone())),
+    }
+}
+
+priv fn dr_drop_column_committed(cache: Cache, table: u32, column: u16) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = TxnCatalog.open(cache)
+    let command = t.begin_command()
+    let did = try c.drop_column(mut t, command, table, column, [], .Cascade, [])
+    t.end_command(command)
+    c.close()
+    match did {
+        .Ok(_) => cat_finish(move t, .Ok(())),
+        .Err(error) => cat_finish(move t, .Err(error.clone())),
+    }
+}
+
+test "a default and a CHECK without owner dependencies still drop through the whole tables" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let setup_cache = Cache.open(database, Settings {})?
+        let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+        let c = TxnCatalog.open(setup_cache)
+        let command = t.begin_command()
+        let made: Result<(u32, u32), Error> = try {
+            let sequence = identity_sequence(mut c, mut t, oids, command, PUBLIC_SCHEMA, "old_seq")?
+            let columns: Vec<NewColumn> = [
+                NewColumn {
+                    name: "a",
+                    type_oid: 23,
+                    default: .Some("nextval('old_seq')"),
+                    default_uses: [ObjectUse { class: .Relation, oid: sequence }],
+                },
+                NewColumn { name: "b", type_oid: 23 },
+            ]
+            let table = c.create_table(mut t, oids, command, NewTable {
+                schema: PUBLIC_SCHEMA,
+                name: "old_t",
+                columns,
+                key: [],
+                checks: [CheckConstraint { name: "old_ck", text: "(\"a\" > 0)", columns: [1] }],
+            })?
+            .Ok((table, sequence))
+        } catch { error => .Err(error) }
+        t.end_command(command)
+        c.close()
+        Cache.release(move setup_cache)
+        let (table, sequence) = match move made {
+            .Ok(found) => {
+                std.test.assert_eq_str("made", cat_finish(move t, .Ok(())), "committed")
+                found
+            },
+            .Err(error) => {
+                let _ = cat_finish(move t, .Err(error.clone()))
+                fail error
+            },
+        }
+        let default_row = cat_rows(world, database, PG_ATTRDEF)?[0].clone()
+        let default_oid = dr_row_oid(default_row)?
+        let check_row = cat_rows(world, database, PG_CONSTRAINT)?[0].clone()
+        let stored = read_constraint(check_row) catch { types.Damaged { reason } => fail damaged(reason) }
+        let limits = storage.FormatLimits {}
+        let encoded = encoded_row(database, PG_CONSTRAINT, constraint_row(ConstraintRow {
+            columns: [], keys: [], ..stored.clone()
+        }), limits)?
+        dr_set_key(encoded.key, encoded.bytes)?
+        let forgotten: Vec<DependRow> = []
+        for row in cat_rows(world, database, PG_DEPEND)? {
+            let dep = read_depend(row) catch { types.Damaged { reason } => fail damaged(reason) }
+            let is_default_owner = dep.class == PG_ATTRDEF && dep.object == default_oid && dep.kind == AUTOMATIC_DEPENDENCY
+            let is_check_row = dep.class == PG_CONSTRAINT && dep.object == stored.oid
+            if is_default_owner || is_check_row { forgotten.push(dep) }
+        }
+        assert !forgotten.is_empty()
+        for dep in forgotten {
+            dr_clear_key(encoded_row(database, PG_DEPEND, depend_row(dep), limits)?.key)?
+            dr_clear_key(encoded_row(database, PG_DEPEND_REFERENCE, reference_row(dep), limits)?.key)?
+        }
+        let cache = Cache.open(database, Settings {})?
+        defer Cache.release(move cache)
+        std.test.assert_eq_str("the sequence", dr_drop_committed(cache, sequence, .Cascade), "committed")
+        assert cat_rows(world, database, PG_ATTRDEF)?.is_empty()
+        std.test.assert_eq_str("the check", dr_drop_check_committed(cache, table, "old_ck"), "committed")
+        assert cat_rows(world, database, PG_CONSTRAINT)?.is_empty()
+        std.test.assert_eq_str("the column", dr_drop_column_committed(cache, table, 2), "committed")
+        assert dr_table_has(cat_rows(world, database, PG_CLASS)?, table)?
+        std.test.assert_eq_str("the table", dr_drop_committed(cache, table, .Cascade), "committed")
+        assert !dr_table_has(cat_rows(world, database, PG_CLASS)?, table)?
+        assert cat_rows(world, database, PG_ATTRDEF)?.is_empty()
+        assert cat_rows(world, database, PG_CONSTRAINT)?.is_empty()
+        assert cat_rows(world, database, PG_DEPEND)?.is_empty()
+        assert cat_rows(world, database, PG_DEPEND_REFERENCE)?.is_empty()
+    }
+}
