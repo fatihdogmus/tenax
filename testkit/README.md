@@ -167,6 +167,7 @@ them did not run.
 
 After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>`.
 Any such line fails the run, and `--record` then writes nothing; a finding already seen after an earlier file is not printed again.
+The check runs while the next file runs, and that file starts only once the check has its view of the data. A check that fails for a passing reason is tried again and may then see a later state, so the checker's last line says how many were repeated.
 
 ### The same tests under other settings
 
@@ -621,7 +622,7 @@ It succeeds only if every case agrees, every piece was drawn and both `tenax` se
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own.
 The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
-`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as the deep tests do.
+`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests.
 
 To keep a failure as a wire script, copy it to `testkit/wire/` under a new name and run `record-wire` on it, because the database there has another name.
 
@@ -672,7 +673,7 @@ Each failed case prints one line: the seed and number that repeat it, all statem
 
 The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows: cases without constraints and cases with them are held to their own number, each scaled by the drawn cases of its kind, while a run of fewer than 1,000 drawn cases only prints the counts, and all adapted isolation tests with `--causes` are held to the same file. With `--tenax testkit/out/testkit`, `--causes` makes Tenax name the cause of every conflict, fails if a conflict has no cause or a cause has no commit behind it, prints a line that counts the causes by kind of place, and cannot be used together with `--mistake`.
 
-`--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case.
+`--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The cases are cut into four parts that follow each other and run at the same time, each with its own sessions and its own database on both servers: `tenax_replay`, `tenax_replay_2`, `tenax_replay_3` and `tenax_replay_4`. Their numbers and judging are those of one list of all cases. In each part the table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case, in `tenax_replay` alone.
 
 With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases, including the reference key and children key of a foreign key. `lost-entry` and `lost-cascade` show that a missing index entry and a missed referential action are noticed in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once. Under a mistake, Tenax may refuse the first rows of a case; the difference then shows in the tables.
 
@@ -933,16 +934,23 @@ blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit faults
 testkit/out/testkit faults --seed 7 --only 3
 testkit/out/testkit faults --rounds 5
+testkit/out/testkit faults --clusters 2
 testkit/out/testkit faults --part flood
 ```
 
-It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`. Its containers are removed at the
+It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`, and those of a second and a third
+cluster `tenax-faults2-…` and `tenax-faults3-…`. Its containers are removed at the
 end, and the next run removes what a killed one left. It opens many files, so raise the limit first if it is lower (`ulimit -n 4096`).
-Do not run more than two at a time: every container keeps an ARP entry for each other one, and the kernel limits those of the whole computer
-(`net.ipv4.neigh.default.gc_thresh3`).
+Do not run more than two clusters at a time, counting those of every run: every container keeps an ARP entry for each other one, and the kernel limits those of the
+whole computer (`net.ipv4.neigh.default.gc_thresh3`). `--clusters 3` may need that limit raised.
 
 A round has 24 faults in 6 schedules, in an order that `--seed` draws. Each schedule has data of its own and is judged alone. `--only` runs one schedule of the
 round, and `--rounds` makes the run longer. The [flood](#the-flood) comes last. `--part schedules` and `--part flood` run only one of the two.
+
+`--clusters` plays the schedules on up to 3 clusters at the same time, and each cluster takes the next schedule that nobody has taken. What a schedule draws does not
+depend on the cluster that plays it. The flood runs alone, on the first cluster, after the schedules of all of them. The other clusters are taken down before it,
+unless something has failed already or a mistake is built in. If a schedule does not run to its end, its cluster plays nothing more, the others finish the schedule they are in, and the run
+fails. The clusters share the machine, so a schedule can take longer beside another one, and the judges that measure time have less room.
 
 | Fault | What it does | Who is hit |
 |---|---|---|
@@ -975,7 +983,8 @@ At the end, a table shows how long nobody could commit after each kill. It fails
 if any pause is longer than the default of `tenax.queue_timeout`, or if too few commits of the whole run were left in doubt.
 
 A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The deep tests upload them. They say what the cluster did
-during a long pause.
+during a long pause. With several clusters these are the logs of the ones that failed, or of all of them if only a judge over the whole run did, and those of the
+second and third cluster are in `cluster-2` and `cluster-3` below that folder.
 
 ### The flood
 
@@ -1008,7 +1017,6 @@ blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit moving
 testkit/out/testkit moving --small --seed 7
-testkit/out/testkit moving --small --mistake lost
 ```
 
 It needs the same as [`one-address`](#one-address-for-clients) and Linux. The project is called `tenax-moving-<process number>`. Its containers are removed at the end, and the next run removes what a killed one left.
@@ -1024,7 +1032,9 @@ A run creates `orders` (with its index `orders_customer`) and `confirmed` using 
 | Writers | Every SQLSTATE seen by writers is `40001`, no connection breaks, and every writer confirms writes in each of steps 4 to 6. The longest time without any confirmed write is shown as a note |
 | Data at the end | Every confirmed row of `confirmed` is read back once with its payload, no refused row is present, every row of `orders` matches its row number (and the shared row matches the confirmed updates), and a count with a condition on the indexed column, which is answered from the index alone, finds them all |
 
-`--mistake` builds in a mistake, and the run must fail: `lost` deletes one confirmed row behind the writers' back before reading back, and `still` neither adds nor excludes storage servers.
+When all of this holds, the run deletes one confirmed row itself and reads `confirmed` back again. It fails unless that second reading finds this row missing, and nothing else.
+
+`--mistake still` builds in a mistake, and the run must fail: it neither adds nor excludes storage servers.
 
 ## The simulated store against FoundationDB
 
@@ -1109,8 +1119,10 @@ The judge demands:
 testkit/out/testkit reseed --seed 7
 testkit/out/testkit reseed --seed 7 pkg/txn/simulation/simulation_tests.blood
 testkit/out/testkit reseed --seed 7 --share 5
+testkit/out/testkit reseed --seed 7 -- --skip-tag many_seeds pkg/txn
 ```
 
+- Of the named folders and files, `blood test` gets only the [test files that can draw something new](../docs/testing.md#new-seeds-in-every-run). Without a path, it gets all such files. Options go to it as they are. A word that names no file or folder also goes to it, and without any path it then runs what `blood test` would run. If no file is left, the command says so and succeeds.
 - The same number and the same files give the same seeds, so a failure of the deep tests is repeated with the number from its log, on the same commit.
 - `--share 5` runs a fifth of the trials. Tests that compare a count with a fixed number then fail too, which means nothing.
 - The command writes the seeds into the test files and puts the files back at the end, also after Ctrl-C. Do not edit test files while it runs. If it was killed, the next run refuses to start and names the files that still hold such seeds, and so does `blood test`.
