@@ -1,0 +1,166 @@
+namespace txn
+
+@derive(Eq, Show)
+priv struct TldRanges {
+    reads: Vec<storage.Span> = []
+    writes: Vec<storage.Span> = []
+}
+
+priv layer TldRecording(ranges: std.sync.Shared<std.sync.Mutex<TldRanges>>): storage.KvStore needs { storage.KvStore } {
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        let span = storage.Span { begin: begin.to_vec(), end: end.to_vec() }
+        ranges.with_mutex { mut held =>
+            if access is .Read { held.reads.push(span.clone()) } else { held.writes.push(span) }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    ..
+}
+
+priv fn tld_transaction_ranges(
+    ranges: std.sync.Shared<std.sync.Mutex<TldRanges>>,
+    database: u32,
+    table: u32,
+    with_rule: bool,
+) -> TldRanges
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let t = ActiveTxn.begin(renewals, Settings {})
+    let done = try {
+        let command = t.begin_command()
+        t.declare_read(key_span(storage.schema_key(database, table)))?
+        if with_rule { t.declare_table_access(database, table, .WriteRows)? }
+        t.write(command, "row", .Set(b"value"))?
+        t.end_command(command)
+    }
+    assert live_end(move t) == "committed"
+    done?
+    ranges.with_mutex { mut held => held.clone() }
+}
+
+test "a transaction with one insert sends no additional read range when its schema key is read anyway" {
+    let plain_world = live_world([])
+    defer std.sync.Shared.release_mutex(move plain_world)
+    let plain_ranges = std.sync.Shared.new_mutex<TldRanges>(TldRanges {})
+    defer std.sync.Shared.release_mutex(move plain_ranges)
+    let plain = provide {
+        std.sys.Clock.Test, LiveRandom, storage.SimKvStore(plain_world, 0), TldRecording(plain_ranges),
+    } {
+        tld_transaction_ranges(plain_ranges, 7, 42, false)?
+    }
+    let locked_world = live_world([])
+    defer std.sync.Shared.release_mutex(move locked_world)
+    let locked_ranges = std.sync.Shared.new_mutex<TldRanges>(TldRanges {})
+    defer std.sync.Shared.release_mutex(move locked_ranges)
+    let locked = provide {
+        std.sys.Clock.Test, LiveRandom, storage.SimKvStore(locked_world, 0), TldRecording(locked_ranges),
+    } {
+        tld_transaction_ranges(locked_ranges, 7, 42, true)?
+    }
+    assert locked.reads.len() == plain.reads.len()
+    assert locked.writes.len() == plain.writes.len()
+    let schema = storage.schema_key(7, 42)
+    let plain_end = schema.clone()
+    plain_end.push(0)
+    let locked_end = storage.table_lock_key(7, 42, 3)
+    locked_end.push(0)
+    let plain_found: u64 = 0
+    for span in plain.reads {
+        if std.bytes.eq(span.begin, schema) {
+            plain_found += 1
+            assert std.bytes.eq(span.end, plain_end)
+        }
+    }
+    assert plain_found == 1
+    let locked_found: u64 = 0
+    for span in locked.reads {
+        if std.bytes.eq(span.begin, schema) {
+            locked_found += 1
+            assert std.bytes.eq(span.end, locked_end)
+        }
+    }
+    assert locked_found == 1
+}
+
+test "a transaction that only reads and commits before the ACCESS EXCLUSIVE lock does not make the lock fail" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let reader = ActiveTxn.begin(renewals, Settings {})
+        let reader_read = try reader.declare_table_access(7, 42, .Read)
+        assert live_end(move reader) == "nothing sent"
+        reader_read?
+        let locker = ActiveTxn.begin(renewals, Settings {})
+        let locker_lock = try locker.declare_table_access(7, 42, .Lock(.AccessExclusive))
+        assert live_end(move locker) == "committed"
+        locker_lock?
+    }
+}
+
+test "one that only reads never fails at its commit" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let locker = ActiveTxn.begin(renewals, Settings {})
+        let locker_lock = try locker.declare_table_access(7, 42, .Lock(.AccessExclusive))
+        let reader = ActiveTxn.begin(renewals, Settings {})
+        let reader_read = try reader.declare_table_access(7, 42, .Read)
+        let row_reader = ActiveTxn.begin(renewals, Settings {})
+        let row_lock = try row_reader.declare_table_access(7, 42, .Lock(.RowShare))
+        assert live_end(move locker) == "committed"
+        assert live_end(move reader) == "nothing sent"
+        assert live_end(move row_reader) == "nothing sent"
+        locker_lock?
+        reader_read?
+        row_lock?
+    }
+}
+
+test "after ROLLBACK TO SAVEPOINT the conflict ranges stay" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let one = ActiveTxn.begin(renewals, Settings {})
+        let first = try {
+            let savepoint = one.savepoint()
+            one.declare_table_access(7, 42, .Lock(.Exclusive))?
+            one.rollback_to(savepoint)
+            live_write(mut one, "one", "1")?
+        }
+        let two = ActiveTxn.begin(renewals, Settings {})
+        let second = try {
+            two.declare_table_access(7, 42, .WriteRows)?
+            live_write(mut two, "two", "2")?
+        }
+        assert live_end(move one) == "committed"
+        assert live_end(move two) == "40001"
+        first?
+        second?
+    }
+}
+
+test "a strong lock counts as a writing transaction although it changed nothing" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let weak = ActiveTxn.begin(renewals, Settings {})
+        let weak_lock = try weak.declare_table_access(7, 42, .Lock(.RowShare))
+        assert live_end(move weak) == "nothing sent"
+        weak_lock?
+        let strong = ActiveTxn.begin(renewals, Settings {})
+        let strong_lock = try strong.declare_table_access(7, 42, .Lock(.ShareUpdateExclusive))
+        assert live_end(move strong) == "committed"
+        strong_lock?
+    }
+}
