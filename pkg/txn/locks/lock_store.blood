@@ -1,0 +1,624 @@
+namespace txn
+
+priv const LOCK_READ_CANCELLED: i32 = 1101
+priv const LOCK_FORMAT_READ: u64 = 0
+priv const LOCK_PAGE_READ: u64 = 1
+priv const LOCK_FIRST_RECORD_READ: u64 = 2
+priv const LOCK_WITHOUT_INTERRUPTS: u64 = 0
+
+@derive(Copy, Eq, Show)
+pub struct LockSeat {
+    pub holder: storage.LockHolder
+    pub server: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct LockLink {
+    pub holder: storage.LockHolder
+    pub server: u16
+    pub name: storage.LockName
+    pub mode: storage.LockMode
+}
+
+@derive(Eq, Show)
+pub enum LockSearchEnd {
+    NoCircle
+    Granted
+    Lost
+    Deadlock { circle: Vec<LockLink> }
+}
+
+priv struct LockWrite {
+    key: Vec<u8>
+    value: Option<Vec<u8>>
+}
+
+priv struct LockInSight {
+    name: storage.LockName
+    entries: LockEntries
+}
+
+priv struct LockTidyPage {
+    names: Vec<storage.LockName>
+    next: Option<Vec<u8>>
+}
+
+pub fn take_lock(
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    waits: bool,
+    settings: Settings,
+) -> LockAnswer needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let request = LockRequest { holder: seat.holder, server: seat.server, mode, held, waits }
+    let until = patience_end(settings)
+    loop {
+        match (try take_lock_once(name, request, settings)) {
+            .Ok(answer) => return answer,
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+pub fn look_at_lock(
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    settings: Settings,
+) -> LockLook needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let until = patience_end(settings)
+    loop {
+        match (try look_at_lock_once(seat, name, mode, held, settings)) {
+            .Ok(look) => return look,
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+pub fn leave_lock(holder: storage.LockHolder, name: storage.LockName, kept: storage.LockModes, settings: Settings)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let never = storage.Interrupts.new()
+    defer storage.Interrupts.release(move never)
+    provide { storage.Interruptible(never, LOCK_WITHOUT_INTERRUPTS) } { leave_lock_uninterrupted(holder, name, kept, settings)? }
+}
+
+pub fn leave_locks(holder: storage.LockHolder, names: Vec<storage.LockName>, settings: Settings)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    for name in names { leave_lock(holder, name, storage.LockModes {}, settings)? }
+}
+
+pub fn search_lock_circle(
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    settings: Settings,
+) -> LockSearchEnd needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let until = patience_end(settings)
+    let perhaps_left_for: Vec<LockLink> = []
+    loop {
+        match (try search_lock_circle_once(seat, name, mode, held, mut perhaps_left_for, settings)) {
+            .Ok(end) => return end.clone(),
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+pub fn tidy_locks(from: Option<Vec<u8>>, settings: Settings) -> Option<Vec<u8>>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let span = storage.all_locks_span()
+    if from is .Some(place) { span.begin = place.clone() }
+    let LockTidyPage { names, next } = look_over_locks(span, settings)?
+    for name in names { tidy_lock(name, settings)? }
+    next
+}
+
+priv fn pause_after_lock(until: u64, error: Error) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let .Store(failed) = error else { fail error.clone() }
+    pause_after(until, failed)?
+}
+
+priv fn begin_lock_work(settings: Settings) -> storage.Transaction needs { storage.KvStore } fails { Error } {
+    match (try storage.KvStore.begin(storage.Begin { timeout_ms: settings.store_timeout_ms })) {
+        .Ok(tx) => return move tx,
+        .Err(error) => fail Error.Store(error),
+    }
+}
+
+priv fn end_lock_work<T>(move tx: storage.Transaction, move did: Result<T, Error>) -> T
+    needs { storage.KvStore }
+    fails { Error }
+{
+    match move did {
+        .Ok(found) => {
+            commit_lock_work(move tx)?
+            found
+        },
+        .Err(error) => {
+            storage.KvStore.cancel(move tx)
+            fail error
+        },
+    }
+}
+
+priv fn commit_lock_work(move tx: storage.Transaction) needs { storage.KvStore } fails { Error } {
+    match (try storage.KvStore.commit(move tx)) {
+        .Ok(_) => (),
+        .Err(failed) => fail Error.Store(failed.error),
+    }
+}
+
+priv fn take_lock_once(name: storage.LockName, request: LockRequest, settings: Settings) -> LockAnswer
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let tx = begin_lock_work(settings)?
+    let did = try take_lock_in(tx, name, request, settings)
+    end_lock_work(move tx, move did)?
+}
+
+priv fn take_lock_in(tx: storage.Transaction, name: storage.LockName, request: LockRequest, settings: Settings) -> LockAnswer
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let records: Vec<LockServerRecord> = []
+    let before = read_lock(tx, name, [request.server], mut records, settings)?
+    if is_lock_server_gone(records[0].value, request.holder) { return .Lost }
+    let entries = before.clone()
+    settle_lock_past_the_gone(tx, mut entries, request.holder, request.mode, mut records)?
+    let answer = entries.take(request)
+    write_lock_changes(tx, name, before, entries, settings)?
+    answer
+}
+
+priv fn look_at_lock_once(
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    settings: Settings,
+) -> LockLook needs { storage.KvStore } fails { Error } {
+    let tx = begin_lock_work(settings)?
+    let did = try look_at_lock_in(tx, seat, name, mode, held, settings)
+    end_lock_work(move tx, move did)?
+}
+
+priv fn look_at_lock_in(
+    tx: storage.Transaction,
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    settings: Settings,
+) -> LockLook needs { storage.KvStore } fails { Error } {
+    let records: Vec<LockServerRecord> = []
+    let before = read_lock(tx, name, [seat.server], mut records, settings)?
+    if is_lock_server_gone(records[0].value, seat.holder) { return .Lost }
+    let entries = before.clone()
+    if entries.waiter(seat.holder) is .Some(_) {
+        settle_lock_past_the_gone(tx, mut entries, seat.holder, mode, mut records)?
+        write_lock_changes(tx, name, before, entries, settings)?
+    }
+    entries.look(seat.holder, mode, held)
+}
+
+priv fn leave_lock_uninterrupted(holder: storage.LockHolder, name: storage.LockName, kept: storage.LockModes, settings: Settings)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = patience_end(settings)
+    loop {
+        match (try leave_lock_once(holder, name, kept, settings)) {
+            .Ok(_) => return,
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+priv fn leave_lock_once(holder: storage.LockHolder, name: storage.LockName, kept: storage.LockModes, settings: Settings)
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let tx = begin_lock_work(settings)?
+    let did = try leave_lock_in(tx, holder, name, kept, settings)
+    end_lock_work(move tx, move did)?
+}
+
+priv fn leave_lock_in(
+    tx: storage.Transaction,
+    holder: storage.LockHolder,
+    name: storage.LockName,
+    kept: storage.LockModes,
+    settings: Settings,
+) needs { storage.KvStore } fails { Error } {
+    let records: Vec<LockServerRecord> = []
+    let before = read_lock(tx, name, [], mut records, settings)?
+    let entries = before.clone()
+    entries.leave(holder, kept)
+    write_lock_changes(tx, name, before, entries, settings)?
+    stop_late_takes(tx, name, holder)
+}
+
+priv fn stop_late_takes(tx: storage.Transaction, name: storage.LockName, holder: storage.LockHolder) needs { storage.KvStore } {
+    let own = storage.lock_owner_key(name, holder)
+    storage.KvStore.add_conflict(tx, .Write, own, key_after(own))
+}
+
+priv fn search_lock_circle_once(
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    mut perhaps_left_for: Vec<LockLink>,
+    settings: Settings,
+) -> LockSearchEnd needs { storage.KvStore } fails { Error } {
+    let tx = begin_lock_work(settings)?
+    let did = try search_lock_circle_in(tx, seat, name, mode, held, perhaps_left_for, settings)
+    let found: Vec<LockLink> = if did is .Ok(.Deadlock(circle)) { circle.clone() } else { [] }
+    match (try end_lock_work(move tx, move did)) {
+        .Ok(end) => end.clone(),
+        .Err(error) => {
+            let is_unknown = error is .Store(failed) && failed.commit_outcome() is .Unknown
+            if is_unknown && !found.is_empty() { perhaps_left_for = found }
+            fail error.clone()
+        },
+    }
+}
+
+priv fn search_lock_circle_in(
+    tx: storage.Transaction,
+    seat: LockSeat,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    held: storage.LockModes,
+    perhaps_left_for: Vec<LockLink>,
+    settings: Settings,
+) -> LockSearchEnd needs { storage.KvStore } fails { Error } {
+    let records: Vec<LockServerRecord> = []
+    let before = read_lock(tx, name, [seat.server], mut records, settings)?
+    if is_lock_server_gone(records[0].value, seat.holder) { return .Lost }
+    match before.look(seat.holder, mode, held) {
+        .Waits => (),
+        .Granted => return .Granted,
+        .Lost => {
+            let has_left_by_itself = !perhaps_left_for.is_empty() && has_lock_modes(lock_modes_of(before, seat.holder), held)
+            return if has_left_by_itself { .Deadlock(perhaps_left_for.clone()) } else { .Lost }
+        },
+    }
+    let circle = find_lock_circle(tx, seat.holder, LockInSight { name, entries: before.clone() }, mut records, settings)?
+    if circle.is_empty() { return .NoCircle }
+    let entries = before.clone()
+    entries.leave(seat.holder, held)
+    write_lock_changes(tx, name, before, entries, settings)?
+    .Deadlock(circle)
+}
+
+priv fn find_lock_circle(
+    tx: storage.Transaction,
+    start: storage.LockHolder,
+    first: LockInSight,
+    mut records: Vec<LockServerRecord>,
+    settings: Settings,
+) -> Vec<LockLink> needs { storage.KvStore } fails { Error } {
+    let locks: Vec<LockInSight> = [first.clone()]
+    let links: Map<storage.LockHolder, LockLink> = Map.new()
+    let reached_from: Map<storage.LockHolder, storage.LockHolder> = Map.new()
+    let search = LockSearch.begin(start)
+    while search.next() is .Some(holder) {
+        let .Some(at) = find_awaited_lock(tx, holder, mut locks, settings)? else { continue }
+        let .Some(waiter) = locks[at].entries.waiter(holder) else { continue }
+        links.insert(holder, LockLink { holder, server: waiter.server, name: locks[at].name, mode: waiter.mode })
+        let obstacles = locks[at].entries.obstacles(holder, waiter.mode)
+        let living = living_lock_obstacles(tx, obstacles, mut records)?
+        if search.follow(living) { return lock_circle_to(holder, links, reached_from) }
+        for obstacle in living {
+            if !reached_from.contains(obstacle.holder()) { reached_from.insert(obstacle.holder(), holder) }
+        }
+    }
+    []
+}
+
+priv fn lock_circle_to(
+    last: storage.LockHolder,
+    links: Map<storage.LockHolder, LockLink>,
+    reached_from: Map<storage.LockHolder, storage.LockHolder>,
+) -> Vec<LockLink> {
+    let circle: Vec<LockLink> = []
+    let holder = last
+    loop {
+        if links.get_cloned(holder) is .Some(link) { circle.push(link) }
+        let .Some(before) = reached_from.get_cloned(holder) else { break }
+        holder = before
+    }
+    circle.reverse()
+    circle
+}
+
+priv fn find_awaited_lock(
+    tx: storage.Transaction,
+    holder: storage.LockHolder,
+    mut locks: Vec<LockInSight>,
+    settings: Settings,
+) -> Option<u64> needs { storage.KvStore } fails { Error } {
+    for at in 0..locks.len() {
+        if locks[at].entries.waiter(holder) is .Some(_) { return .Some(at) }
+    }
+    let found = lock_answers(tx, [.Get { key: storage.lock_wait_key(holder), is_snapshot: false }])?
+    let .Some(value) = lock_value(found[0]) else { return .None }
+    let (name, _) = lock_wait_of(value)?
+    let records: Vec<LockServerRecord> = []
+    let entries = read_lock(tx, name, [], mut records, settings)?
+    locks.push(LockInSight { name, entries })
+    .Some(locks.len() - 1)
+}
+
+priv fn living_lock_obstacles(tx: storage.Transaction, obstacles: Vec<LockObstacle>, mut records: Vec<LockServerRecord>) -> Vec<LockObstacle>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    read_lock_servers(tx, unread_lock_servers(obstacles, records), mut records)?
+    let living: Vec<LockObstacle> = []
+    for obstacle in obstacles {
+        if first_gone_obstacle([obstacle], records) is .None { living.push(obstacle) }
+    }
+    living
+}
+
+priv fn look_over_locks(span: storage.Span, settings: Settings) -> LockTidyPage
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let until = patience_end(settings)
+    loop {
+        match (try look_over_locks_once(span, settings)) {
+            .Ok(page) => return page.clone(),
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+priv fn look_over_locks_once(span: storage.Span, settings: Settings) -> LockTidyPage needs { storage.KvStore } fails { Error } {
+    let tx = begin_lock_work(settings)?
+    let did = try look_over_locks_in(tx, span, settings)
+    end_lock_work(move tx, move did)?
+}
+
+priv fn look_over_locks_in(tx: storage.Transaction, span: storage.Span, settings: Settings) -> LockTidyPage
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let found = lock_answers(tx, [lock_page(span, settings)])?
+    lock_tidy_page(tx, found[0])?
+}
+
+priv fn lock_tidy_page(tx: storage.Transaction, found: storage.Found) -> LockTidyPage needs { storage.KvStore } fails { Error } {
+    let .Rows { rows, has_more } = found else { fail no_lock_rows() }
+    let names = locks_with_the_gone(tx, rows)?
+    let next: Option<Vec<u8>> = if has_more { .Some(key_after(rows.key(rows.len() - 1))) } else { .None }
+    LockTidyPage { names, next }
+}
+
+priv fn locks_with_the_gone(tx: storage.Transaction, rows: storage.Rows) -> Vec<storage.LockName>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let obstacles: Vec<LockObstacle> = []
+    for at in 0..rows.len() { obstacles.push(lock_entry_of(rows.key(at), rows.value(at))?) }
+    let records: Vec<LockServerRecord> = []
+    read_lock_servers(tx, unread_lock_servers(obstacles, records), mut records)?
+    let names: Vec<storage.LockName> = []
+    for at in 0..rows.len() {
+        if first_gone_obstacle([obstacles[at]], records) is .None { continue }
+        let name = lock_name_of(rows.key(at))?
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn tidy_lock(name: storage.LockName, settings: Settings) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let until = patience_end(settings)
+    loop {
+        match (try tidy_lock_once(name, settings)) {
+            .Ok(_) => return,
+            .Err(error) => pause_after_lock(until, error)?,
+        }
+    }
+}
+
+priv fn tidy_lock_once(name: storage.LockName, settings: Settings) needs { storage.KvStore } fails { Error } {
+    let tx = begin_lock_work(settings)?
+    let did = try tidy_lock_in(tx, name, settings)
+    end_lock_work(move tx, move did)?
+}
+
+priv fn tidy_lock_in(tx: storage.Transaction, name: storage.LockName, settings: Settings) needs { storage.KvStore } fails { Error } {
+    let records: Vec<LockServerRecord> = []
+    let before = read_lock(tx, name, [], mut records, settings)?
+    let everybody: Vec<LockObstacle> = []
+    for owner in before.owners { everybody.push(.Owner(owner)) }
+    for waiter in before.line { everybody.push(.Waiter(waiter)) }
+    read_lock_servers(tx, unread_lock_servers(everybody, records), mut records)?
+    let entries = before.clone()
+    for one in everybody {
+        if first_gone_obstacle([one], records) is .Some(gone) { entries.remove(gone) }
+    }
+    entries.settle()
+    write_lock_changes(tx, name, before, entries, settings)?
+}
+
+priv fn read_lock(
+    tx: storage.Transaction,
+    name: storage.LockName,
+    servers: Vec<u16>,
+    mut records: Vec<LockServerRecord>,
+    settings: Settings,
+) -> LockEntries needs { storage.KvStore } fails { Error } {
+    let span = storage.lock_span(name)
+    let reads: Vec<storage.Read> = [.Get { key: storage.format_version_key(), is_snapshot: false }, lock_page(span, settings)]
+    for server in servers { reads.push(.Get { key: storage.server_key(server), is_snapshot: false }) }
+    let found = lock_answers(tx, reads)?
+    check_lock_format(lock_value(found[LOCK_FORMAT_READ]))?
+    for at in 0..servers.len() {
+        records.push(LockServerRecord { server: servers[at], value: lock_value(found[LOCK_FIRST_RECORD_READ + at]) })
+    }
+    let entries = LockEntries {}
+    let has_more = add_lock_page(found[LOCK_PAGE_READ], mut span, mut entries)?
+    while has_more {
+        let next = lock_answers(tx, [lock_page(span, settings)])?
+        has_more = add_lock_page(next[0], mut span, mut entries)?
+    }
+    entries
+}
+
+priv fn lock_page(span: storage.Span, settings: Settings) -> storage.Read {
+    .Range { span: span.clone(), max_rows: 0, max_bytes: settings.page_bytes, is_reverse: false, is_snapshot: false }
+}
+
+priv fn add_lock_page(found: storage.Found, mut span: storage.Span, mut entries: LockEntries) -> bool fails { Error } {
+    let .Rows { rows, has_more } = found else { fail no_lock_rows() }
+    for at in 0..rows.len() {
+        match lock_entry_of(rows.key(at), rows.value(at))? {
+            .Owner(owner) => entries.owners.push(owner),
+            .Waiter(waiter) => entries.line.push(waiter),
+        }
+    }
+    if has_more { span.begin = key_after(rows.key(rows.len() - 1)) }
+    has_more
+}
+
+priv fn read_lock_servers(tx: storage.Transaction, servers: Vec<u16>, mut records: Vec<LockServerRecord>)
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let reads: Vec<storage.Read> = []
+    for server in servers { reads.push(.Get { key: storage.server_key(server), is_snapshot: false }) }
+    let found = lock_answers(tx, reads)?
+    for at in 0..servers.len() { records.push(LockServerRecord { server: servers[at], value: lock_value(found[at]) }) }
+}
+
+priv fn settle_lock_past_the_gone(
+    tx: storage.Transaction,
+    mut entries: LockEntries,
+    holder: storage.LockHolder,
+    mode: storage.LockMode,
+    mut records: Vec<LockServerRecord>,
+) needs { storage.KvStore } fails { Error } {
+    loop {
+        let unread = entries.settle_past_the_gone(holder, mode, records)
+        if unread.is_empty() { return }
+        read_lock_servers(tx, unread, mut records)?
+    }
+}
+
+priv fn lock_answers(tx: storage.Transaction, reads: Vec<storage.Read>) -> Vec<storage.Found>
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let found: Vec<storage.Found> = []
+    for at in 0..reads.len() {
+        storage.KvStore.start_read(tx, at, reads[at])
+        found.push(.Value(.None))
+    }
+    for _ in 0..reads.len() {
+        let .Some(answer) = storage.KvStore.wait_answer(tx) else { fail Error.Store(storage.KvError { code: LOCK_READ_CANCELLED }) }
+        if answer.found is .Failed(error) { fail Error.Store(error) }
+        let storage.Answer { tag, found: one } = move answer
+        found[tag] = one
+    }
+    found
+}
+
+priv fn lock_value(found: storage.Found) -> Option<Vec<u8>> { if found is .Value(value) { value.clone() } else { .None } }
+
+priv fn no_lock_rows() -> Error { Error.Damaged(types.Damaged { reason: "no rows for a range of locks" }) }
+
+priv fn check_lock_format(stored: Option<Vec<u8>>) fails { Error } {
+    check_started_format(stored) catch {
+        storage.UnknownFormat { place, version } => fail Error.UnknownFormat(storage.UnknownFormat { place, version }),
+    }
+}
+
+priv fn lock_entry_of(key: [u8], value: [u8]) -> LockObstacle fails { Error } {
+    let entry = storage.read_lock_entry(key, value) catch {
+        types.Damaged { reason } => fail Error.Damaged(types.Damaged { reason }),
+        storage.UnknownFormat { place, version } => fail Error.UnknownFormat(storage.UnknownFormat { place, version }),
+    }
+    match entry {
+        .Owner(owner) => .Owner(owner),
+        .Waiter(waiter) => .Waiter(waiter),
+    }
+}
+
+priv fn lock_name_of(key: [u8]) -> storage.LockName fails { Error } {
+    storage.read_lock_name(key) catch { types.Damaged { reason } => fail Error.Damaged(types.Damaged { reason }) }
+}
+
+priv fn lock_wait_of(value: [u8]) -> (storage.LockName, storage.LockPlace) fails { Error } {
+    storage.read_lock_wait(value) catch {
+        types.Damaged { reason } => fail Error.Damaged(types.Damaged { reason }),
+        storage.UnknownFormat { place, version } => fail Error.UnknownFormat(storage.UnknownFormat { place, version }),
+    }
+}
+
+priv fn write_lock_changes(tx: storage.Transaction, name: storage.LockName, before: LockEntries, after: LockEntries, settings: Settings)
+    needs { storage.KvStore }
+    fails { Error }
+{
+    let writes = lock_changes(name, before, after)
+    let bytes: u64 = 0
+    for write in writes { bytes += lock_write_bytes(write) }
+    if bytes > settings.limits.bytes { fail Error.TooBig(TooBig { bytes, limit: settings.limits.bytes }) }
+    for write in writes {
+        match write.value {
+            .Some(value) => storage.KvStore.set(tx, write.key, value),
+            .None => storage.KvStore.clear(tx, write.key),
+        }
+    }
+}
+
+priv fn lock_write_bytes(write: LockWrite) -> u64 {
+    match write.value {
+        .Some(value) => set_bytes(write.key, value),
+        .None => clear_bytes(write.key),
+    }
+}
+
+priv fn lock_changes(name: storage.LockName, before: LockEntries, after: LockEntries) -> Vec<LockWrite> {
+    let kept_owners: Set<storage.LockHolder> = Set.new()
+    for owner in after.owners { let _ = kept_owners.insert(owner.holder) }
+    let still_waiting: Set<storage.LockWaiter> = Set.new()
+    for waiter in after.line { let _ = still_waiting.insert(waiter) }
+    let known_owners: Set<storage.LockOwner> = Set.new()
+    let known_waiters: Set<storage.LockWaiter> = Set.new()
+    let writes: Vec<LockWrite> = []
+    for owner in before.owners {
+        let _ = known_owners.insert(owner)
+        if !kept_owners.contains(owner.holder) { writes.push(LockWrite { key: storage.lock_owner_key(name, owner.holder), value: .None }) }
+    }
+    for waiter in before.line {
+        let _ = known_waiters.insert(waiter)
+        if still_waiting.contains(waiter) { continue }
+        writes.push(LockWrite { key: storage.lock_waiter_key(name, waiter.place), value: .None })
+        writes.push(LockWrite { key: storage.lock_wait_key(waiter.holder), value: .None })
+    }
+    for owner in after.owners {
+        if known_owners.contains(owner) { continue }
+        let value = storage.lock_owner_value(owner.server, owner.modes)
+        writes.push(LockWrite { key: storage.lock_owner_key(name, owner.holder), value: .Some(value) })
+    }
+    for waiter in after.line {
+        if known_waiters.contains(waiter) { continue }
+        let standing = storage.lock_waiter_value(waiter.holder, waiter.server, waiter.mode)
+        writes.push(LockWrite { key: storage.lock_waiter_key(name, waiter.place), value: .Some(standing) })
+        writes.push(LockWrite { key: storage.lock_wait_key(waiter.holder), value: .Some(storage.lock_wait_value(name, waiter.place)) })
+    }
+    writes
+}
