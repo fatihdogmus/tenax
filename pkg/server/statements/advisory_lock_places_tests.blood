@@ -1,0 +1,259 @@
+namespace server
+
+priv const LOCKPLACE_SEED: u64 = 28_800
+priv const LOCKPLACE_TRIALS: u64 = 48
+priv const LOCKPLACE_QUERIES: u64 = 6
+priv const LOCKPLACE_NUMBER: str = "(nextval('za') > 0)"
+priv const LOCKPLACE_LOCK: str = "pg_try_advisory_lock(9)"
+priv const LOCKPLACE_REFUSED: str = "ERROR 0A000"
+
+priv const LOCKPLACE_SHAPES: [(str, str); 10] = [
+    ("WHERE", "SELECT a.id FROM zt AS a WHERE @@"),
+    ("the select list", "SELECT a.id, @@ FROM zt AS a"),
+    ("HAVING", "SELECT a.id, count(*) FROM zt AS a GROUP BY a.id, a.g HAVING @@"),
+    ("ORDER BY", "SELECT a.id FROM zt AS a ORDER BY @@, a.id"),
+    ("an aggregate argument", "SELECT count(@@) FROM zt AS a"),
+    ("FILTER", "SELECT count(*) FILTER (WHERE @@) FROM zt AS a"),
+    ("a subquery in FROM", "SELECT count(q.x) FROM (SELECT a.id, @@ AS x FROM zt AS a) AS q WHERE q.id > 1"),
+    ("the ON of an inner join", "SELECT count(*) FROM zt AS a JOIN zu AS b ON a.id = b.id AND @@"),
+    ("LIMIT", "SELECT b.id FROM zu AS b ORDER BY b.id LIMIT CASE WHEN @! THEN 2 ELSE 1 END"),
+    ("VALUES", "VALUES (@!), (true), (@! AND @!)"),
+]
+
+priv const LOCKPLACE_CONDITIONS: [(str, str); 9] = [
+    ("a call alone", "@@"),
+    ("AND", "(a.g = 1 AND @@)"),
+    ("OR", "(a.g = 2 OR @@)"),
+    ("CASE", "(CASE WHEN a.id = 2 THEN @@ ELSE a.id > 1 END)"),
+    ("COALESCE", "COALESCE(NULLIF(a.g = 1, true), @@)"),
+    ("BETWEEN", "((CASE WHEN @@ THEN 1 ELSE 0 END) BETWEEN 1 AND 2)"),
+    ("a scalar subquery", "(SELECT @@)"),
+    ("a correlated subquery", "(SELECT @@ FROM zu AS c WHERE c.id = a.id)"),
+    ("EXISTS", "EXISTS (SELECT 1 FROM zu AS e WHERE e.id = a.id AND @@)"),
+]
+
+priv fn lockplace_query(mut t: std.Tape, mut places: Vec<str>) -> str {
+    let (shape, written) = LOCKPLACE_SHAPES[t.pick(LOCKPLACE_SHAPES.len)]
+    places.push(shape.clone())
+    let query = written.clone()
+    if !query.contains("@@") { return query }
+    for _ in 0..1 + t.pick(2) {
+        let (name, condition) = LOCKPLACE_CONDITIONS[t.pick(LOCKPLACE_CONDITIONS.len)]
+        places.push(name.clone())
+        query = query.replace("@@", condition)
+    }
+    query
+}
+
+priv fn lockplace_calling(query: str, call: str) -> str { query.replace("@@", call).replace("@!", call) }
+
+priv fn lockplace_rows(mut client: Client, query: str) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let parts = lockrun_answer(mut client, query).split(" | ")
+    parts.sort()
+    std.text.join(parts, " | ")
+}
+
+priv fn lockplace_given_back(mut client: Client) -> u64
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let count: u64 = 0
+    while lockrun_answer(mut client, "SELECT pg_advisory_unlock(9)") == LOCKRUN_TRUE { count += 1 }
+    count
+}
+
+priv fn lockplace_agrees(mut t: std.Tape, mut client: Client, mut reached: verify.ReachTracker) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let places: Vec<str> = []
+    let query = lockplace_query(mut t, mut places)
+    let _ = client.ask("SELECT setval('za', 1, false)")
+    let numbered = lockplace_rows(mut client, lockplace_calling(query, LOCKPLACE_NUMBER))
+    let drawn = lockrun_answer(mut client, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM za")
+    let locked = lockplace_rows(mut client, lockplace_calling(query, LOCKPLACE_LOCK))
+    let taken = lockplace_given_back(mut client)
+    let is_refused = numbered.contains(LOCKPLACE_REFUSED)
+    let agrees = if is_refused {
+        locked.contains(LOCKPLACE_REFUSED) && taken == 0
+    } else {
+        !numbered.contains("ERROR") && locked == numbered && drawn == "[$taken] | SELECT 1 | idle"
+    }
+    if !agrees {
+        t.show("query", query)
+        t.show("with nextval", numbered)
+        t.show("with a lock", locked)
+        t.show("numbers drawn", drawn)
+        t.show("locks taken", taken)
+        return false
+    }
+    for place in places { let _ = reached.sometimes(place, !is_refused && taken > 0) }
+    true
+}
+
+priv fn lockplace_trial(mut t: std.Tape, prepared: PreparedDatabase, mut reached: verify.ReachTracker) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption }
+    fails { catalog.Error, wire.Report, storage.KvError, storage.CommitError }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+            lockrun_numbered()?
+            let client = lockrun_client(cache.database, LOCKRUN_ONE)?
+            for _ in 0..LOCKPLACE_QUERIES {
+                if !lockplace_agrees(mut t, mut client, mut reached) { return false }
+            }
+            true
+        }
+    }
+}
+
+test "in every kind of place a lock is taken as often as nextval draws a number" {
+    let reached = verify.ReachTracker.new()
+    for (shape, _) in LOCKPLACE_SHAPES { reached.expect(.Sometimes, shape) }
+    for (name, _) in LOCKPLACE_CONDITIONS { reached.expect(.Sometimes, name) }
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(2) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                let setup = select_client(cache.database)?
+                make_counted_tables(mut setup)
+            }
+        }
+        verify.property(name: "advisory lock places", seed: LOCKPLACE_SEED, trials: LOCKPLACE_TRIALS) { mut t =>
+            lockplace_trial(mut t, prepared, mut reached) ?? false
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn expect_held(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    label: str,
+    database: u32,
+    session: u64,
+    held: Vec<i64>,
+) needs { std.test.Asserts } {
+    for key in 1i64..=5 {
+        let modes = if held.contains(key) { LOCKRUN_EXCLUSIVE } else { storage.LockModes {} }
+        expect_entry(world, "$label: the lock $key", storage.LockName.of_int8(database, key), session, modes)
+    }
+}
+
+test "two workers that try the lock of each job get different jobs and hold no other lock" {
+    let next_job = "SELECT id FROM jobs WHERE pg_try_advisory_lock(id) AND done_by IS NULL ORDER BY id LIMIT 1"
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                lockrun_numbered()?
+                let database = cache.database
+                let one = lockrun_client(database, LOCKRUN_ONE)?
+                let two = lockrun_client(database, LOCKRUN_TWO)?
+                expect_locking(mut one, [
+                    ("CREATE TABLE jobs (id int8 PRIMARY KEY, done_by int4)", "CREATE TABLE | idle"),
+                    ("INSERT INTO jobs VALUES (1, 7), (2, NULL), (3, NULL), (4, NULL), (5, NULL)", "INSERT 0 5 | idle"),
+                    (next_job.clone(), "[2] | SELECT 1 | idle"),
+                ])
+                expect_held(world, "the first worker", database, LOCKRUN_ONE, [2])
+                expect_locking(mut two, [(next_job.clone(), "[3] | SELECT 1 | idle")])
+                expect_held(world, "the second worker", database, LOCKRUN_TWO, [3])
+                expect_held(world, "the first worker later", database, LOCKRUN_ONE, [2])
+                expect_locking(mut one, [
+                    ("UPDATE jobs SET done_by = 1 WHERE id = 2", "UPDATE 1 | idle"),
+                    ("SELECT pg_advisory_unlock(2)", LOCKRUN_TRUE),
+                    (next_job, "[4] | SELECT 1 | idle"),
+                ])
+                expect_held(world, "the first worker again", database, LOCKRUN_ONE, [4])
+            }
+        }
+    }
+}
+
+test "lock calls on two levels run row by row, also below OFFSET, an aggregate and INSERT" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                lockrun_numbered()?
+                let one = lockrun_client(cache.database, LOCKRUN_ONE)?
+                expect_locking(mut one, [("CREATE TABLE released (id int4, given bool)", "CREATE TABLE | idle")])
+                for take in ["pg_advisory_lock", "pg_try_advisory_lock"] {
+                    let locked = "(SELECT v.id, $take(v.id) AS got FROM (VALUES (1), (2), (3)) AS v(id)) AS q"
+                    let released = "SELECT q.id, pg_advisory_unlock(q.id + 1) FROM $locked"
+                    let cases: Vec<(str, str)> = [
+                        ("$released OFFSET 2", "[3,f]"),
+                        ("SELECT count(*) FILTER (WHERE r.given) FROM ($released) AS r(id, given)", "[0]"),
+                        ("INSERT INTO released $released RETURNING id, given", "[1,f] | [2,f] | [3,f]"),
+                    ]
+                    for (query, wanted) in cases {
+                        std.test.assert_eq_str(query, shown_rows(mut one, query), wanted)
+                        expect_held(world, query, cache.database, LOCKRUN_ONE, [1, 2, 3])
+                        expect_locking(mut one, [("SELECT pg_advisory_unlock_all()", LOCKRUN_DONE)])
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a FETCH and an Execute with a row limit take no lock of a row that nobody asked for" {
+    let tried = "SELECT id FROM jobs WHERE pg_try_advisory_lock(id)"
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(every_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+                lockrun_numbered()?
+                let database = cache.database
+                let one = lockrun_client(database, LOCKRUN_ONE)?
+                expect_locking(mut one, [
+                    ("CREATE TABLE jobs (id int8 PRIMARY KEY)", "CREATE TABLE | idle"),
+                    ("INSERT INTO jobs VALUES (1), (2), (3), (4), (5)", "INSERT 0 5 | idle"),
+                    ("BEGIN", "BEGIN | open"),
+                    ("DECLARE c CURSOR FOR $tried", "DECLARE CURSOR | open"),
+                    ("FETCH 1 FROM c", "[1] | FETCH 1 | open"),
+                ])
+                expect_held(world, "one row fetched", database, LOCKRUN_ONE, [1])
+                expect_locking(mut one, [("FETCH 2 FROM c", "[2] | [3] | FETCH 2 | open")])
+                expect_held(world, "three rows fetched", database, LOCKRUN_ONE, [1, 2, 3])
+                expect_locking(mut one, [
+                    ("SELECT pg_advisory_unlock_all()", LOCKRUN_IN_BLOCK),
+                    ("COMMIT", "COMMIT | idle"),
+                    ("BEGIN", "BEGIN | open"),
+                ])
+                let first = one.talk([
+                    parse_as("", tried, []),
+                    bind_named("limited", "", []),
+                    .Execute { portal: "limited", max_rows: 1 },
+                    .Sync,
+                ])
+                std.test.assert_eq_str("the first Execute", first, "parsed | bound | [1] | suspended | open")
+                expect_held(world, "one row executed", database, LOCKRUN_ONE, [1])
+                let second = one.talk([.Execute { portal: "limited", max_rows: 1 }, .Sync])
+                std.test.assert_eq_str("the second Execute", second, "[2] | suspended | open")
+                expect_held(world, "two rows executed", database, LOCKRUN_ONE, [1, 2])
+            }
+        }
+    }
+}

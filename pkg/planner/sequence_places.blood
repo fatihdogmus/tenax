@@ -1,0 +1,125 @@
+namespace planner
+
+priv fn query_draws(query: plan.Query) -> bool {
+    level_expressions(query).any({ value => builtins.has_session_call(value) })
+        || query.sources.any({ source => source_draws(source) })
+        || query.subqueries.any({ subquery => query_draws(subquery.query) })
+        || query.recursive_union.any({ recursive => query_draws(recursive.first) || query_draws(recursive.recursive) })
+        || query.shared.any({ shared => shared.body is .Query(item) && query_draws(item) })
+}
+
+priv fn source_draws(source: plan.Source) -> bool {
+    match source {
+        .Query(nested) => query_draws(nested.query),
+        .SetOperation(set) => query_draws(set.left) || query_draws(set.right),
+        .Join(join) => source_draws(join.left) || source_draws(join.right),
+        .Table(_) | .Values(_) | .Function(_) | .Sequence(_) => false,
+    }
+}
+
+priv fn drawing_query_waits(below: plan.Operator, wanted: Vec<u32>, numbers: Vec<u32>) -> bool {
+    !numbers.is_empty() && lifts_matching(below, wanted, { item =>
+        item.draws && (numbers.contains(item.number) || item.more.any({ more => numbers.contains(more) }))
+    })
+}
+
+priv fn draws_in_place(part: plan.Expression, below: plan.Operator, wanted: Vec<u32>) -> bool {
+    builtins.has_session_call(part) || drawing_query_waits(below, wanted, expression_subquery_numbers(part))
+}
+
+priv fn filtered_with_calls(move below: plan.Operator, move condition: plan.Expression) -> plan.Operator {
+    let wanted = expression_subquery_numbers(condition)
+    if !draws_in_place(condition, below, wanted) {
+        return plan.Operator.Filter(plan.Filter { below, condition })
+    }
+    let parts = top_parts(condition)
+    let drawing = [part.clone() for part in parts if draws_in_place(part, below, wanted)]
+    let plain = [part.clone() for part in parts if !draws_in_place(part, below, wanted)]
+    let (rows, waiting) = lifted_queries(below, expressions_subquery_numbers(drawing))
+    let operator = filtered_operator(rows, parts_filtering(move plain))
+    let left = waiting
+    for part in drawing {
+        let taken = std.num.max(subquery_items_high(left), CALLED_BELOW_BASE)
+        let high = std.num.max(operator_high(operator), taken)
+        let split = SequenceSplit { next: high + 1, waiting: std.mem.replace(mut left, []) }
+        let rewritten = sequence_split_expression(part, mut split)
+        left = split.waiting.clone()
+        let listed = listed_operator(operator, split.steps.clone(), true)
+        operator = plan.Operator.Filter(plan.Filter { below: listed, condition: rewritten })
+    }
+    operator
+}
+
+priv struct CalledGroups {
+    below: plan.Operator
+    keys: Vec<plan.GroupKey>
+    calls: Vec<plan.AggregateCall>
+}
+
+priv fn groups_with_calls(
+    move below: plan.Operator,
+    move keys: Vec<plan.GroupKey>,
+    move calls: Vec<plan.AggregateCall>,
+) -> CalledGroups {
+    let wanted: Vec<u32> = []
+    let has_call = false
+    for key in keys { has_call = noted_session_call(key.value, mut wanted) || has_call }
+    for call in calls {
+        for argument in call.arguments { has_call = noted_session_call(argument, mut wanted) || has_call }
+        if call.filter is .Some(condition) { has_call = noted_session_call(condition, mut wanted) || has_call }
+        for key in call.order { has_call = noted_session_call(key.value, mut wanted) || has_call }
+    }
+    if !has_call && !drawing_query_waits(below, wanted, wanted) {
+        return CalledGroups { below, keys, calls }
+    }
+    let (rows, waiting) = lifted_queries(below, wanted)
+    let high = std.num.max(operator_high(rows), std.num.max(subquery_items_high(waiting), CALLED_BELOW_BASE))
+    let split = SequenceSplit { next: high + 1, waiting }
+    let grouped: Vec<plan.GroupKey> = []
+    for key in keys {
+        grouped.push(plan.GroupKey { number: key.number, value: sequence_split_expression(key.value, mut split) })
+    }
+    let aggregated: Vec<plan.AggregateCall> = []
+    for call in calls {
+        let before = split.guard.len()
+        let filter: Option<plan.Expression> = .None
+        if call.filter is .Some(condition) {
+            let rewritten = sequence_split_expression(condition, mut split)
+            let is_guarding = call.arguments.any({ argument => takes_a_step(argument, split) })
+                || call.order.any({ key => takes_a_step(key.value, split) })
+            let held = if is_guarding { computed_once(rewritten, mut split) } else { rewritten }
+            split.guard.push(held.clone())
+            filter = .Some(held)
+        }
+        let arguments = sequence_split_list(call.arguments, mut split)
+        let order: Vec<plan.AggregateOrder> = []
+        for key in call.order {
+            order.push(plan.AggregateOrder { value: sequence_split_expression(key.value, mut split), ..key.clone() })
+        }
+        restore_guard(mut split, before)
+        aggregated.push(plan.AggregateCall { arguments, filter, order, ..call.clone() })
+    }
+    CalledGroups { below: listed_operator(rows, split.steps.clone(), true), keys: grouped, calls: aggregated }
+}
+
+priv fn called_function_rows(move rows: plan.FunctionRows) -> plan.Operator {
+    if !rows.arguments.any({ argument => builtins.has_session_call(argument) }) {
+        return plan.Operator.FunctionRows(rows)
+    }
+    let high = CALLED_BELOW_BASE
+    for argument in rows.arguments { high = std.num.max(high, expression_high(argument)) }
+    let columns: Vec<plan.Computed> = []
+    let arguments: Vec<plan.Expression> = []
+    for argument in rows.arguments {
+        high += 1
+        columns.push(plan.Computed { number: high, value: argument.clone() })
+        arguments.push(plan.Expression.Outer { number: high, type: argument.result_type(), at: .None })
+    }
+    let one_row = plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] })
+    plan.Operator.LateralJoin(plan.LateralJoin {
+        outer: sequence_project_below(one_row, columns, high),
+        inner: plan.Operator.FunctionRows(plan.FunctionRows { arguments, ..rows.clone() }),
+        kind: .Inner,
+        condition: .None,
+    })
+}

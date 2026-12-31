@@ -1,15 +1,127 @@
 namespace planner
 
+priv const CALLED_BELOW_BASE: u32 = 1_073_741_824
+
+priv enum ListStep {
+    Call(plan.SequenceCall, Option<plan.Expression>)
+    Query(plan.SubqueryItem)
+}
+
+@derive(Copy)
+priv enum GuardedBy {
+    And
+    Or
+    Coalesce
+}
+
 priv struct SequenceSplit {
     next: u32
-    calls: Vec<plan.SequenceCall>
+    waiting: Vec<plan.SubqueryItem> = []
+    steps: Vec<ListStep> = []
+    guard: Vec<plan.Expression> = []
+}
+
+priv fn guard_after(move part: plan.Expression, by: GuardedBy) -> plan.Expression {
+    let boolean = plan.ColumnType { oid: 16 }
+    match by {
+        .And => plan.Expression.Coalesce {
+            choices: [part, truth_expression(.Some(true), .None)], type: boolean, at: .None,
+        },
+        .Or => plan.Expression.Not {
+            operand: plan.Expression.Coalesce {
+                choices: [part, truth_expression(.Some(false), .None)], type: boolean, at: .None,
+            },
+            at: .None,
+        },
+        .Coalesce => plan.Expression.IsNull { operand: part, is_negated: false, at: .None },
+    }
+}
+
+priv fn case_guard(
+    operand: Option<plan.Expression>,
+    branches: Vec<plan.CaseBranch>,
+    otherwise: bool,
+) -> plan.Expression {
+    plan.Expression.Case {
+        operand: operand.clone(),
+        branches: branches.clone(),
+        otherwise: truth_expression(.Some(otherwise), .None),
+        type: plan.ColumnType { oid: 16 },
+        at: .None,
+    }
+}
+
+priv fn restore_guard(mut split: SequenceSplit, length: u64) {
+    split.guard.truncate(length)
+}
+
+priv fn takes_a_step(expression: plan.Expression, split: SequenceSplit) -> bool {
+    if builtins.has_session_call(expression) { return true }
+    let numbers = expression_subquery_numbers(expression)
+    split.waiting.any({ item =>
+        numbers.contains(item.number) || item.more.any({ more => numbers.contains(more) })
+    })
+}
+
+priv fn last_step(expressions: Vec<plan.Expression>, split: SequenceSplit) -> u64 {
+    let last: u64 = 0
+    for at in 0..expressions.len() {
+        if takes_a_step(expressions[at], split) { last = at }
+    }
+    last
+}
+
+priv fn computed_once(expression: plan.Expression, mut split: SequenceSplit) -> plan.Expression {
+    if !expression.is_volatile() { return expression.clone() }
+    let number = split.next
+    split.next += 1
+    let guard = parts_condition(split.guard.clone())
+    split.steps.push(ListStep.Call(plan.SequenceCall.Value { number, value: expression.clone() }, guard))
+    plan.Expression.Column { number, type: expression.result_type(), at: .None }
+}
+
+priv fn computed_condition(
+    compared: Option<plan.Expression>,
+    condition: plan.Expression,
+    mut split: SequenceSplit,
+) -> plan.Expression {
+    if compared is .None || !condition.is_volatile() { return computed_once(condition, mut split) }
+    let branch = plan.CaseBranch { condition: condition.clone(), result: truth_expression(.Some(true), .None) }
+    computed_once(case_guard(compared, [branch], false), mut split)
+}
+
+priv fn sequence_split_guarded(
+    expressions: Vec<plan.Expression>,
+    by: GuardedBy,
+    mut split: SequenceSplit,
+) -> Vec<plan.Expression> {
+    let before = split.guard.len()
+    let last = last_step(expressions, split)
+    let kept: Vec<plan.Expression> = []
+    for at in 0..expressions.len() {
+        let rewritten = sequence_split_expression(expressions[at], mut split)
+        if at < last {
+            let held = computed_once(rewritten, mut split)
+            split.guard.push(guard_after(held.clone(), by))
+            kept.push(held)
+        } else {
+            kept.push(rewritten)
+        }
+    }
+    restore_guard(mut split, before)
+    kept
 }
 
 priv fn sequence_split_expression(expression: plan.Expression, mut split: SequenceSplit) -> plan.Expression {
     match expression {
         .Call(call) => sequence_split_call(call, mut split),
-        .Constant { .. } | .Parameter { .. } | .Column { .. } | .CaseTest { .. } | .Subquery { .. }
-        | .Outer { .. } => expression.clone(),
+        .Constant { .. } | .Parameter { .. } | .Column { .. } | .CaseTest { .. } | .Outer { .. } => {
+            expression.clone()
+        },
+        .Subquery { number, .. } => {
+            sequence_split_waiting(number, mut split)
+            expression.clone()
+        },
         .Relabel { operand, type, is_explicit, at } => {
             let inner = sequence_split_expression(operand, mut split)
             plan.Expression.Relabel { operand: inner, type, is_explicit, at }
@@ -22,10 +134,10 @@ priv fn sequence_split_expression(expression: plan.Expression, mut split: Sequen
             operand: sequence_split_expression(operand, mut split), type, at,
         },
         .And { parts, at } => plan.Expression.And {
-            parts: sequence_split_list(parts, mut split), at,
+            parts: sequence_split_guarded(parts, .And, mut split), at,
         },
         .Or { parts, at } => plan.Expression.Or {
-            parts: sequence_split_list(parts, mut split), at,
+            parts: sequence_split_guarded(parts, .Or, mut split), at,
         },
         .Not { operand, at } => plan.Expression.Not {
             operand: sequence_split_expression(operand, mut split), at,
@@ -34,25 +146,56 @@ priv fn sequence_split_expression(expression: plan.Expression, mut split: Sequen
             operand: sequence_split_expression(operand, mut split), is_negated, at,
         },
         .Case { operand, branches, otherwise, type, at } => {
-            let compared: Option<plan.Expression> = .None
-            if operand is .Some(inner) { compared = .Some(sequence_split_expression(inner, mut split)) }
-            let kept_branches: Vec<plan.CaseBranch> = []
+            let before = split.guard.len()
+            let slots: Vec<plan.Expression> = []
             for branch in branches {
-                kept_branches.push(plan.CaseBranch {
-                    condition: sequence_split_expression(branch.condition, mut split),
-                    result: sequence_split_expression(branch.result, mut split),
-                })
+                slots.push(branch.condition.clone())
+                slots.push(branch.result.clone())
             }
+            slots.push(otherwise.clone())
+            let last = last_step(slots, split)
+            let compared: Option<plan.Expression> = .None
+            if operand is .Some(inner) {
+                let rewritten = sequence_split_expression(inner, mut split)
+                compared = .Some(if last > 0 { computed_once(rewritten, mut split) } else { rewritten })
+            }
+            let tried: Vec<plan.CaseBranch> = []
+            let kept_branches: Vec<plan.CaseBranch> = []
+            for place in 0..branches.len() {
+                let branch = branches[place].clone()
+                if !tried.is_empty() { split.guard.push(case_guard(compared, tried, true)) }
+                let rewritten = sequence_split_expression(branch.condition, mut split)
+                let condition = if last > place * 2 {
+                    computed_condition(compared, rewritten, mut split)
+                } else {
+                    rewritten
+                }
+                restore_guard(mut split, before)
+                let chosen = tried.clone()
+                chosen.push(plan.CaseBranch {
+                    condition: condition.clone(), result: truth_expression(.Some(true), .None),
+                })
+                split.guard.push(case_guard(compared, chosen, false))
+                let result = sequence_split_expression(branch.result, mut split)
+                restore_guard(mut split, before)
+                tried.push(plan.CaseBranch {
+                    condition: condition.clone(), result: truth_expression(.Some(false), .None),
+                })
+                kept_branches.push(plan.CaseBranch { condition, result })
+            }
+            split.guard.push(case_guard(compared, tried, true))
+            let fallback = sequence_split_expression(otherwise, mut split)
+            restore_guard(mut split, before)
             plan.Expression.Case {
                 operand: compared,
                 branches: kept_branches,
-                otherwise: sequence_split_expression(otherwise, mut split),
+                otherwise: fallback,
                 type,
                 at,
             }
         },
         .Coalesce { choices, type, at, is_truth_test } => plan.Expression.Coalesce {
-            choices: sequence_split_list(choices, mut split), type, at, is_truth_test,
+            choices: sequence_split_guarded(choices, .Coalesce, mut split), type, at, is_truth_test,
         },
         .Extreme { is_greatest, arguments, function, type, at, collation_indeterminate } => {
             plan.Expression.Extreme {
@@ -82,39 +225,205 @@ priv fn sequence_split_list(expressions: Vec<plan.Expression>, mut split: Sequen
     kept
 }
 
+priv fn sequence_split_waiting(number: u32, mut split: SequenceSplit) {
+    let .Some(at) = split.waiting.find_index({ item => item.number == number || item.more.contains(number) }) else {
+        return
+    }
+    let item = split.waiting[at].clone()
+    split.waiting = [other.clone() for other in split.waiting if other.number != item.number]
+    if item.comparison is .Some(comparison) {
+        for used in expression_subquery_numbers(comparison) { sequence_split_waiting(used, mut split) }
+    }
+    let guard = parts_condition(split.guard.clone())
+    split.steps.push(ListStep.Query(plan.SubqueryItem { guard, ..item.clone() }))
+}
+
 priv fn sequence_split_call(call: plan.Call, mut split: SequenceSplit) -> plan.Expression {
+    let arguments = sequence_split_list(call.arguments, mut split)
     if !builtins.is_session_call(call) {
-        let arguments = sequence_split_list(call.arguments, mut split)
         return plan.Expression.Call(plan.Call { arguments, ..call.clone() })
     }
     let number = split.next
     split.next += 1
     let oid = call.function.oid
+    let guard = parts_condition(split.guard.clone())
     if builtins.lock_function_of(oid) is .Some(function) {
-        let lock = plan.LockCall {
-            name: function.name.clone(), action: function.action, arguments: call.arguments.clone()
-        }
-        split.calls.push(plan.SequenceCall.Lock { number, call: lock })
+        let lock = plan.LockCall { name: function.name.clone(), action: function.action, arguments }
+        split.steps.push(ListStep.Call(plan.SequenceCall.Lock { number, call: lock }, guard))
     } else if oid == builtins.SEQUENCE_LASTVAL_OID {
-        split.calls.push(plan.SequenceCall.Last { number })
+        split.steps.push(ListStep.Call(plan.SequenceCall.Last { number }, guard))
     } else {
-        let .Some(held) = call.sequence else { return plan.Expression.Call(call.clone()) }
+        let .Some(held) = call.sequence else {
+            return plan.Expression.Call(plan.Call { arguments, ..call.clone() })
+        }
         let sequence = held.get()
         if oid == builtins.SEQUENCE_NEXTVAL_OID {
-            split.calls.push(plan.SequenceCall.Next { number, sequence })
+            split.steps.push(ListStep.Call(plan.SequenceCall.Next { number, sequence }, guard))
         } else if oid == builtins.SEQUENCE_CURRVAL_OID {
-            split.calls.push(plan.SequenceCall.Current { number, sequence })
+            split.steps.push(ListStep.Call(plan.SequenceCall.Current { number, sequence }, guard))
         } else {
-            let value = call.arguments[1].clone()
-            let is_called = if call.arguments.len() > 2 { call.arguments[2].clone() } else {
+            let value = arguments[1].clone()
+            let is_called = if arguments.len() > 2 { arguments[2].clone() } else {
                 plan.Expression.Constant {
                     stored: .Some([1]), type: plan.ColumnType { oid: 16 }, at: .None,
                 }
             }
-            split.calls.push(plan.SequenceCall.Set { number, sequence, value, is_called })
+            split.steps.push(
+                ListStep.Call(plan.SequenceCall.Set { number, sequence, value, is_called }, guard)
+            )
         }
     }
     plan.Expression.Column { number, type: call.type, at: call.at }
+}
+
+priv fn step_reads(step: ListStep) -> Vec<u32> {
+    let read: Vec<plan.Expression> = []
+    match step {
+        .Call(call, guard) => {
+            if guard is .Some(condition) { read.push(condition.clone()) }
+            if call.clone() is .Set { value, is_called, .. } {
+                read.push(value.clone())
+                read.push(is_called.clone())
+            }
+            if call.clone() is .Value { value, .. } { read.push(value.clone()) }
+            if call.clone() is .Lock { call: lock, .. } { read.append_move(lock.arguments.clone()) }
+        },
+        .Query(item) => {
+            if item.guard is .Some(condition) { read.push(condition.clone()) }
+            if item.comparison is .Some(comparison) { read.push(comparison.clone()) }
+        },
+    }
+    let numbers = expressions_subquery_numbers(read)
+    for expression in read { numbers.append_move(expression.columns()) }
+    numbers
+}
+
+priv fn grouped_steps(
+    move below: plan.Operator,
+    mut calls: Vec<plan.SequenceCall>,
+    mut guards: Vec<plan.SequenceGuard>,
+    mut items: Vec<plan.SubqueryItem>,
+    one_row_at_a_time: bool,
+) -> plan.Operator {
+    if !items.is_empty() {
+        return plan.Operator.Subqueries(plan.Subqueries {
+            below, items: std.mem.replace(mut items, []), one_row_at_a_time,
+        })
+    }
+    plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below,
+        calls: std.mem.replace(mut calls, []),
+        one_row_at_a_time,
+        guards: std.mem.replace(mut guards, []),
+    })
+}
+
+priv fn listed_operator(move below: plan.Operator, move steps: Vec<ListStep>, one_by_one: bool) -> plan.Operator {
+    let is_chain = steps.any({ step => step is .Query(_) })
+    let is_over_calls = below.has_sequence_call()
+    let operator = below
+    let calls: Vec<plan.SequenceCall> = []
+    let guards: Vec<plan.SequenceGuard> = []
+    let items: Vec<plan.SubqueryItem> = []
+    let given: Vec<u32> = []
+    for step in steps {
+        let waits = step_reads(step).any({ number => given.contains(number) })
+        let changes = if step is .Query(_) { !calls.is_empty() } else { !items.is_empty() }
+        if waits || changes {
+            operator = grouped_steps(operator, mut calls, mut guards, mut items, false)
+            given = []
+            is_chain = true
+        }
+        match step {
+            .Call(call, guard) => {
+                if guard is .Some(condition) {
+                    guards.push(plan.SequenceGuard { number: call.number(), condition: condition.clone() })
+                }
+                given.push(call.number())
+                calls.push(call.clone())
+            },
+            .Query(item) => {
+                given.push(item.number)
+                given.append_move(item.more.clone())
+                items.push(item.clone())
+            },
+        }
+    }
+    let is_slow = !items.is_empty() || is_chain || is_over_calls || one_by_one
+    grouped_steps(operator, mut calls, mut guards, mut items, is_slow)
+}
+
+priv fn leaving_numbers(items: Vec<plan.SubqueryItem>, mut needed: Vec<u32>) -> Vec<u32> {
+    let leaving: Vec<u32> = []
+    for back in 1..items.len() + 1 {
+        let at = items.len() - back
+        if !needed.contains(items[at].number) && !items[at].more.any({ more => needed.contains(more) }) { continue }
+        leaving.push(items[at].number)
+        if items[at].comparison is .Some(comparison) {
+            needed.append_move(expression_subquery_numbers(comparison))
+        }
+    }
+    leaving
+}
+
+priv fn lifts_matching(
+    operator: plan.Operator,
+    wanted: Vec<u32>,
+    holds: plan.SubqueryItem -> bool,
+) -> bool {
+    match operator {
+        .Subqueries(found) => {
+            let needed = wanted.clone()
+            let leaving = leaving_numbers(found.items, mut needed)
+            for item in found.items {
+                if leaving.contains(item.number) && holds(item) { return true }
+            }
+            lifts_matching(found.below, needed, holds)
+        },
+        .Filter(filter) => {
+            let used = expression_subquery_numbers(filter.condition)
+            lifts_matching(filter.below, [number for number in wanted if !used.contains(number)], holds)
+        },
+        _ => false,
+    }
+}
+
+priv fn lifted_queries(move operator: plan.Operator, wanted: Vec<u32>) -> (plan.Operator, Vec<plan.SubqueryItem>) {
+    match operator {
+        .Subqueries(found) => {
+            let needed = wanted.clone()
+            let leaving = leaving_numbers(found.items, mut needed)
+            let staying = [item.clone() for item in found.items if !leaving.contains(item.number)]
+            let (below, waiting) = lifted_queries(found.below.clone(), needed)
+            waiting.append_move([item.clone() for item in found.items if leaving.contains(item.number)])
+            if staying.is_empty() { return (below, waiting) }
+            (plan.Operator.Subqueries(plan.Subqueries { below, items: staying }), waiting)
+        },
+        .Filter(filter) => {
+            let used = expression_subquery_numbers(filter.condition)
+            let above = [number for number in wanted if !used.contains(number)]
+            let (below, waiting) = lifted_queries(filter.below.clone(), above)
+            (plan.Operator.Filter(plan.Filter { below, condition: filter.condition.clone() }), waiting)
+        },
+        other => (other.clone(), []),
+    }
+}
+
+priv fn noted_session_call(expression: plan.Expression, mut wanted: Vec<u32>) -> bool {
+    for number in expression_subquery_numbers(expression) { add_dependency(mut wanted, number) }
+    builtins.has_session_call(expression)
+}
+
+priv fn list_queries_moved_up(
+    move below: plan.Operator,
+    columns: Vec<plan.Computed>,
+) -> (plan.Operator, Vec<plan.SubqueryItem>) {
+    let wanted: Vec<u32> = []
+    let calls = false
+    for column in columns { calls = noted_session_call(column.value, mut wanted) || calls }
+    if wanted.is_empty() { return (below, []) }
+    if !lifts_matching(below, wanted, { item => item.draws || (calls && item.is_volatile) }) { return (below, []) }
+    lifted_queries(below, wanted)
 }
 
 priv fn computed_high(columns: Vec<plan.Computed>) -> u32 {
@@ -283,6 +592,7 @@ priv fn operator_high(operator: plan.Operator) -> u32 {
         },
         .SequenceCalls(calls) => {
             high = std.num.max(high, operator_high(calls.below))
+            for guard in calls.guards { high = std.num.max(high, expression_high(guard.condition)) }
             for call in calls.calls {
                 high = std.num.max(high, call.number())
                 match call {
@@ -293,7 +603,8 @@ priv fn operator_high(operator: plan.Operator) -> u32 {
                     .Lock { call: lock, .. } => {
                         for argument in lock.arguments { high = std.num.max(high, expression_high(argument)) }
                     },
-                    .Next { .. } | .Current { .. } | .Last { .. } => (),
+                    .Value { value, .. } => high = std.num.max(high, expression_high(value)),
+                    _ => (),
                 }
             }
         },
@@ -307,10 +618,29 @@ priv fn sequence_project_below(
     move columns: Vec<plan.Computed>,
     extra_high: u32,
 ) -> plan.Operator {
-    let has_sequence = columns.any({ column => builtins.has_session_call(column.value) })
-    if !has_sequence { return plan.Operator.Project(plan.Project { below, columns }) }
-    let high = std.num.max(extra_high, std.num.max(operator_high(below), computed_high(columns)))
-    let split = SequenceSplit { next: high + 1, calls: [] }
+    let (rows, waiting) = list_queries_moved_up(below, columns)
+    if waiting.is_empty() && !columns.any({ column => builtins.has_session_call(column.value) }) {
+        return plan.Operator.Project(plan.Project { below: rows, columns })
+    }
+    sequence_project_waiting(rows, waiting, columns, extra_high)
+}
+
+priv fn is_converted_result(expression: plan.Expression, results: Vec<u32>) -> bool {
+    let .Call(call) = expression else { return false }
+    if call.arguments.len() != 1 { return false }
+    let .Column { number, .. } = call.arguments[0] else { return false }
+    results.contains(number)
+}
+
+priv fn sequence_project_waiting(
+    move below: plan.Operator,
+    move waiting: Vec<plan.SubqueryItem>,
+    move columns: Vec<plan.Computed>,
+    extra_high: u32,
+) -> plan.Operator {
+    let taken = std.num.max(extra_high, subquery_items_high(waiting))
+    let high = std.num.max(taken, std.num.max(operator_high(below), computed_high(columns)))
+    let split = SequenceSplit { next: high + 1, waiting }
     let rewritten: Vec<plan.Computed> = []
     for column in columns {
         rewritten.push(plan.Computed {
@@ -318,8 +648,16 @@ priv fn sequence_project_below(
             value: sequence_split_expression(column.value, mut split),
         })
     }
-    let with_calls = plan.Operator.SequenceCalls(plan.SequenceCalls { below, calls: split.calls })
-    plan.Operator.Project(plan.Project { below: with_calls, columns: rewritten, is_volatile: true })
+    let results: Vec<u32> = []
+    for step in split.steps {
+        if step is .Call(call, _) { results.push(call.number()) }
+    }
+    let can_stop = rewritten.any({ column =>
+        !(column.value is .Subquery { .. }) && column.value.can_fail()
+            && !is_converted_result(column.value, results)
+    })
+    let listed = listed_operator(below, split.steps.clone(), can_stop)
+    plan.Operator.Project(plan.Project { below: listed, columns: rewritten, is_volatile: true })
 }
 
 priv fn sequence_project(
@@ -367,11 +705,11 @@ priv fn values_row_operator(numbers: Vec<u32>, row: Vec<plan.Expression>, high: 
     if !has_sequence {
         return plan.Operator.Rows(plan.Rows { numbers: numbers.clone(), rows: [row.clone()] })
     }
-    let split = SequenceSplit { next: high + 1, calls: [] }
+    let split = SequenceSplit { next: high + 1 }
     let rewritten: Vec<plan.Expression> = []
     for value in row { rewritten.push(sequence_split_expression(value, mut split)) }
     let trigger = plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] })
-    let with_calls = plan.Operator.SequenceCalls(plan.SequenceCalls { below: trigger, calls: split.calls })
+    let with_calls = listed_operator(trigger, split.steps.clone(), false)
     let columns: Vec<plan.Computed> = []
     for at in 0..numbers.len() {
         columns.push(plan.Computed { number: numbers[at], value: rewritten[at].clone() })
