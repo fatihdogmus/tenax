@@ -29,6 +29,7 @@ gin index (Ph. 3): (db, "t", table_oid, index_id, column_no, category [, extract
 catalog:           (db, "c", catalog_table_oid, key_cols...)                       -> versioned row payload
 schema key:        (db, "v", "o", object_oid)                                      -> versionstamp of the last DDL on the object, and its class
 name key:          (db, "v", "n", namespace_oid, kind, name)                       -> versionstamp of the last DDL that bound or freed the name
+table lock key:    (db, "v", "o", object_oid, 0x00, mode)                          -> never stored, only used in conflict ranges; the schema key itself is ACCESS EXCLUSIVE, mode 1 EXCLUSIVE, 2 SHARE ROW EXCLUSIVE, 3 SHARE, 4 SHARE UPDATE EXCLUSIVE
 reference key:     (db, "r", table_oid, index_id, idx_cols...)                     -> never stored, only used in conflict ranges
 children key:      (db, "k", constraint_oid, referenced_cols...)                   -> never stored, only used in conflict ranges
 sequence:          (db, "s", sequence_oid)                                         -> (next_block_start, seq_epoch)

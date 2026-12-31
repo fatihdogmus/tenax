@@ -28,5 +28,5 @@ The first line of each spec describes its source.
 
 ## Files
 
-- `specs/`: the adapted specs.
-- `expected/`: what PostgreSQL 18.6 prints for each adapted spec, recorded from the oracle.
+- `specs/`: the adapted specs, and `lock-table.spec`, which is our own: PostgreSQL has no such spec.
+- `expected/`: what PostgreSQL 18.6 prints for each spec, recorded from the oracle.

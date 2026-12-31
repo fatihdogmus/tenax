@@ -89,6 +89,13 @@ SELECT 1 AS one, 'text' AS two, true AS three, 9223372036854775807 AS four;
 SELECT 1 AS one, 'text' AS two \gset got_
 \echo :got_one :got_two
 SELECT 1 AS one, 2 AS two \gx
+SELECT 1 AS one, 'text'::text AS two, true AS three, 12.34::numeric(10,2) AS amount, 'hello'::varchar(5) AS short_text, '2026-01-01 00:00:00+00'::timestamptz AS at_time \gdesc
+CREATE TABLE psql_gdesc_not_made (a int4) \gdesc
+SELECT 1 FROM psql_gdesc_not_made \gdesc
+\echo :SQLSTATE
+SELECT 1 + \gdesc
+\echo :SQLSTATE
+SELECT $1, $2::int4 AS number \bind 'ignored' 'not_a_number' \gdesc
 
 \echo '== several statements'
 SELECT 1 AS a\; SELECT 2 AS b\; SHOW server_version;
