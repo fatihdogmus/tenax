@@ -8,6 +8,7 @@ priv struct Clauses {
     is_distinct: bool
     distinct_on: Vec<parser.Expression> = []
     ending: parser.Ending
+    windows: Vec<parser.Window> = []
 }
 
 priv struct Grouping {
@@ -16,6 +17,7 @@ priv struct Grouping {
     is_distinct: bool
     distinct_on: Vec<plan.GroupKey> = []
     locking: Option<plan.Locking>
+    windows: Vec<plan.RowNumbering> = []
 }
 
 priv fn bind_grouping(
@@ -29,25 +31,46 @@ priv fn bind_grouping(
     mut bound: BoundTargets,
 ) -> Grouping needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let explicit_groups = bind_groups(mut b, built_ins, items, bound)?
+    if is_distinct { grouping_check_distinct(built_ins, bound)? }
+    let windows = bind_windows(mut b, built_ins)?
     let having = grouping_rewrite_option(written_having, explicit_groups)
     grouping_rewrite_targets(mut bound, explicit_groups)
-    let groups = grouping_add_dependent_keys(mut b, explicit_groups, bound, having)
+    grouping_rewrite_windows(mut windows, explicit_groups)
+    let groups = grouping_add_dependent_keys(mut b, explicit_groups, bound, windows, having)
     if groups.len() > explicit_groups.len() {
         grouping_rewrite_targets(mut bound, groups)
+        grouping_rewrite_windows(mut windows, groups)
         having = grouping_rewrite_option(having, groups)
     }
     let has_having = having is .Some(_)
     let has_aggregates = !b.aggregates.is_empty()
-    if is_distinct { grouping_check_distinct(built_ins, bound)? }
+    let has_windows = !b.windows.calls.is_empty()
     let has_distinct = is_distinct || !distinct_on.is_empty()
     let locking = bring_locking(
-        mut b, locking_clauses, has_distinct, !groups.is_empty(), has_having, has_aggregates,
+        mut b, locking_clauses, has_distinct, !groups.is_empty(), has_having, has_aggregates, has_windows,
     )?
     if !groups.is_empty() || has_having || has_aggregates {
-        grouping_check_ungrouped(b, groups, bound, having)?
-        grouping_check_subqueries(mut b, groups, bound, having)?
+        grouping_check_ungrouped(b, groups, bound, windows, having)?
+        grouping_check_subqueries(mut b, groups, bound, windows, having)?
     }
-    Grouping { groups, having, is_distinct, distinct_on: distinct_on.clone(), locking }
+    let calls = std.mem.replace(mut b.windows.calls, [])
+    let numbered = numbered_windows(calls, windows)
+    Grouping { groups, having, is_distinct, distinct_on: distinct_on.clone(), locking, windows: numbered }
+}
+
+priv fn grouping_rewrite_windows(mut windows: Vec<BoundWindow>, groups: Vec<plan.GroupKey>) {
+    for place in 0..windows.len() {
+        let order: Vec<plan.AggregateOrder> = []
+        for key in windows[place].order {
+            order.push(plan.AggregateOrder {
+                value: grouping_replace(key.value, groups),
+                is_descending: key.is_descending,
+                puts_nulls_first: key.puts_nulls_first,
+            })
+        }
+        let partition = grouping_replace_list(windows[place].partition, groups)
+        windows[place] = BoundWindow { partition, order }
+    }
 }
 
 priv fn grouping_rewrite_targets(mut bound: BoundTargets, groups: Vec<plan.GroupKey>) {
@@ -64,12 +87,13 @@ priv fn grouped_query(
     move aggregates: Vec<plan.AggregateCall>,
     move grouping: Grouping,
 ) -> plan.Query {
-    let Grouping { groups, having, is_distinct, distinct_on, locking } = move grouping
+    let Grouping { groups, having, is_distinct, distinct_on, locking, windows } = move grouping
     plan.Query {
         groups,
         having,
         is_distinct,
         distinct_on,
+        windows,
         ..ended_query(sources, filter, targets, ending, move aggregates, move locking)
     }
 }
@@ -134,12 +158,19 @@ priv fn grouping_has_input_column(b: Binding, name: str, at: u32) -> bool fails 
     false
 }
 
-priv fn grouping_named_target(targets: BoundTargets, name: str, at: u32) -> Option<u64> fails { wire.Report } {
+priv fn grouping_named_target(
+    windows: WindowScope,
+    targets: BoundTargets,
+    name: str,
+    at: u32,
+) -> Option<u64> fails { wire.Report } {
     let found: Option<u64> = .None
     for place in 0..targets.names.len() {
         if targets.names[place] != name { continue }
         if found is .Some(first) {
-            if !targets.values[first].is_same_value(targets.values[place]) { fail ambiguous_group(name, at) }
+            if !same_window_value(windows, targets.values[first], targets.values[place]) {
+                fail ambiguous_group(name, at)
+            }
         } else {
             found = .Some(place)
         }
@@ -176,6 +207,9 @@ priv fn grouping_target_key(
     if grouping_aggregate_at(value, b.aggregates) is .Some(aggregate_at) {
         fail aggregate_not_allowed("GROUP BY", aggregate_at)
     }
+    if window_call_at(b.windows.calls, b.subqueries, [value.clone()]) is .Some(window_at) {
+        fail window_not_allowed("GROUP BY", window_at)
+    }
     let state = if place < targets.states.len() {
         targets.states[place]
     } else {
@@ -208,7 +242,7 @@ priv fn grouping_make_key(
         .Column { names, at } if names.len() == 1 => {
             let name = names[0].clone()
             if !grouping_has_input_column(b, name, at)? {
-                if grouping_named_target(targets, name, at)? is .Some(place) {
+                if grouping_named_target(b.windows, targets, name, at)? is .Some(place) {
                     return grouping_target_key(mut b, built_ins, targets, place, .Some(at))?
                 }
             }
@@ -265,7 +299,9 @@ priv fn bind_having(
 ) -> Option<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
     let .Some(condition) = written else { return .None }
     let previous_srf = forbid_set_returning(mut b, "HAVING")
+    let previous_window = std.mem.replace(mut b.windows.forbidden, .Some("HAVING"))
     let bound = bind_expression(mut b, built_ins, condition)?
+    b.windows.forbidden = previous_window
     restore_set_returning(mut b, previous_srf)
     let fitted = fitting_argument(mut b, built_ins, bound, BOOL.oid, "HAVING")?
     let assigned = assign_collations(built_ins, move fitted)?
@@ -446,10 +482,12 @@ priv fn grouping_add_dependent_keys(
     mut b: Binding,
     groups: Vec<plan.GroupKey>,
     targets: BoundTargets,
+    windows: Vec<BoundWindow>,
     having: Option<plan.Expression>,
 ) -> Vec<plan.GroupKey> {
     let numbers: Vec<u32> = []
     for value in targets.values { grouping_collect_dependent(b, groups, value, mut numbers) }
+    grouping_collect_dependent_list(b, groups, window_expressions(windows), mut numbers)
     if having is .Some(condition) { grouping_collect_dependent(b, groups, condition, mut numbers) }
     let extended: Vec<plan.GroupKey> = groups.clone()
     for number in numbers {
@@ -516,9 +554,11 @@ priv fn grouping_check_ungrouped(
     b: Binding,
     groups: Vec<plan.GroupKey>,
     targets: BoundTargets,
+    windows: Vec<BoundWindow>,
     having: Option<plan.Expression>,
 ) fails { wire.Report } {
     for value in targets.values { grouping_check_value(b, groups, value)? }
+    grouping_check_list(b, groups, window_expressions(windows))?
     let .Some(condition) = having else { return }
     grouping_check_value(b, groups, condition)?
 }
@@ -708,8 +748,22 @@ priv fn grouping_rewrite_query_number(query: plan.Query, old: u32, new: u32) -> 
     for subquery in query.subqueries.clone() {
         subqueries.push(grouping_rewrite_subquery(subquery, old, new))
     }
+    let windows: Vec<plan.RowNumbering> = []
+    for window in query.windows.clone() {
+        let order: Vec<plan.AggregateOrder> = []
+        for key in window.order.clone() {
+            order.push(plan.AggregateOrder {
+                value: grouping_rewrite_expression_number(key.value, old, new),
+                is_descending: key.is_descending,
+                puts_nulls_first: key.puts_nulls_first,
+            })
+        }
+        let partition = grouping_rewrite_expression_list(window.partition, old, new)
+        windows.push(plan.RowNumbering { partition, order, ..window.clone() })
+    }
     plan.Query {
         sources,
+        windows,
         filter: match query.filter {
             .Some(written) => .Some(grouping_rewrite_expression_number(written, old, new)),
             .None => .None,
@@ -840,6 +894,14 @@ priv fn grouping_outer_place_expression_in_query(
             let _ = grouping_outer_place_expression(key.value, number, mut found)
         }
     }
+    for window in query.windows.clone() {
+        for key in window.order.clone() {
+            let _ = grouping_outer_place_expression(key.value, number, mut found)
+        }
+        for value in window.partition.clone() {
+            let _ = grouping_outer_place_expression(value, number, mut found)
+        }
+    }
     for source in query.sources.clone() {
         let _ = grouping_outer_place_source(source, number, mut found)
     }
@@ -898,9 +960,10 @@ priv fn grouping_check_subqueries(
     mut b: Binding,
     groups: Vec<plan.GroupKey>,
     targets: BoundTargets,
+    windows: Vec<BoundWindow>,
     having: Option<plan.Expression>,
 ) fails { wire.Report } {
-    let expressions: Vec<plan.Expression> = []
+    let expressions: Vec<plan.Expression> = window_expressions(windows)
     for value in targets.values { expressions.push(value.clone()) }
     if having is .Some(value) { expressions.push(value.clone()) }
     let numbers = transitive_subquery_numbers(b.subqueries, expressions)

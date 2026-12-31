@@ -82,6 +82,12 @@ Record: [ADR-0027](decisions/0027-rules-before-costs.md)
 
 Start with a rule-based planner in Phase 1; add table statistics (`ANALYZE` writing histograms/MCVs into FDB catalog stats tables) and cost-based join/access planning in Phase 3.
 
+### Window functions
+
+* **A window is computed after `WHERE`, `GROUP BY` and `HAVING`, and before set-returning functions in the targets, `DISTINCT`, `ORDER BY` and `LIMIT`.** Its partition and order expressions that are not plain columns get one computed column below the window.
+* **Each different partition and order gets a `Sort` and a `NumberRows` above it.** A window with neither needs no sort. Windows with the same partition and order share a sort, and a window whose keys are the beginning of an earlier sort needs no new one.
+* **Nothing moves below a window.** `LIMIT`, `OFFSET` and a condition of a query around it stay above it, a query with a window is never merged into the query around it or made a semi join, and unread columns of a query with a window are left alone. A volatile expression in a target is computed above the window, once for each row; one in a partition or order is computed below it, once for each row. If a target is, or contains, an expression of a partition or order, the target reads that computed column, so the expression runs once below the window.
+
 ### Reading by a key or an index
 
 * **The planner compares the primary key and every index of the table by fixed rules.** The first rule that tells two of them apart decides:

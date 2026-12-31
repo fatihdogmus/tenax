@@ -1,0 +1,310 @@
+namespace binder
+
+priv const ROW_NUMBER_FUNCTION: u32 = 3100
+
+priv struct WindowScope {
+    definitions: Vec<WrittenWindow> = []
+    calls: Vec<WindowCall> = []
+    forbidden: Option<str> = .None
+}
+
+priv struct WrittenWindow {
+    window: parser.Window
+    reserved_tables: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct WindowCall {
+    number: u32
+    definition: u64
+    at: u32
+}
+
+priv struct BoundWindow {
+    partition: Vec<plan.Expression> = []
+    order: Vec<plan.AggregateOrder> = []
+}
+
+priv fn window_not_allowed(clause: str, at: u32) -> wire.Report {
+    binder_error("42P20", "window functions are not allowed in $clause", .Some(at))
+}
+
+priv fn nested_windows(at: u32) -> wire.Report {
+    binder_error("42P20", "window function calls cannot be nested", .Some(at))
+}
+
+priv fn window_in_aggregate(at: u32) -> wire.Report {
+    binder_error("42803", "aggregate function calls cannot contain window function calls", .Some(at))
+}
+
+priv fn window_requires_over(written: str, at: u32) -> wire.Report {
+    binder_error("42809", "window function $written requires an OVER clause", .Some(at))
+}
+
+priv fn over_without_window(written: str, at: u32) -> wire.Report {
+    let message = "OVER specified, but $written is not a window function nor an aggregate function"
+    binder_error("42809", message, .Some(at))
+}
+
+priv fn window_option_refused(message: str, at: u32) -> wire.Report {
+    binder_error("0A000", message, .Some(at))
+}
+
+priv fn missing_window(name: str, at: u32) -> wire.Report {
+    binder_error("42704", "window \"$name\" does not exist", .Some(at))
+}
+
+priv fn repeated_window(name: str, at: u32) -> wire.Report {
+    binder_error("42P20", "window \"$name\" is already defined", .Some(at))
+}
+
+priv fn overridden_window(clause: str, name: str, at: u32) -> wire.Report {
+    binder_error("42P20", "cannot override $clause clause of window \"$name\"", .Some(at))
+}
+
+priv fn unsortable_partition() -> wire.Report {
+    let report = binder_error("0A000", "could not implement window PARTITION BY", .None)
+    wire.Report { detail: .Some("Window partitioning columns must be of sortable datatypes."), ..report }
+}
+
+priv fn window_call_at(
+    calls: Vec<WindowCall>,
+    subqueries: Vec<plan.Subquery>,
+    values: Vec<plan.Expression>,
+) -> Option<u32> {
+    let searched: Vec<plan.Expression> = values.clone()
+    let used = transitive_subquery_numbers(subqueries, values)
+    for subquery in subqueries {
+        if used.contains(subquery.number) && subquery.comparison is .Some(comparison) {
+            searched.push(comparison.clone())
+        }
+    }
+    for call in calls {
+        let number = call.number
+        if searched.any({ value => value.any({ part => part is .Column { number: own, .. } && own == number }) }) {
+            return .Some(call.at)
+        }
+    }
+    Option.None
+}
+
+priv fn first_window_calls(windows: WindowScope, value: plan.Expression) -> plan.Expression {
+    let result = value.clone()
+    for at in 0..windows.calls.len() {
+        let call = windows.calls[at]
+        let .Some(first) = windows.calls.find_index({ one => one.definition == call.definition }) else { continue }
+        if first == at { continue }
+        result = grouping_rewrite_expression_number(result, call.number, windows.calls[first].number)
+    }
+    result
+}
+
+priv fn same_window_value(windows: WindowScope, first: plan.Expression, second: plan.Expression) -> bool {
+    first_window_calls(windows, first).is_same_value(first_window_calls(windows, second))
+}
+
+priv fn declare_windows(mut b: Binding, windows: Vec<parser.Window>) {
+    for window in windows { b.windows.definitions.push(WrittenWindow { window: window.clone() }) }
+}
+
+priv fn named_window(definitions: Vec<WrittenWindow>, name: str) -> Option<u64> {
+    definitions.find_index({ one => one.window.name is .Some(own) && own == name })
+}
+
+priv fn tables_read_by(b: Binding, expressions: Vec<parser.Expression>) -> u64 {
+    let names: Vec<parser.TableName> = []
+    tables_in_expressions(expressions, [], mut names)
+    let count: u64 = 0
+    for name in names {
+        if with_named(b, name) is .None { count += 1 }
+    }
+    count
+}
+
+priv fn order_values(window: parser.Window) -> Vec<parser.Expression> {
+    [item.value.clone() for item in window.order]
+}
+
+priv fn window_definition_of(mut b: Binding, window: parser.Window) -> u64 fails { wire.Report } {
+    if window.name is .Some(name) {
+        let found = named_window(b.windows.definitions, name)
+        return found ?? fail missing_window(name, window.at)
+    }
+    let known = b.windows.definitions.find_index({ one => same_written_window(one.window, window) })
+    if known is .Some(found) { return found }
+    let reserved = b.next_table
+    b.next_table += tables_read_by(b, window.partition) + tables_read_by(b, order_values(window))
+    b.windows.definitions.push(WrittenWindow { window: window.clone(), reserved_tables: .Some(reserved) })
+    b.windows.definitions.len() - 1
+}
+
+@inline(never)
+priv fn bind_window_call(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    facts: catalog.FunctionFacts,
+    written: str,
+    window: parser.Window,
+    arguments: Vec<plan.Expression>,
+    is_star: bool,
+    is_distinct: bool,
+    has_order: bool,
+    filter_written: Option<parser.Expression>,
+    set_returning_before: u64,
+    at: u32,
+) -> plan.Expression needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let filter = aggregate_filter_of(mut b, built_ins, filter_written)?
+    let is_aggregate = facts.kind is .Aggregate
+    if !is_aggregate && !(facts.kind is .Window) {
+        refuse_call_options(written.clone(), is_distinct, has_order, filter is .Some(_), at)?
+        fail over_without_window(written, at)
+    }
+    if is_distinct { fail window_option_refused("DISTINCT is not implemented for window functions", at) }
+    if is_aggregate && arguments.is_empty() && !is_star { fail star_required(written, at) }
+    if has_order { fail window_option_refused("aggregate ORDER BY is not implemented for window functions", at) }
+    if !is_aggregate && filter is .Some(_) {
+        fail window_option_refused("FILTER is not implemented for non-aggregate window functions", at)
+    }
+    if first_new_set_returning_position(b, set_returning_before) is .Some(place) {
+        let message = "window function calls cannot contain set-returning function calls"
+        fail set_returning_hint_error(message, .Some(place))
+    }
+    let inside = arguments.clone()
+    if filter is .Some(condition) { inside.push(condition.clone()) }
+    if window_call_at(b.windows.calls, b.subqueries, inside) is .Some(place) { fail nested_windows(place) }
+    if b.windows.forbidden.clone() is .Some(clause) { fail window_not_allowed(clause, at) }
+    let definition = window_definition_of(mut b, window)?
+    if facts.oid != ROW_NUMBER_FUNCTION { fail unsupported("the window function $written", .Some(at)) }
+    let number = next_number(mut b)
+    b.windows.calls.push(WindowCall { number, definition, at })
+    plan.Expression.Column { number, type: INT8, at: .Some(at) }
+}
+
+priv fn bind_windows(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+) -> Vec<BoundWindow> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let definitions: Vec<WrittenWindow> = std.mem.replace(mut b.windows.definitions, [])
+    let bound: Vec<BoundWindow> = []
+    let previous = std.mem.replace(mut b.windows.forbidden, .Some("window definitions"))
+    for place in 0..definitions.len() {
+        let made = bound_window(mut b, built_ins, definitions, place, bound)?
+        bound.push(made)
+    }
+    b.windows.forbidden = previous
+    bound
+}
+
+priv fn bound_window(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    definitions: Vec<WrittenWindow>,
+    place: u64,
+    earlier: Vec<BoundWindow>,
+) -> BoundWindow needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let window = definitions[place].window.clone()
+    if window.name is .Some(name) && (named_window(definitions, name) ?? place) < place {
+        fail repeated_window(name, window.at)
+    }
+    let copied: Option<(u64, str)> = match window.copied.clone() {
+        .Some(name) => match named_window(definitions, name) {
+            .Some(found) if found < place => .Some((found, name)),
+            _ => fail missing_window(name, window.at),
+        },
+        .None => .None,
+    }
+    let set_returning_before = b.set_returning_positions.len()
+    let after = b.next_table
+    let first_table = definitions[place].reserved_tables ?? after
+    let partition_tables = tables_read_by(b, window.partition)
+    let order_tables = tables_read_by(b, order_values(window))
+    b.next_table = first_table + partition_tables
+    let order = sort_keys_of(mut b, built_ins, window.order)?
+    b.next_table = first_table
+    let partition = partition_keys_of(mut b, built_ins, window.partition)?
+    b.next_table = if definitions[place].reserved_tables is .Some(_) {
+        after
+    } else {
+        first_table + partition_tables + order_tables
+    }
+    if first_new_set_returning_position(b, set_returning_before) is .Some(at) {
+        fail unsupported("a set-returning function in a window definition", .Some(at))
+    }
+    let .Some((found, name)) = copied else { return BoundWindow { partition, order } }
+    if !window.partition.is_empty() { fail overridden_window("PARTITION BY", name, window.at) }
+    let base_partition: Vec<plan.Expression> = earlier[found].partition.clone()
+    let base_order: Vec<plan.AggregateOrder> = earlier[found].order.clone()
+    if window.order.is_empty() { return BoundWindow { partition: base_partition, order: base_order } }
+    if !base_order.is_empty() { fail overridden_window("ORDER BY", name, window.at) }
+    BoundWindow { partition: base_partition, order }
+}
+
+priv fn partition_keys_of(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    items: Vec<parser.Expression>,
+) -> Vec<plan.Expression> needs { types.Zones, parser_ffi.SqlParser } fails { wire.Report } {
+    let written: Vec<parser.Expression> = []
+    for item in items {
+        if written_row(item) is .Some(row) {
+            written.append_move(sorted_fields(row)?)
+        } else {
+            written.push(item.clone())
+        }
+    }
+    let keys: Vec<plan.Expression> = []
+    for item in written {
+        let bound = bind_expression(mut b, built_ins, item.clone())?
+        keys.push(partition_key(mut b, built_ins, bound)?)
+    }
+    keys
+}
+
+priv fn partition_key(
+    mut b: Binding,
+    built_ins: catalog.BuiltIns,
+    move bound: plan.Expression,
+) -> plan.Expression needs { types.Zones } fails { wire.Report } {
+    let value = if bound.result_type().oid == UNKNOWN_TYPE {
+        with_type(mut b, built_ins, bound, TEXT_TYPE, Coercion {})?
+    } else {
+        bound
+    }
+    let assigned = assign_collations(built_ins, move value)?
+    require_determined_collation(built_ins, assigned.state)?
+    let checked = assigned.value
+    let at = start_of(checked)
+    let type = checked.result_type().oid
+    let compared = type_that_compares(built_ins, type)
+    if choose_operator(built_ins, "=", compared, compared) is .Nothing {
+        fail missing_equality(type_label(built_ins, type), at)
+    }
+    if choose_operator(built_ins, "<", compared, compared) is .Nothing { fail unsortable_partition() }
+    let has_order = types.kind_of(type, -1) is .Some(kind) && types.has_order(kind)
+    if types.SqlType.of(type) is .None || !has_order {
+        fail unsupported("PARTITION BY on the type ${type_label(built_ins, type)}", at)
+    }
+    checked
+}
+
+priv fn window_expressions(windows: Vec<BoundWindow>) -> Vec<plan.Expression> {
+    let expressions: Vec<plan.Expression> = []
+    for window in windows {
+        for key in window.order { expressions.push(key.value.clone()) }
+        for value in window.partition { expressions.push(value.clone()) }
+    }
+    expressions
+}
+
+priv fn numbered_windows(calls: Vec<WindowCall>, windows: Vec<BoundWindow>) -> Vec<plan.RowNumbering> {
+    let numbered: Vec<plan.RowNumbering> = []
+    for call in calls {
+        numbered.push(plan.RowNumbering {
+            number: call.number,
+            partition: windows[call.definition].partition.clone(),
+            order: windows[call.definition].order.clone(),
+            at: .Some(call.at),
+        })
+    }
+    numbered
+}
