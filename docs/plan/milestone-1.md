@@ -22,7 +22,7 @@
 * [x] With far more statements than the server can run, the rate of finished statements stays level, the rest get `53000` quickly, and `COMMIT` is never refused.
 * [x] With 1,000 clients that send a query and never read the answer, other clients still get theirs, and the server closes the idle ones.
 * [x] `pkg/verify` proves the session state machine has zero invalid transitions or deadlocks. A cancel that arrives at the wrong server, late or twice never disturbs another session or an idle one.
-* [ ] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers. The steps with a failing `COMMIT` need the deferred foreign keys of Milestone 5.
+* [x] Every step of the session model exists as a wire script. PostgreSQL 18, the model and Tenax give the same answers.
 * [x] Generated broken, hostile and out-of-turn messages never crash the server, never reserve memory by an unchecked length, and always end in an answer or a closed connection. 5,000 unfinished logins do not disturb clients that are logged in.
 * [x] `std.Tape` wire-framing & fragmentation PBT passes with shrinking to `bt1_` replay tokens verified.
 * [x] The wire scripts that need only constant queries pass. The runner reports 100% against PostgreSQL 18, and fails on a script with one changed field.
