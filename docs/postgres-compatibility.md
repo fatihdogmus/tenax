@@ -77,6 +77,7 @@ Centralize all error constructors in `tenax-types`/`tenax-wire`, copying exact m
 * `pkg/settings/table.blood` holds the settings of PostgreSQL 18.6. `testkit settings-table` generates it from the oracle, so never edit it by hand. A setting of Tenax itself goes into the query of that command, in `testkit/tables/settings_table.blood`.
 * A setting that means nothing to Tenax is checked and kept like any other, and has no effect.
 * Storage parameters of tables and indexes are checked as PostgreSQL checks them, kept in `pg_class.reloptions`, and have no effect.
+* `UPDATE pg_settings` changes a setting in PostgreSQL through a rule; Tenax refuses it with `0A000`.
 * The timeouts work as [in PostgreSQL](server.md#time-limits-of-a-session). `lock_timeout` limits only the wait for an [advisory lock](transactions.md#advisory-locks), because nothing else waits for a lock.
 * Isolation levels are shown as the client asked for them, although every transaction is [strictly serializable](transactions.md).
 
