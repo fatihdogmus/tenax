@@ -43,10 +43,13 @@ cluster catalog:   ("sys", "c", catalog_table_oid, key_cols...)                 
 server:            ("sys", "n", server_no)                                         -> format, 16 random bytes of this start, u64 counter
 cancel mailbox:    ("sys", "x", server_no)                                         -> versionstamp of the last request, for the watch
                    ("sys", "x", server_no, versionstamp)                           -> format, then one or more of (process number, secret length, secret)
+lock owner:        ("sys", "l", database, space, key1, key2, "h", start_id, session) -> format, u16 server, modes
+lock waiter:       ("sys", "l", database, space, key1, key2, "w", class, ticket)   -> format, u16 server, start_id, session, mode
+lock wait:         ("sys", "w", start_id, session)                                 -> format, database, space, key1, key2, class, ticket
 system metadata:   ("sys", ...)                                                    -> cluster-wide metadata
 ```
 
-What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), [servers and their mailboxes](foundationdb.md#cancel-requests), and temporary tables, whose rows, index entries and owner key lie in one range per session and are cleared when the session ends or its server's record is erased.
+What the special keys are for: [schema and name keys](catalog.md#which-transactions-a-schema-change-aborts), [reference and children keys](transactions.md#foreign-keys), [sequences](transactions.md#sequences), [markers](transactions.md#unknown-commits), the [renewal key](transactions.md#renewing-the-snapshot), the [format version](#changing-a-stored-format), [schema jobs](catalog.md#online-schema-changes), [servers and their mailboxes](foundationdb.md#cancel-requests), temporary tables, whose rows, index entries and owner key lie in one range per session and are cleared when the session ends or its server's record is erased, and [advisory locks](transactions.md#advisory-locks), whose entries belong to `sys` because one database can be restored alone ([ADR-0069](decisions/0069-one-database-can-be-restored.md)) and must not bring back the locks of sessions that are gone.
 
 **One database can be copied alone.** Everything that belongs to a database lies under its prefix, its OID is never used again, and no value under the prefix contains it. A test copies one prefix to another and compares the answers.
 
@@ -151,6 +154,9 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Row of a table of the cluster | `"sys"`, `"c"`, `u32` table, the key columns |
 | Server | `"sys"`, `"n"`, `u16` server |
 | Cancel mailbox | `"sys"`, `"x"`, `u16` server, and for a request the 10 bytes of the versionstamp |
+| Lock owner | `"sys"`, `"l"`, `u32` database, `u8` space, `u32` key1, `u32` key2, `"h"`, 16 bytes of start, `u64` session |
+| Lock waiter | `"sys"`, `"l"`, `u32` database, `u8` space, `u32` key1, `u32` key2, `"w"`, `u8` class, `u64` ticket |
+| Lock wait | `"sys"`, `"w"`, 16 bytes of start, `u64` session |
 | Session key | `"sys"`, `"s"`, `u32` database, `u16` server |
 | Temporary owner | `"sys"`, `"t"`, `u16` server, `u32` session |
 | Temporary row | `"sys"`, `"t"`, `u16` server, `u32` session, `u32` table, `u32` 1, the key columns |
@@ -221,6 +227,14 @@ The value of a marker is one byte: `01` if the transaction committed, `00` if it
 
 The value is a `u32`. The only version so far is 1.
 
+### Advisory lock entries
+
+The value of an owner entry is the format byte, 1, then a `u16` server and one byte of modes: bit 0 shared, bit 1 exclusive. A byte that sets neither bit is damaged.
+
+The value of a waiter entry is the format byte, 1, then a `u16` server, the 16 bytes of start, a `u64` session and one byte of mode: `00` shared, `01` exclusive.
+
+The value of a wait key is the format byte, 1, then a `u32` database, a `u8` space, `u32` key1, `u32` key2, a `u8` class and a `u64` ticket.
+
 ### The catalog
 
 A row of a catalog table is a row like any other. Its key columns are those of PostgreSQL's primary key, except:
@@ -252,7 +266,7 @@ During an upgrade, old and new servers share one database. If the new one writes
 * The cluster has one format version, at `("sys", "format")`. Servers keep it with the cached catalog, and raising it bumps `\xff/metadataVersion`. Every write transaction adds a read-conflict range on it, so raising it also aborts writes of servers that have not noticed yet. Neither costs a read.
 * What a server writes for itself, without a catalog, reads the format version with a conflict range in the same transaction: its record, mailboxes, and the removal of old markers. The same holds for the fence of an [unknown commit](transactions.md#unknown-commits). Once a cluster has been started, a missing format version is as bad as an unknown one. What a server does then is in [server.md](server.md#an-unknown-stored-format).
 * A new server keeps writing the old format until every server is upgraded and the version is raised.
-* The repository keeps example bytes of every format in `pkg/storage/layout/format_examples_tests.blood`, those of markers in `pkg/txn/commit/marker_tests.blood`, those of server records and cancel requests beside their code in `pkg/server/cluster/`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
+* The repository keeps example bytes of every format in `pkg/storage/layout/format_examples_tests.blood`, those of markers in `pkg/txn/commit/marker_tests.blood`, those of server records in `pkg/storage/keys/key_places_tests.blood`, those of cancel requests beside their code in `pkg/server/cluster/`, and tests read and write them. They were worked out from [the bytes](#the-bytes) and not from the code. The examples of an old version stay when a new one comes. This catches a change that alters writing and reading together, which a round-trip test cannot see.
 * Until the first release, the owner may decide to throw old data away instead.
 
 ## Index families
