@@ -46,6 +46,7 @@ What each phase as a whole must prove is in [phase-gates.md](phase-gates.md). Wh
 | [5.4](milestone-5.4.md) | Sequences, views, prepared statements | Done |
 | [5.5](milestone-5.5.md) | What applications need: some of arrays, stored JSON, driver metadata, advisory locks | |
 | [5.6](milestone-5.6.md) | Recorded applications and the main benchmarks | |
+| [5.7](milestone-5.7.md) | The whole code reviewed: bugs, needless code, slow tests, speed, security | |
 | [6](milestone-6.md) | All of Tier A | |
 | [**7**](milestone-7.md) | **Real applications and the first published numbers** | |
 | [7.1](milestone-7.1.md) | Django, SQLAlchemy, Gitea, Keycloak | |
@@ -105,6 +106,7 @@ A part starts as soon as what it needs is on `main`, not when the part with the 
 | 5.4 | 3.2. One criterion needs `ALTER TABLE` of 3.4 | The model of sequences |
 | 5.5 | 5.2 and 5.4 for `\d` and the driver metadata | After 3.3: arrays and JSON as libraries. After 3.2: advisory locks |
 | 5.6 | 5.1 to 5.5 | Recording the applications on PostgreSQL |
+| 5.7 | 5.6 | |
 | 6 | 5.6 | The tool that breaks the code on purpose |
 | 7.1, 7.2 | 5.6 | The tests of the applications, run on PostgreSQL |
 | 7.3 | 6, 7.1, 7.2 | |
@@ -139,7 +141,7 @@ A part starts as soon as what it needs is on `main`, not when the part with the 
 | 3 | 4.2 | 4.3 | 5.4 |
 | 4 | 5.1 | 5.2 | 5.5, arrays, JSON and advisory locks |
 | 5 | 5.3 | 5.5, the rest | 10.1 |
-| 6 | 5.6 | 10.1 | 7.4 |
+| 6 | 5.6, then 5.7 | 10.1 | 7.4 |
 | 7 | 7.1 | 7.2 | 6 |
 | 8 | 7.3 | | |
 
