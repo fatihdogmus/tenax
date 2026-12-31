@@ -104,6 +104,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **`cbrt`, `exp`, `ln`, `log10` and `power` on `float8`** may differ in the last digit, so `cbrt(0.5)` ends in `7` and not in `8`. PostgreSQL calls the C library here, and Tenax the functions of Blood. `numeric` is exact. The comparison with PostgreSQL rounds these functions. Whether this stays is decided in [Milestone 6](plan/milestone-6.md#to-decide-with-the-owner).
 * **A syntax error in the name of a type,** such as `'int4 int4'::text::regtype`, has no position when it is found while the statement runs. PostgreSQL then gives the position inside the name, as if it were one in the statement.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
+* **A JSON text** may nest at most 6,400 arrays and objects, and fails with PostgreSQL's `54001` beyond that. PostgreSQL's limit follows from `max_stack_depth`, and is about twice as high with its default.
 
 Not supported yet, and refused with `0A000`:
 
@@ -116,6 +117,7 @@ Not supported yet, and refused with `0A000`:
 * Calls of user-defined functions, except of a function in C whose symbol and types belong to one that Tenax has itself. Even such a function cannot be called in a `DEFAULT`, a `CHECK` or `ALTER COLUMN ... TYPE ... USING`.
 * A name as `regclass` or another `reg*` type in a `FunctionCall` message.
 * `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
+* Operators and functions on `json` and `jsonb`, and comparing, sorting, grouping or keys on `jsonb` (for `json`, PostgreSQL has no equality or ordering either, and Tenax gives its errors).
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 
