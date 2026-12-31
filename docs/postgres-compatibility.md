@@ -105,6 +105,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **A syntax error in the name of a type,** such as `'int4 int4'::text::regtype`, has no position when it is found while the statement runs. PostgreSQL then gives the position inside the name, as if it were one in the statement.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
 * **`DISCARD PLANS`** checks its context and does nothing else because Tenax keeps no cached plans, so a kept statement with a literal whose reading depends on a setting, or like `'now'`, keeps its bound value.
+* **A JSON text** may nest at most 15,000 arrays and objects, and fails with PostgreSQL's `54001` beyond that. PostgreSQL's limit follows from `max_stack_depth`, and is slightly lower with its default.
 
 Not supported yet, and refused with `0A000`:
 
@@ -117,6 +118,7 @@ Not supported yet, and refused with `0A000`:
 * Calls of user-defined functions, except of a function in C whose symbol and types belong to one that Tenax has itself. Even such a function cannot be called in a `DEFAULT`, a `CHECK` or `ALTER COLUMN ... TYPE ... USING`.
 * A name as `regclass` or another `reg*` type in a `FunctionCall` message.
 * `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
+* Operators and functions on `json` and `jsonb`, and comparing, sorting, grouping or keys on `jsonb` (for `json`, PostgreSQL has no equality or ordering either, and Tenax gives its errors).
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 

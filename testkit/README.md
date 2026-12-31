@@ -352,7 +352,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), looked-up writes, locks and subqueries (`looked_up_writes.wire`, `looked_up_rows.wire`), names of relations moved into `pg_catalog` (`names_in_pg_catalog.wire`), volatile calls seen through nextval (`drawn_numbers.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), looked-up writes, locks and subqueries (`looked_up_writes.wire`, `looked_up_rows.wire`), names of relations moved into `pg_catalog` (`names_in_pg_catalog.wire`), volatile calls seen through nextval (`drawn_numbers.wire`), json and jsonb values (`json_values.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, and run `record-wire`. Read what it recorded before you
@@ -514,7 +514,7 @@ Both sides read the same zones: the command copies `/usr/share/zoneinfo` of the 
 
 Text is read inside one transaction for each type, so that words such as `now` and `today` mean the same on both sides.
 
-Both must give the same bytes or text, or refuse with the same SQLSTATE, message, `DETAIL` and `HINT`. The command prints the first ten differences,
+Both must give the same bytes or text, or refuse with the same SQLSTATE, message, `DETAIL`, `HINT` and `CONTEXT`. The command prints the first ten differences,
 one line for each part, and a total. It succeeds only if there is no difference, and PostgreSQL accepted some input in every part and refused some
 wherever it can. To see a difference again, use the same `--seed` and `--values`. Only the current time is not the same again.
 
