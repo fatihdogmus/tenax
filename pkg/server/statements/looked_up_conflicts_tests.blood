@@ -1,0 +1,716 @@
+namespace server
+priv const LC_SEED: u64 = 7_910_000
+priv const LC_TRIALS: u64 = 600
+priv const LC_REFUSED_COMMIT: str = "ERROR 40001 could not serialize access due to concurrent update"
+priv const LC_NEEDLESS: str = "a rival wrote a row the statement did not need, and no conflict was reported"
+priv const LC_LOOKED_ROW: str = "a conflict came from a rival changing a row that the lookup matched"
+priv const LC_NO_ROW: str = "a conflict came from a rival writing a key that the lookup found no row for"
+priv const LC_FEW: str = "a conflict came from a rival changing a few row whose k the lookup read"
+priv const LC_PRIMARY: str = "a statement that looked up big by its primary key was drawn"
+priv const LC_INDEX: str = "a statement that looked up big by its code index was drawn"
+priv const LC_MID_CONFLICT: str = "a rival that committed during the reads, and was not seen, caused a conflict"
+priv const LC_MID_COMMIT: str = "a rival that committed during the reads, and was not seen, left the statement to commit"
+priv const LC_SEEN: str = "a rival that committed before the statement began was seen by the statement"
+@derive(Copy, Eq, Show)
+priv enum LcKey { Primary, Code }
+@derive(Copy, Eq, Show)
+priv enum LcForm {
+    UpdateFrom, DeleteUsing, UpdateIn, DeleteIn, SelectInForUpdate, UpdateExists, DeleteExists,
+    SelectExistsForUpdate, JoinForUpdate, SelectThenWrite,
+}
+priv const LC_FORMS: [LcForm; 10] = [
+    LcForm.UpdateFrom, LcForm.DeleteUsing, LcForm.UpdateIn, LcForm.DeleteIn, LcForm.SelectInForUpdate,
+    LcForm.UpdateExists, LcForm.DeleteExists, LcForm.SelectExistsForUpdate, LcForm.JoinForUpdate,
+    LcForm.SelectThenWrite,
+]
+@derive(Copy, Eq, Show)
+priv struct LcStatement { form: LcForm, key: LcKey, value: i32, of_big: bool }
+@derive(Copy, Eq, Show)
+priv enum LcRivalWrite {
+    BigSetV { id: i32, v: i32 }, BigSetCode { id: i32, code: i32 }, BigInsert { id: i32, code: i32, v: i32 },
+    BigDelete { id: i32 }, FewSetK { id: i32, k: i32 }, FewSetBigId { id: i32, big_id: Option<i32> },
+    FewInsert { id: i32, k: i32, big_id: Option<i32> }, FewDelete { id: i32 },
+}
+@derive(Copy, Eq, Show)
+priv struct LcBigRow { id: i32, code: i32, v: i32 }
+@derive(Copy, Eq, Show)
+priv struct LcFewRow { id: i32, k: i32, big_id: Option<i32> }
+@derive(Copy, Eq, Show)
+priv struct LcOtherRow { id: i32, n: i32 }
+@derive(Eq, Show)
+priv struct LcState { big: Vec<LcBigRow>, few: Vec<LcFewRow>, other: Vec<LcOtherRow> }
+priv struct LcPlan { txns: Vec<Vec<LcRivalWrite>> }
+priv struct LcDependency { value: i32, key: LcKey, looked_up: Vec<i32> }
+@derive(Copy, Eq, Show)
+priv struct LcTouched { any: bool = false, few: bool = false, big_existing: bool = false, big_phantom: bool = false }
+@derive(Copy)
+priv struct LcWriteResult { touch: LcTouched, changed: bool }
+priv struct LcPrediction { expected_conflict: bool, expected_final: LcState, existing: bool, phantom: bool, few: bool, late_unrelated: bool }
+priv struct LcOutcome {
+    problem: Option<str> = .None, expected_conflict: bool = false, late_unrelated: bool = false, existing: bool = false,
+    phantom: bool = false, few: bool = false, early: u64 = 0, during: bool = false, landed: bool = false,
+}
+priv struct LcRivalState { job: Option<Vec<Vec<str>>> = .None, done: bool = false, during: bool = false, problem: Option<str> = .None }
+priv struct LcPendingRead { tx: u64, tag: u64, begin: Vec<u8>, end: Vec<u8> }
+priv struct LcWatchState {
+    counting: bool = false, recording: bool = false, reads: u64 = 0, at: u64 = 0, fired: bool = false, version: i64 = 0, pending: Vec<LcPendingRead> = [], empty: Vec<LcPendingRead> = [],
+}
+priv fn lc_key_name(key: LcKey) -> str { if key is .Primary { "id" } else { "code" } }
+priv fn lc_form_goal(form: LcForm) -> str {
+    match form {
+        .UpdateFrom => "an update from few was drawn"
+        .DeleteUsing => "a delete using few was drawn"
+        .UpdateIn => "an update with in was drawn"
+        .DeleteIn => "a delete with in was drawn"
+        .SelectInForUpdate => "a lock select with in was drawn"
+        .UpdateExists => "an update with exists was drawn"
+        .DeleteExists => "a delete with exists was drawn"
+        .SelectExistsForUpdate => "a lock select with exists was drawn"
+        .JoinForUpdate => "a join for update was drawn"
+        .SelectThenWrite => "a select with in and a write to another table was drawn"
+    }
+}
+priv fn lc_statement_sql(spec: LcStatement) -> Vec<str> {
+    let key = lc_key_name(spec.key)
+    let value = spec.value
+    let inside = "SELECT big_id FROM few WHERE k = $value"
+    let in_filter = "$key IN ($inside)"
+    let exists = "EXISTS (SELECT 1 FROM few WHERE few.big_id = big.$key AND few.k = $value)"
+    match spec.form {
+        .UpdateFrom => ["UPDATE big SET v = v + 1 FROM few WHERE big.$key = few.big_id AND few.k = $value"]
+        .DeleteUsing => ["DELETE FROM big USING few WHERE big.$key = few.big_id AND few.k = $value"]
+        .UpdateIn => ["UPDATE big SET v = v + 1 WHERE $in_filter"]
+        .DeleteIn => ["DELETE FROM big WHERE $in_filter"]
+        .SelectInForUpdate => ["SELECT v FROM big WHERE $in_filter FOR UPDATE"]
+        .UpdateExists => ["UPDATE big SET v = v + 1 WHERE $exists"]
+        .DeleteExists => ["DELETE FROM big WHERE $exists"]
+        .SelectExistsForUpdate => ["SELECT v FROM big WHERE $exists FOR UPDATE"]
+        .JoinForUpdate => {
+            let lock = if spec.of_big { "FOR UPDATE OF big" } else { "FOR UPDATE" }
+            ["SELECT big.v FROM few JOIN big ON big.$key = few.big_id WHERE few.k = $value $lock"]
+        }
+        .SelectThenWrite => ["SELECT v FROM big WHERE $in_filter", "UPDATE other SET n = n + 1 WHERE id = 1"]
+    }
+}
+priv fn lc_optional_text(value: Option<i32>) -> str { if value is .Some(found) { "${found}" } else { "NULL" } }
+priv fn lc_write_sql(write: LcRivalWrite) -> str {
+    match write {
+        .BigSetV { id, v } => "UPDATE big SET v = $v WHERE id = $id"
+        .BigSetCode { id, code } => "UPDATE big SET code = $code WHERE id = $id"
+        .BigInsert { id, code, v } => "INSERT INTO big VALUES ($id, $code, $v)"
+        .BigDelete { id } => "DELETE FROM big WHERE id = $id"
+        .FewSetK { id, k } => "UPDATE few SET k = $k WHERE id = $id"
+        .FewSetBigId { id, big_id } => "UPDATE few SET big_id = ${lc_optional_text(big_id)} WHERE id = $id"
+        .FewInsert { id, k, big_id } => "INSERT INTO few VALUES ($id, $k, ${lc_optional_text(big_id)})"
+        .FewDelete { id } => "DELETE FROM few WHERE id = $id"
+    }
+}
+priv fn lc_insert_sql(state: LcState) -> Vec<str> {
+    let sql: Vec<str> = []
+    if !state.big.is_empty() {
+        let rows = state.big.clone().map({ row => "(${row.id},${row.code},${row.v})" })
+        sql.push("INSERT INTO big VALUES ${std.text.join(rows, ", ")}")
+    }
+    if !state.few.is_empty() {
+        let rows = state.few.clone().map({ row => "(${row.id},${row.k},${lc_optional_text(row.big_id)})" })
+        sql.push("INSERT INTO few VALUES ${std.text.join(rows, ", ")}")
+    }
+    if !state.other.is_empty() {
+        let rows = state.other.clone().map({ row => "(${row.id},${row.n})" })
+        sql.push("INSERT INTO other VALUES ${std.text.join(rows, ", ")}")
+    }
+    sql
+}
+priv fn lc_sorted(state: LcState) -> LcState {
+    let out = LcState { big: state.big.clone(), few: state.few.clone(), other: state.other.clone() }
+    out.big.sort_by({ a, b => a.id.cmp(b.id) })
+    out.few.sort_by({ a, b => a.id.cmp(b.id) })
+    out.other.sort_by({ a, b => a.id.cmp(b.id) })
+    out
+}
+priv fn lc_big_key(row: LcBigRow, key: LcKey) -> i32 { if key is .Primary { row.id } else { row.code } }
+priv fn lc_find_big(state: LcState, id: i32) -> Option<LcBigRow> {
+    for row in state.big { if row.id == id { return .Some(row) } }
+    .None
+}
+priv fn lc_find_big_by_key(state: LcState, key: LcKey, value: i32) -> Option<LcBigRow> {
+    for row in state.big { if lc_big_key(row, key) == value { return .Some(row) } }
+    .None
+}
+priv fn lc_find_few(state: LcState, id: i32) -> Option<LcFewRow> {
+    for row in state.few { if row.id == id { return .Some(row) } }
+    .None
+}
+priv fn lc_state_has_big_key(state: LcState, key: LcKey, value: i32) -> bool { state.big.any({ row => lc_big_key(row, key) == value }) }
+priv fn lc_apply_write(state: LcState, write: LcRivalWrite) -> LcState {
+    let next = LcState { big: state.big.clone(), few: state.few.clone(), other: state.other.clone() }
+    match write {
+        .BigSetV { id, v } => {
+            let at = next.big.find_index({ row => row.id == id })
+            if at is .Some(place) { next.big[place].v = v }
+        }
+        .BigSetCode { id, code } => {
+            let at = next.big.find_index({ row => row.id == id })
+            if at is .Some(place) { next.big[place].code = code }
+        }
+        .BigInsert { id, code, v } => next.big.push(LcBigRow { id, code, v })
+        .BigDelete { id } => next.big.retain({ row => row.id != id })
+        .FewSetK { id, k } => {
+            let at = next.few.find_index({ row => row.id == id })
+            if at is .Some(place) { next.few[place].k = k }
+        }
+        .FewSetBigId { id, big_id } => {
+            let at = next.few.find_index({ row => row.id == id })
+            if at is .Some(place) { next.few[place].big_id = big_id }
+        }
+        .FewInsert { id, k, big_id } => next.few.push(LcFewRow { id, k, big_id })
+        .FewDelete { id } => next.few.retain({ row => row.id != id })
+    }
+    lc_sorted(next)
+}
+priv fn lc_dependency(state: LcState, spec: LcStatement) -> LcDependency {
+    let looked_up: Vec<i32> = []
+    for row in state.few {
+        if row.k == spec.value && row.big_id is .Some(found) && !looked_up.contains(found) {
+            looked_up.push(found)
+        }
+    }
+    looked_up.sort_by({ a, b => a.cmp(b) })
+    LcDependency { value: spec.value, key: spec.key, looked_up }
+}
+priv fn lc_note_big(row: Option<LcBigRow>, snapshot: LcState, dep: LcDependency, mut touched: LcTouched) {
+    if row is .Some(found) {
+        let value = lc_big_key(found, dep.key)
+        if dep.looked_up.contains(value) {
+            touched.any = true
+            if lc_state_has_big_key(snapshot, dep.key, value) { touched.big_existing = true } else { touched.big_phantom = true }
+        }
+    }
+}
+priv fn lc_note_few(row: Option<LcFewRow>, dep: LcDependency, mut touched: LcTouched) {
+    if row is .Some(found) && found.k == dep.value {
+        touched.any = true
+        touched.few = true
+    }
+}
+priv fn lc_touch(write: LcRivalWrite, before: LcState, after: LcState, snapshot: LcState, dep: LcDependency) -> LcWriteResult {
+    let touched = LcTouched {}
+    let changed = before != after
+    match write {
+        .BigSetV { id, .. } | .BigSetCode { id, .. } => {
+            lc_note_big(lc_find_big(before, id), snapshot, dep, mut touched)
+            lc_note_big(lc_find_big(after, id), snapshot, dep, mut touched)
+        }
+        .BigInsert { id, .. } => lc_note_big(lc_find_big(after, id), snapshot, dep, mut touched)
+        .BigDelete { id } => lc_note_big(lc_find_big(before, id), snapshot, dep, mut touched)
+        .FewSetK { id, .. } | .FewSetBigId { id, .. } => {
+            lc_note_few(lc_find_few(before, id), dep, mut touched)
+            lc_note_few(lc_find_few(after, id), dep, mut touched)
+        }
+        .FewInsert { id, .. } => lc_note_few(lc_find_few(after, id), dep, mut touched)
+        .FewDelete { id } => lc_note_few(lc_find_few(before, id), dep, mut touched)
+    }
+    LcWriteResult { touch: touched, changed }
+}
+priv fn lc_apply_statement_effect(state: LcState, spec: LcStatement, dep: LcDependency) -> LcState {
+    let next = LcState { big: state.big.clone(), few: state.few.clone(), other: state.other.clone() }
+    match spec.form {
+        .UpdateFrom | .UpdateIn | .UpdateExists => {
+            for at in 0..next.big.len() {
+                if dep.looked_up.contains(lc_big_key(next.big[at], dep.key)) { next.big[at].v += 1 }
+            }
+        }
+        .DeleteUsing | .DeleteIn | .DeleteExists => {
+            next.big.retain({ row => !dep.looked_up.contains(lc_big_key(row, dep.key)) })
+        }
+        .SelectThenWrite => {
+            for at in 0..next.other.len() {
+                if next.other[at].id == 1 { next.other[at].n += 1 }
+            }
+        }
+        .SelectInForUpdate | .SelectExistsForUpdate | .JoinForUpdate => ()
+    }
+    lc_sorted(next)
+}
+priv fn lc_predict(state0: LcState, spec: LcStatement, plan: LcPlan, early_count: u64) -> LcPrediction {
+    let early = std.num.min(early_count, plan.txns.len())
+    let snap = lc_sorted(state0)
+    for index in 0..early {
+        for write in plan.txns[index] {
+            let next = lc_apply_write(snap, write)
+            snap = next
+        }
+    }
+    let dep = lc_dependency(snap, spec)
+    let after = lc_sorted(snap)
+    let touched = LcTouched {}
+    let late_unrelated: bool = false
+    for index in early..plan.txns.len() {
+        for write in plan.txns[index] {
+            let before = lc_sorted(after)
+            let next = lc_apply_write(before, write)
+            let result = lc_touch(write, before, next, snap, dep)
+            if result.touch.any {
+                touched.any = true
+                touched.big_existing = touched.big_existing || result.touch.big_existing
+                touched.big_phantom = touched.big_phantom || result.touch.big_phantom
+                touched.few = touched.few || result.touch.few
+            } else if result.changed {
+                late_unrelated = true
+            }
+            after = next
+        }
+    }
+    let expected_final = if touched.any { lc_sorted(after) } else { lc_apply_statement_effect(after, spec, dep) }
+    LcPrediction {
+        expected_conflict: touched.any, expected_final, existing: touched.big_existing,
+        phantom: touched.big_phantom, few: touched.few, late_unrelated,
+    }
+}
+priv fn lc_outside_value(mut t: std.Tape, value: i32) -> i32 { if t.bool() { (value + 1) % 3 } else { (value + 2) % 3 } }
+priv fn lc_any_big_id(mut t: std.Tape) -> Option<i32> {
+    let picked = t.pick(8)
+    if picked == 7 { .None } else { .Some(picked.to_i32()) }
+}
+priv fn lc_free_big_id(state: LcState, base: i32) -> i32 {
+    let id = base
+    while state.big.any({ row => row.id == id }) { id += 1 }
+    id
+}
+priv fn lc_free_few_id(state: LcState, base: i32) -> i32 {
+    let id = base
+    while state.few.any({ row => row.id == id }) { id += 1 }
+    id
+}
+priv fn lc_pick_code(mut t: std.Tape, old: i32, dep: LcDependency) -> i32 {
+    let chosen = if t.bool() && !dep.looked_up.is_empty() {
+        dep.looked_up[t.pick(dep.looked_up.len())]
+    } else { t.pick(10).to_i32() }
+    if chosen == old { (chosen + 1) % 10 } else { chosen }
+}
+priv fn lc_code_out(mut t: std.Tape, old: i32, dep: LcDependency) -> i32 {
+    let offset = t.pick(10).to_i32()
+    for step in 0..10 {
+        let candidate = (offset + step.to_i32()) % 10
+        if candidate != old && !dep.looked_up.contains(candidate) { return candidate }
+    }
+    old
+}
+priv fn lc_draw_write(mut t: std.Tape, want_conflict: bool, state: LcState, dep: LcDependency) -> LcRivalWrite {
+    if !want_conflict {
+        if t.pick(2) == 0 {
+            let code = if dep.key is LcKey.Code { lc_code_out(mut t, 9, dep) } else { lc_pick_code(mut t, 9, dep) }
+            return match t.pick(4) {
+                0 => .BigSetV { id: 9, v: 100 + t.pick(10).to_i32() }
+                1 => .BigSetCode { id: 9, code }
+                2 => .BigInsert {
+                    id: lc_free_big_id(state, 20 + t.pick(5).to_i32()),
+                    code: if dep.key is LcKey.Code { lc_code_out(mut t, -1, dep) } else { code },
+                    v: t.pick(10).to_i32(),
+                }
+                _ => .BigDelete { id: 9 }
+            }
+        }
+        return match t.pick(4) {
+            0 => .FewSetK { id: 4, k: lc_outside_value(mut t, dep.value) }
+            1 => .FewSetBigId { id: 4, big_id: lc_any_big_id(mut t) }
+            2 => .FewInsert {
+                id: lc_free_few_id(state, 20 + t.pick(5).to_i32()), k: lc_outside_value(mut t, dep.value),
+                big_id: lc_any_big_id(mut t),
+            }
+            _ => .FewDelete { id: 4 }
+        }
+    }
+    match t.pick(3) {
+        0 => {
+            let value = dep.looked_up[t.pick(dep.looked_up.len())]
+            if lc_find_big_by_key(state, dep.key, value) is .Some(row) {
+                return match t.pick(3) {
+                    0 => .BigSetV { id: row.id, v: 100 + t.pick(10).to_i32() }
+                    1 => .BigSetCode { id: row.id, code: lc_pick_code(mut t, row.code, dep) }
+                    _ => .BigDelete { id: row.id }
+                }
+            }
+            if dep.key is LcKey.Primary {
+                return .BigInsert { id: value, code: t.pick(10).to_i32(), v: t.pick(5).to_i32() }
+            }
+            .BigInsert { id: lc_free_big_id(state, 20 + t.pick(5).to_i32()), code: value, v: t.pick(5).to_i32() }
+        }
+        1 => {
+            if dep.key is LcKey.Primary {
+                if lc_find_big(state, 6) is .Some(row) {
+                    if t.bool() { return .BigSetV { id: 6, v: row.v + 1 + t.pick(5).to_i32() } }
+                    return .BigDelete { id: 6 }
+                }
+                return .BigInsert { id: 6, code: t.pick(10).to_i32(), v: t.pick(5).to_i32() }
+            }
+            .BigInsert { id: lc_free_big_id(state, 20 + t.pick(5).to_i32()), code: 6, v: t.pick(5).to_i32() }
+        }
+        _ => {
+            let wanted = dep.value
+            let rows = state.few.clone().filter({ row => row.k == wanted })
+            if !rows.is_empty() && t.bool() {
+                let target = rows[t.pick(rows.len())]
+                return match t.pick(3) {
+                    0 => .FewSetBigId { id: target.id, big_id: lc_any_big_id(mut t) }
+                    1 => .FewSetK { id: target.id, k: lc_outside_value(mut t, dep.value) }
+                    _ => .FewDelete { id: target.id }
+                }
+            }
+            .FewInsert {
+                id: lc_free_few_id(state, 20 + t.pick(5).to_i32()), k: dep.value, big_id: lc_any_big_id(mut t),
+            }
+        }
+    }
+}
+priv fn lc_draw_plan(mut t: std.Tape, state0: LcState, spec: LcStatement) -> LcPlan {
+    let plan = LcPlan { txns: [] }
+    let dep = lc_dependency(state0, spec)
+    let draw_state = lc_sorted(state0)
+    let rival_count = 1 + t.pick(2)
+    for _ in 0..rival_count {
+        let writes: Vec<LcRivalWrite> = []
+        let write_count = 1 + t.pick(2)
+        for _ in 0..write_count {
+            let write = lc_draw_write(mut t, t.bool(), draw_state, dep)
+            let next_state = lc_apply_write(draw_state, write)
+            draw_state = next_state
+            writes.push(write)
+        }
+        plan.txns.push(writes)
+    }
+    plan
+}
+priv fn lc_draw_statement(mut t: std.Tape) -> LcStatement {
+    let form = LC_FORMS[t.pick(10)]
+    let key = if t.pick(2) == 0 { LcKey.Primary } else { LcKey.Code }
+    let of_big = if form is .JoinForUpdate { t.bool() } else { false }
+    LcStatement { form, key, value: t.pick(3).to_i32(), of_big }
+}
+priv fn lc_draw_state(mut t: std.Tape, spec: LcStatement) -> LcState {
+    let match_value = t.pick(4).to_i32()
+    let big: Vec<LcBigRow> = [
+        LcBigRow { id: match_value, code: match_value, v: t.pick(5).to_i32() },
+        LcBigRow { id: 9, code: 9, v: t.pick(5).to_i32() },
+    ]
+    if t.bool() {
+        let extra = (match_value + 1 + t.pick(3).to_i32()) % 4
+        big.push(LcBigRow { id: extra, code: t.pick(5).to_i32(), v: t.pick(5).to_i32() })
+    }
+    let few: Vec<LcFewRow> = [
+        LcFewRow { id: 0, k: spec.value, big_id: .None },
+        LcFewRow { id: 1, k: spec.value, big_id: .Some(6) },
+        LcFewRow { id: 2, k: spec.value, big_id: .Some(match_value) },
+        LcFewRow { id: 3, k: spec.value, big_id: .Some(match_value) },
+        LcFewRow { id: 4, k: lc_outside_value(mut t, spec.value), big_id: if t.bool() { .Some(t.pick(5).to_i32()) } else { .None } },
+    ]
+    let other: Vec<LcOtherRow> = if spec.form is .SelectThenWrite { [LcOtherRow { id: 1, n: 0 }] } else { [] }
+    lc_sorted(LcState { big, few, other })
+}
+priv fn lc_simple_state(spec: LcStatement) -> LcState {
+    let big: Vec<LcBigRow> = [
+        LcBigRow { id: 0, code: 0, v: 10 },
+        LcBigRow { id: 9, code: 9, v: 20 },
+    ]
+    let few: Vec<LcFewRow> = [
+        LcFewRow { id: 0, k: spec.value, big_id: .None },
+        LcFewRow { id: 1, k: spec.value, big_id: .Some(6) },
+        LcFewRow { id: 2, k: spec.value, big_id: .Some(0) },
+        LcFewRow { id: 3, k: (spec.value + 1) % 3, big_id: .Some(0) },
+    ]
+    let other: Vec<LcOtherRow> = if spec.form is .SelectThenWrite { [LcOtherRow { id: 1, n: 0 }] } else { [] }
+    LcState { big, few, other }
+}
+priv fn lc_check_ask(mut client: Client, sql: str, text: str) -> Option<str>
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let got = client.ask(sql)
+    let want = if text.is_empty() { "(string_agg:25/-1) | [NULL] | SELECT 1 | idle" } else { "(string_agg:25/-1) | [$text] | SELECT 1 | idle" }
+    if got != want { return .Some("$sql: got $got, wanted $want") }
+    .None
+}
+priv fn lc_check_contents(mut client: Client, state: LcState) -> Option<str>
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let parts = state.big.clone().map({ row => "${row.id},${row.code},${row.v}" })
+    let sql = "SELECT string_agg(concat(id::text, ',', code::text, ',', v::text), ';' ORDER BY id) FROM big"
+    if lc_check_ask(mut client, sql, std.text.join(parts, ";")) is .Some(text) { return .Some(text.clone()) }
+    let parts = state.few.clone().map({ row => "${row.id},${row.k},${lc_optional_text(row.big_id)}" })
+    let sql = "SELECT string_agg(concat(id::text, ',', k::text, ',', coalesce(big_id::text, 'NULL')), ';' ORDER BY id) FROM few"
+    if lc_check_ask(mut client, sql, std.text.join(parts, ";")) is .Some(text) { return .Some(text.clone()) }
+    let parts = state.other.clone().map({ row => "${row.id},${row.n}" })
+    let sql = "SELECT string_agg(concat(id::text, ',', n::text), ';' ORDER BY id) FROM other"
+    if lc_check_ask(mut client, sql, std.text.join(parts, ";")) is .Some(text) { return .Some(text.clone()) }
+    for code in 0..10 {
+        let wanted = code.to_i32()
+        let ids = ["${row.id}" for row in state.big if row.code == wanted]
+        let sql = "SELECT string_agg(id::text, ',' ORDER BY id) FROM big WHERE code = $wanted"
+        if lc_check_ask(mut client, sql, std.text.join(ids, ",")) is .Some(text) { return .Some(text.clone()) }
+    }
+    for k in 0..3 {
+        let wanted = k.to_i32()
+        let ids = ["${row.id}" for row in state.few if row.k == wanted]
+        let sql = "SELECT string_agg(id::text, ',' ORDER BY id) FROM few WHERE k = $wanted"
+        if lc_check_ask(mut client, sql, std.text.join(ids, ",")) is .Some(text) { return .Some(text.clone()) }
+    }
+    .None
+}
+priv fn lc_run_texts(cache_b: catalog.Cache, txns: Vec<Vec<str>>) -> Option<str>
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let client = select_client(cache_b.database) catch {
+        error => return .Some("rival client refused: ${error}")
+    }
+    for txn in txns {
+        let begun = client.ask("BEGIN")
+        if begun != "BEGIN | open" { return .Some("rival BEGIN: $begun") }
+        for sql in txn {
+            let answer = client.ask(sql)
+            if answer.contains("ERROR") { return .Some("rival write: $answer") }
+        }
+        let committed = client.ask("COMMIT")
+        if committed != "COMMIT | idle" { return .Some("rival COMMIT: $committed") }
+    }
+    .None
+}
+priv fn lc_take_and_run(rival: std.sync.Shared<std.sync.Mutex<LcRivalState>>, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, cache_b: catalog.Cache, facts: std.sync.Shared<catalog.BuiltIns>, during: bool) needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption } {
+    let job = rival.with_mutex { mut held => std.mem.take(mut held.job) }
+    let .Some(txns) = move job else { return }
+    let problem = provide { storage.SimKvStore(world, 1), GivenCatalog(cache_b, facts.share()) } {
+        lc_run_texts(cache_b, txns)
+    }
+    let text = if problem is .Some(message) { message.clone() } else { "" }
+    let failed = !text.is_empty()
+    rival.with_mutex { mut held =>
+        held.done = true
+        held.during = during
+        held.problem = if failed { .Some(text.clone()) } else { .None }
+    }
+}
+priv fn lc_watch_after(watch: std.sync.Shared<std.sync.Mutex<LcWatchState>>, rival: std.sync.Shared<std.sync.Mutex<LcRivalState>>, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, cache_b: catalog.Cache, facts: std.sync.Shared<catalog.BuiltIns>, tx: u64, answer: Option<storage.Answer>) needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption } {
+    let .Some(heard) = answer else { return }
+    let tag = heard.tag
+    let is_empty = if heard.found is .Rows { rows, .. } { rows.is_empty() } else { false }
+    let fire = watch.with_mutex { mut held =>
+        let at = held.pending.find_index({ one => one.tx == tx && one.tag == tag })
+        if at is .Some(place) {
+            let taken = held.pending.try_remove(place)
+            if is_empty && taken is .Some(one) {
+                held.empty.push(LcPendingRead {
+                    tx: tx, tag, begin: one.begin.clone(), end: one.end.clone(),
+                })
+            }
+        }
+        let armed = held.counting && !held.fired
+        if armed { held.reads += 1 }
+        let fire = armed && held.at >= 1 && held.at <= 6 && held.reads == held.at
+        if fire { held.fired = true }
+        fire
+    }
+    if fire { lc_take_and_run(rival, world, cache_b, facts, true) }
+}
+priv layer LcWatch(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, cache_b: catalog.Cache, move facts: std.sync.Shared<catalog.BuiltIns>, watch: std.sync.Shared<std.sync.Mutex<LcWatchState>>, rival: std.sync.Shared<std.sync.Mutex<LcRivalState>>, drop_empty: bool): storage.KvStore needs { storage.KvStore, Databases, parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption } {
+    let held_facts: std.sync.Shared<catalog.BuiltIns> = move facts
+    defer release_facts(move held_facts)
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin(options)?
+        let version = tx.version
+        watch.with_mutex { mut held => if held.recording && held.version == 0 { held.version = version } }
+        move tx
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        let recording = watch.with_mutex { mut held => held.recording }
+        if recording {
+            if read is .Range { span, .. } {
+                let id = tx.id
+                watch.with_mutex { mut held =>
+                    held.pending.push(LcPendingRead { tx: id, tag, begin: span.begin.clone(), end: span.end.clone() })
+                }
+            }
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let id = tx.id
+        let answer = storage.KvStore.take_answer(tx)
+        lc_watch_after(watch, rival, world, cache_b, held_facts, id, answer)
+        answer
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let id = tx.id
+        let answer = storage.KvStore.wait_answer(tx)
+        lc_watch_after(watch, rival, world, cache_b, held_facts, id, answer)
+        answer
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if drop_empty && access is .Read {
+            let skip = watch.with_mutex { mut held =>
+                let skipped = false
+                for one in held.empty {
+                    if std.bytes.eq(one.begin, begin) && std.bytes.eq(one.end, end) { skipped = true; break }
+                }
+                skipped
+            }
+            if skip { return }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    ..
+}
+priv fn lc_open_cache(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, database: u32, server: u64) -> catalog.Cache
+    needs { std.sys.Clock } fails { catalog.Error }
+{
+    provide { storage.SimKvStore(world, server) } { catalog.Cache.open(database, catalog.Settings {})? }
+}
+priv fn lc_base() -> PreparedDatabase
+    needs { std.sys.Clock, std.sys.Random, Interruption, parser_ffi.SqlParser }
+    fails { catalog.Error, types.Damaged, wire.Report }
+{
+    let prepared = prepared_database(keyed_boot())?
+    errdefer release_prepared(move prepared)
+    provide { storage.SimKvStore(prepared.started, 0) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        make_keyed_tables(cache, [
+            keyed_table("few", ["id", "k", "big_id"], [23, 23, 23], [1]),
+            keyed_table("big", ["id", "code", "v"], [23, 23, 23], [1]),
+            keyed_table("other", ["id", "n"], [23, 23], [1]),
+        ])
+        provide { GivenCatalog(cache, prepared.shared_facts()) } {
+            let client = select_client(prepared.database)?
+            assert client.ask("CREATE INDEX few_k ON few (k)") == "CREATE INDEX | idle"
+            assert client.ask("CREATE INDEX big_code ON big (code)") == "CREATE INDEX | idle"
+        }
+    }
+    prepared
+}
+priv fn lc_finish(mut fresh: Client, state0: LcState, spec: LcStatement, plan: LcPlan, watch: std.sync.Shared<std.sync.Mutex<LcWatchState>>, rival: std.sync.Shared<std.sync.Mutex<LcRivalState>>, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, statement: str, commit: str) -> LcOutcome needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    let (during, rival_problem) = rival.with_mutex { mut held => (held.during, std.mem.take(mut held.problem)) }
+    if statement.contains("ERROR") { return LcOutcome { problem: .Some("statement: $statement") } }
+    if rival_problem is .Some(text) { return LcOutcome { problem: .Some(text.clone()) } }
+    let landings = world.with_mutex { mut w => w.landings() }
+    let rivals: Vec<i64> = []
+    for landing in landings {
+        if landing.server == 1 { rivals.push(landing.commit.version) }
+    }
+    let a_version = watch.with_mutex { mut held => held.version }
+    let early: u64 = if rivals.all({ version => version <= a_version }) { plan.txns.len() } else { 0 }
+    let pred = lc_predict(state0, spec, plan, early)
+    let outcome = LcOutcome {
+        expected_conflict: pred.expected_conflict, late_unrelated: pred.late_unrelated,
+        existing: pred.existing, phantom: pred.phantom, few: pred.few, early, during, landed: !rivals.is_empty(),
+    }
+    if pred.expected_conflict && commit != "$LC_REFUSED_COMMIT | idle" { outcome.problem = .Some("expected 40001, got $commit") }
+    if !pred.expected_conflict && commit != "COMMIT | idle" { outcome.problem = .Some("expected COMMIT, got $commit") }
+    if outcome.problem is .None {
+        let check = lc_check_contents(mut fresh, pred.expected_final)
+        if check is .Some(text) { outcome.problem = .Some(text.clone()) }
+    }
+    outcome
+}
+priv fn lc_run_case(prepared: PreparedDatabase, state0: LcState, spec: LcStatement, plan: LcPlan, at: u64, drop_empty: bool) -> LcOutcome needs { std.sys.Clock, std.sys.Random, Interruption, parser_ffi.SqlParser } fails { catalog.Error, wire.Report } {
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    let cache_a = lc_open_cache(world, prepared.database, 0)?
+    defer catalog.Cache.release(move cache_a)
+    let cache_b = lc_open_cache(world, prepared.database, 1)?
+    defer catalog.Cache.release(move cache_b)
+    let facts = prepared.shared_facts()
+    defer release_facts(move facts)
+    let txns: Vec<Vec<str>> = []
+    for txn in plan.txns {
+        let texts: Vec<str> = []
+        for write in txn { texts.push(lc_write_sql(write)) }
+        txns.push(texts)
+    }
+    let rival = std.sync.Shared.new_mutex<LcRivalState>(LcRivalState { job: .Some(txns) })
+    defer std.sync.Shared.release_mutex(move rival)
+    let watch = std.sync.Shared.new_mutex<LcWatchState>(LcWatchState {})
+    defer std.sync.Shared.release_mutex(move watch)
+    provide {
+        storage.SimKvStore(world, 0),
+        GivenCatalog(cache_a, facts.share()),
+        LcWatch(world, cache_b, facts.share(), watch, rival, drop_empty),
+    } {
+        let client = select_client(prepared.database)?
+        for sql in lc_insert_sql(state0) {
+            let answer = client.ask(sql)
+            assert !answer.contains("ERROR")
+        }
+        if at == 0 { lc_take_and_run(rival, world, cache_b, facts, false) }
+        watch.with_mutex { mut held =>
+            held.recording = true
+            held.counting = true
+            held.at = at
+            held.fired = false
+        }
+        assert client.ask("BEGIN") == "BEGIN | open"
+        let answers: Vec<str> = []
+        for sql in lc_statement_sql(spec) { answers.push(client.ask(sql)) }
+        watch.with_mutex { mut held =>
+            held.counting = false
+            held.recording = false
+        }
+        let done = rival.with_mutex { mut held => held.done }
+        if !done { lc_take_and_run(rival, world, cache_b, facts, false) }
+        let commit = client.ask("COMMIT")
+        let fresh = select_client(prepared.database)?
+        lc_finish(mut fresh, state0, spec, plan, watch, rival, world, std.text.join(answers, " | "), commit)
+    }
+}
+priv fn lc_trial(mut t: std.Tape, prepared: PreparedDatabase, mut reached: verify.ReachTracker) -> bool needs { std.sys.Clock, std.sys.Random, Interruption, parser_ffi.SqlParser } fails { catalog.Error, wire.Report } {
+    let spec = lc_draw_statement(mut t)
+    let state0 = lc_draw_state(mut t, spec)
+    let plan = lc_draw_plan(mut t, state0, spec)
+    let out = lc_run_case(prepared, state0, spec, plan, t.pick(8), false)?
+    if out.problem is .Some(text) {
+        t.show("problem", text.clone())
+        return false
+    }
+    let _ = reached.sometimes(lc_form_goal(spec.form), true)
+    let _ = reached.sometimes(LC_PRIMARY, spec.key is LcKey.Primary)
+    let _ = reached.sometimes(LC_INDEX, spec.key is LcKey.Code)
+    let _ = reached.sometimes(LC_NEEDLESS, !out.expected_conflict && out.late_unrelated)
+    let _ = reached.sometimes(LC_LOOKED_ROW, out.expected_conflict && out.existing)
+    let _ = reached.sometimes(LC_NO_ROW, out.expected_conflict && out.phantom)
+    let _ = reached.sometimes(LC_FEW, out.expected_conflict && out.few)
+    let _ = reached.sometimes(LC_MID_CONFLICT, out.landed && out.during && out.early == 0 && out.expected_conflict)
+    let _ = reached.sometimes(LC_MID_COMMIT, out.landed && out.during && out.early == 0 && !out.expected_conflict)
+    let _ = reached.sometimes(LC_SEEN, out.landed && out.early > 0)
+    true
+}
+priv fn lc_mistake_check(prepared: PreparedDatabase, spec: LcStatement, state: LcState, plan: LcPlan)
+    needs { std.sys.Clock, std.sys.Random, Interruption, parser_ffi.SqlParser }
+    fails { catalog.Error, wire.Report }
+{
+    let off = lc_run_case(prepared, state, spec, plan, 7, false)?
+    assert off.problem is .None
+    let on = lc_run_case(prepared, state, spec, plan, 7, true)?
+    assert on.problem is .Some(_)
+}
+test "looked up statements conflict with exactly the writes that touch what they read" {
+    provide { Directory.Listed, std.sys.Clock.Test, ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = lc_base()?
+        defer release_prepared(move prepared)
+        let reached = verify.ReachTracker.new()
+        let goals = [LC_NEEDLESS, LC_LOOKED_ROW, LC_NO_ROW, LC_FEW, LC_PRIMARY, LC_INDEX, LC_MID_CONFLICT, LC_MID_COMMIT, LC_SEEN]
+        for goal in goals { reached.expect(.Sometimes, goal) }
+        for form in LC_FORMS { reached.expect(.Sometimes, lc_form_goal(form)) }
+        verify.property(name: "looked up conflicts", seed: LC_SEED, trials: LC_TRIALS) { mut t =>
+            lc_trial(mut t, prepared, mut reached) ?? false
+        }
+        reached.assert_all()
+    }
+}
+test "the proof finds a store that forgets the reads of empty ranges" {
+    provide { Directory.Listed, std.sys.Clock.Test, ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = lc_base()?
+        defer release_prepared(move prepared)
+        let primary = LcStatement { form: .UpdateIn, key: .Primary, value: 0, of_big: false }
+        let primary_tx: Vec<LcRivalWrite> = [.BigInsert { id: 6, code: 1, v: 1 }]
+        lc_mistake_check(prepared, primary, lc_simple_state(primary), LcPlan { txns: [primary_tx] })?
+        let code = LcStatement { form: .UpdateIn, key: .Code, value: 0, of_big: false }
+        let code_tx: Vec<LcRivalWrite> = [.BigInsert { id: 6, code: 6, v: 1 }]
+        lc_mistake_check(prepared, code, lc_simple_state(code), LcPlan { txns: [code_tx] })?
+    }
+}
