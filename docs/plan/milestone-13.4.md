@@ -4,6 +4,7 @@
 
 * Execute the parallel agent regression climb across all remaining **Tier B** test files, with the loop of [Milestone 6](milestone-6.md).
 * Many files of Tier B were left with exceptions by earlier parts, because they mix features. Each of those lists must be empty at the end.
+* Small features that only these tests need, and that no earlier part builds: `UNLOGGED` tables and sequences, `pg_views`, `pg_sequences`, `pg_sequence_last_value`, `pg_sequence_parameters` and `pg_get_sequence_data`.
 * The isolation specs of [groups 2 and 3](../audit/isolation-specs.md#group-2-judged-by-serial-orders) that need Phase 3 join, under the rules that hold for Tenax.
 
 ## To decide with the owner

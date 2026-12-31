@@ -26,6 +26,9 @@ Problems with the Blood language, its compiler, library or tools that made us wr
   `VM byte cap spent (67108864)` with 840, which is where whole copies of 80,000 bytes fill the 64 MiB. 2,000 rounds pass without the `with_mutex`, and also with a
   second `with_mutex` that puts an empty `Vec` in its place before the release. Instead, `storage.release_sim_world` in `pkg/storage/sim/sim_world.blood` puts an
   empty world in place of the used one before it releases it.
+* **A token of `verify.property` or `verify.check` may not repeat a failure that depends on the order of tasks,** because neither seeds the scheduler.
+  [#4429](https://github.com/anomalyco/blood/issues/4429) repaired this only for `verify.simulate`. Smallest program: the first test of that issue, with
+  `verify.check` in place of `verify.simulate`. Instead, each trial begins with `std.tasks.fiber_seed` and a number from the tape.
 
 ## Reported
 

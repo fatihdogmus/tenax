@@ -9,6 +9,7 @@
 * **Transactions inside of procedures** (`COMMIT` in a procedure or `DO` block), where nothing before the `COMMIT` may be repeated by the automatic retry.
 * **Cursors in SQL:** `DECLARE`, `FETCH`, `MOVE`, `CLOSE` and `WHERE CURRENT OF`, also `WITH HOLD`.
 * **Limits:** a function that never ends can be cancelled, and endless recursion fails with PostgreSQL's error and not with the end of the server.
+* **Tests to adopt:** YugabyteDB's `ddl_txn_isolation`, from "More involved save point test case" to the end, when `PL/pgSQL` is built.
 
 ## Exit criteria
 
