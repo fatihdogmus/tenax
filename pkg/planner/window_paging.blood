@@ -1,0 +1,174 @@
+namespace planner
+
+priv fn window_sort_keys(window: plan.RowNumbering) -> Vec<plan.AggregateOrder> {
+    let keys: Vec<plan.AggregateOrder> = []
+    for part in window.partition { keys.push(plan.AggregateOrder { value: part.clone() }) }
+    for key in window.order { keys.push(key.clone()) }
+    keys
+}
+
+priv fn computed_value(columns: Vec<plan.Computed>, number: u32) -> Option<plan.Expression> {
+    for column in columns {
+        if column.number == number { return .Some(column.value.clone()) }
+    }
+    Option.None
+}
+
+priv fn is_column_numbered(value: plan.Expression, wanted: u32) -> bool {
+    match value {
+        .Column { number, .. } => number == wanted,
+        _ => false,
+    }
+}
+
+priv fn follows_sort(
+    order: Vec<plan.OrderKey>,
+    columns: Vec<plan.Computed>,
+    sorted: plan.RowNumbering,
+    last: plan.RowNumbering,
+) -> bool {
+    if order.is_empty() { return true }
+    if columns.any({ column => !expression_subquery_numbers(column.value).is_empty() }) { return false }
+    if order.len() == 1 && !order[0].is_descending && last.partition.is_empty()
+        && computed_value(columns, order[0].number) is .Some(value) && is_column_numbered(value, last.number)
+    {
+        return true
+    }
+    let keys = window_sort_keys(sorted)
+    if order.len() > keys.len() { return false }
+    for at in 0..order.len() {
+        let wanted = order[at]
+        if wanted.is_descending != keys[at].is_descending || wanted.puts_nulls_first != keys[at].puts_nulls_first {
+            return false
+        }
+        let .Some(value) = computed_value(columns, wanted.number) else { return false }
+        if !value.is_same_value(keys[at].value) { return false }
+    }
+    true
+}
+
+priv fn has_same_order(window: plan.RowNumbering, other: plan.RowNumbering) -> bool {
+    if window.order.len() != other.order.len() { return false }
+    for at in 0..window.order.len() {
+        if window.order[at].is_descending != other.order[at].is_descending
+            || window.order[at].puts_nulls_first != other.order[at].puts_nulls_first
+            || !window.order[at].value.is_same_value(other.order[at].value)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stoppable_number(query: plan.Query) -> Option<u32> {
+    if query.windows.is_empty() || query.limit is .Some(_) || query.offset is .Some(_) || query.is_distinct
+        || !query.distinct_on.is_empty() || query.locking is .Some(_) || query.pull_up is .Materialized
+        || query.targets.any({ target => builtins.has_set_returning_call(target.value) })
+    {
+        return .None
+    }
+    let first = query.windows[0].clone()
+    if !query.windows.all({ window => window.partition.is_empty() && has_same_order(window, first) }) {
+        return .None
+    }
+    let last = query.windows[query.windows.len() - 1].clone()
+    let columns: Vec<plan.Computed> = [
+        plan.Computed { number: target.number, value: target.value.clone() } for target in query.targets
+    ]
+    if !follows_sort(query.order, columns, first, last) { return .None }
+    Option.Some(last.number)
+}
+
+priv fn reads_number(argument: plan.Expression, nested: plan.Query, window: u32) -> bool {
+    let .Column { number: read, .. } = argument else { return false }
+    nested.targets.any({ target =>
+        target.number == read && !target.is_hidden && is_column_numbered(target.value, window)
+    })
+}
+
+priv fn rows_until_comparison_fails(
+    call: plan.Call,
+    nested: plan.Query,
+    window: u32,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<i64> needs { types.Zones, types.StopSign } {
+    if call.arguments.len() != 2 { return .None }
+    let .Some(written) = builtins.comparison_of(call.function.oid) else { return .None }
+    let side: u64 = if reads_number(call.arguments[0], nested, window) { 0 } else { 1 }
+    if !reads_number(call.arguments[side], nested, window) { return .None }
+    let comparison = if side == 0 { written } else { turned(written) }
+    let other = simplified_if_possible(call.arguments[1 - side], parameters, mut context)
+    let .Some(known) = known_value(other, parameters) else { return .None }
+    let .Some(bound) = builtins.wide_integer(known) else { return .None }
+    match comparison {
+        .Less => .Some(if bound < 1 { 1 } else { bound }),
+        .LessOrEqual | .Equal => {
+            if bound == std.i64.MAX { return .None }
+            Option.Some(if bound < 0 { 1 } else { bound + 1 })
+        },
+        _ => .None,
+    }
+}
+
+priv fn rows_until_failure(
+    condition: plan.Expression,
+    nested: plan.Query,
+    window: u32,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<i64> needs { types.Zones, types.StopSign } {
+    match condition {
+        .And { parts, .. } => {
+            let least: Option<i64> = .None
+            for part in parts {
+                let .Some(rows) = rows_until_failure(part, nested, window, parameters, mut context) else { continue }
+                if least is .Some(known) && known <= rows { continue }
+                least = .Some(rows)
+            }
+            least
+        },
+        .Call(call) => rows_until_comparison_fails(call, nested, window, parameters, mut context),
+        _ => .None,
+    }
+}
+
+priv fn bounded_window_source(
+    source: plan.Source,
+    condition: plan.Expression,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<plan.Source> needs { types.Zones, types.StopSign } {
+    let .Query(nested) = source else { return .None }
+    let .Some(window) = stoppable_number(nested.query) else { return .None }
+    let .Some(rows) = rows_until_failure(condition, nested.query, window, parameters, mut context) else {
+        return .None
+    }
+    let query = plan.Query { limit: .Some(row_count(rows)), ..nested.query.clone() }
+    Option.Some(plan.Source.Query(plan.QuerySource { query, ..nested.clone() }))
+}
+
+priv fn row_count(rows: i64) -> plan.Expression {
+    constant_expression(.Int8(rows), plan.ColumnType { oid: 20 }, .None)
+}
+
+priv fn with_window_bounds(
+    query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) -> Option<plan.Query> needs { types.Zones, types.StopSign } {
+    let .Some(condition) = query.filter else { return .None }
+    let sources: Vec<plan.Source> = []
+    let is_bounded = false
+    for source in query.sources {
+        match bounded_window_source(source, condition, parameters, mut context) {
+            .Some(bounded) => {
+                sources.push(bounded)
+                is_bounded = true
+            },
+            .None => sources.push(source.clone()),
+        }
+    }
+    if !is_bounded { return .None }
+    Option.Some(plan.Query { sources, ..query.clone() })
+}
