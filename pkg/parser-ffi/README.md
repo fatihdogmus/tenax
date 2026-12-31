@@ -16,6 +16,10 @@ libpg_query.
   here and not in `tenax-parser`, because Blood lets a package without `ffi` provide such a layer only from a dependency.
 - A query with a NUL byte is refused, because C would silently stop there.
 - `tenax_pg_parse` returns `NULL` only when out of memory.
+- `tenax_pg_parse` sets `standard_conforming_strings`, `escape_string_warning` and `backslash_quote` before every parse,
+  so that no parse sees what an earlier one left behind.
+- The parser's warnings are taken through `emit_log_hook`, which also keeps the library from printing them. They are
+  returned also when the parse fails.
 - An error's `cursor` counts characters from 1, as PostgreSQL does. It is 0 if there is no position.
 - A fingerprint is libpg_query's hash of one statement's tree. It is made from the same tree as the JSON, so the text is
   parsed once.
