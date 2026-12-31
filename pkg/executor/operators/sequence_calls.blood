@@ -12,6 +12,14 @@ priv struct OpenedSequenceCalls {
     below: Opened
     calls: Vec<OpenedSequenceCall>
     width: u64
+    hands_on: bool
+    state: u64
+}
+
+priv struct CallsUnderway {
+    input: plan.Batch
+    row: u64 = 0
+    done: Option<plan.ValueList> = .None
 }
 
 priv enum SequenceOutcome {
@@ -22,6 +30,7 @@ priv enum SequenceOutcome {
 priv enum SequenceValueResult {
     Value(types.Value)
     Report(wire.Report)
+    Waits
 }
 
 priv fn sequence_rule(sequence: plan.Sequence) -> txn.SequenceRule {
@@ -35,6 +44,7 @@ priv fn sequence_rule(sequence: plan.Sequence) -> txn.SequenceRule {
 
 priv fn open_sequence_calls(
     calls: plan.SequenceCalls,
+    hands_on: bool,
     mut run: Run,
     mut context: builtins.Context,
 ) -> OpenedSequenceCalls needs { types.StopSign } fails { wire.Report } {
@@ -63,7 +73,8 @@ priv fn open_sequence_calls(
         }
     }
     let width = input.len() + opened.len()
-    OpenedSequenceCalls { below, calls: opened, width }
+    run.sequence_calls.push(.None)
+    OpenedSequenceCalls { below, calls: opened, width, hands_on, state: run.sequence_calls.len() - 1 }
 }
 
 priv fn sequence_place(sequence: plan.Sequence, context: builtins.Context) -> txn.SequencePlace {
@@ -220,12 +231,22 @@ priv fn take_call(
     mode: storage.LockMode,
     term: txn.LockTerm,
     waits: bool,
+    may_wait: bool,
 ) -> SequenceValueResult needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
-    match t.take_advisory_lock(name, mode, term, waits)? {
+    let answer = t.take_advisory_lock(name, mode, term, waits)?
+    if answer is .Waits && !may_wait {
+        t.stop_awaiting_lock()
+        return .Report(executor_error("0A000", "waiting for an advisory lock is not supported here"))
+    }
+    take_answer(move answer, waits)
+}
+
+priv fn take_answer(move answer: txn.AdvisoryTake, waits: bool) -> SequenceValueResult {
+    match move answer {
         .Taken => if waits { lock_done() } else { .Value(types.Value.Bool(true)) },
         .Refused => .Value(types.Value.Bool(false)),
-        .WouldWait => .Report(executor_error("0A000", "waiting for an advisory lock is not supported yet")),
-        .Deadlock => .Report(executor_error("40P01", "deadlock detected")),
+        .Waits => .Waits,
+        .Deadlock { circle } => .Report(deadlock_report(circle)),
     }
 }
 
@@ -240,6 +261,7 @@ priv fn not_held_warning(mode: storage.LockMode) -> wire.Report {
 priv fn lock_call(
     action: plan.LockAction,
     keys: Vec<i64>,
+    may_wait: bool,
     mut t: txn.ActiveTxn,
     command: u32,
     mut context: builtins.Context,
@@ -247,7 +269,7 @@ priv fn lock_call(
     match action {
         .Take { mode, term, waits } => {
             let name = t.advisory_name(keys)
-            take_call(mut t, name, lock_mode(mode), lock_term(term, command), waits)?
+            take_call(mut t, name, lock_mode(mode), lock_term(term, command), waits, may_wait)?
         },
         .Release { mode } => {
             let name = t.advisory_name(keys)
@@ -266,6 +288,7 @@ priv fn lock_call(
 priv fn evaluate_sequence_call(
     call: OpenedSequenceCall,
     counts: Map<u32, u64>,
+    may_wait: bool,
     mut run: Run,
     mut t: txn.ActiveTxn,
     input: plan.Batch,
@@ -364,7 +387,7 @@ priv fn evaluate_sequence_call(
             if numbers.len() < keys.len() {
                 SequenceValueResult.Value(types.Value.Null)
             } else {
-                lock_call(action, numbers, mut t, run.command, mut context)?
+                lock_call(action, numbers, may_wait, mut t, run.command, mut context)?
             }
         },
     }
@@ -380,51 +403,120 @@ priv fn step_sequence_calls(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    let pulled = next_batch(opened.below, mut run, mut t, mut context, most)?
-    let .Some(input) = pulled else { return .None }
+    let .Some(underway) = calls_underway(opened, mut run, mut t, mut context, most)? else { return .None }
     let output = plan.Batch.new(opened.width)
     let counts: Map<u32, u64> = Map.new()
     for call in opened.calls.clone() {
         match call {
             .Next { sequence } => {
                 let known = counts.get_cloned(sequence.oid) ?? 0
-                counts.insert(sequence.oid, known + input.count())
+                counts.insert(sequence.oid, known + underway.input.count())
             },
             _ => (),
         }
     }
-    for row in 0..input.count() {
-        let source = input.row_place(row) * input.width()
-        for column in 0..input.width() {
-            let copied = try {
-                let held = context.hold_waiting(output.values)?
-                defer context.let_go(held)
-                output.values.push_from(input.values, source + column)
-            }
-            if move copied is .Err(report) {
+    while underway.row < underway.input.count() && output.count() < most {
+        let answered = step_calls_of_row(opened, counts, mut underway, mut output, mut run, mut t, mut context)?
+        match move answered {
+            .Value(_) => {
+                output.end_row()
+                underway.row += 1
+            },
+            .Report(report) => {
                 output.drop_row()
                 output.stop(report)
                 return .Some(output)
-            }
+            },
+            .Waits => {
+                output.drop_row()
+                run.sequence_calls[opened.state] = .Some(underway)
+                return .Some(output)
+            },
         }
-        for call in opened.calls {
-            let computed = evaluate_sequence_call(
-                call, counts, mut run, mut t, input, row, mut context
-            )?
-            match move computed {
-                .Value(value) => output.values.push(value),
-                .Report(report) => {
-                    output.drop_row()
-                    output.stop(report)
-                    return .Some(output)
-                },
-            }
-        }
-        output.end_row()
     }
-    let trouble = input.take_trouble()
+    if underway.row < underway.input.count() {
+        run.sequence_calls[opened.state] = .Some(underway)
+        return .Some(output)
+    }
+    let trouble = underway.input.take_trouble()
     if move trouble is .Some(report) { output.stop(report) }
     .Some(output)
+}
+
+priv fn calls_underway(
+    opened: OpenedSequenceCalls,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    most: u64,
+) -> Option<CallsUnderway>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let kept = std.mem.take(mut run.sequence_calls[opened.state])
+    if kept is .Some(_) { return kept }
+    let .Some(input) = next_batch(opened.below, mut run, mut t, mut context, most)? else { return .None }
+    .Some(CallsUnderway { input })
+}
+
+priv fn step_calls_of_row(
+    opened: OpenedSequenceCalls,
+    counts: Map<u32, u64>,
+    mut underway: CallsUnderway,
+    mut output: plan.Batch,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+) -> SequenceValueResult
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let width = underway.input.width()
+    let source = underway.input.row_place(underway.row) * width
+    for column in 0..width {
+        let copied = try {
+            let held = context.hold_waiting(output.values)?
+            defer context.let_go(held)
+            output.values.push_from(underway.input.values, source + column)
+        }
+        if move copied is .Err(report) { return .Report(report) }
+    }
+    let first: u64 = 0
+    let resumed = std.mem.take(mut underway.done)
+    if resumed is .Some(done) {
+        first = done.len()
+        for at in 0..first { output.values.push_from(done, at) }
+    }
+    let may_wait = opened.hands_on && run.may_wait
+    for at in first..opened.calls.len() {
+        let computed = if at == first && resumed is .Some(_) {
+            take_answer(t.take_awaited_lock()?, true)
+        } else {
+            evaluate_sequence_call(
+                opened.calls[at], counts, may_wait, mut run, mut t, underway.input, underway.row, mut context
+            )?
+        }
+        match move computed {
+            .Value(value) => output.values.push(value),
+            .Report(report) => return .Report(report),
+            .Waits => {
+                underway.done = .Some(calls_done(output, width, at))
+                return .Waits
+            },
+        }
+    }
+    .Value(types.Value.Null)
+}
+
+priv fn calls_done(output: plan.Batch, before: u64, count: u64) -> plan.ValueList {
+    let done = plan.ValueList.new()
+    let from = output.count() * output.width() + before
+    for at in 0..count { done.push_from(output.values, from + at) }
+    done
+}
+
+priv fn held_by_calls_underway(underway: CallsUnderway) -> u64 {
+    underway.input.held_bytes() + if underway.done is .Some(done) { done.held_bytes() } else { 0 }
 }
 
 priv struct OpenedSequenceState {

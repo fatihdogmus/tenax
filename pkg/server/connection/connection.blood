@@ -27,6 +27,13 @@ pub enum Need {
     TransactionEnd
 }
 
+@derive(Copy, Eq, Show)
+pub struct LockWait {
+    pub number: u64
+    pub lock: txn.AwaitedLock
+    pub deadlock_timeout: u64
+}
+
 @derive(Eq)
 pub enum Step {
     Send(Vec<u8>)
@@ -34,6 +41,7 @@ pub enum Step {
     Reserve(u64)
     Run(Need)
     Pause(u64)
+    AwaitLock(LockWait)
     Cancel { process: i32, secret: Vec<u8> }
     FindDatabase(str)
     EnterDatabase(str, u32, u16)
@@ -70,6 +78,13 @@ priv enum Reservation {
     Granted(u64)
 }
 
+@derive(Copy)
+priv enum LockWaiting {
+    Nothing
+    Open
+    Ended
+}
+
 struct Served {
     session: wire.Session
     backend: Backend
@@ -88,6 +103,9 @@ struct Served {
     repeated: std.VecDeque<wire.ClientMessage>
     tries: u64
     retry_wait: RetryWait
+    lock_wait: LockWaiting
+    lock_waits: u64
+    timed_wait: u64
 }
 
 pub struct Connection {
@@ -243,6 +261,19 @@ pub fn Connection.resume(mut c: Connection) needs { Databases } {
     c.keep(served)
 }
 
+pub fn Connection.awaited_lock(c: Connection) -> Option<LockWait> {
+    if c.served is .Some(served) { served.open_lock_wait() } else { .None }
+}
+
+pub fn Connection.end_lock_wait(mut c: Connection, move end: txn.LockWaitEnd) needs { Databases } {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.lock_wait is .Open {
+        served.backend.end_lock_wait(end)
+        served.lock_wait = .Ended
+    }
+    c.keep(served)
+}
+
 pub fn Connection.tell_time(mut c: Connection, now: u64) needs { Databases } {
     let .Some(served) = std.mem.take(mut c.served) else { return }
     served.tell_time(now, mut c.outbox)
@@ -310,6 +341,7 @@ priv fn Connection.keep(mut c: Connection, move served: Served) needs { Database
         }
         served.stop_working()
     }
+    served.follow_lock_wait()
     served.backend.settle_memory()
     c.served = .Some(served)
 }
@@ -479,6 +511,9 @@ priv fn Connection.finish_open(
         repeated: std.VecDeque.new(),
         tries: 1,
         retry_wait: .Over,
+        lock_wait: .Nothing,
+        lock_waits: 0,
+        timed_wait: 0,
     }
     served.begin_cycle()
     served.await_message()
@@ -525,6 +560,7 @@ priv fn Served.advance(
     mut outbox: wire.Outbox,
 ) -> Option<Step> needs { Databases } {
     if s.pause is .Some(pause) { return .Some(.Pause(pause)) }
+    if s.open_lock_wait() is .Some(wait) { return .Some(.AwaitLock(wait)) }
     if s.work is .Some(work) { return .Some(.Run(s.need_of(work))) }
     if s.repeated.pop_front() is .Some(message) {
         s.keep(message, outbox)
@@ -554,6 +590,29 @@ priv fn Served.advance(
     Option.None
 }
 
+priv fn Served.open_lock_wait(s: Served) -> Option<LockWait> {
+    if !(s.lock_wait is .Open) { return .None }
+    let .Some(lock) = s.backend.awaited_lock() else { return .None }
+    .Some(LockWait { number: s.lock_waits, lock, deadlock_timeout: s.backend.deadlock_timeout() })
+}
+
+priv fn Served.follow_lock_wait(mut s: Served) {
+    let .Some(lock) = s.backend.awaited_lock() else {
+        s.lock_wait = .Nothing
+        s.clocks.lock = .Stopped
+        return
+    }
+    if s.lock_wait is .Nothing {
+        s.lock_wait = .Open
+        s.lock_waits += 1
+    }
+    if lock.number != s.timed_wait {
+        s.timed_wait = lock.number
+        s.clocks.lock = .Stopped
+    }
+    if s.pause is .None { s.clocks.lock.enable(s.backend.lock_timeout()) }
+}
+
 priv fn Served.wanted_reservation(s: Served, reader: wire.Reader) -> Option<u64> {
     if !(s.reservation is .Unasked) { return .None }
     let .Some(size) = reader.announced() else { return .None }
@@ -570,6 +629,7 @@ priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
 {
     if s.backend.has_left_locks() { return s.give_up_left_locks(mut outbox) }
     let .Some(work) = std.mem.take(mut s.work) else { return }
+    s.lock_wait = .Nothing
     if !(s.need_of(work) is .TransactionEnd) { s.is_under_way = true }
     if work is .Commit { .. } && s.tries == 1 && s.backend.retries_once() && s.repeats(outbox) {
         return s.repeat(mut outbox)
@@ -612,7 +672,8 @@ priv fn Served.time_transaction(mut s: Served) { s.clocks.begin_transaction(s.ba
 
 priv fn Served.clocks_that_count(s: Served) -> SessionClocks {
     let is_ignored = s.clocks.transaction is .Running { .. } && s.backend.transaction_timeout() == 0
-    if is_ignored { SessionClocks { transaction: .Stopped, ..s.clocks } } else { s.clocks }
+    let counting = if is_ignored { SessionClocks { transaction: .Stopped, ..s.clocks } } else { s.clocks }
+    if s.lock_wait is .Open { counting } else { SessionClocks { lock: .Stopped, ..counting } }
 }
 
 priv fn Served.await_message(mut s: Served) {
@@ -632,7 +693,7 @@ priv fn Served.take_answer(mut s: Served, move answer: Answer, mut outbox: wire.
             return
         }
     }
-    if has_more && s.pause is .None { outbox.flush() }
+    if has_more && s.pause is .None && s.backend.awaited_lock() is .None { outbox.flush() }
 }
 
 priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outbox) -> bool needs { Databases } {
@@ -747,6 +808,10 @@ priv fn Served.tell_time(mut s: Served, now: u64, mut outbox: wire.Outbox) needs
     s.clocks.statement.begin(now)
     s.keep_first_limit()
     s.clocks.transaction.begin(now)
+    s.clocks.lock.begin(now)
+    if s.lock_wait is .Open && s.clocks.is_lock_first() && s.clocks.lock.runs_out(now) {
+        let _ = s.feed(.Cancel, mut outbox)
+    }
     if s.clocks.statement.runs_out(now) { let _ = s.feed(.Cancel, mut outbox) }
     if s.clocks.transaction.runs_out(now) {
         if s.backend.transaction_timeout() == 0 {
@@ -762,7 +827,13 @@ priv fn Served.tell_time(mut s: Served, now: u64, mut outbox: wire.Outbox) needs
 }
 
 priv fn Served.interrupt(mut s: Served, mut outbox: wire.Outbox) needs { Databases } {
-    let report = if s.clocks.statement is .RanOut { canceled_by_timeout() } else { canceled_by_user() }
+    let report = if s.clocks.lock is .RanOut {
+        canceled_by_lock_timeout()
+    } else if s.clocks.statement is .RanOut {
+        canceled_by_timeout()
+    } else {
+        canceled_by_user()
+    }
     let answer = if s.gives_up_work() { s.backend.give_up_work(report) } else { s.backend.interrupt(report) }
     s.take_answer(answer, mut outbox)
 }

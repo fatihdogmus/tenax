@@ -1,6 +1,7 @@
 namespace txn
 
 priv const LOCK_LEFT_BYTES: u64 = 64
+priv const LOCK_AWAITED_BYTES: u64 = 128
 
 @derive(Copy, Eq, Show)
 pub struct LockServer {
@@ -9,12 +10,29 @@ pub struct LockServer {
     pub until: u64
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum AdvisoryTake {
     Taken
     Refused
-    WouldWait
-    Deadlock
+    Waits
+    Deadlock { circle: Vec<LockLink> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AwaitedLock {
+    pub number: u64
+    pub seat: LockSeat
+    pub name: storage.LockName
+    pub mode: storage.LockMode
+    pub held: storage.LockModes
+    priv term: LockTerm
+}
+
+@derive(Eq, Show)
+pub enum LockWaitEnd {
+    Granted
+    Lost
+    Deadlock { circle: Vec<LockLink> }
 }
 
 @derive(Copy)
@@ -31,6 +49,9 @@ pub struct SessionLocks {
     priv held: HeldLocks
     priv leaving: Vec<LockLeft>
     priv has_changed_session_locks: bool
+    priv waits_begun: u64 = 0
+    priv awaited: Option<AwaitedLock> = Option.None
+    priv wait_end: Option<LockWaitEnd> = Option.None
 }
 
 pub fn SessionLocks.new(database: u32, session: u64) -> SessionLocks {
@@ -48,7 +69,10 @@ pub fn SessionLocks.has_left(s: SessionLocks) -> bool { !s.leaving.is_empty() }
 
 pub fn SessionLocks.has_changed_session_locks(s: SessionLocks) -> bool { s.has_changed_session_locks }
 
-pub fn SessionLocks.held_bytes(s: SessionLocks) -> u64 { s.held.held_bytes() + s.leaving.len() * LOCK_LEFT_BYTES }
+pub fn SessionLocks.held_bytes(s: SessionLocks) -> u64 {
+    let awaited: u64 = if s.awaited is .Some(_) { LOCK_AWAITED_BYTES } else { 0 }
+    s.held.held_bytes() + s.leaving.len() * LOCK_LEFT_BYTES + awaited
+}
 
 pub fn SessionLocks.release_all_session(mut s: SessionLocks) {
     if s.held.has_session_locks() { s.has_changed_session_locks = true }
@@ -92,12 +116,20 @@ priv fn SessionLocks.give_back(mut s: SessionLocks, name: storage.LockName, mode
     true
 }
 
+priv fn SessionLocks.stop_waiting(mut s: SessionLocks) {
+    s.wait_end = .None
+    let .Some(awaited) = std.mem.take(mut s.awaited) else { return }
+    s.leave_behind([LockChange { name: awaited.name, left: awaited.held }], false)
+}
+
 priv fn end_transaction_locks(mut locks: SessionLocks, is_gone: bool) {
+    locks.stop_waiting()
     let changes = locks.held.end_transaction()
     locks.leave_behind(changes, is_gone)
 }
 
 priv fn roll_back_locks(mut locks: SessionLocks, savepoint: u32) {
+    locks.stop_waiting()
     let changes = locks.held.roll_back_to(savepoint)
     locks.leave_behind(changes, false)
 }
@@ -140,26 +172,70 @@ pub fn ActiveTxn.take_advisory_lock(
         return .Taken
     }
     let seat = t.lock_seat()?
-    match (try take_lock(seat, name, mode, held, waits, t.settings)) {
-        .Ok(.Granted) => {
-            t.locks.note(name, mode, term)
-            if (try t.renew_after_lock(.Taken)) is .Err(error) {
-                if term is .Session { let _ = t.locks.give_back(name, mode) }
-                fail error.clone()
-            }
-            .Taken
-        },
+    let circle: Vec<LockLink> = []
+    match (try take_lock(seat, name, mode, held, waits, mut circle, t.settings)) {
+        .Ok(.Granted) => t.keep_granted_lock(name, mode, term)?,
         .Ok(.Refused) => .Refused,
         .Ok(.Waits(_)) => {
-            t.locks.leave_behind([LockChange { name, left: held }], false)
-            .WouldWait
+            t.locks.waits_begun += 1
+            t.locks.awaited = .Some(AwaitedLock { number: t.locks.waits_begun, seat, name, mode, held, term })
+            .Waits
         },
-        .Ok(.Deadlock) => .Deadlock,
+        .Ok(.Deadlock) => .Deadlock(circle),
         .Ok(.Lost) => fail Error.LockLost,
         .Err(error) => {
             t.locks.leave_behind([LockChange { name, left: held }], false)
             fail error.clone()
         },
+    }
+}
+
+priv fn ActiveTxn.keep_granted_lock(mut t: ActiveTxn, name: storage.LockName, mode: storage.LockMode, term: LockTerm) -> AdvisoryTake
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    t.locks.note(name, mode, term)
+    if (try t.renew_after_lock(.Taken)) is .Err(error) {
+        if term is .Session { let _ = t.locks.give_back(name, mode) }
+        fail error.clone()
+    }
+    .Taken
+}
+
+pub fn RestingTxn.awaited_lock(r: RestingTxn) -> Option<AwaitedLock> { r.locks.awaited }
+
+pub fn RestingTxn.end_lock_wait(mut r: RestingTxn, move end: LockWaitEnd) {
+    if r.locks.awaited is .Some(_) { r.locks.wait_end = .Some(end) }
+}
+
+pub fn ActiveTxn.is_awaiting_lock(t: ActiveTxn) -> bool { t.locks.awaited is .Some(_) }
+
+pub fn ActiveTxn.stop_awaiting_lock(mut t: ActiveTxn) { t.locks.stop_waiting() }
+
+pub fn ActiveTxn.take_awaited_lock(mut t: ActiveTxn) -> AdvisoryTake needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let .Some(awaited) = t.locks.awaited else { fail Error.LockLost }
+    let .Some(end) = std.mem.take(mut t.locks.wait_end) else { return .Waits }
+    match move end {
+        .Granted => t.take_granted_lock(awaited)?,
+        .Lost => fail Error.LockLost,
+        .Deadlock { circle } => {
+            t.locks.stop_waiting()
+            .Deadlock(circle)
+        },
+    }
+}
+
+priv fn ActiveTxn.take_granted_lock(mut t: ActiveTxn, awaited: AwaitedLock) -> AdvisoryTake
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    match look_at_lock(awaited.seat, awaited.name, awaited.mode, awaited.held, t.settings)? {
+        .Granted => {
+            t.locks.awaited = .None
+            t.keep_granted_lock(awaited.name, awaited.mode, awaited.term)?
+        },
+        .Waits => .Waits,
+        .Lost => fail Error.LockLost,
     }
 }
 

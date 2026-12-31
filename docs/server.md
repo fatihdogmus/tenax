@@ -200,8 +200,9 @@ An idle server sees a raised format with its next renewal, so after about 5 seco
 6. **Sleeping.** `pg_sleep` keeps its place in the limit of running statements, but no task.
 7. **Sending.** The statement task sends what the socket takes at once. The rest stays in memory, and the watching task sends it when the socket takes more. A buffer doubles when it grows, so the statement task copies a large answer into one that fits before it hands it over. With 1,000 slow clients the unused room would cost more than 1 GB.
 8. **Paused.** The answer has reached `tenax.result_buffer`, and the statement has more rows. It has no place and no task, and its transaction [rests](#the-transaction-of-a-session). When the client has taken half of the buffer, the statement goes on like one inside an open transaction. Everything that ends a sleeping statement ends a paused one, and its `statement_timeout` goes on.
+9. **Waiting for an [advisory lock](transactions.md#advisory-locks).** Like a paused statement it has no place and no task, and its transaction rests. When its wait ends with the lock, a loss or a deadlock, it goes into the queue like a statement inside an open transaction. If the queue refuses it, the session gives the lock back. During a [shutdown](#shutdown) it counts as a running statement.
 
-While a connection waits, also for its database, runs, sleeps or is paused, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
+While a connection waits, also for its database or a lock, runs, sleeps or is paused, the server still notices when its client goes away. A client that closes its sending side counts as gone, also if it could still read.
 
 ## The transaction of a session
 
@@ -234,7 +235,8 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `tenax.max_running_statements` | 64 | Statements wait. |
 | `tenax.max_waiting_statements` | 1000 | `53000` |
 | `tenax.queue_timeout` | 10 s | `53000` |
-| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it, like the next three. |
+| `statement_timeout` | 0 (none) | The statement fails with `57014`. Each session can set it, like the next four. |
+| `lock_timeout` | 0 (none) | A statement that waits for an advisory lock fails with `55P03`. |
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
 | `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |

@@ -1,0 +1,529 @@
+namespace server
+
+priv const LOCKPLAY_SEED: u64 = 47_110
+priv const LOCKPLAY_TRIALS: u64 = 4
+priv const LOCKPLAY_KEYS: u64 = 2
+priv const LOCKPLAY_EVENTS: u64 = 60
+priv const LOCKPLAY_STATEMENTS: u64 = 5
+priv const LOCKPLAY_MOST_ROUNDS: u64 = 40
+priv const LOCKPLAY_DEADLOCK: str = "ERROR 40P01 deadlock detected detail Process "
+
+@derive(Copy, Eq, Show)
+priv enum LockplayEnding {
+    Granted
+    Cancelled
+    GrantedThenCancelled
+    OutOfTime
+    ClientLost
+    Deadlock
+}
+
+priv struct LockplayClient {
+    staged: StagedClient
+    session: u64
+    has_limit: bool
+    model: LockpropModel
+    sent: Option<LockpropAction> = Option.None
+    heard: Vec<u8> = []
+    statements: u64 = 0
+    has_waited: bool = false
+    is_cancelled: bool = false
+    is_crossed: bool = false
+    has_hung_up: bool = false
+    is_gone: bool = false
+}
+
+priv struct LockplayWatch {
+    watch: LockWatch
+    verdict: Option<txn.LockWaitEnd> = Option.None
+}
+
+priv struct LockplayNews {
+    client: u64
+    number: u64
+    end: txn.LockWaitEnd
+}
+
+priv struct LockplayState {
+    database: u32
+    clients: Vec<LockplayClient> = []
+    jobs: Vec<Job> = []
+    watches: Vec<LockplayWatch> = []
+    stopped: Vec<(u64, u64)> = []
+    news: Vec<LockplayNews> = []
+    has_cancel_under_way: bool = false
+    reached: Vec<LockplayEnding> = []
+    story: Vec<str> = []
+}
+
+priv fn lockplay_may_wait(action: LockpropAction) -> bool {
+    match action {
+        .Take { is_try, .. } => !is_try,
+        .TakeThenFail { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn lockplay_rows(span: storage.Span) -> storage.Rows needs { storage.KvStore } fails { storage.KvError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 1_000 })?
+    defer storage.KvStore.cancel(move tx)
+    let ClusterPage { rows, .. } = read_cluster_page(tx, span, 1_000)?
+    rows
+}
+
+priv fn lockplay_entries(name: storage.LockName) -> txn.LockEntries
+    needs { storage.KvStore }
+    fails { storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    let entries = txn.LockEntries {}
+    let rows = lockplay_rows(storage.lock_span(name))?
+    for at in 0..rows.len() {
+        match storage.read_lock_entry(rows.key(at), rows.value(at))? {
+            .Owner(owner) => entries.owners.push(owner),
+            .Waiter(waiter) => entries.line.push(waiter),
+        }
+    }
+    entries
+}
+
+priv fn lockplay_problem_of_client(c: LockplayClient, key: u64, entries: txn.LockEntries) -> str {
+    let start_id: [u8; 16] = [0; 16]
+    let holder = storage.LockHolder { start_id, session: c.session }
+    let modes = if entries.owner(holder) is .Some(owner) { owner.modes } else { storage.LockModes {} }
+    let stands_in_line = entries.waiter(holder) is .Some(_)
+    let is_resting = c.sent is .None && !c.has_hung_up
+    if !is_resting && !c.is_gone { return "" }
+    let wanted = if c.is_gone { storage.LockModes {} } else { lockprop_modes(c.model, key) }
+    if stands_in_line { return "session ${c.session} still stands in the line of lock ${key + 1}" }
+    if modes != wanted { return "session ${c.session} should have $wanted of lock ${key + 1}, and the store says $modes" }
+    ""
+}
+
+priv fn lockplay_problem_of_store(play: LockplayState) -> str
+    needs { storage.KvStore }
+    fails { storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    for key in 0..LOCKPLAY_KEYS {
+        let entries = lockplay_entries(storage.LockName.of_int8(play.database, (key + 1).to_i64()))?
+        if entries.owners.len() > 1 && entries.owners.any({ owner => owner.modes.exclusive }) {
+            return "two sessions have lock ${key + 1} in modes that exclude each other: ${entries.owners}"
+        }
+        for client in play.clients {
+            let problem = lockplay_problem_of_client(client, key, entries)
+            if problem != "" { return problem }
+        }
+    }
+    ""
+}
+
+priv fn lockplay_told(heard: [u8]) -> str {
+    let parts: Vec<str> = []
+    for frame in frames_in(heard, 0) {
+        match frame.kind {
+            'T' => (),
+            'D' => parts.push("[${std.text.join(row_cells(heard), ",")}]"),
+            'Z' => parts.push(if frame.body[0] == 'I' { "idle" } else if frame.body[0] == 'T' { "open" } else { "failed" }),
+            _ => parts.push(shown_frame(frame)),
+        }
+    }
+    std.text.join(parts, " | ")
+}
+
+priv fn lockplay_end_told(told: str) -> Option<LockplayEnding> {
+    if told.contains(CANCELED) { return .Some(.Cancelled) }
+    if told.contains(LOCKWAIT_OUT_OF_TIME) { return .Some(.OutOfTime) }
+    if told.contains(LOCKPLAY_DEADLOCK) { .Some(.Deadlock) } else { .None }
+}
+
+priv fn lockplay_follows(mut c: LockplayClient, action: LockpropAction, told: str, mut reached: Vec<LockplayEnding>) -> str {
+    let unused = verify.ReachTracker.new()
+    let after = c.model.clone()
+    let (query, wanted) = lockprop_apply(mut after, action, mut unused)
+    if lockplay_end_told(told) is .Some(ending) {
+        let has_reason = match ending {
+            .Cancelled => c.is_cancelled,
+            .OutOfTime => c.has_limit,
+            _ => true,
+        }
+        let _ = lockprop_apply(mut c.model, .Fail, mut unused)
+        let status = lockprop_status(c.model)
+        if !has_reason || !lockplay_may_wait(action) || !told.ends_with(" | $status") { return "$query was told $told" }
+        if c.has_waited { reached.push(ending) }
+        if ending is .Cancelled && c.is_crossed { reached.push(.GrantedThenCancelled) }
+        return ""
+    }
+    if action is .Take { is_try, .. } && is_try && told == wanted.replace("[t]", "[f]") { return "" }
+    if told != wanted { return "$query was told $told instead of $wanted" }
+    c.model = after
+    if c.has_waited { reached.push(.Granted) }
+    ""
+}
+
+priv fn lockplay_hears(mut c: LockplayClient, mut reached: Vec<LockplayEnding>) -> str needs { Stage } {
+    if c.is_gone { return "" }
+    c.heard.push_bytes(Stage.take_heard(c.staged.socket))
+    if Stage.is_closed(c.staged.socket) {
+        if !c.has_hung_up { return "session ${c.session} was ended: ${shown_bytes(c.heard, 0)}" }
+        if c.has_waited { reached.push(.ClientLost) }
+        c.is_gone = true
+        return ""
+    }
+    let frames = frames_in(c.heard, 0)
+    if c.has_hung_up || frames.is_empty() || frames[frames.len() - 1].kind != 'Z' { return "" }
+    let told = lockplay_told(c.heard)
+    c.heard = []
+    let .Some(action) = c.sent else { return "session ${c.session} asked nothing and was told $told" }
+    c.sent = .None
+    let problem = lockplay_follows(mut c, action, told, mut reached)
+    c.has_waited = false
+    c.is_cancelled = false
+    c.is_crossed = false
+    problem
+}
+
+priv fn lockplay_turns(mut server: Server, mut play: LockplayState) -> str
+    needs { Stage, Cluster, Sockets, StatementTasks, Log, Directory, std.sys.Clock, std.sys.Random, Databases, storage.KvStore }
+    fails { storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    let _ = turn_often(mut server)
+    let _ = Stage.take_entries()
+    play.has_cancel_under_way = false
+    while true {
+        let .Some(job) = Stage.take_job() else { break }
+        play.jobs.push(job)
+    }
+    for watch in Stage.take_lock_watches() {
+        play.watches.push(LockplayWatch { watch })
+        for client in mut play.clients {
+            if client.session == watch.client { client.has_waited = true }
+        }
+    }
+    for ended in Stage.take_ended_lock_waits() { play.stopped.push(ended) }
+    let reached: Vec<LockplayEnding> = []
+    let problem = ""
+    for at in 0..play.clients.len() {
+        if problem == "" { problem = lockplay_hears(mut play.clients[at], mut reached) }
+    }
+    for ending in reached { play.reached.push(ending) }
+    if problem != "" { problem } else { lockplay_problem_of_store(play)? }
+}
+
+priv fn lockplay_runs_job(mut play: LockplayState, at: u64)
+    needs { Stage, Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let .Some(job) = play.jobs.try_remove(at) else { return }
+    play.story.push("the job of session ${job.key} runs")
+    finish_job(job)
+}
+
+priv fn lockplay_sends(mut play: LockplayState, at: u64, action: LockpropAction) needs { Stage } {
+    let unused = verify.ReachTracker.new()
+    let ahead = play.clients[at].model.clone()
+    let (query, _) = lockprop_apply(mut ahead, action, mut unused)
+    play.story.push("session ${play.clients[at].session} sends $query")
+    send_query(play.clients[at].staged, query)
+    play.clients[at].sent = .Some(action)
+}
+
+priv fn lockplay_hangs_up(mut play: LockplayState, at: u64) needs { Stage } {
+    play.story.push("session ${play.clients[at].session} hangs up")
+    Stage.hang_up(play.clients[at].staged.socket)
+    play.clients[at].has_hung_up = true
+}
+
+priv fn lockplay_is_let_in(play: LockplayState, session: u64) -> bool needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    for watched in play.watches {
+        let watch = watched.watch
+        if watch.client != session || play.stopped.contains((watch.client, watch.number)) { continue }
+        if lockwait_looked(watch.seat, watch.name, watch.mode, watch.held)? is .Some(.Granted) { return true }
+    }
+    false
+}
+
+priv fn lockplay_cancels(mut play: LockplayState, at: u64) needs { Stage, storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    let session = play.clients[at].session
+    let may_cancel = play.clients[at].sent is .Some(action) && lockplay_may_wait(action)
+    if play.clients[at].has_hung_up || !may_cancel { return }
+    if lockplay_is_let_in(play, session)? { play.clients[at].is_crossed = true }
+    play.story.push("session $session is cancelled")
+    let _ = send_cancel(play.clients[at].staged)
+    play.clients[at].is_cancelled = true
+    play.has_cancel_under_way = true
+}
+
+priv fn lockplay_reads_mailbox(mut play: LockplayState) {
+    let stopped = std.mem.take(mut play.stopped)
+    play.watches.retain({ watched => !stopped.contains((watched.watch.client, watched.watch.number)) })
+}
+
+priv fn lockplay_finds(mut play: LockplayState, at: u64, searches: bool) -> Option<txn.LockWaitEnd>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if play.watches[at].verdict is .Some(verdict) { return .Some(verdict.clone()) }
+    let watch = play.watches[at].watch
+    if !searches { return lockwait_looked(watch.seat, watch.name, watch.mode, watch.held)? }
+    let end = lockwait_searched(watch.seat, watch.name, watch.mode, watch.held)?
+    if end is .Some(.Deadlock { .. }) { play.watches[at].verdict = end.clone() }
+    end
+}
+
+priv fn lockplay_works(mut play: LockplayState, choice: u64, searches: bool)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if searches { lockplay_reads_mailbox(mut play) }
+    if play.watches.is_empty() { return }
+    let at = choice % play.watches.len()
+    let watch = play.watches[at].watch
+    if lockplay_finds(mut play, at, searches)? is .Some(end) {
+        play.story.push("the task finds ${end} for wait ${watch.number} of session ${watch.client}")
+        play.news.push(LockplayNews { client: watch.client, number: watch.number, end: end.clone() })
+    }
+}
+
+priv fn lockplay_tells(mut play: LockplayState, at: u64, is_kept: bool) needs { Stage } {
+    let news = play.news[at].clone()
+    play.story.push("session ${news.client} hears ${news.end} of wait ${news.number}")
+    Stage.tell_news(.LockWaitEnded { client: news.client, number: news.number, end: news.end.clone() })
+    if !is_kept { let _ = play.news.try_remove(at) }
+}
+
+priv fn lockplay_tends(mut play: LockplayState) -> bool needs { Stage, storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    lockplay_reads_mailbox(mut play)
+    let has_told = false
+    for at in 0..play.watches.len() {
+        let watch = play.watches[at].watch
+        let end = lockplay_finds(mut play, at, false)?
+        if end is .None { end = lockplay_finds(mut play, at, true)? }
+        let .Some(found) = end else { continue }
+        Stage.tell_news(.LockWaitEnded { client: watch.client, number: watch.number, end: found.clone() })
+        has_told = true
+    }
+    has_told
+}
+
+priv fn lockplay_settles(mut server: Server, mut play: LockplayState, has_task: bool) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+    fails { txn.Error, storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    for _ in 0..LOCKPLAY_MOST_ROUNDS {
+        let problem = lockplay_turns(mut server, mut play)?
+        if problem != "" { return problem }
+        let has_told = has_task && lockplay_tends(mut play)?
+        if play.jobs.is_empty() && !has_told { return "" }
+        while !play.jobs.is_empty() { lockplay_runs_job(mut play, 0) }
+    }
+    "the server does not come to rest"
+}
+
+priv fn lockplay_enters(mut server: Server, has_limit: bool) -> LockplayClient
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+{
+    let first: Vec<str> = if has_limit { ["SET lock_timeout = 100"] } else { [] }
+    let staged = enter_after(mut server, first)
+    let slot = slot_of_process(std.bytes.load_i32_be(staged.key, 0))
+    let session: u64 = if server.clients[slot] is .Some(served) { served.key } else { 0 }
+    LockplayClient { staged, session, has_limit, model: LockpropModel {} }
+}
+
+priv fn lockplay_opening(mut t: std.Tape, ending: LockplayEnding) -> Vec<(u64, LockpropAction)> {
+    let steps: Vec<(u64, LockpropAction)> = []
+    if t.bool() { steps.push((1, .Begin)) }
+    if ending is .Deadlock { steps.push((1, .Take { key: 1, is_exclusive: true, is_session: true, is_try: false })) }
+    steps.push((0, .Take { key: 0, is_exclusive: true, is_session: true, is_try: false }))
+    steps.push((1, .Take { key: 0, is_exclusive: t.bool(), is_session: t.bool(), is_try: false }))
+    match ending {
+        .Granted | .GrantedThenCancelled => steps.push((0, .Unlock { key: 0, is_exclusive: true })),
+        .Deadlock => steps.push((0, .Take { key: 1, is_exclusive: t.bool(), is_session: t.bool(), is_try: false })),
+        .Cancelled | .OutOfTime | .ClientLost => (),
+    }
+    steps
+}
+
+priv fn lockplay_opens(mut t: std.Tape, mut server: Server, mut play: LockplayState, ending: LockplayEnding) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock, std.sys.Clock.TestControl,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+    fails { txn.Error, storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    for (at, action) in lockplay_opening(mut t, ending) {
+        lockplay_sends(mut play, at, action)
+        let problem = lockplay_settles(mut server, mut play, false)?
+        if problem != "" { return problem }
+    }
+    if !play.clients[1].has_waited { return "the second session does not wait" }
+    match ending {
+        .Granted | .Deadlock => if t.bool() { play.watches.reverse() },
+        .Cancelled => lockplay_cancels(mut play, 1)?,
+        .GrantedThenCancelled => {
+            lockplay_works(mut play, 0, false)?
+            lockplay_cancels(mut play, 1)?
+            return lockplay_settles(mut server, mut play, false)?
+        },
+        .OutOfTime => std.sys.Clock.Test.advance(std.time.nanos(100 * MILLISECOND)),
+        .ClientLost => lockplay_hangs_up(mut play, 1),
+    }
+    lockplay_settles(mut server, mut play, true)?
+}
+
+priv fn lockplay_speaks(mut t: std.Tape, mut server: Server, mut play: LockplayState) -> str
+    needs { Stage, Cluster, Sockets, StatementTasks, Log, Directory, std.sys.Clock, std.sys.Random, Databases, storage.KvStore }
+    fails { storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    let problem = if play.has_cancel_under_way { lockplay_turns(mut server, mut play)? } else { "" }
+    if problem != "" { return problem }
+    let at = t.pick(play.clients.len())
+    let is_silent = play.clients[at].has_hung_up || play.clients[at].sent is .Some(_)
+    if is_silent || play.clients[at].statements == LOCKPLAY_STATEMENTS { return "" }
+    let action = lockprop_draw(mut t, play.clients[at].model)
+    play.clients[at].statements += 1
+    lockplay_sends(mut play, at, action)
+    ""
+}
+
+priv fn lockplay_happens(mut t: std.Tape, mut server: Server, mut play: LockplayState) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock, std.sys.Clock.TestControl,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+    fails { txn.Error, storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    match t.pick(16) {
+        0 | 1 | 2 | 3 => return lockplay_turns(mut server, mut play)?,
+        4 | 5 | 6 => if !play.jobs.is_empty() {
+            let at = t.pick(play.jobs.len())
+            lockplay_runs_job(mut play, at)
+        },
+        7 | 8 | 9 => return lockplay_speaks(mut t, mut server, mut play)?,
+        10 => lockplay_works(mut play, t.pick(8), false)?,
+        11 => lockplay_works(mut play, t.pick(8), true)?,
+        12 | 13 => if !play.news.is_empty() {
+            let at = t.pick(play.news.len())
+            match t.pick(4) {
+                0 => { let _ = play.news.try_remove(at) },
+                1 => lockplay_tells(mut play, at, true),
+                _ => lockplay_tells(mut play, at, false),
+            }
+        },
+        14 => {
+            let at = t.pick(play.clients.len())
+            if t.pick(5) > 0 {
+                lockplay_cancels(mut play, at)?
+            } else if !play.clients[at].has_hung_up {
+                lockplay_hangs_up(mut play, at)
+            }
+        },
+        _ => {
+            play.story.push("60 ms pass")
+            std.sys.Clock.Test.advance(std.time.nanos(60 * MILLISECOND))
+        },
+    }
+    ""
+}
+
+priv fn lockplay_closes(mut server: Server, mut play: LockplayState) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+    fails { txn.Error, storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    for _ in 0..=play.clients.len() {
+        let problem = lockplay_settles(mut server, mut play, true)?
+        if problem != "" { return problem }
+        let .Some(at) = play.clients.find_index({ client => client.sent is .None && !client.has_hung_up }) else { break }
+        lockplay_hangs_up(mut play, at)
+    }
+    if play.clients.any({ client => !client.is_gone }) { return "a session waits for ever" }
+    lockplay_reads_mailbox(mut play)
+    if !play.watches.is_empty() { return "the lock task was not told that a wait is over" }
+    let nobody = Counts {}
+    let counts = server.counts()
+    if counts != nobody { return "the server still counts $counts" }
+    let locks = lockplay_rows(storage.all_locks_span())?
+    let waits = lockplay_rows(storage.all_lock_waits_span())?
+    if locks.is_empty() && waits.is_empty() { "" } else { "entries stay in the store for good" }
+}
+
+priv fn lockplay_plays(mut t: std.Tape, mut server: Server, mut play: LockplayState, ending: LockplayEnding) -> str
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, std.sys.Clock, std.sys.Clock.TestControl,
+        std.sys.Random, Databases, storage.KvStore,
+    }
+    fails { txn.Error, storage.KvError, types.Damaged, storage.UnknownFormat }
+{
+    for at in 0..2 + t.pick(3) {
+        let has_limit = t.pick(3) == 0 || (at == 1 && ending is .OutOfTime)
+        play.clients.push(lockplay_enters(mut server, has_limit))
+    }
+    let problem = lockplay_opens(mut t, mut server, mut play, ending)?
+    if problem != "" { return problem }
+    for _ in 0..LOCKPLAY_EVENTS {
+        let trouble = lockplay_happens(mut t, mut server, mut play)?
+        if trouble != "" { return trouble }
+    }
+    lockplay_closes(mut server, mut play)?
+}
+
+priv fn lockplay_trial(mut t: std.Tape, prepared: PreparedDatabase, ending: LockplayEnding, mut reached: Vec<LockplayEnding>) -> str
+    needs { parser_ffi.SqlParser, Directory, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { catalog.Error, txn.Error, storage.KvError, storage.CommitError, types.Damaged, storage.UnknownFormat }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer storage.release_sim_world(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+            lockstage_record()?
+            let server = staged_server(Limits { running_statements: 1 + t.pick(2), ..Limits {} }, Sizes {})
+            let play = LockplayState { database: cache.database }
+            let problem = lockplay_plays(mut t, mut server, mut play, ending)?
+            reached = play.reached.clone()
+            if problem == "" { "" } else { "$problem\n${std.text.join(play.story, "\n")}" }
+        }
+    }
+}
+
+priv fn lockplay_goal(ending: LockplayEnding) -> str {
+    match ending {
+        .Granted => "a session that waited got its lock",
+        .Cancelled => "a cancel ended a wait",
+        .GrantedThenCancelled => "a cancel ended a wait after the store had granted the lock",
+        .OutOfTime => "lock_timeout ended a wait",
+        .ClientLost => "a client was lost while its session waited",
+        .Deadlock => "a circle ended a wait",
+    }
+}
+
+@tag("simulation")
+test "sessions of one server that take, wait for and give up locks in any order agree with the store, and every wait ends" {
+    let tracker = verify.ReachTracker.new()
+    let endings: Vec<LockplayEnding> = [.Granted, .Cancelled, .GrantedThenCancelled, .OutOfTime, .ClientLost, .Deadlock]
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        for at in 0..endings.len() {
+            let ending = endings[at]
+            verify.property(name: "waits for locks", seed: LOCKPLAY_SEED + at, trials: LOCKPLAY_TRIALS, shrink_replays: 0) { mut t =>
+                let reached: Vec<LockplayEnding> = []
+                let problem = lockplay_trial(mut t, prepared, ending, mut reached) ?? "a call of the trial itself failed"
+                let _ = tracker.sometimes(lockplay_goal(ending), reached.contains(ending))
+                if problem != "" {
+                    t.show("ending", ending)
+                    t.show("problem", problem)
+                }
+                problem == ""
+            }
+        }
+    }
+    tracker.assert_all()
+}
