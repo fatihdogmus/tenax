@@ -1,0 +1,746 @@
+namespace executor
+
+@derive(Copy, Eq)
+priv enum ChildKeyOrigin {
+    ParentRaw
+    ChildRaw
+}
+
+@derive(Copy, Eq)
+priv enum ChildPairKind {
+    Same
+    Integers
+    IntOfNumeric
+    Unsupported
+}
+
+priv struct ChildSearchKey {
+    encoded: Vec<u8>
+    raw_values: Vec<Vec<u8>>
+}
+
+priv struct ChildSearch {
+    match_info: ChildMatch
+    origin: ChildKeyOrigin
+    keys: Vec<ChildSearchKey>
+}
+
+priv struct ChildMatch {
+    child_place: storage.RowPlace
+    child_layout: storage.RowLayout
+    child_columns: Vec<plan.TableColumn>
+    parent_columns: Vec<u16>
+    parent_column_types: Vec<plan.ColumnType>
+    parent_index_layout: storage.IndexLayout
+    child_index: Option<plan.ChildIndex> = .None
+}
+
+priv struct ChildScanCols {
+    columns: Vec<plan.TableColumn>
+    kinds: Vec<types.Kind>
+    slots: Vec<u64>
+    from_types: Vec<plan.ColumnType>
+}
+
+priv struct ChildRange {
+    lost: u64
+    span: storage.Span
+}
+
+@derive(Copy, Eq)
+priv struct OpenChildRange {
+    lost: u64
+    read: u64
+}
+
+priv fn fk_child_row_prefix(place: storage.RowPlace) -> Vec<u8> {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, place)
+    prefix
+}
+
+priv fn fk_child_match_of(reference: plan.ReferencingKey) -> ChildMatch {
+    ChildMatch {
+        child_place: reference.child_place,
+        child_layout: reference.child_layout.clone(),
+        child_columns: reference.child_columns.clone(),
+        parent_columns: reference.parent_columns.clone(),
+        parent_column_types: reference.parent_column_types.clone(),
+        parent_index_layout: reference.parent_index_layout.clone(),
+        child_index: reference.child_index.clone(),
+    }
+}
+
+priv fn fk_child_match_of_group(group: PendingChildGroup) -> ChildMatch {
+    ChildMatch {
+        child_place: group.child_place,
+        child_layout: group.child_layout.clone(),
+        child_columns: group.child_columns.clone(),
+        parent_columns: group.fk.parent_columns.clone(),
+        parent_column_types: group.fk.parent_column_types.clone(),
+        parent_index_layout: group.fk.parent_index_layout.clone(),
+        child_index: group.fk.child_index.clone(),
+    }
+}
+
+priv fn fk_parent_loss_search(move match_info: ChildMatch, entries: Vec<PendingParentEntry>) -> ChildSearch {
+    let keys: Vec<ChildSearchKey> = []
+    for entry in entries {
+        keys.push(ChildSearchKey { encoded: entry.encoded.clone(), raw_values: entry.raw_values.clone() })
+    }
+    ChildSearch { match_info, origin: .ParentRaw, keys }
+}
+
+priv fn fk_child_recheck_search(move match_info: ChildMatch, entries: Vec<PendingChildEntry>) -> ChildSearch {
+    let keys: Vec<ChildSearchKey> = []
+    for entry in entries {
+        keys.push(ChildSearchKey { encoded: entry.encoded.clone() ?? [], raw_values: entry.raw_values.clone() })
+    }
+    ChildSearch { match_info, origin: .ChildRaw, keys }
+}
+
+priv fn fk_child_pairs_supported(match_info: ChildMatch) -> bool {
+    for at in 0..match_info.child_columns.len() {
+        let pair = fk_child_pair_kind(match_info.child_columns[at].type, match_info.parent_column_types[at])
+        if pair is .Unsupported { return false }
+    }
+    true
+}
+
+priv fn fk_search_uses_index(search: ChildSearch, sizes: Sizes) -> bool {
+    search.match_info.child_index is .Some(_)
+        && fk_child_pairs_supported(search.match_info)
+        && search.keys.len() <= sizes.looked_up_rows.to_u64()
+}
+
+priv fn fk_is_integer_kind(kind: types.Kind) -> bool { kind is .Int2 | .Int4 | .Int8 }
+
+priv fn fk_child_pair_kind(child_type: plan.ColumnType, parent_type: plan.ColumnType) -> ChildPairKind {
+    if fk_same_kind(child_type, parent_type) { return .Same }
+    let child_kind = plan.stored_kind(child_type)
+    let parent_kind = plan.stored_kind(parent_type)
+    if fk_is_integer_kind(child_kind) {
+        if fk_is_integer_kind(parent_kind) { return .Integers }
+        if parent_kind is .Numeric { .. } { return .IntOfNumeric }
+    }
+    .Unsupported
+}
+
+priv fn fk_fit_integer(kind: types.Kind, number: i64) -> Option<types.Value> {
+    match kind {
+        .Int2 => {
+            if number < std.i16.MIN.to_i64() || number > std.i16.MAX.to_i64() {
+                Option.None
+            } else {
+                .Some(.Int2(number.to_i16()))
+            }
+        },
+        .Int4 => {
+            if number < std.i32.MIN.to_i64() || number > std.i32.MAX.to_i64() {
+                Option.None
+            } else {
+                .Some(.Int4(number.to_i32()))
+            }
+        },
+        .Int8 => .Some(.Int8(number)),
+        _ => Option.None,
+    }
+}
+
+priv fn fk_lost_key_child_values(
+    match_info: ChildMatch,
+    origin: ChildKeyOrigin,
+    raw_values: [Vec<u8>],
+) -> Option<plan.ValueList> fails { wire.Report } {
+    let values = plan.ValueList.new()
+    for at in 0..match_info.child_columns.len() {
+        let child_type = match_info.child_columns[at].type
+        match origin {
+            .ParentRaw => {
+                let parent_type = match_info.parent_column_types[at]
+                let parent_value = types.Value.read(plan.stored_kind(parent_type), raw_values[at]) catch {
+                    types.Damaged { reason } => fail damaged_data(reason),
+                }
+                if parent_value is .Null { return Option.None }
+                match fk_child_pair_kind(child_type, parent_type) {
+                    .Same => values.push(parent_value),
+                    .Integers => {
+                        let .Some(number) = fk_wide_integer(parent_value) else { return Option.None }
+                        let .Some(value) = fk_fit_integer(plan.stored_kind(child_type), number) else {
+                            return Option.None
+                        }
+                        values.push(value)
+                    },
+                    .IntOfNumeric => {
+                        let .Numeric(number) = parent_value else { return Option.None }
+                        let .Some(scale) = types.numeric_least_scale(number) else { return Option.None }
+                        if scale > 0 { return Option.None }
+                        let .Some(whole) = types.numeric_to_i64(number) else { return Option.None }
+                        let .Some(value) = fk_fit_integer(plan.stored_kind(child_type), whole) else {
+                            return Option.None
+                        }
+                        values.push(value)
+                    },
+                    .Unsupported => return Option.None,
+                }
+            },
+            .ChildRaw => {
+                let child_value = types.Value.read(plan.stored_kind(child_type), raw_values[at]) catch {
+                    types.Damaged { reason } => fail damaged_data(reason),
+                }
+                if child_value is .Null { return Option.None }
+                values.push(child_value)
+            },
+        }
+    }
+    Option.Some(values)
+}
+
+priv fn fk_ordered_child_values(
+    parts: [storage.KeyPart],
+    count: u64,
+    child_columns: [plan.TableColumn],
+    values: plan.ValueList,
+) -> Option<Vec<types.Value>> from values {
+    if parts.len() < count { return Option.None }
+    let equal: Vec<types.Value> = []
+    for at in 0..count {
+        let .Column(number) = parts[at].source else { return Option.None }
+        let found: Option<types.Value> = .None
+        for ci in 0..child_columns.len() {
+            if child_columns[ci].column == number {
+                found = .Some(values.at(ci))
+                break
+            }
+        }
+        let .Some(value) = found else { return Option.None }
+        equal.push(value)
+    }
+    Option.Some(equal)
+}
+
+priv fn fk_child_spans(
+    match_info: ChildMatch,
+    index: plan.ChildIndex,
+    values: plan.ValueList,
+) -> Option<Vec<storage.Span>> {
+    let count = match_info.child_columns.len()
+    if index.is_primary {
+        let .Some(equal) = fk_ordered_child_values(
+            match_info.child_layout.parts, count, match_info.child_columns, values,
+        ) else {
+            return Option.None
+        }
+        Option.Some(storage.row_spans(
+            match_info.child_place,
+            match_info.child_layout,
+            storage.ScanCondition { equal: equal.view_of() },
+            storage.FormatLimits {},
+        ))
+    } else {
+        let .Some(equal) = fk_ordered_child_values(index.layout.parts, count, match_info.child_columns, values) else {
+            return Option.None
+        }
+        Option.Some(storage.index_spans(
+            index.place,
+            index.layout,
+            storage.ScanCondition { equal: equal.view_of() },
+            storage.FormatLimits {},
+        ))
+    }
+}
+
+priv fn fk_child_ranges(search: ChildSearch) -> Result<Vec<ChildRange>, wire.Report> {
+    let .Some(index) = search.match_info.child_index.clone() else { return .Ok(Vec.new<ChildRange>()) }
+    let ranges: Vec<ChildRange> = []
+    for at in 0..search.keys.len() {
+        let values = fk_lost_key_child_values(
+            search.match_info, search.origin, search.keys[at].raw_values,
+        ) catch { report => return .Err(report) }
+        let .Some(found) = values else { continue }
+        let spans = fk_child_spans(search.match_info, index, found)
+        let .Some(found_spans) = spans else { continue }
+        for span in found_spans { ranges.push(ChildRange { lost: at, span: span.clone() }) }
+    }
+    .Ok(ranges)
+}
+
+priv fn fk_index_entry_row_key(
+    key: [u8],
+    value: [u8],
+    index: plan.ChildIndex,
+    child_prefix: [u8],
+    child_layout: storage.RowLayout,
+    index_prefix: [u8],
+) -> Option<Vec<u8>> fails { wire.Report } {
+    if index.is_primary {
+        let parsed = storage.read_row_key(key, child_prefix, child_layout) catch {
+            types.Damaged { reason } => fail damaged_data(reason),
+        }
+        if parsed.piece != 0 { return Option.None }
+        return Option.Some(key.to_vec())
+    }
+    let entry = storage.read_index_entry(
+        key, value, index_prefix, index.layout, child_layout,
+    ) catch {
+        types.Damaged { reason } => fail damaged_data(reason),
+        storage.UnknownFormat { place, version } => fail unknown_format(place, version),
+    }
+    let row_key: Vec<u8> = child_prefix.to_vec()
+    row_key.push_bytes(entry.row_columns)
+    Option.Some(row_key)
+}
+
+priv fn fk_index_declared_keys(
+    rows: storage.Rows,
+    index: plan.ChildIndex,
+    child_prefix: [u8],
+    child_layout: storage.RowLayout,
+    index_prefix: [u8],
+) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = []
+    for at in 0..rows.len() {
+        let attempted = try fk_index_entry_row_key(
+            rows.key(at), rows.value(at), index, child_prefix, child_layout, index_prefix,
+        )
+        match attempted {
+            .Ok(.Some(row_key)) => keys.push(row_key),
+            .Ok(.None) => (),
+            .Err(_) => {
+                if index.is_primary { keys.push(rows.key(at).to_vec()) }
+            },
+        }
+    }
+    keys
+}
+
+priv fn fk_index_rows_found(
+    lost: u64,
+    rows: storage.Rows,
+    index: plan.ChildIndex,
+    child_prefix: [u8],
+    child_layout: storage.RowLayout,
+    index_prefix: [u8],
+) -> Result<Vec<FoundChild>, wire.Report> {
+    let found: Vec<FoundChild> = []
+    for at in 0..rows.len() {
+        let row_key = fk_index_entry_row_key(
+            rows.key(at), rows.value(at), index, child_prefix, child_layout, index_prefix,
+        ) catch { report => return .Err(report) }
+        if row_key is .Some(base) {
+            found.push(FoundChild { lost, row_key: base })
+        }
+    }
+    .Ok(found)
+}
+
+priv fn fk_next_index_portion(
+    index: plan.ChildIndex,
+    child_place: storage.RowPlace,
+    child_layout: storage.RowLayout,
+    child_prefix: [u8],
+    index_prefix: [u8],
+    read: u64,
+    sizes: Sizes,
+    mut t: txn.ActiveTxn,
+) -> txn.Portion needs { storage.KvStore, std.sys.Clock } fails { txn.Error } {
+    if child_place is .Temporary {
+        t.next_rows_declaring(read, sizes.batch_rows, { _, _ => [] })?
+    } else {
+        t.next_foreign_key_children(read, sizes.batch_rows, { rows =>
+            fk_index_declared_keys(rows, index, child_prefix, child_layout, index_prefix)
+        })?
+    }
+}
+
+priv fn fk_rows_bytes(rows: storage.Rows) -> u64 { rows.bytes.len() + rows.ends.len() * 8 }
+
+priv fn fk_stop_open_children(mut t: txn.ActiveTxn, ranges: Vec<OpenChildRange>) needs { storage.KvStore } {
+    for one in ranges { t.stop_read(one.read) }
+}
+
+priv fn fk_children_by_index(
+    search: ChildSearch,
+    first_only: bool,
+    sizes: Sizes,
+    queue: txn.ReadQueue,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let .Some(index) = search.match_info.child_index.clone() else { return .Ok(Vec.new<FoundChild>()) }
+    let ranges = match fk_child_ranges(search) {
+        .Ok(found) => found,
+        .Err(report) => return .Err(report),
+    }
+    let child_prefix = fk_child_row_prefix(search.match_info.child_place)
+    let index_prefix: Vec<u8> = []
+    storage.push_index_prefix(mut index_prefix, index.place)
+    let reader = txn.QueueReader.new(queue)
+    let active: Vec<OpenChildRange> = []
+    errdefer fk_stop_open_children(mut t, active)
+    let found: Vec<FoundChild> = []
+    let failure: Option<wire.Report> = .None
+    let offered: u64 = 0
+    while failure is .None && (offered < ranges.len() || !active.is_empty())
+        && (!first_only || found.is_empty())
+    {
+        while offered < ranges.len() && active.len() < sizes.reads_at_once {
+            let first_rows: Option<u64> = if first_only { .Some(1) } else { .None }
+            let .Some(read) = t.offer_foreign_key_child_range(
+                mut reader, ranges[offered].span, first_rows,
+            )? else { break }
+            active.push(OpenChildRange { lost: ranges[offered].lost, read })
+            offered += 1
+        }
+        let current = active[0]
+        let is_over = false
+        let range_bytes: u64 = 0
+        while failure is .None && !is_over && (!first_only || found.is_empty()) {
+            let portion = fk_next_index_portion(
+                index,
+                search.match_info.child_place,
+                search.match_info.child_layout,
+                child_prefix,
+                index_prefix,
+                current.read,
+                sizes,
+                mut t,
+            )?
+            let txn.Portion { rows, is_over: over } = move portion
+            is_over = over
+            range_bytes += fk_rows_bytes(rows)
+            match fk_index_rows_found(
+                current.lost, rows, index, child_prefix, search.match_info.child_layout, index_prefix,
+            ) {
+                .Ok(part) => found.append_move(part),
+                .Err(report) => failure = .Some(report),
+            }
+        }
+        reader.saw(range_bytes)
+        t.stop_read(current.read)
+        let _ = active.try_remove(0)
+    }
+    fk_stop_open_children(mut t, active)
+    match failure {
+        .Some(report) => .Err(report),
+        .None => {
+            if !first_only { found.sort_by({ a, b => std.bytes.cmp(a.row_key, b.row_key) }) }
+            .Ok(found)
+        },
+    }
+}
+
+priv fn fk_place_of_key(keys: Vec<ChildSearchKey>) -> Map<Vec<u8>, u64> {
+    let places: Map<Vec<u8>, u64> = Map.new()
+    for at in 0..keys.len() {
+        if !places.contains(keys[at].encoded) { places.insert(keys[at].encoded.clone(), at) }
+    }
+    places
+}
+
+priv fn fk_all_children_by_table(
+    search: ChildSearch,
+    sizes: Sizes,
+    input: types.InputSettings,
+    queue: txn.ReadQueue,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let lost_map = fk_place_of_key(search.keys)
+    let child_prefix = fk_child_row_prefix(search.match_info.child_place)
+    let child_span = storage.prefix_span(child_prefix)
+    let scan = t.start_foreign_key_children(child_span)?
+    errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue, scan)
+    let attempted = try fk_collect_lost_children(
+        scan, child_prefix, search.match_info, lost_map, sizes, input, mut t,
+    )
+    let outcome = match attempted {
+        .Err(error) => fail error,
+        .Ok(outcome) => outcome,
+    }
+    t.stop_read(scan)
+    outcome
+}
+
+priv fn fk_first_child_by_table(
+    search: ChildSearch,
+    sizes: Sizes,
+    input: types.InputSettings,
+    queue: txn.ReadQueue,
+    mut t: txn.ActiveTxn,
+) -> Result<Option<u64>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let lost_map = fk_place_of_key(search.keys)
+    let child_prefix = fk_child_row_prefix(search.match_info.child_place)
+    let child_span = storage.prefix_span(child_prefix)
+    let scan = t.start_foreign_key_children(child_span)?
+    errdefer t.stop_read(scan)
+    queue_lone_read(mut t, queue, scan)
+    let scan_cols = fk_child_scan_cols(search.match_info)
+    let attempted = try fk_first_lost_parent(
+        scan, child_prefix, scan_cols, search.match_info, lost_map, sizes, input, mut t,
+    )
+    let outcome = match attempted {
+        .Err(error) => fail error,
+        .Ok(outcome) => outcome,
+    }
+    t.stop_read(scan)
+    outcome
+}
+
+priv fn fk_all_lost_children(
+    search: ChildSearch,
+    sizes: Sizes,
+    input: types.InputSettings,
+    queue: txn.ReadQueue,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if fk_search_uses_index(search, sizes) {
+        fk_children_by_index(search, false, sizes, queue, mut t)?
+    } else {
+        fk_all_children_by_table(search, sizes, input, queue, mut t)?
+    }
+}
+
+priv fn fk_first_lost_child(
+    search: ChildSearch,
+    sizes: Sizes,
+    input: types.InputSettings,
+    queue: txn.ReadQueue,
+    mut t: txn.ActiveTxn,
+) -> Result<Option<u64>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    if fk_search_uses_index(search, sizes) {
+        let found = match fk_children_by_index(search, true, sizes, queue, mut t)? {
+            .Ok(found) => found,
+            .Err(report) => return .Err(report),
+        }
+        if found.is_empty() { return .Ok(Option.None) }
+        .Ok(Option.Some(found[0].lost))
+    } else {
+        fk_first_child_by_table(search, sizes, input, queue, mut t)?
+    }
+}
+
+priv fn fk_scan_cols_of(child_columns: Vec<plan.TableColumn>) -> ChildScanCols {
+    let columns: Vec<plan.TableColumn> = []
+    for col in child_columns {
+        if !columns.any({ known => known.column == col.column }) { columns.push(col.clone()) }
+    }
+    columns.sort_by({ a, b => a.column.cmp(b.column) })
+    let kinds: Vec<types.Kind> = [plan.stored_kind(col.type) for col in columns]
+    let slots: Vec<u64> = []
+    let from_types: Vec<plan.ColumnType> = []
+    for col in child_columns {
+        let place = columns.find_index({ known => known.column == col.column }) ?? 0
+        slots.push(place)
+        from_types.push(col.type)
+    }
+    ChildScanCols { columns, kinds, slots, from_types }
+}
+
+priv fn fk_child_scan_cols(match_info: ChildMatch) -> ChildScanCols {
+    fk_scan_cols_of(match_info.child_columns)
+}
+
+priv fn fk_encode_child_row_bytes(
+    row_bytes: [u8],
+    scan_cols: ChildScanCols,
+    match_info: ChildMatch,
+    input: types.InputSettings,
+) -> Option<Vec<u8>> fails { wire.Report } {
+    let batch = plan.Batch.new(scan_cols.columns.len())
+    push_columns(row_bytes, scan_cols.columns, scan_cols.kinds, true, mut batch) catch {
+        types.Damaged { reason } => fail damaged_data(reason),
+        storage.UnknownFormat { place, version } => fail unknown_format(place, version),
+    }
+    batch.end_row()
+    let values: Vec<types.Value> = []
+    for slot in scan_cols.slots {
+        let value = batch.value(0, slot)
+        if value is .Null { return .None }
+        values.push(value)
+    }
+    match fk_encode_in_index_order(
+        values, scan_cols.from_types, match_info.parent_column_types,
+        match_info.parent_columns, match_info.parent_index_layout, input,
+    )? {
+        .Encoded(bytes) => .Some(bytes),
+        .OutOfRange => .None,
+    }
+}
+
+priv fn fk_child_row_matches_in_closure(
+    key: [u8],
+    value: [u8],
+    prefix: [u8],
+    scan_cols: ChildScanCols,
+    match_info: ChildMatch,
+    lost_map: Map<Vec<u8>, u64>,
+    input: types.InputSettings,
+) -> bool {
+    let parsed = try storage.read_row_key(key, prefix, match_info.child_layout)
+    let .Ok(row_key) = parsed else { return true }
+    if row_key.piece != 0 { return false }
+    let count = storage.count_pieces(value) catch {
+        types.Damaged { .. } => return true,
+        storage.UnknownFormat { .. } => return true,
+    }
+    if count > 1 { return true }
+    let encoded = try fk_encode_child_row_bytes(value, scan_cols, match_info, input)
+    match encoded {
+        .Ok(.Some(bytes)) => lost_map.contains(bytes),
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn fk_base_row_key(
+    key: [u8],
+    prefix: [u8],
+    layout: storage.RowLayout,
+) -> Vec<u8> fails { wire.Report } {
+    let parsed = storage.read_row_key(key, prefix, layout) catch {
+        types.Damaged { reason } => fail damaged_data(reason),
+    }
+    let base: Vec<u8> = prefix.to_vec()
+    base.push_bytes(parsed.columns)
+    base
+}
+
+priv fn fk_collect_lost_children(
+    scan: u64,
+    child_prefix: Vec<u8>,
+    match_info: ChildMatch,
+    lost_map: Map<Vec<u8>, u64>,
+    sizes: Sizes,
+    input: types.InputSettings,
+    mut t: txn.ActiveTxn,
+) -> Result<Vec<FoundChild>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let scan_cols = fk_child_scan_cols(match_info)
+    let split = SplitRow {}
+    let found: Vec<FoundChild> = []
+    let is_over = false
+    while !is_over {
+        let portion = if match_info.child_place is .Temporary {
+            t.next_rows_declaring(scan, sizes.batch_rows, { _, _ => [] })?
+        } else {
+            t.next_foreign_key_children(scan, sizes.batch_rows, { rows =>
+                let matched: Vec<Vec<u8>> = []
+                for at in 0..rows.len() {
+                    if fk_child_row_matches_in_closure(
+                        rows.key(at), rows.value(at), child_prefix, scan_cols, match_info, lost_map, input,
+                    ) {
+                        matched.push(rows.key(at).to_vec())
+                    }
+                }
+                matched
+            })?
+        }
+        is_over = portion.is_over
+        for at in 0..portion.rows.len() {
+            let key = portion.rows.key(at)
+            let value = portion.rows.value(at)
+            let whole: Result<Option<Vec<u8>>, wire.Report> = try fk_whole_row(
+                mut split, key, value, child_prefix, match_info.child_layout,
+            )
+            match move whole {
+                .Ok(.Some(row_bytes)) => {
+                    let encoded = fk_encode_child_row_bytes(
+                        row_bytes, scan_cols, match_info, input,
+                    ) catch { report => return .Err(report) }
+                    if encoded is .Some(child_bytes) {
+                        if lost_map.get_cloned(child_bytes) is .Some(lost_at) {
+                            let base = fk_base_row_key(key, child_prefix, match_info.child_layout) catch {
+                                report => return .Err(report),
+                            }
+                            found.push(FoundChild { lost: lost_at, row_key: base })
+                        }
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(report) => return .Err(report),
+            }
+        }
+    }
+    .Ok(found)
+}
+
+priv fn fk_first_lost_parent(
+    scan: u64,
+    child_prefix: [u8],
+    scan_cols: ChildScanCols,
+    match_info: ChildMatch,
+    lost_map: Map<Vec<u8>, u64>,
+    sizes: Sizes,
+    input: types.InputSettings,
+    mut t: txn.ActiveTxn,
+) -> Result<Option<u64>, wire.Report>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { txn.Error }
+{
+    let split = SplitRow {}
+    let earliest_matched: Option<u64> = .None
+    let is_over = false
+    while !is_over {
+        let portion = if match_info.child_place is .Temporary {
+            t.next_rows_declaring(scan, sizes.batch_rows, { _, _ => [] })?
+        } else {
+            t.next_foreign_key_children(scan, sizes.batch_rows, { rows =>
+                let matched: Vec<Vec<u8>> = []
+                for at in 0..rows.len() {
+                    if fk_child_row_matches_in_closure(
+                        rows.key(at), rows.value(at), child_prefix, scan_cols, match_info, lost_map, input,
+                    ) {
+                        matched.push(rows.key(at).to_vec())
+                    }
+                }
+                matched
+            })?
+        }
+        is_over = portion.is_over
+        for at in 0..portion.rows.len() {
+            let key = portion.rows.key(at)
+            let value = portion.rows.value(at)
+            let whole: Result<Option<Vec<u8>>, wire.Report> = try fk_whole_row(
+                mut split, key, value, child_prefix, match_info.child_layout,
+            )
+            let encoded_child: Option<Vec<u8>> = match move whole {
+                .Ok(.Some(row_bytes)) => fk_encode_child_row_bytes(
+                    row_bytes, scan_cols, match_info, input,
+                ) catch { report => return .Err(report) },
+                .Ok(.None) => .None,
+                .Err(report) => return .Err(report),
+            }
+            if encoded_child is .Some(child_bytes) {
+                if lost_map.get_cloned(child_bytes) is .Some(matched_idx) {
+                    let is_better = match earliest_matched {
+                        .None => true,
+                        .Some(prev) => matched_idx < prev,
+                    }
+                    if is_better { earliest_matched = .Some(matched_idx) }
+                    if matched_idx == 0 {
+                        is_over = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    .Ok(earliest_matched)
+}
