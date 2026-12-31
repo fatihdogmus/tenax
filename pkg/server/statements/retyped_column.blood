@@ -1,0 +1,302 @@
+namespace server
+
+priv struct Detached {
+    checks: Vec<(u32, str)> = []
+    indexes: Vec<DetachedIndex> = []
+    foreign_keys: Vec<DetachedForeignKey> = []
+}
+
+priv struct DetachedIndex {
+    table: u32
+    name: str
+    definition: parser.CreateIndex
+    reloptions: Vec<str>
+    is_primary: bool
+    is_constraint: bool
+    key: Vec<u16>
+}
+
+priv struct DetachedForeignKey {
+    child: u32
+    key: catalog.ForeignKey
+    parent_index: str
+}
+
+priv fn detach_from_column(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    target: u32,
+    name: str,
+    mut detached: Detached,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, target)?
+    let .Some(column) = live_named(relation, name) else { return }
+    for check in binder.checks_using_column(relation.checks, name) { detached.checks.push((target, check.clone())) }
+    let indexes: Vec<plan.FoundIndex> = []
+    for index in current_indexes(mut lent, target)? {
+        if binder.is_rebuilt_for(index, column.number, name)? { indexes.push(index.clone()) }
+    }
+    indexes.sort_by({ a, b => a.oid.cmp(b.oid) })
+    detach_foreign_keys(mut lent, command, target, relation, column.number, indexes, mut detached)?
+    let is_key = binder.is_key_column(relation, column.number)
+    for index in indexes {
+        detach_index(mut b, mut lent, command, target, relation, index, index.is_primary && is_key, mut detached)?
+    }
+    if is_key { set_table_key(mut b, mut lent, command, found, target, [])? }
+}
+
+priv fn detach_foreign_keys(
+    mut lent: SessionTransaction,
+    command: u32,
+    target: u32,
+    relation: catalog.Relation,
+    number: u16,
+    indexes: Vec<plan.FoundIndex>,
+    mut detached: Detached,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    for key in relation.foreign_keys {
+        if key.columns.contains(number) { detach_foreign_key(mut lent, command, target, key.oid, mut detached)? }
+    }
+    for reference in relation.referencing {
+        if indexes.any({ index => index.oid == reference.parent_index }) {
+            detach_foreign_key(mut lent, command, reference.child, reference.oid, mut detached)?
+        }
+    }
+}
+
+priv fn detach_foreign_key(
+    mut lent: SessionTransaction,
+    command: u32,
+    child: u32,
+    oid: u32,
+    mut detached: Detached,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    let relation = current_relation(mut lent, child)?
+    let .Some(at) = relation.foreign_keys.find_index({ one => one.oid == oid }) else { return }
+    let key = relation.foreign_keys[at].clone()
+    let parent_index = ""
+    for index in current_indexes(mut lent, key.parent)? {
+        if index.oid == key.parent_index { parent_index = index.name.clone() }
+    }
+    let _ = lent.held.drop_foreign_key(mut lent.t, command, child, key.name) catch {
+        error => fail change_report(error),
+    }
+    detached.foreign_keys.push(DetachedForeignKey { child, key, parent_index })
+}
+
+priv fn detach_index(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    target: u32,
+    relation: catalog.Relation,
+    index: plan.FoundIndex,
+    holds_the_key: bool,
+    mut detached: Detached,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let described = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+        facts.with({ known => try binder.index_definition(relation, index, around, known) })
+    }
+    let _ = declare_names(mut lent)?
+    let definition = match move described {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let reloptions = current_relation(mut lent, index.oid)?.reloptions.clone()
+    let key: Vec<u16> = []
+    if holds_the_key {
+        for part in index.layout.parts {
+            if part.source is .Column(number) { key.push(number) }
+        }
+    }
+    let drop = catalog.Drop {
+        class: .Relation,
+        oids: [index.oid],
+        behavior: .Restrict,
+        is_constraint: index.is_primary || index.is_constraint,
+    }
+    let _ = lent.held.drop(mut lent.t, command, drop) catch { error => fail change_report(error) }
+    detached.indexes.push(DetachedIndex {
+        table: target,
+        name: index.name.clone(),
+        definition,
+        reloptions,
+        is_primary: index.is_primary,
+        is_constraint: index.is_constraint,
+        key,
+    })
+}
+
+priv fn restore_detached(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    detached: Detached,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let command = lent.t.begin_command()
+    errdefer lent.t.end_command(command)
+    for (table, name) in detached.checks { restore_check(mut b, mut lent, command, found, table, name)? }
+    for index in detached.indexes {
+        if index.is_primary || index.is_constraint { restore_index(mut b, mut lent, command, found, index)? }
+    }
+    for index in detached.indexes {
+        if !index.is_primary && !index.is_constraint { restore_index(mut b, mut lent, command, found, index)? }
+    }
+    for key in detached.foreign_keys { restore_foreign_key(mut b, mut lent, command, key)? }
+    lent.t.end_command(command)
+}
+
+priv fn restore_check(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    table: u32,
+    name: str,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let target = fresh_found(mut lent, found, table)?
+    let relation = target.relation.clone()
+    let .Some(check) = find_check(relation, name) else { return }
+    let expression = parser.expression(check.text)?
+    let schemas = {
+        let around = surroundings(b)?
+        look_up_schemas(mut lent, expression_body(expression), around)?
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound_result = {
+        let around = surroundings(b)?
+        around.schemas = schemas.clone()
+        facts.with({ known =>
+            try binder.bind_relation_check(
+                relation.clone(), target.schema.clone(), [], .Some(name.clone()), expression.clone(),
+                around, known, false,
+            )
+        })
+    }
+    let bound = match move bound_result {
+        .Ok(value) => value,
+        .Err(report) => fail wire.Report { position: .None, ..report },
+    }
+    if check.is_validated {
+        let query = {
+            let around = surroundings(b)?
+            around.schemas = schemas.clone()
+            binder.check_rows_query(target, relation, around, bound)
+        }
+        if finds_a_row(mut b, mut lent, query)? { fail violated_check_row(target, name) }
+    }
+    let _ = lent.held.drop_check(mut lent.t, command, table, name) catch { error => fail change_report(error) }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let rebound = catalog.CheckConstraint { uses: bound.uses.clone(), ..check.clone() }
+    lent.held.add_check(mut lent.t, oids, command, table, rebound) catch { error => fail change_report(error) }
+}
+
+priv fn restore_index(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    detached: DetachedIndex,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let table = fresh_found(mut lent, found, detached.table)?
+    let relation = table.relation.clone()
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound_result = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
+        facts.with({ known =>
+            try binder.bound_index_columns(relation, detached.definition, around, known, [])
+        })
+    }
+    let _ = declare_names(mut lent)?
+    let bound = match move bound_result {
+        .Ok(columns) => columns,
+        .Err(report) => fail wire.Report { position: .None, ..report },
+    }
+    let index = catalog.NewIndex {
+        table: detached.table,
+        name: detached.name.clone(),
+        columns: bound.columns.clone(),
+        included: bound.included.clone(),
+        is_unique: detached.definition.is_unique,
+        nulls_not_distinct: detached.definition.nulls_not_distinct,
+        reloptions: detached.reloptions.clone(),
+        expressions: bound.expressions.clone(),
+        expression_names: bound.expression_names.clone(),
+        predicate: bound.predicate.clone(),
+        expression_columns: bound.expression_columns.clone(),
+        uses: bound.uses.clone(),
+        is_primary: detached.is_primary,
+        is_constraint: detached.is_constraint,
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    if !detached.is_primary {
+        create_filled_index(mut b, mut lent, oids, command, table, index)?
+        return
+    }
+    let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+    if !detached.key.is_empty() {
+        set_table_key(mut b, mut lent, command, found, detached.table, detached.key)?
+    }
+}
+
+priv fn restore_foreign_key(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    detached: DetachedForeignKey,
+)
+    needs { Databases, types.Zones, parser_ffi.SqlParser, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let (child, parent) = lent.held.look_up(mut lent.t, { held, mut uses =>
+        (binder.find_table_by_oid(held, mut uses, detached.child),
+            binder.find_table_by_oid(held, mut uses, detached.key.parent))
+    }) catch { error => fail store_report(error) }
+    let (.Some(child), .Some(parent)) = (child, parent) else {
+        fail server_error("XX001", "a table of foreign key \"${detached.key.name}\" is missing")
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound = facts.with({ known =>
+        try binder.retyped_foreign_key(child, parent, detached.key, detached.parent_index, known)
+    })
+    let wanted = match move bound {
+        .Ok(found) => found,
+        .Err(report) => fail report,
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let oid = lent.held.add_foreign_key(mut lent.t, oids, command, detached.child, wanted) catch {
+        error => fail change_report(error),
+    }
+    if !detached.key.is_validated { return }
+    let relation = current_relation(mut lent, detached.child)?
+    let .Some(at) = relation.foreign_keys.find_index({ one => one.oid == oid }) else {
+        fail server_error("XX001", "the foreign key \"${detached.key.name}\" is missing")
+    }
+    validate_foreign_key_rows(mut b, mut lent, detached.child, relation.foreign_keys[at].clone())?
+}

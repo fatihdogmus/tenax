@@ -8,6 +8,7 @@
 * **Materialized views** (`REFRESH MATERIALIZED VIEW`). A refresh writes everything at once, so above [the limit of one transaction](../transactions.md#limits-and-copy) it fails and changes nothing.
 * **Generated columns,** stored and virtual.
 * **`MERGE`,** with the same errors for a row that is hit twice as PostgreSQL.
+* **Tests to adopt:** CockroachDB's `check_constraints`, its part "Check constraints on computed columns", when generated columns are built.
 
 ## Exit criteria
 

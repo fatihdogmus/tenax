@@ -70,6 +70,272 @@ priv fn add_uniques(
     }
 }
 
+priv fn add_primary_key(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: Option<str>,
+    columns: Vec<str>,
+    included: Vec<str>,
+    at: u32,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    refuse_unfit_key_not_nulls(mut lent, relation, oid, columns, is_only, edges)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let bound = facts.with({ known => try binder.bind_added_primary_key(relation, columns, included, at, known) })
+    let (numbers, covered) = match move bound {
+        .Ok(key) => key,
+        .Err(report) => fail report,
+    }
+    let taken = taken_relation_names(relation, current_indexes(mut lent, oid)?)
+    let chosen = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.choose_primary_key_name(held, mut uses, relation.schema, relation.name, name, taken)
+    }) catch { error => fail store_report(error) }
+    let key_name = match move chosen {
+        .Ok(free) => free,
+        .Err(report) => fail report,
+    }
+    let index = catalog.NewIndex {
+        table: oid,
+        name: key_name,
+        columns: numbers.map({ column => catalog.IndexColumn { column } }),
+        included: covered,
+        is_unique: true,
+        is_primary: true,
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let _ = lent.held.create_index(mut lent.t, oids, command, index) catch { error => fail change_report(error) }
+    set_table_key(mut b, mut lent, command, found, oid, numbers.clone())?
+    add_key_not_nulls(mut b, mut lent, command, found, oid, numbers.clone(), true, true, edges)?
+}
+
+priv fn add_index_constraint(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    name: Option<str>,
+    index: str,
+    is_primary: bool,
+    at: u32,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    let bound = lent.held.look_up(mut lent.t, { held, mut uses =>
+        try binder.bind_index_constraint(held, mut uses, oid, relation, index, at, is_primary)
+    }) catch { error => fail store_report(error) }
+    let adopted = match move bound {
+        .Ok(usable) => usable,
+        .Err(report) => fail report,
+    }
+    let constraint = name.clone() ?? index.clone()
+    if constraint != index {
+        let text = "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"$index\" to \"$constraint\""
+        b.context.notices.push(notice(text))
+        lent.held.rename_relation(mut lent.t, command, adopted.oid, constraint) catch {
+            error => fail change_report(error),
+        }
+    }
+    if taken_relation_names(relation, []).contains(constraint) {
+        let message = "constraint \"$constraint\" for relation \"${relation.name}\" already exists"
+        fail server_error("42710", message)
+    }
+    if is_primary {
+        binder.refuse_second_key(relation)?
+        if adopted.nulls_not_distinct {
+            fail server_error("42P16", "primary keys cannot use NULLS NOT DISTINCT indexes")
+        }
+    }
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    lent.held.adopt_index(mut lent.t, oids, command, adopted.oid, is_primary) catch {
+        error => fail change_report(error),
+    }
+    if is_primary {
+        set_table_key(mut b, mut lent, command, found, oid, adopted.columns)?
+        add_key_not_nulls(mut b, mut lent, command, found, oid, adopted.columns, !is_only, false, edges)?
+    }
+}
+
+priv fn refuse_unfit_key_not_nulls(
+    mut lent: SessionTransaction,
+    relation: catalog.Relation,
+    oid: u32,
+    columns: Vec<str>,
+    is_only: bool,
+    edges: Vec<catalog.InheritEdge>,
+) needs { storage.KvStore, std.sys.Clock, Interruption } fails { wire.Report } {
+    for name in columns {
+        let .Some(column) = live_named(relation, name) else { continue }
+        if catalog.not_null_on_column(relation, column.number) is .Some(existing) {
+            refuse_unfit_key_not_null(existing, name, relation.name)?
+            continue
+        }
+        if !is_only { continue }
+        for child in direct_children(oid, edges) {
+            let child_relation = current_relation(mut lent, child)?
+            let .Some(child_column) = live_named(child_relation, name) else { continue }
+            let .Some(inherited) = catalog.not_null_on_column(child_relation, child_column.number) else {
+                let message = "column \"$name\" of table \"${child_relation.name}\" is not marked NOT NULL"
+                fail server_error("XX000", message)
+            }
+            refuse_unfit_key_not_null(inherited, name, child_relation.name)?
+        }
+    }
+}
+
+priv fn refuse_unfit_key_not_null(constraint: catalog.NotNullConstraint, column: str, table: str)
+    fails { wire.Report }
+{
+    if !constraint.no_inherit && constraint.is_validated { return }
+    let mark = if constraint.no_inherit { "NO INHERIT" } else { "NOT VALID" }
+    let hint = if constraint.no_inherit {
+        "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."
+    } else {
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."
+    }
+    let detail = "The constraint \"${constraint.name}\" on column \"$column\" of table \"$table\", marked $mark, is incompatible with a primary key."
+    fail wire.Report {
+        detail: .Some(detail),
+        hint: .Some(hint),
+        ..server_error("55000", "cannot create primary key on column \"$column\"")
+    }
+}
+
+priv fn add_key_not_nulls(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    numbers: Vec<u16>,
+    recurse: bool,
+    keeps_existing: bool,
+    edges: Vec<catalog.InheritEdge>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let root = with_current_indexes(mut lent, found)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let oids = Databases.oids()
+    defer catalog.OidSource.release(move oids)
+    let ordered = numbers.clone()
+    ordered.sort()
+    for number in ordered {
+        let relation = current_relation(mut lent, oid)?
+        if keeps_existing && catalog.not_null_on_column(relation, number) is .Some(_) { continue }
+        let column = relation.columns[number.to_u64() - 1].name.clone()
+        add_not_null_tree(
+            mut b, mut lent, command, oids, root, oid, .None, column, false, false, recurse, true, false, false,
+            edges, facts,
+        )?
+    }
+}
+
+priv fn drop_unindexed_key(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, oid)?
+    if !binder.has_primary_key(relation) { return }
+    if current_indexes(mut lent, oid)?.any({ index => index.is_primary }) { return }
+    set_table_key(mut b, mut lent, command, found, oid, [])?
+}
+
+priv fn set_table_key(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    oid: u32,
+    key: Vec<u16>,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let before = current_relation(mut lent, oid)?
+    lent.held.set_key_layout(mut lent.t, command, oid, key) catch { error => fail change_report(error) }
+    let table = fresh_found(mut lent, found, oid)?
+    let relation = table.relation.clone()
+    let database = lent.held.database()
+    let (server, session): (u16, u32) = wire.process_parts(b.context.session.process)
+    let place = if table.is_temporary {
+        catalog.temporary_place(server, session, oid)
+    } else {
+        catalog.relation_place(database, oid, relation)
+    }
+    let span = if table.is_temporary {
+        storage.temporary_table_span(server, session, oid)
+    } else {
+        storage.table_span(database, oid)
+    }
+    let indexes: Vec<plan.WrittenIndex> = []
+    let primary: Option<plan.WrittenIndex> = .None
+    for index in current_indexes(mut lent, oid)? {
+        let index_place = if table.is_temporary {
+            storage.temporary_index_place(server, session, oid, index.oid)
+        } else {
+            storage.IndexPlace { database, table: oid, index: index.oid }
+        }
+        let placed = plan.placed_index(index, index_place)
+        if index.is_primary {
+            primary = .Some(placed)
+        } else {
+            indexes.push(bound_for_writing(mut b, mut lent, relation, placed)?)
+        }
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let columns = facts.with({ known => binder.table_fill_columns(relation.columns, oid, known) })
+    let rewriting = lent.t.begin_command()
+    defer lent.t.end_command(rewriting)
+    let rekeyed = provide { StopWhenInterrupted } {
+        executor.rekey_table(
+            place,
+            span,
+            catalog.relation_layout(before),
+            catalog.relation_layout(relation),
+            columns,
+            relation.columns.len().to_u16(),
+            indexes,
+            primary,
+            table.schema,
+            relation.name,
+            rewriting,
+            Databases.statement_sizes().execution,
+            mut b.context,
+            mut lent.t,
+        ) catch { error => fail store_report(.Txn(error)) }
+    }
+    match rekeyed {
+        .Done => (),
+        .Refused(report) => fail report.clone(),
+        .HoldsNull(column) => fail contained_nulls(table, column),
+    }
+}
+
 priv fn make_table_indexes(
     mut lent: SessionTransaction,
     oids: catalog.OidSource,
