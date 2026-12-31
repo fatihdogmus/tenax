@@ -206,9 +206,10 @@ A refusal ("... is not supported yet") always counts for itself. The table of ca
 - psql runs with the flags, settings and environment of PostgreSQL's own runner, `pg_regress`.
 - A test may have several expected files, as in PostgreSQL. Any of them will do.
 - **Strict** means the output is the same byte for byte.
-- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top
-  and in the rows of `COPY table TO`, and only if everything else is the same. PostgreSQL's parser says
-  which queries those are. When in doubt, the comparison is strict.
+- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top,
+  in the rows of `COPY table TO`, and in an `EXECUTE` of a prepared query without `ORDER BY` at the top,
+  and only if everything else is the same. PostgreSQL's parser says which queries those are. When in
+  doubt, the comparison is strict.
 - A test always fails if psql fails, is killed or takes too long, even if the output looks right.
 - The runner refuses to start if a vendored file is not as PostgreSQL released it.
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
@@ -604,7 +605,13 @@ testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 testkit/out/testkit queries --tenax testkit/out/tenax --plain-tenax testkit/out/testkit
+testkit/out/testkit queries --tenax testkit/out/testkit --piece "foreign keys" --cases 10000 --mistake rolled-back-runs
+testkit/out/testkit queries --tenax testkit/out/testkit --piece "foreign keys" --cases 10000 --mistake due-forgotten
 ```
+
+`--mistake rolled-back-runs` and `--mistake due-forgotten` build one of the two mistakes of
+[deferred foreign key checks](#a-server-for-tests) into the usual Tenax server only, never the plain
+server, and the run succeeds only if a difference is found. They need `--tenax testkit/out/testkit`.
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
@@ -665,9 +672,9 @@ testkit/out/testkit replay --tenax testkit/out/tenax
 testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and a few more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. Half of the cases have constraints instead, with two or three tables and two or three sessions: a second `UNIQUE` column and a unique expression or partial index, foreign keys with every action, a table that references itself, several foreign keys on one child, `ON CONFLICT DO NOTHING` and `DO UPDATE`, multi-row writes, several writes in one `WITH`, savepoints that roll back, and sessions that meet on a parent row, a child row or a unique value. These statements are drawn so that PostgreSQL and Tenax cannot fail one for two different reasons. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and a few more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. Half of the cases have constraints instead, with two or three tables and two or three sessions: a second `UNIQUE` column and a unique expression or partial index, foreign keys with every action, a table that references itself, several foreign keys on one child, `ON CONFLICT DO NOTHING` and `DO UPDATE`, multi-row writes, several writes in one `WITH`, and sessions that meet on a parent row, a child row or a unique value. A foreign key may be `DEFERRABLE` or `INITIALLY DEFERRED`, and blocks use `SET CONSTRAINTS`, by name or for `ALL`, and savepoints at any place. Some blocks put a check off and then repair it, leave it unrepaired, run it early, or roll back what brought it about. These statements are drawn so that PostgreSQL and Tenax cannot fail one for two different reasons. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
 
-Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change.
+Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change. A transaction whose `COMMIT` a deferred check refused wrote nothing, and takes the place of its view too. `SET CONSTRAINTS ALL` does not begin the view, but `SET CONSTRAINTS` with a name does, because Tenax looks the constraint up.
 
 PostgreSQL gets the same tables, and each committed transaction runs as a whole in that order, including savepoints and statements that failed. Every answer, command tag and SQLSTATE must equal Tenax's, with rows as a multiset unless ordered by the whole key, and the tables at the end must agree. Transactions that ended in `40001` or were rolled back are left out of the commits, but their statements are still checked where their first statement took their view. A `40001` is a finding unless another session committed a writing transaction after the failed transaction's first statement and before its end.
 
@@ -677,7 +684,7 @@ The command also counts the transactions that ended in `40001`, and fails if the
 
 `--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The cases are cut into four parts that follow each other and run at the same time, each with its own sessions and its own database on both servers: `tenax_replay`, `tenax_replay_2`, `tenax_replay_3` and `tenax_replay_4`. Their numbers and judging are those of one list of all cases. In each part the table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case, in `tenax_replay` alone.
 
-With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases, including the reference key and children key of a foreign key. `lost-entry` and `lost-cascade` show that a missing index entry and a missed referential action are noticed in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once. Under a mistake, Tenax may refuse the first rows of a case; the difference then shows in the tables.
+With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases, including the reference key and children key of a foreign key. `lost-entry` and `lost-cascade` show that a missing index entry and a missed referential action are noticed in the drawn cases, and `rolled-back-runs` and `due-forgotten` that a deferred check is noticed which runs although it was rolled back, or does not run although it is due. `wide-range` needs `--orders`; its case 1495 shows it at once. Under a mistake, Tenax may refuse the first rows of a case; the difference then shows in the tables.
 
 ## A server for tests
 
@@ -700,6 +707,8 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--mistake lost-entry` | Now and then a commit is acknowledged without one index entry that it wrote to a user index |
 | `--mistake lost-cascade` | Now and then a commit is acknowledged without what a referential action wrote to a child table |
 | `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
+| `--mistake rolled-back-runs` | `ROLLBACK TO` keeps the deferred foreign key checks of the changes it takes back, and they run |
+| `--mistake due-forgotten` | A deferred check that `SET CONSTRAINTS ... IMMEDIATE` ran behind a savepoint does not run again after `ROLLBACK TO` |
 
 `lost-cascade` sees keys and values, not statements. It takes the writes to a table as those of a referential action if the table has a foreign key to another table with `CASCADE`, `SET NULL` or `SET DEFAULT`, and every row of it that the commit writes referred, in what was committed before, to a parent key that the same commit takes away, and is now deleted or refers elsewhere. Every eighth commit with such a table loses that table's rows and index entries. A table that references itself is not struck for that key. This is right unless a transaction itself deletes or moves a child of a parent that it also removes; then its own writes can be lost, which is a mistake too.
 
@@ -1381,7 +1390,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
   that is not fed by an ordered query; rows of `COPY table TO`, `COPY (query) TO` and `\copy` to stdout without `ORDER BY` count too.
-  `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  `EXECUTE` takes the order of the query it was prepared with; a name that nobody prepared in that file is compared strictly.
+  `EXPLAIN`, `FETCH` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much
