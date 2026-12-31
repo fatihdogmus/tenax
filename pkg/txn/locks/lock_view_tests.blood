@@ -1,0 +1,712 @@
+namespace txn
+
+priv const LOCK_VIEW_QUIET_SEED: u64 = 4_510
+priv const LOCK_VIEW_CHANGED_READ_SEED: u64 = 4_520
+priv const LOCK_VIEW_EARLIER_HELPER_SEED: u64 = 4_530
+priv const LOCK_VIEW_UNKNOWN_END_SEED: u64 = 4_540
+priv const LOCK_VIEW_STUCK_BEFORE_SEED: u64 = 4_550
+priv const LOCK_VIEW_TRIALS: u64 = 48
+priv const LOCK_VIEW_KEYS: u64 = 4
+priv const LOCK_VIEW_UNREAD: u64 = 3
+priv const LOCK_VIEW_OTHER: u64 = 1
+priv const LOCK_VIEW_RENEWER: u64 = 2
+priv const LOCK_VIEW_LOADER: u64 = 4
+priv const LOCK_VIEW_DUE_MS: u64 = 5
+priv const LOCK_VIEW_DUE_AFTER_READS_MS: u64 = 30
+priv const LOCK_VIEW_RENEWER_MS: i64 = 2
+priv const LOCK_VIEW_MOST_LOOKS: u64 = 100
+priv const LOCK_VIEW_MOST_ROUNDS: u64 = 1_000
+priv const LOCK_VIEW_HELPER_MS: u32 = 50
+priv const LOCK_VIEW_FIRST_HELPER_COMMIT: u64 = 1
+priv const LOCK_VIEW_SLOW_NS: u64 = 20_000_000
+priv const LOCK_VIEW_UNKNOWNS: u64 = 100
+priv const LOCK_VIEW_MOMENTS: u64 = 8
+
+priv const LOCK_VIEW_OWN: str = "the own helper committed"
+priv const LOCK_VIEW_REFUSED_READER: str = "the own helper of a reader was refused"
+priv const LOCK_VIEW_REFUSED_WRITER: str = "the own helper of a writer was refused"
+priv const LOCK_VIEW_EARLIER: str = "an earlier helper was on its way"
+priv const LOCK_VIEW_ASKED_AGAIN: str = "an unknown end was asked again"
+priv const LOCK_VIEW_STUCK: str = "the snapshot was stuck before the call"
+
+@derive(Copy, Eq, Show)
+priv enum LockViewKind {
+    Quiet
+    ChangedRead
+    EarlierHelper
+    UnknownEnd
+    StuckBefore
+}
+
+@derive(Copy, Eq, Show)
+priv struct LockViewNoise {
+    pause_ms: u64
+    key: u64
+}
+
+@derive(Eq, Show)
+priv struct LockViewCase {
+    kind: LockViewKind
+    shift: LockShift
+    writes: bool
+    has_renewer: bool
+    read_before: Vec<u64>
+    pending: Option<u64>
+    moment: Option<u64>
+    pause_ms: u64
+    patience_ms: u64
+    faults: Vec<storage.SimCommitFault>
+    noise: Vec<LockViewNoise>
+    schedule: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct LockViewRow {
+    key: u64
+    value: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct LockViewPut {
+    key: u64
+    value: u64
+    version: i64
+}
+
+@derive(Eq, Show)
+priv struct LockViewOutcome {
+    told: str = ""
+    was_out: bool = false
+    was_stuck: bool = false
+    floor: i64 = 0
+    sent: Vec<HelperResult> = []
+    seen: Vec<LockViewRow> = []
+    asked: Vec<u64> = []
+    after: Vec<str> = []
+    end: str = ""
+}
+
+priv struct LockViewLog {
+    puts: Vec<LockViewPut> = []
+    sent: Vec<HelperResult> = []
+    next_value: u64 = 0
+    is_over: bool = false
+    outcome: LockViewOutcome = LockViewOutcome {}
+}
+
+priv layer LockViewSent(log: std.sync.Shared<std.sync.Mutex<LockViewLog>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        match (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => {
+                log.with_mutex { mut held => held.sent.push(HelperResult.from_commit(commit)) }
+                commit
+            },
+            .Err(failed) => {
+                log.with_mutex { mut held => held.sent.push(HelperResult.from_error(failed.error)) }
+                fail failed.clone()
+            },
+        }
+    }
+    ..
+}
+
+priv layer LockViewSneaks(
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    at: u64,
+    looks: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let look = looks.with_mutex { mut count =>
+            count += 1
+            count
+        }
+        if look == at {
+            let _ = cell.with_mutex { mut held => cell_starts_renewal(mut held) }
+        }
+        std.sys.Clock.now()
+    }
+    ..
+}
+
+priv layer LockViewEnds(
+    cell: std.sync.Shared<std.sync.Mutex<TxnCell>>,
+    helper: u64,
+    result: HelperResult,
+): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        let _ = cell.with_mutex { mut held => cell_ends_renewal(mut held, helper, result, 0) }
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv fn lock_view_key(key: u64) -> str {
+    match key {
+        0 => "a",
+        1 => "b",
+        2 => "c",
+        _ => "d",
+    }
+}
+
+priv fn lock_view_commit(key: u64, value: u64) -> Option<storage.Commit>
+    needs { storage.KvStore }
+    fails { storage.KvError, storage.CommitError }
+{
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 5_000 })?
+    storage.KvStore.set(tx, lock_view_key(key), std.bytes.of_str("${value}"))
+    storage.KvStore.commit(move tx)?
+}
+
+priv fn lock_view_put(log: std.sync.Shared<std.sync.Mutex<LockViewLog>>, key: u64) needs { storage.KvStore } {
+    let value = log.with_mutex { mut held =>
+        held.next_value += 1
+        held.next_value
+    }
+    let landed: Option<storage.Commit> = lock_view_commit(key, value) ?? .None
+    assert landed is .Some(_)
+    if landed is .Some(commit) {
+        log.with_mutex { mut held => held.puts.push(LockViewPut { key, value, version: commit.version }) }
+    }
+}
+
+priv fn lock_view_newest(puts: Vec<LockViewPut>) -> i64 {
+    let newest: i64 = 0
+    for one in puts { newest = std.num.max(newest, one.version) }
+    newest
+}
+
+priv fn lock_view_call(mut t: ActiveTxn, shift: LockShift) -> str needs { storage.KvStore, std.sys.Clock } {
+    match (try t.renew_after_lock(shift)) {
+        .Ok(_) => "fine",
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+priv fn lock_view_number(found: Option<Vec<u8>>) -> u64 {
+    if found is .Some(bytes) { std.num.parse_u64(live_text(bytes)) ?? 0 } else { 0 }
+}
+
+priv fn lock_view_read(mut t: ActiveTxn, key: u64, mut out: LockViewOutcome) -> str
+    needs { storage.KvStore, std.sys.Clock }
+{
+    out.asked.push(key)
+    match (try live_get(mut t, lock_view_key(key))) {
+        .Ok(found) => {
+            out.seen.push(LockViewRow { key, value: lock_view_number(found) })
+            "fine"
+        },
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+priv fn lock_view_take(mut t: ActiveTxn, tag: u64, key: u64, mut out: LockViewOutcome) -> str
+    needs { storage.KvStore, std.sys.Clock }
+{
+    out.asked.push(key)
+    match (try t.take_value(tag)) {
+        .Ok(found) => {
+            out.seen.push(LockViewRow { key, value: lock_view_number(found) })
+            "fine"
+        },
+        .Err(error) => error.sqlstate(),
+    }
+}
+
+priv fn lock_view_draw_fault(mut tape: std.Tape) -> storage.SimCommitFault {
+    match tape.pick(4) {
+        0 => .UnknownAndLost,
+        1 => .UnknownButDone,
+        2 => .TimedOutAndLost,
+        _ => .TimedOutThenDone(5_000_000),
+    }
+}
+
+priv fn lock_view_draw(mut tape: std.Tape, kind: LockViewKind) -> LockViewCase {
+    let shift: LockShift = if tape.pick(4) == 3 { .Reduced } else { .Taken }
+    let writes = tape.bool()
+    let read_before: Vec<u64> = [0]
+    for key in 1..LOCK_VIEW_UNREAD {
+        if tape.bool() { read_before.push(key) }
+    }
+    let pending: Option<u64> = if tape.pick(3) == 2 { .Some(tape.pick(LOCK_VIEW_KEYS)) } else { .None }
+    let moment: Option<u64> = match kind {
+        .ChangedRead => .Some(read_before[tape.pick(read_before.len())]),
+        .StuckBefore => .Some(0),
+        .EarlierHelper => match tape.pick(3) {
+            0 => .Some(LOCK_VIEW_UNREAD),
+            1 => .Some(0),
+            _ => .None,
+        },
+        .Quiet | .UnknownEnd => if tape.bool() { .Some(LOCK_VIEW_UNREAD) } else { .None },
+    }
+    let has_renewer = match kind {
+        .ChangedRead => tape.pick(16) == 15,
+        .EarlierHelper | .StuckBefore => true,
+        .Quiet | .UnknownEnd => tape.bool(),
+    }
+    let pause_ms = tape.pick(12)
+    let patience_ms: u64 = if kind is .UnknownEnd && tape.pick(5) == 4 { 0 } else { 10_000 }
+    let faults: Vec<storage.SimCommitFault> = []
+    if kind is .UnknownEnd {
+        for _ in 0..1 + tape.pick(3) { faults.push(lock_view_draw_fault(mut tape)) }
+    }
+    let is_noisy = tape.pick(3) == 2
+    let noise: Vec<LockViewNoise> = []
+    for _ in 0..tape.pick(4) {
+        let pause = tape.pick(8)
+        let key = if is_noisy { tape.pick(LOCK_VIEW_KEYS) } else { LOCK_VIEW_UNREAD }
+        noise.push(LockViewNoise { pause_ms: pause, key })
+    }
+    let schedule = tape.draw<u64>()
+    LockViewCase {
+        kind, shift, writes, has_renewer, read_before, pending, moment, pause_ms, patience_ms, faults, noise, schedule,
+    }
+}
+
+priv fn lock_view_plan(c: LockViewCase) -> storage.SimPlan {
+    let faults: Vec<storage.SimFault> = []
+    for at in 0..c.faults.len() { faults.push(.FailedCommit { server: 0, commit: at, how: c.faults[at] }) }
+    if c.kind is .EarlierHelper {
+        let operation = LOCK_VIEW_FIRST_HELPER_COMMIT
+        faults.push(.SlowAnswer { server: LOCK_VIEW_RENEWER, operation, by_ns: LOCK_VIEW_SLOW_NS })
+    }
+    storage.SimPlan { faults }
+}
+
+priv fn lock_view_settings(due_ms: u64) -> Settings {
+    Settings { renew_after_ms: due_ms, helper_timeout_ms: LOCK_VIEW_HELPER_MS, ..Settings {} }
+}
+
+priv fn lock_view_await_helper(cell: std.sync.Shared<std.sync.Mutex<TxnCell>>) needs { std.sys.Clock } {
+    let before = cell.with_mutex { mut held => held.snapshot.helpers }
+    for _ in 0..LOCK_VIEW_MOST_LOOKS {
+        if cell.with_mutex({ mut held => held.snapshot.is_renewing && held.snapshot.helpers > before }) { break }
+        live_sleep(1)
+    }
+}
+
+priv fn lock_view_await_stuck(cell: std.sync.Shared<std.sync.Mutex<TxnCell>>) needs { std.sys.Clock } {
+    for _ in 0..LOCK_VIEW_MOST_LOOKS {
+        if cell.with_mutex({ mut held => held.snapshot.is_stuck }) { break }
+        live_sleep(1)
+    }
+}
+
+priv fn lock_view_session(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<LockViewLog>>,
+    renewals: Renewals,
+    c: LockViewCase,
+) needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let out = LockViewOutcome {}
+    let t = ActiveTxn.begin(renewals, lock_view_settings(LOCK_VIEW_DUE_MS))
+    let cell = t.cell.share()
+    defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+    for key in c.read_before { let _ = lock_view_read(mut t, key, mut out) }
+    let pending: Option<u64> = if c.pending is .Some(key) {
+        (try t.start_get(lock_view_key(key), .Latest)).ok()
+    } else {
+        .None
+    }
+    let savepoint = t.savepoint()
+    if c.writes { let _ = live_write_code(mut t, "w") }
+    live_sleep(c.pause_ms.to_i64())
+    if c.kind is .EarlierHelper { lock_view_await_helper(cell) }
+    if c.moment is .Some(key) {
+        provide { storage.SimKvStore(world, LOCK_VIEW_OTHER) } { lock_view_put(log, key) }
+    }
+    if c.kind is .StuckBefore { lock_view_await_stuck(cell) }
+    let (is_out, is_stuck) = cell.with_mutex { mut held => (held.snapshot.is_renewing, held.snapshot.is_stuck) }
+    out.was_out = is_out
+    out.was_stuck = is_stuck
+    let (floor, before) = log.with_mutex { mut held => (lock_view_newest(held.puts), held.sent.len()) }
+    out.floor = floor
+    t.set_patience(c.patience_ms)
+    out.told = lock_view_call(mut t, c.shift)
+    t.set_patience(Settings {}.patience_ms)
+    out.sent = log.with_mutex { mut held => held.sent.slice(before, held.sent.len()) }
+    if pending is .Some(tag) {
+        let code = lock_view_take(mut t, tag, c.pending ?? 0, mut out)
+        out.after.push(code)
+    }
+    for key in 0..LOCK_VIEW_KEYS {
+        let code = lock_view_read(mut t, key, mut out)
+        out.after.push(code)
+    }
+    if out.told != "fine" {
+        t.rollback_to(savepoint)
+        for key in 0..LOCK_VIEW_KEYS {
+            let code = lock_view_read(mut t, key, mut out)
+            out.after.push(code)
+        }
+    }
+    out.end = live_end(move t)
+    log.with_mutex { mut held =>
+        held.outcome = out.clone()
+        held.is_over = true
+    }
+}
+
+priv fn lock_view_writer(log: std.sync.Shared<std.sync.Mutex<LockViewLog>>, c: LockViewCase)
+    needs { storage.KvStore, std.sys.Clock }
+{
+    for noise in c.noise {
+        live_sleep(noise.pause_ms.to_i64())
+        lock_view_put(log, noise.key)
+    }
+}
+
+priv fn lock_view_renewer(log: std.sync.Shared<std.sync.Mutex<LockViewLog>>, renewals: Renewals, c: LockViewCase)
+    needs { storage.KvStore, std.sys.Clock, std.tasks.Tasks }
+{
+    if !c.has_renewer { return }
+    let due_ms = if c.kind is .EarlierHelper { LOCK_VIEW_DUE_AFTER_READS_MS } else { LOCK_VIEW_DUE_MS }
+    let settings = lock_view_settings(due_ms)
+    for _ in 0..LOCK_VIEW_MOST_ROUNDS {
+        if log.with_mutex({ mut held => held.is_over }) { break }
+        let _ = renewals.renew_due(settings)
+        live_sleep(LOCK_VIEW_RENEWER_MS)
+    }
+}
+
+priv fn lock_view_act(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    log: std.sync.Shared<std.sync.Mutex<LockViewLog>>,
+    renewals: Renewals,
+    c: LockViewCase,
+    actor: u64,
+) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    if actor == 0 {
+        provide { storage.SimKvStore(world, 0) } {
+            provide { LockViewSent(log), LiveRandom } { lock_view_session(world, log, renewals, c) }
+        }
+    } else if actor == 1 {
+        provide { storage.SimKvStore(world, LOCK_VIEW_OTHER) } { lock_view_writer(log, c) }
+    } else {
+        provide { storage.SimKvStore(world, LOCK_VIEW_RENEWER) } { lock_view_renewer(log, renewals, c) }
+    }
+    true
+}
+
+priv fn lock_view_run(c: LockViewCase) -> (LockViewOutcome, Vec<LockViewPut>)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    std.tasks.fiber_seed(c.schedule)
+    let limits = storage.SimLimits { request_ns: 1_000_000, answer_ns: 1_000_000, idle_batch_ns: 1_000_000 }
+    let world = storage.sim_world(limits, lock_view_plan(c))
+    defer std.sync.Shared.release_mutex(move world)
+    let log = std.sync.Shared.new_mutex<LockViewLog>(LockViewLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { storage.SimKvStore(world, LOCK_VIEW_LOADER) } {
+        for key in 0..LOCK_VIEW_KEYS { lock_view_put(log, key) }
+    }
+    let _ = std.tasks.for_n_bounded(3, 3, |actor: u64| -> bool { lock_view_act(world, log, renewals, c, actor) })
+    log.with_mutex { mut held => (held.outcome.clone(), held.puts.clone()) }
+}
+
+priv fn lock_view_written_at(puts: Vec<LockViewPut>, row: LockViewRow) -> i64 {
+    for one in puts {
+        if one.key == row.key && one.value == row.value { return one.version }
+    }
+    std.i64.MAX
+}
+
+priv fn lock_view_fits(puts: Vec<LockViewPut>, seen: Vec<LockViewRow>, floor: i64) -> bool {
+    let low = floor
+    let high = std.i64.MAX
+    for row in seen {
+        let written = lock_view_written_at(puts, row)
+        low = std.num.max(low, written)
+        for one in puts {
+            if one.key == row.key && one.version > written { high = std.num.min(high, one.version) }
+        }
+    }
+    low < high
+}
+
+priv fn lock_view_changed(puts: Vec<LockViewPut>, keys: Vec<u64>, since: i64) -> bool {
+    puts.any({ one => one.version > since && keys.contains(one.key) })
+}
+
+priv fn lock_view_judge(c: LockViewCase, o: LockViewOutcome, puts: Vec<LockViewPut>) -> str {
+    let loaded = lock_view_newest(puts.slice(0, LOCK_VIEW_KEYS))
+    let is_quiet = !lock_view_changed(puts, c.read_before, loaded) && c.patience_ms > 0
+    if is_quiet && o.told != "fine" { return "the call ended with ${o.told} although nothing that was read changed" }
+    let is_expected = o.told == "fine" || o.told == "40001" || o.told == "58030" && c.patience_ms == 0
+    if !is_expected { return "the call ended with ${o.told}" }
+    let is_lost = o.told == "40001" || o.told != "fine" && c.shift is .Taken
+    if is_lost {
+        if o.after.any({ code => code != "40001" }) || o.end != "40001" {
+            return "after the failed call the reads ended with ${o.after} and the commit with ${o.end}"
+        }
+        return ""
+    }
+    let has_own = o.sent.any({ result => result is .Committed(_) })
+    let is_fresh = o.told == "fine" && (c.shift is .Taken || has_own)
+    let floor: i64 = if is_fresh { o.floor } else { 0 }
+    if !lock_view_fits(puts, o.seen, floor) { return "the reads show no single state from version ${floor} on" }
+    let since = if is_fresh { floor } else { loaded }
+    let may_fail = lock_view_changed(puts, o.asked, since)
+    if o.after.any({ code => code != "fine" && !(code == "40001" && may_fail) }) {
+        return "the reads after the call ended with ${o.after}"
+    }
+    ""
+}
+
+priv fn lock_view_reach(mut reached: verify.ReachTracker, c: LockViewCase, o: LockViewOutcome) {
+    let has_own = o.sent.any({ result => result is .Committed(_) })
+    let has_refused = o.sent.contains(.Refused)
+    match c.kind {
+        .Quiet => { let _ = reached.sometimes(LOCK_VIEW_OWN, o.told == "fine" && has_own) },
+        .ChangedRead => {
+            let _ = reached.sometimes(LOCK_VIEW_REFUSED_READER, !c.writes && has_refused)
+            let _ = reached.sometimes(LOCK_VIEW_REFUSED_WRITER, c.writes && has_refused)
+        },
+        .EarlierHelper => { let _ = reached.sometimes(LOCK_VIEW_EARLIER, o.was_out) },
+        .UnknownEnd => {
+            let _ = reached.sometimes(LOCK_VIEW_ASKED_AGAIN, o.sent.len() > 1 && o.sent[0] is .Unknown)
+        },
+        .StuckBefore => { let _ = reached.sometimes(LOCK_VIEW_STUCK, o.was_stuck) },
+    }
+}
+
+priv fn lock_view_property(kind: LockViewKind, seed: u64) needs { std.test.Asserts } {
+    let reached = verify.ReachTracker.new()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        std.test.assert_msg(simulated_has_fibers(), "without fibers no helper overlaps the call, and this proves nothing")
+        verify.property(name: "views after a lock", seed: seed, trials: LOCK_VIEW_TRIALS) { mut tape =>
+            let c = lock_view_draw(mut tape, kind)
+            let (outcome, puts) = lock_view_run(c)
+            lock_view_reach(mut reached, c, outcome)
+            let problem = lock_view_judge(c, outcome, puts)
+            if problem != "" {
+                tape.show("problem", problem)
+                tape.show("case", c)
+                tape.show("outcome", outcome)
+                tape.show("puts", puts)
+            }
+            problem == ""
+        }
+    }
+    reached.assert_all()
+}
+
+@tag("simulation")
+test "after a lock a transaction whose reads are unchanged goes on and sees all that was committed before" {
+    lock_view_property(.Quiet, LOCK_VIEW_QUIET_SEED)
+}
+
+@tag("simulation")
+test "after a lock over a changed read the helper is refused, and only a reader of a reduced lock goes on" {
+    lock_view_property(.ChangedRead, LOCK_VIEW_CHANGED_READ_SEED)
+}
+
+@tag("simulation")
+test "after a lock the end of a helper that was already on its way does not count" {
+    lock_view_property(.EarlierHelper, LOCK_VIEW_EARLIER_HELPER_SEED)
+}
+
+@tag("simulation")
+test "after a lock a helper whose end is unknown is asked again while the patience lasts" {
+    lock_view_property(.UnknownEnd, LOCK_VIEW_UNKNOWN_END_SEED)
+}
+
+@tag("simulation")
+test "after a lock a snapshot that was already stuck loses the transaction, unless a reader reduced its lock" {
+    lock_view_property(.StuckBefore, LOCK_VIEW_STUCK_BEFORE_SEED)
+}
+
+test "a lock in a transaction without a view sends nothing and does not begin the view" {
+    for shift in [LockShift.Taken, LockShift.Reduced] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            std.test.assert_eq_str("$shift", lock_view_call(mut t, shift), "fine")
+            std.test.assert_eq_str("$shift: events", live_events(world), "")
+            live_put("a", "1")?
+            assert live_get(mut t, "a")? == .Some(b"1")
+            t.roll_back()
+        }
+    }
+}
+
+test "the end of an earlier helper does not count, because what was committed since must be seen" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let _ = live_get(mut t, "a")?
+        let cell = t.cell.share()
+        defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+        let started = cell.with_mutex { mut held => cell_starts_renewal(mut held) }
+        assert started is .Some(_)
+        let .Some(StartedRenewal { helper, reads }) = started else { fail Error.Cancelled }
+        let earlier = HelperResult.from_commit(send_helper_commit(helper, reads, 1_000)?)
+        live_put("b", "2")?
+        provide { LockViewEnds(cell, helper.id, earlier) } {
+            std.test.assert_eq_str("the call", lock_view_call(mut t, .Taken), "fine")
+        }
+        assert live_get(mut t, "b")? == .Some(b"2")
+        t.roll_back()
+    }
+}
+
+test "a helper that starts at any moment of the call is not taken for the call's own" {
+    for at in 1..=LOCK_VIEW_MOMENTS {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let log = std.sync.Shared.new_mutex<LockViewLog>(LockViewLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        let looks = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move looks)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LockViewSent(log) } {
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let _ = live_get(mut t, "a")?
+            let cell = t.cell.share()
+            defer std.sync.Shared.release_mutex<TxnCell>(move cell)
+            provide { LockViewSneaks(cell, at, looks) } {
+                std.test.assert_eq_str("a helper at moment $at", lock_view_call(mut t, .Taken), "fine")
+            }
+            let sent = log.with_mutex { mut held => held.sent.clone() }
+            std.test.assert_eq_str("moment $at: the helpers of the call", "${sent.len()}", "1")
+            assert sent[0] is .Committed(_)
+            t.roll_back()
+        }
+    }
+}
+
+test "an interrupted wait after a lock ends with 57014, and loses the transaction only if the lock was taken" {
+    let cases: Vec<(LockShift, str)> = [(.Taken, "40001"), (.Reduced, "fine")]
+    for (shift, wanted) in cases {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let interrupts = storage.Interrupts.new()
+        defer storage.Interrupts.release(move interrupts)
+        provide {
+            std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), storage.Interruptible(interrupts, LIVE_JOB),
+        } {
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let _ = live_get(mut t, "a")?
+            let started = t.cell.with_mutex { mut held => cell_starts_renewal(mut held) }
+            assert started is .Some(_)
+            let began = live_interrupt_in(interrupts, 100)
+            std.test.assert_eq_str("$shift", lock_view_call(mut t, shift), "57014")
+            live_expect_end_after("$shift", began, 100)
+            interrupts.enter(LIVE_JOB)
+            std.test.assert_eq_str("$shift: a read", live_get_code(mut t, "b"), wanted)
+            t.roll_back()
+        }
+    }
+}
+
+test "an unknown end is asked again until the patience is over, and then only a taken lock loses the transaction" {
+    let cases: Vec<(LockShift, u64)> = [(.Taken, 0), (.Taken, 100), (.Reduced, 0), (.Reduced, 100)]
+    for (shift, patience_ms) in cases {
+        let faults: Vec<storage.SimFault> = []
+        for commit in 0..LOCK_VIEW_UNKNOWNS {
+            faults.push(.FailedCommit { server: 0, commit, how: .UnknownAndLost })
+        }
+        let world = live_world(faults)
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let log = std.sync.Shared.new_mutex<LockViewLog>(LockViewLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LockViewSent(log) } {
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let _ = live_get(mut t, "a")?
+            t.set_patience(patience_ms)
+            let began = std.sys.Clock.now()
+            std.test.assert_eq_str("$shift with $patience_ms ms", lock_view_call(mut t, shift), "58030")
+            assert std.sys.Clock.now() - began >= patience_ms * TXN_MILLISECOND
+            let sent = log.with_mutex { mut held => held.sent.len() }
+            std.test.assert_msg((sent == 1) == (patience_ms == 0), "$sent helpers in $patience_ms ms")
+            t.set_patience(Settings {}.patience_ms)
+            let read = if shift is .Taken { "40001" } else { "fine" }
+            let end = if shift is .Taken { "40001" } else { "nothing sent" }
+            std.test.assert_eq_str("$shift: a read", live_get_code(mut t, "b"), read)
+            std.test.assert_eq_str("$shift: the end", live_end(move t), end)
+        }
+    }
+}
+
+test "a refused helper after a reduced lock lets a reader read on, and a taken lock then loses it" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let log = std.sync.Shared.new_mutex<LockViewLog>(LockViewLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0), LockViewSent(log) } {
+        live_put("a", "1")?
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        assert live_get(mut t, "a")? == .Some(b"1")
+        live_put("a", "2")?
+        std.test.assert_eq_str("the refused call", lock_view_call(mut t, .Reduced), "fine")
+        let refused = log.with_mutex { mut held => held.sent.len() }
+        std.test.assert_eq_str("the call when stuck", lock_view_call(mut t, .Reduced), "fine")
+        assert log.with_mutex({ mut held => held.sent.len() }) == refused
+        assert live_get(mut t, "a")? == .Some(b"1")
+        std.test.assert_eq_str("a taken lock", lock_view_call(mut t, .Taken), "40001")
+        std.test.assert_eq_str("a read", live_get_code(mut t, "a"), "40001")
+        std.test.assert_eq_str("the end", live_end(move t), "40001")
+    }
+}
+
+test "a refused helper after a reduced lock loses a writer, and a lost transaction fails at once" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+        let t = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move t)
+        let _ = live_get(mut t, "a")?
+        live_write(mut t, "b", "1")?
+        live_put("a", "2")?
+        std.test.assert_eq_str("the refused call", lock_view_call(mut t, .Reduced), "40001")
+        std.test.assert_eq_str("the next call", lock_view_call(mut t, .Reduced), "40001")
+        std.test.assert_eq_str("the end", live_end(move t), "40001")
+    }
+}
+
+test "after its version has expired a taken lock loses a reader at once, a reduced one at its next read" {
+    for shift in [LockShift.Taken, LockShift.Reduced] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        provide { std.sys.Clock.Test, LiveRandom, storage.SimKvStore(world, 0) } {
+            let t = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move t)
+            let _ = live_get(mut t, "a")?
+            live_sleep(10_000)
+            live_put("elsewhere", "1")?
+            let wanted = if shift is .Taken { "40001" } else { "fine" }
+            std.test.assert_eq_str("$shift", lock_view_call(mut t, shift), wanted)
+            std.test.assert_eq_str("$shift: a read", live_get_code(mut t, "b"), "40001")
+            std.test.assert_eq_str("$shift: the end", live_end(move t), "40001")
+        }
+    }
+}

@@ -1,0 +1,480 @@
+namespace server
+
+priv const LOCKDRAW_SEED: u64 = 948_000
+priv const LOCKDRAW_TRIALS: u64 = 6
+priv const LOCKDRAW_EVENTS: u64 = 30
+priv const LOCKDRAW_LOCKS: u64 = 3
+priv const LOCKDRAW_SESSIONS: u64 = 4
+priv const LOCKDRAW_ROUNDS: u64 = 40
+priv const LOCKDRAW_PATIENCE: u64 = 2_000_000_000
+priv const LOCKDRAW_CALM_FOR: u64 = 15_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum LockdrawGoal { HeardFromWatch, HeardWithoutNews, ToldAgain, TakenBackMeanwhile, PastTheDead, ReleasedLate }
+
+priv struct LockdrawTelling {
+    client: u64
+    number: u64
+    end: txn.LockWaitEnd
+}
+
+priv struct LockdrawBoard {
+    told: Vec<LockdrawTelling> = []
+    awaited: Vec<(u64, u64)> = []
+    taken_back: Vec<(u64, u64)> = []
+    takes_back_after: Option<u64> = Option.None
+    changes: u64 = 0
+    problem: str = ""
+}
+
+priv struct LockdrawSession {
+    id: u64
+    held: Vec<u64> = []
+    awaited: Option<u64> = Option.None
+}
+
+priv struct LockdrawPlay {
+    sessions: Vec<LockdrawSession> = []
+    strangers: Vec<LockdrawSession> = []
+    are_strangers_dead: bool = false
+    last_id: u64 = 0
+    last_number: u64 = 0
+    story: Vec<str> = []
+}
+
+priv layer LockdrawTold(board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>): ClusterTold {
+    fn tell(move news: ClusterNews) {
+        if news is .LockWaitEnded { client, number, end } {
+            board.with_mutex { mut b =>
+                if b.taken_back.contains((client, number)) {
+                    b.problem = "session $client was told of wait $number, which it had taken back"
+                }
+                b.told.push(LockdrawTelling { client, number, end: end.clone() })
+            }
+        }
+    }
+}
+
+priv layer LockdrawStore(board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>, desk: LockDesk, loses_every: u64): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        let taken = board.with_mutex { mut b => b.take_one_back() }
+        if taken is .Some(wait) { desk.stop_awaiting(wait.0, wait.1) }
+        answer
+    }
+    fn wait_change(watcher: storage.Watcher, timeout_ms: u32) -> Option<storage.Change> {
+        let .Some(change) = storage.KvStore.wait_change(watcher, timeout_ms) else { return .None }
+        let is_lost = board.with_mutex { mut b =>
+            b.changes += 1
+            loses_every > 0 && b.changes % loses_every == 0
+        }
+        if is_lost { .None } else { .Some(change) }
+    }
+    ..
+}
+
+priv fn LockdrawBoard.take_one_back(mut b: LockdrawBoard) -> Option<(u64, u64)> {
+    let .Some(calls) = b.takes_back_after else { return .None }
+    if calls > 0 {
+        b.takes_back_after = .Some(calls - 1)
+        return .None
+    }
+    b.takes_back_after = .None
+    let wait = b.awaited.try_remove(0)
+    if wait is .Some(taken) { b.taken_back.push(taken) }
+    wait
+}
+
+priv fn LockdrawBoard.stop(mut b: LockdrawBoard, client: u64, number: u64) {
+    b.awaited.retain({ wait => wait != (client, number) })
+    b.taken_back.push((client, number))
+}
+
+priv fn lockdraw_enters(mut play: LockdrawPlay) -> LockdrawSession {
+    play.last_id += 1
+    LockdrawSession { id: play.last_id }
+}
+
+priv fn lockdraw_takes(
+    mut play: LockdrawPlay,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+    at: u64,
+    lock: u64,
+) needs { std.sys.Clock } fails { txn.Error } {
+    if play.sessions[at].awaited is .Some(_) || play.sessions[at].held.contains(lock) { return }
+    let id = play.sessions[at].id
+    let answer = locktask_takes(world, id, lock)?
+    play.story.push("session $id takes lock $lock: $answer")
+    match answer {
+        .Granted => play.sessions[at].held.push(lock),
+        .Waits(_) => {
+            play.last_number += 1
+            let number = play.last_number
+            play.sessions[at].awaited = .Some(lock)
+            board.with_mutex { mut b => b.awaited.push((id, number)) }
+            desk.await_lock(locktask_watch(id, lock, number, LOCKDRAW_PATIENCE))
+        },
+        _ => (),
+    }
+}
+
+priv fn lockdraw_lets_go(mut play: LockdrawPlay, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, at: u64)
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    let .Some(lock) = play.sessions[at].held.try_pop() else { return }
+    play.story.push("session ${play.sessions[at].id} lets go of lock $lock")
+    locktask_leaves(world, play.sessions[at].id, lock)?
+}
+
+priv fn lockdraw_ends(mut play: LockdrawPlay, board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>, desk: LockDesk, at: u64) {
+    let next = lockdraw_enters(mut play)
+    let ended = std.mem.replace(mut play.sessions[at], next)
+    play.story.push("session ${ended.id} ends")
+    let id = ended.id
+    let numbers = board.with_mutex { mut b =>
+        let own: Vec<u64> = []
+        for wait in b.awaited {
+            if wait.0 == id { own.push(wait.1) }
+        }
+        for number in own { b.stop(id, number) }
+        own
+    }
+    for number in numbers { desk.stop_awaiting(id, number) }
+    let left: Vec<txn.LeftLock> = []
+    for lock in ended.held { left.push(locktask_release(id, lock)) }
+    if ended.awaited is .Some(lock) { left.push(locktask_release(id, lock)) }
+    desk.finish_locks(left)
+}
+
+priv fn lockdraw_stranger_takes(mut play: LockdrawPlay, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, lock: u64)
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    if play.are_strangers_dead { return }
+    let id = LOCKTASK_STRANGER + play.strangers.len()
+    let answer = locktask_takes(world, id, lock)?
+    play.story.push("stranger $id takes lock $lock: $answer")
+    play.strangers.push(LockdrawSession { id, held: [lock] })
+}
+
+priv fn lockdraw_strangers_let_go(mut play: LockdrawPlay, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>)
+    needs { std.sys.Clock }
+    fails { txn.Error }
+{
+    if play.are_strangers_dead { return }
+    play.story.push("the strangers let go")
+    for stranger in play.strangers {
+        for lock in stranger.held { locktask_leaves(world, stranger.id, lock)? }
+    }
+    for stranger in mut play.strangers { stranger.held.clear() }
+}
+
+priv fn lockdraw_strangers_die(mut play: LockdrawPlay, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>)
+    needs { std.sys.Clock }
+    fails { storage.KvError }
+{
+    if play.are_strangers_dead { return }
+    play.story.push("the server of the strangers dies")
+    locktask_loses_record(world, LOCKTASK_THEIRS)?
+    play.are_strangers_dead = true
+}
+
+priv fn lockdraw_hears(
+    mut play: LockdrawPlay,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+) -> str {
+    let (told, awaited, problem) = board.with_mutex { mut b => (std.mem.take(mut b.told), b.awaited.clone(), b.problem.clone()) }
+    if problem != "" { return problem }
+    for telling in told {
+        let id = telling.client
+        let number = telling.number
+        let is_current = awaited.contains((id, number))
+        let .Some(at) = play.sessions.find_index({ session => session.id == id }) else { continue }
+        let .Some(lock) = play.sessions[at].awaited else { continue }
+        if !is_current { continue }
+        play.story.push("session $id hears ${telling.end} of wait $number")
+        match telling.end {
+            .Granted => {
+                if !locktask_owns(world, id, lock) { return "session $id was told that it has lock $lock, and the store does not say so" }
+                play.sessions[at].held.push(lock)
+            },
+            .Deadlock { .. } => {
+                if locktask_stands_in_line(world, id) { return "session $id was told of a circle and still stands in the line" }
+            },
+            .Lost => return "session $id was told that its place is lost",
+        }
+        play.sessions[at].awaited = .None
+        board.with_mutex { mut b => b.stop(id, number) }
+        desk.stop_awaiting(id, number)
+    }
+    ""
+}
+
+priv fn lockdraw_ends_the_taken_back(mut play: LockdrawPlay, board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>, desk: LockDesk) -> u64 {
+    let awaited = board.with_mutex { mut b => b.awaited.clone() }
+    let ended: u64 = 0
+    for at in 0..play.sessions.len() {
+        let id = play.sessions[at].id
+        if play.sessions[at].awaited is .None || awaited.any({ wait => wait.0 == id }) { continue }
+        lockdraw_ends(mut play, board, desk, at)
+        ended += 1
+    }
+    ended
+}
+
+priv fn lockdraw_told_of(board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>, id: u64) -> u64 {
+    board.with_mutex { mut b => b.told.count({ telling => telling.client == id }) }
+}
+
+priv fn lockdraw_opens(
+    mut play: LockdrawPlay,
+    mut task: StagedLockTask,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+    goal: LockdrawGoal,
+) -> bool
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, storage.KvError }
+{
+    let waiter = play.sessions[0].id
+    if goal is .ReleasedLate {
+        lockdraw_takes(mut play, world, board, desk, 0, 1)?
+        lockdraw_ends(mut play, board, desk, 0)
+        let _ = locktask_works(mut task, desk, SECOND)
+        let is_late = locktask_owns(world, waiter, 1)
+        let _ = locktask_works(mut task, desk, 8 * SECOND)
+        return is_late && !locktask_owns(world, waiter, 1)
+    }
+    if goal is .ToldAgain {
+        lockdraw_takes(mut play, world, board, desk, 0, 1)?
+        lockdraw_takes(mut play, world, board, desk, 1, 2)?
+        lockdraw_takes(mut play, world, board, desk, 0, 2)?
+        lockdraw_takes(mut play, world, board, desk, 1, 1)?
+        let other = play.sessions[1].id
+        let _ = locktask_works(mut task, desk, 10 * SECOND)
+        return lockdraw_told_of(board, waiter) + lockdraw_told_of(board, other) >= 2
+    }
+    lockdraw_stranger_takes(mut play, world, 1)?
+    lockdraw_takes(mut play, world, board, desk, 0, 1)?
+    let _ = locktask_works(mut task, desk, 300 * MILLISECOND)
+    match goal {
+        .HeardFromWatch => {
+            lockdraw_strangers_let_go(mut play, world)?
+            let _ = locktask_works(mut task, desk, SECOND)
+            lockdraw_told_of(board, waiter) > 0
+        },
+        .HeardWithoutNews => {
+            lockdraw_strangers_let_go(mut play, world)?
+            let _ = locktask_works(mut task, desk, 8 * SECOND)
+            lockdraw_told_of(board, waiter) > 0
+        },
+        .TakenBackMeanwhile => {
+            lockdraw_strangers_let_go(mut play, world)?
+            board.with_mutex { mut b => b.takes_back_after = .Some(0) }
+            let _ = locktask_works(mut task, desk, SECOND)
+            locktask_owns(world, waiter, 1) && lockdraw_ends_the_taken_back(mut play, board, desk) == 1
+        },
+        _ => {
+            lockdraw_strangers_die(mut play, world)?
+            let _ = locktask_works(mut task, desk, 8 * SECOND)
+            lockdraw_told_of(board, waiter) > 0
+        },
+    }
+}
+
+priv fn lockdraw_happens(
+    mut t: std.Tape,
+    mut play: LockdrawPlay,
+    mut task: StagedLockTask,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+) -> str
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, storage.KvError }
+{
+    let at = t.pick(play.sessions.len())
+    let lock = 1 + t.pick(LOCKDRAW_LOCKS)
+    match t.pick(16) {
+        0 | 1 | 2 | 3 => lockdraw_takes(mut play, world, board, desk, at, lock)?,
+        4 | 5 => lockdraw_lets_go(mut play, world, at)?,
+        6 => lockdraw_ends(mut play, board, desk, at),
+        7 => lockdraw_stranger_takes(mut play, world, lock)?,
+        8 => lockdraw_strangers_let_go(mut play, world)?,
+        9 => if t.pick(4) == 0 { lockdraw_strangers_die(mut play, world)? },
+        10 => {
+            let calls = t.pick(6)
+            board.with_mutex { mut b => b.takes_back_after = .Some(calls) }
+        },
+        11 | 12 => {
+            let time = (1 + t.pick(8)) * SECOND
+            let _ = locktask_works(mut task, desk, time)
+        },
+        _ => {
+            let time = (1 + t.pick(8)) * 100 * MILLISECOND
+            let _ = locktask_works(mut task, desk, time)
+        },
+    }
+    let _ = lockdraw_ends_the_taken_back(mut play, board, desk)
+    if t.pick(3) == 0 { "" } else { lockdraw_hears(mut play, world, board, desk) }
+}
+
+priv fn lockdraw_closes(
+    mut play: LockdrawPlay,
+    mut task: StagedLockTask,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+) -> str
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    board.with_mutex { mut b => b.takes_back_after = .None }
+    lockdraw_strangers_let_go(mut play, world)?
+    for _ in 0..LOCKDRAW_ROUNDS {
+        let _ = lockdraw_ends_the_taken_back(mut play, board, desk)
+        for at in 0..play.sessions.len() {
+            if play.sessions[at].awaited is .Some(_) { continue }
+            while !play.sessions[at].held.is_empty() { lockdraw_lets_go(mut play, world, at)? }
+        }
+        let turn = locktask_works(mut task, desk, 7 * SECOND)
+        let problem = lockdraw_hears(mut play, world, board, desk)
+        if problem != "" { return problem }
+        if turn is .Idle && !play.sessions.any({ session => session.awaited is .Some(_) || !session.held.is_empty() }) {
+            return lockdraw_leftovers(world)?
+        }
+    }
+    "a wait never ends, or a release never succeeds"
+}
+
+priv fn lockdraw_leftovers(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>) -> str needs { std.sys.Clock } fails { txn.Error } {
+    provide { storage.SimKvStore(world, LOCKTASK_SESSIONS) } {
+        let from: Option<Vec<u8>> = .None
+        loop {
+            from = txn.tidy_locks(from, txn.Settings {})?
+            if from is .None { break }
+        }
+    }
+    let rows = stored_rows(world)
+    let own = storage.server_key(LOCKTASK_OURS)
+    let theirs = storage.server_key(LOCKTASK_THEIRS)
+    for at in 0..rows.len() {
+        let is_record = std.bytes.eq(rows.key(at), own) || std.bytes.eq(rows.key(at), theirs)
+        if !is_record { return "an entry stays in the store: ${rows.key(at).to_vec()}" }
+    }
+    ""
+}
+
+priv fn draw_lockdraw_faults(mut t: std.Tape, goal: LockdrawGoal) -> Vec<storage.SimFault> {
+    let faults: Vec<storage.SimFault> = []
+    if goal is .ReleasedLate { faults.push(.Cut { server: 0, direction: .Requests, from_ns: 0, for_ns: 3 * SECOND }) }
+    for _ in 0..t.pick(3) {
+        let from_ns = LOCKDRAW_CALM_FOR + t.pick(30) * SECOND
+        let direction: storage.SimDirection = if t.bool() { .Requests } else { .Answers }
+        faults.push(.Cut { server: 0, direction, from_ns, for_ns: (1 + t.pick(5)) * SECOND })
+    }
+    for _ in 0..t.pick(5) {
+        let how: storage.SimCommitFault = match t.pick(4) {
+            0 => .Refused(1020),
+            1 => .UnknownButDone,
+            2 => .UnknownAndLost,
+            _ => .TimedOutAndLost,
+        }
+        faults.push(.FailedCommit { server: 0, commit: 4 + t.pick(12), how })
+    }
+    faults
+}
+
+priv fn lockdraw_plays(
+    mut t: std.Tape,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    board: std.sync.Shared<std.sync.Mutex<LockdrawBoard>>,
+    desk: LockDesk,
+    goal: LockdrawGoal,
+    mut is_reached: bool,
+) -> str
+    needs { storage.KvStore, ClusterTold, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, storage.KvError }
+{
+    let task = staged_lock_task(ClusterSizes { store_timeout_ms: 500, look_for_new_lock_waits_every: 200 * MILLISECOND, ..ClusterSizes {} })
+    defer release_lock_task(move task)
+    locktask_start(world)?
+    let play = LockdrawPlay {}
+    for _ in 0..LOCKDRAW_SESSIONS {
+        let session = lockdraw_enters(mut play)
+        play.sessions.push(session)
+    }
+    is_reached = lockdraw_opens(mut play, mut task, world, board, desk, goal)?
+    let problem = ""
+    for _ in 0..LOCKDRAW_EVENTS {
+        if problem == "" { problem = lockdraw_happens(mut t, mut play, mut task, world, board, desk)? }
+    }
+    if problem == "" { problem = lockdraw_closes(mut play, mut task, world, board, desk)? }
+    if problem == "" { "" } else { "$problem\n${std.text.join(play.story, "\n")}" }
+}
+
+priv fn lockdraw_trial(mut t: std.Tape, goal: LockdrawGoal, mut is_reached: bool) -> str
+    needs { std.sys.Clock }
+    fails { txn.Error, storage.KvError }
+{
+    let world = cluster_world(draw_lockdraw_faults(mut t, goal))
+    defer storage.release_sim_world(move world)
+    let board = std.sync.Shared.new_mutex<LockdrawBoard>(LockdrawBoard {})
+    defer std.sync.Shared.release_mutex(move board)
+    let desk = LockDesk.new()
+    defer LockDesk.release(move desk)
+    let loses_every: u64 = match goal {
+        .HeardWithoutNews => 1,
+        .HeardFromWatch | .TakenBackMeanwhile => 0,
+        _ => t.pick(4),
+    }
+    let chances = t.pick(1_000_000)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(chances) } {
+        provide { LockdrawStore(board, desk, loses_every), LockdrawTold(board) } {
+            lockdraw_plays(mut t, world, board, desk, goal, mut is_reached)?
+        }
+    }
+}
+
+priv fn lockdraw_name(goal: LockdrawGoal) -> str {
+    match goal {
+        .HeardFromWatch => "a session was told of its lock because the task watched it",
+        .HeardWithoutNews => "a session was told of its lock although the news was lost",
+        .ToldAgain => "a session was told of a circle again",
+        .TakenBackMeanwhile => "a wait was taken back while the task looked at it",
+        .PastTheDead => "a session got a lock that a dead server held",
+        .ReleasedLate => "a release succeeded after it had failed",
+    }
+}
+
+@tag("simulation")
+test "waits, news, faults and time in any order: every end is told, nothing is told of a wait taken back, and no entry is left" {
+    let tracker = verify.ReachTracker.new()
+    let goals: Vec<LockdrawGoal> = [
+        .HeardFromWatch, .HeardWithoutNews, .ToldAgain, .TakenBackMeanwhile, .PastTheDead, .ReleasedLate,
+    ]
+    for at in 0..goals.len() {
+        let goal = goals[at]
+        verify.property(name: "the lock task", seed: LOCKDRAW_SEED + at, trials: LOCKDRAW_TRIALS, shrink_replays: 0) { mut t =>
+            let is_reached = false
+            let problem = provide { std.sys.Clock.Test } {
+                lockdraw_trial(mut t, goal, mut is_reached) ?? "a call of the trial itself failed"
+            }
+            let _ = tracker.sometimes(lockdraw_name(goal), is_reached)
+            if problem != "" {
+                t.show("goal", goal)
+                t.show("problem", problem)
+            }
+            problem == ""
+        }
+    }
+    tracker.assert_all()
+}

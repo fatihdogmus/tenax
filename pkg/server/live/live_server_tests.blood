@@ -367,7 +367,7 @@ test "more statement tasks than Blood has threads are refused before anything li
                         std.sys.IoError { path, .. } => path,
                     }
                 }
-                std.test.assert_msg(refused.starts_with("1000001 statement tasks need 1000016 threads"), refused)
+                std.test.assert_msg(refused.starts_with("1000001 statement tasks need 1000017 threads"), refused)
                 assert ports.len() == 0
             }
         }
@@ -527,6 +527,119 @@ test "a server whose cluster never answers refuses with 57P03 and ends at the fi
                     let written = std.sys.Stdio.Capture.stderr_text()?
                     std.test.assert_msg(written.contains("\"server\":null,\"reason\":\"starting\""), written)
                     assert !written.contains("\"event\":\"ready\"")
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LastLock {
+    releasing: Option<u64> = .None
+    removing: Option<u64> = .None
+    refused: u64 = 0
+    has_ended: bool = false
+    looks_after_end: u64 = 0
+    is_number_gone: bool = false
+    is_lock_left: bool = false
+}
+
+priv fn LastLock.note_clear(mut s: LastLock, transaction: u64, key: [u8]) {
+    if std.bytes.starts_with(key, storage.all_locks_span().begin) { s.releasing = .Some(transaction) }
+    if std.bytes.eq(key, storage.server_key(1)) { s.removing = .Some(transaction) }
+}
+
+priv fn LastLock.refuses(mut s: LastLock, transaction: u64) -> bool {
+    let has_kept_number = s.refused >= 2 && s.looks_after_end >= 3
+    if s.releasing != .Some(transaction) || s.is_number_gone || has_kept_number { return false }
+    s.refused += 1
+    true
+}
+
+priv fn has_lock_entries(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>) -> bool {
+    let rows = stored_rows(world)
+    let prefix = storage.all_locks_span().begin
+    for at in 0..rows.len() {
+        if std.bytes.starts_with(rows.key(at), prefix) { return true }
+    }
+    false
+}
+
+priv layer RefusesLastLock(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    seen: std.sync.Shared<std.sync.Mutex<LastLock>>,
+): storage.KvStore needs { storage.KvStore } {
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        seen.with_mutex { mut s => s.note_clear(tx.id, key) }
+        storage.KvStore.clear(tx, key)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let done = storage.KvStore.commit(move tx)?
+        if seen.with_mutex({ mut s => s.removing == .Some(id) }) {
+            let is_left = has_lock_entries(world)
+            seen.with_mutex { mut s =>
+                s.is_number_gone = true
+                s.is_lock_left = is_left
+            }
+        }
+        done
+    }
+    fn commit_unless(move tx: storage.Transaction, interrupts: storage.Interrupts, key: u64) -> Option<storage.Commit>
+        fails { storage.CommitError }
+    {
+        let id = tx.id
+        if seen.with_mutex({ mut s => s.refuses(id) }) {
+            storage.KvStore.cancel(move tx)
+            fail storage.CommitError { error: storage.KvError { code: 4_000 }, conflicts: [] }
+        }
+        storage.KvStore.commit_unless(move tx, interrupts, key)?
+    }
+    fn wait_change(watcher: storage.Watcher, timeout_ms: u32) -> Option<storage.Change> {
+        seen.with_mutex { mut s => if s.has_ended { s.looks_after_end += 1 } }
+        storage.KvStore.wait_change(watcher, timeout_ms)
+    }
+    ..
+}
+
+priv layer SeesLastLine(seen: std.sync.Shared<std.sync.Mutex<LastLock>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let is_last = std.text.from_utf8_lossy(bytes).contains("\"event\":\"stopped\"")
+        if is_last { seen.with_mutex { mut s => s.has_ended = true } }
+    }
+    ..
+}
+
+test "a server that ends keeps its number until the lock task has given up the last lock" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty, std.sys.Stdio.Null, std.tasks.PoolTasks, Directory.Listed } {
+            provide { parser_ffi.OsCalls.Real, parser_ffi.OsLib, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+                let ports = std.sync.Channel.unbounded<u16>()
+                defer std.sync.Channel.release(move ports)
+                let stops = std.sync.Channel.unbounded<std.sys.Signal>()
+                defer std.sync.Channel.release(move stops)
+                let world = live_cluster_world()
+                defer std.sync.Shared.release_mutex(move world)
+                let seen = std.sync.Shared.new_mutex<LastLock>(LastLock {})
+                defer std.sync.Shared.release_mutex(move seen)
+                let start = live_start(2)
+                start.cluster.numbers = 1
+                start.cluster.give_up_for = 60 * SECOND
+                start.cluster.release_locks_again_every = 20 * MILLISECOND
+                scope {
+                    let client = fork { visit(["SELECT pg_advisory_lock(4294967307)"], ports, stops) }
+                    let ending = provide { storage.SimKvStore(world, 0) } {
+                        provide { RefusesLastLock(world, seen), SeesLastLine(seen) } {
+                            provide { PortsTold(ports), StopsFrom(stops), types.Zones.Drawn } { try serve_live(move start, small_boot()) }
+                        }
+                    }
+                    let visited = client.join_ok()
+                    let story = seen.with_mutex { mut s => s }
+                    std.test.assert_msg(visited.heard.ends_with(" / columns | row | SELECT 1 | ready I"), visited.heard)
+                    std.test.assert_msg(!story.is_lock_left, "the number was given up while an entry of a lock was still there")
+                    std.test.assert_msg(story.is_number_gone, "the number was never given up")
+                    std.test.assert_msg(story.refused >= 2, "the release was refused ${story.refused} times")
+                    std.test.assert_eq("ending", ending.ok(), .Some(Ending.Finished))
                 }
             }
         }

@@ -1,0 +1,607 @@
+namespace server
+
+priv const CONSIM_STORE_TIMEOUT_MS: u32 = 2_000
+priv const CONSIM_HELPER_TIMEOUT_MS: u32 = 500
+priv const CONSIM_PATIENCE_MS: u64 = 1_000
+priv const CONSIM_RENEW_AFTER_MS: u64 = 60
+priv const CONSIM_IDLE_MS: i64 = 70
+priv const CONSIM_SETTLE_S: i64 = 10
+
+priv const CONSIM_CHK_TABLE: str =
+    "CREATE TABLE chk (id int4 PRIMARY KEY, a int4 NOT NULL, b int4 NOT NULL, CONSTRAINT chk_sum CHECK (a + b <= 10))"
+
+@derive(Copy, Eq, Show)
+priv enum ConMistake {
+    NoMistake
+    NoChildrenWrite
+    NoReferenceRead
+    NoCheckRead
+    ReadsParent
+    ReadsChildren
+    RolledBackRuns
+    DueForgotten
+}
+
+priv fn consim_deferred_mistake(mistake: ConMistake) -> executor.DeferredMistake {
+    match mistake {
+        .RolledBackRuns => .RolledBackRuns,
+        .DueForgotten => .DueForgotten,
+        _ => .None,
+    }
+}
+
+priv fn consim_deferral(keys: ConKeys) -> str {
+    match keys {
+        .NotDeferrable => "",
+        .InitiallyDeferred => " DEFERRABLE INITIALLY DEFERRED",
+        .Deferrable => " DEFERRABLE",
+    }
+}
+
+priv fn consim_kid_table(keys: ConKeys) -> str {
+    let (on_pid, on_pcode) = match keys {
+        .NotDeferrable => ("CASCADE", "SET NULL"),
+        .InitiallyDeferred => ("NO ACTION", "SET NULL"),
+        .Deferrable => ("CASCADE", "NO ACTION"),
+    }
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE kid (id int4 PRIMARY KEY, pid int4 REFERENCES p (id) ON DELETE $on_pid ON UPDATE CASCADE$deferral, pcode int4 REFERENCES p (code) ON DELETE $on_pcode ON UPDATE CASCADE$deferral)"
+}
+
+priv fn consim_ward_table(keys: ConKeys) -> str {
+    let on_pcode = if keys is .InitiallyDeferred { "NO ACTION" } else { "RESTRICT" }
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE ward (id int4 PRIMARY KEY, pid int4 DEFAULT 1 REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET NULL$deferral, pcode int4 REFERENCES p (code) ON DELETE $on_pcode ON UPDATE NO ACTION$deferral)"
+}
+
+priv fn consim_node_table(keys: ConKeys) -> str {
+    let deferral = consim_deferral(keys)
+    "CREATE TABLE node (id int4 PRIMARY KEY, up int4 REFERENCES node (id) ON DELETE CASCADE ON UPDATE NO ACTION$deferral)"
+}
+
+@derive(Copy)
+priv struct ConOids {
+    database: u32
+    kid: u32
+    chk: u32
+    keys: ConKeys
+}
+
+@derive(Copy)
+priv struct ConSimSent {
+    server: u64
+    transaction: u64
+    block: u64
+}
+
+@derive(Copy)
+priv struct ConSimFailed {
+    server: u64
+    transaction: u64
+    code: i32
+}
+
+priv struct ConSimLog {
+    current: u64 = 0
+    sent: Vec<ConSimSent> = []
+    failed: Vec<ConSimFailed> = []
+}
+
+priv layer ConSimRecording(server: u64, log: std.sync.Shared<std.sync.Mutex<ConSimLog>>): storage.KvStore needs { storage.KvStore } {
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        let is_marker = key.len() > 6 && std.bytes.eq(key[0..6], b"sys\0m\0") && std.bytes.eq(value, b"\x01")
+        if is_marker {
+            log.with_mutex { mut held =>
+                let block = held.current
+                held.sent.push(ConSimSent { server, transaction: tx.id, block })
+            }
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let transaction = tx.id
+        match (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => commit,
+            .Err(failed) => {
+                let code = failed.error.code
+                log.with_mutex { mut held => held.failed.push(ConSimFailed { server, transaction, code }) }
+                fail failed
+            },
+        }
+    }
+    ..
+}
+
+priv fn consim_in_key_space(key: [u8], name: u8) -> bool {
+    key.len() > 11 && key[0] == 1 && key[5] == name && key[6] == 0
+}
+
+priv fn consim_row_prefix(database: u32, table: u32) -> Vec<u8> {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, storage.RowPlace.Table { database, table })
+    prefix
+}
+
+priv fn consim_row_of_reference_key(key: [u8]) -> Vec<u8> {
+    let row: Vec<u8> = key[0..5].to_vec()
+    row.push('t')
+    row.push(0)
+    row.push_bytes(key[7..11])
+    row.push_u32_be(storage.ROWS_INDEX)
+    row.push_bytes(key[15..])
+    row
+}
+
+priv layer ConSimMistaken(mistake: ConMistake, oids: ConOids): storage.KvStore needs { storage.KvStore } {
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        let is_children = consim_in_key_space(begin, 'k')
+        let is_reference = consim_in_key_space(begin, 'r')
+        if mistake is .NoChildrenWrite && access is .Write && is_children { return }
+        if mistake is .NoReferenceRead && access is .Read && is_reference { return }
+        if mistake is .NoCheckRead && access is .Read {
+            let checked = consim_row_prefix(oids.database, oids.chk)
+            if begin.len() >= checked.len() && std.bytes.eq(begin[0..checked.len()], checked) { return }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+        if mistake is .ReadsParent && access is .Read && is_reference {
+            let row = storage.prefix_span(consim_row_of_reference_key(begin))
+            storage.KvStore.add_conflict(tx, .Read, row.begin, row.end)
+        }
+        if mistake is .ReadsChildren && access is .Read && is_children {
+            let children = storage.prefix_span(consim_row_prefix(oids.database, oids.kid))
+            storage.KvStore.add_conflict(tx, .Read, children.begin, children.end)
+        }
+    }
+    ..
+}
+
+priv layer ConSimAt(version: Option<i64>): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let at = if version is .Some(_) { version } else { options.at }
+        storage.KvStore.begin(storage.Begin { at, ..options.clone() })?
+    }
+    ..
+}
+
+priv fn consim_settings() -> txn.Settings {
+    txn.Settings {
+        renew_after_ms: CONSIM_RENEW_AFTER_MS,
+        helper_timeout_ms: CONSIM_HELPER_TIMEOUT_MS,
+        store_timeout_ms: CONSIM_STORE_TIMEOUT_MS,
+        patience_ms: CONSIM_PATIENCE_MS,
+        ..txn.Settings {}
+    }
+}
+
+priv layer ConSimSizes(mistake: ConMistake): Databases needs { Databases } {
+    fn statement_sizes() -> StatementSizes {
+        StatementSizes {
+            transactions: consim_settings(),
+            deferred_mistake: consim_deferred_mistake(mistake),
+            ..StatementSizes {}
+        }
+    }
+    ..
+}
+
+priv struct ConStage {
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>
+    holder: std.sync.Shared<std.sync.Mutex<SeqSimServerSet>>
+    log: std.sync.Shared<std.sync.Mutex<ConSimLog>>
+    facts: std.sync.Shared<catalog.BuiltIns>
+    oids: ConOids
+    mistake: ConMistake
+    servers: u64
+}
+
+priv fn consim_open_servers(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    database: u32,
+    count: u64,
+) -> SeqSimServerSet
+    needs { std.sys.Clock }
+    fails { catalog.Error }
+{
+    let set = SeqSimServerSet { database, caches: [], transactions: [], oids: [] }
+    errdefer seqsim_release_servers(move set)
+    for at in 0..count {
+        provide { storage.SimKvStore(world, at) } {
+            set.caches.push(catalog.Cache.open(database, catalog.Settings {})?)
+        }
+        set.transactions.push(OpenTransactions.new(consim_settings()))
+        set.oids.push(catalog.OidSource.new())
+    }
+    set
+}
+
+priv fn consim_stage(
+    prepared: PreparedDatabase,
+    oids: ConOids,
+    mistake: ConMistake,
+    plan: storage.SimPlan,
+    servers: u64,
+) -> ConStage
+    needs { std.sys.Clock }
+    fails { catalog.Error }
+{
+    let world = prepared.trial_world(plan)
+    errdefer std.sync.Shared.release_mutex(move world)
+    let set = consim_open_servers(world, prepared.database, servers + 1)?
+    ConStage {
+        world,
+        holder: std.sync.Shared.new_mutex<SeqSimServerSet>(move set),
+        log: std.sync.Shared.new_mutex<ConSimLog>(ConSimLog {}),
+        facts: prepared.shared_facts(),
+        oids,
+        mistake,
+        servers,
+    }
+}
+
+priv fn consim_release(move stage: ConStage) {
+    let ConStage { world, holder, log, facts, .. } = move stage
+    std.sync.Shared.release_mutex_with<SeqSimServerSet>(move holder) { move left => seqsim_release_servers(move left) }
+    std.sync.Shared.release_mutex<ConSimLog>(move log)
+    release_facts(move facts)
+    std.sync.Shared.release_mutex(move world)
+}
+
+priv struct ConSession {
+    server: u64
+    block: Option<u64> = .None
+    failed: bool = false
+    ran: bool = false
+    renewed: bool = false
+    marks: Vec<u64> = []
+}
+
+priv struct ConRun {
+    history: ConHistory
+    sessions: Vec<ConSession>
+    clients: Vec<Client>
+    reader: Client
+    seen: u64 = 0
+    marks_made: u64 = 0
+    renewed_then_ran: bool = false
+    trace: Vec<str> = []
+}
+
+priv fn consim_start(stage: ConStage, sessions_n: u64, faulted: bool) -> ConRun fails { wire.Report } {
+    let sessions: Vec<ConSession> = []
+    let clients: Vec<Client> = []
+    for who in 0..sessions_n {
+        sessions.push(ConSession { server: who % stage.servers })
+        clients.push(select_client(stage.oids.database)?)
+    }
+    let reader = select_client(stage.oids.database)?
+    ConRun { history: ConHistory { keys: stage.oids.keys, faulted }, sessions, clients, reader }
+}
+
+priv fn consim_ask(stage: ConStage, mut client: Client, server: u64, block: u64, sql: str) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    stage.log.with_mutex { mut held => held.current = block }
+    provide { storage.SimKvStore(stage.world, server) } {
+        provide { ConSimRecording(server, stage.log) } {
+            provide { ConSimMistaken(stage.mistake, stage.oids) } {
+                provide { SeqSimDatabases(server, stage.facts.share(), stage.holder) } {
+                    provide { ConSimSizes(stage.mistake) } {
+                        client.ask(sql)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn consim_row_from(inner: str) -> ConRow {
+    let cells: Vec<Option<i64>> = []
+    for cell in inner.split(",") { cells.push(prepsim_parse_int(cell.trim())) }
+    while cells.len() < 3 { cells.push(.None) }
+    ConRow { id: cells[0] ?? -1, x: cells[1], y: cells[2] }
+}
+
+priv fn consim_name_in(report: str) -> str {
+    for lead in ["constraint \"", "column \""] {
+        let pieces = report.split(lead)
+        if pieces.len() > 1 { return pieces[1].split("\"")[0].clone() }
+    }
+    ""
+}
+
+priv fn consim_answer(said: str) -> ConAnswer {
+    if said == "broken" { return ConAnswer { code: "broken" } }
+    let answer = ConAnswer {}
+    for part in said.split(" | ") {
+        if part.starts_with("ERROR ") || part.starts_with("FATAL ") {
+            return ConAnswer { code: part[6..11].clone(), name: consim_name_in(part) }
+        }
+        if part == "idle" || part == "open" || part == "failed" || part.is_empty() || part.starts_with("(") { continue }
+        if part.starts_with("[") && part.ends_with("]") {
+            answer.rows.push(consim_row_from(part[1..part.len() - 1]))
+        } else {
+            answer.tag = part.clone()
+        }
+    }
+    answer
+}
+
+priv fn consim_read(stage: ConStage, mut client: Client, version: Option<i64>) -> Option<ConModel>
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let found = consim_empty()
+    let peek = stage.servers
+    for table in consim_tables() {
+        let said = provide { storage.SimKvStore(stage.world, peek) } {
+            provide { ConSimAt(version) } {
+                provide { SeqSimDatabases(peek, stage.facts.share(), stage.holder) } {
+                    provide { ConSimSizes(stage.mistake) } {
+                        client.ask(consim_scan_sql(table))
+                    }
+                }
+            }
+        }
+        let answer = consim_answer(said)
+        if answer.code != "" { return .None }
+        found.tables[consim_at(table)] = answer.rows.clone()
+    }
+    .Some(found)
+}
+
+priv fn consim_landings(stage: ConStage) -> Vec<storage.SimLanding> {
+    stage.world.with_mutex { mut held => held.landings() }
+}
+
+priv fn consim_sent_by(stage: ConStage, server: u64, transaction: u64) -> Option<u64> {
+    stage.log.with_mutex { mut held =>
+        match held.sent.find_index({ one => one.server == server && one.transaction == transaction }) {
+            .Some(at) => .Some(held.sent[at].block),
+            .None => .None,
+        }
+    }
+}
+
+priv fn consim_collect(stage: ConStage, mut run: ConRun)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    loop {
+        let landings = consim_landings(stage)
+        if run.seen >= landings.len() { return }
+        let version = landings[run.seen].commit.version
+        let end = run.seen
+        while end < landings.len() && landings[end].commit.version == version { end += 1 }
+        let ours: Vec<u64> = []
+        for at in run.seen..end {
+            if consim_sent_by(stage, landings[at].server, landings[at].transaction) is .Some(block) { ours.push(block) }
+        }
+        if !ours.is_empty() {
+            let rows = consim_read(stage, mut run.reader, .Some(version))
+            let later = consim_landings(stage)
+            if end < later.len() && later[end].commit.version == version { continue }
+            for block in ours { run.history.landed.push(block) }
+            let landed = run.history.landed.len()
+            if rows is .Some(found) {
+                run.history.stored.push(ConSeen { landings: landed, rows: found.clone() })
+            } else {
+                run.history.unread += 1
+            }
+        }
+        run.seen = end
+    }
+}
+
+priv fn consim_end_of(code: str) -> ConEnd {
+    if code == "" { return .Committed }
+    if code == "08007" { return .Unknown }
+    .Refused
+}
+
+priv fn consim_reconnect(stage: ConStage, mut run: ConRun, who: u64, code: str) fails { wire.Report } {
+    if code != "08007" && code != "broken" { return }
+    let fresh = select_client(stage.oids.database)?
+    run.clients[who] = fresh
+    let server = run.sessions[who].server
+    run.sessions[who] = ConSession { server }
+}
+
+priv fn consim_said(stage: ConStage, mut run: ConRun, who: u64, block: u64, sql: str) -> ConAnswer
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let server = run.sessions[who].server
+    let said = consim_ask(stage, mut run.clients[who], server, block, sql)
+    run.trace.push("session $who on server $server: $sql -> $said")
+    consim_answer(said)
+}
+
+priv fn consim_begin(stage: ConStage, mut run: ConRun, who: u64)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if run.sessions[who].block is .Some(_) { return }
+    let server = run.sessions[who].server
+    let index = run.history.txns.len()
+    let from = run.history.landed.len()
+    let answer = consim_said(stage, mut run, who, index, "BEGIN")
+    let refusal = answer.code.clone()
+    run.history.txns.push(ConTxn { server, from, until: from, end: .RolledBack, refusal, is_block: true })
+    if answer.code != "" {
+        consim_reconnect(stage, mut run, who, answer.code)?
+        return
+    }
+    run.sessions[who] = ConSession { server, block: .Some(index) }
+}
+
+priv fn consim_note_savepoint(mut session: ConSession, statement: ConStatement) {
+    if statement.kind is .Savepoint {
+        session.marks.push(statement.mark)
+        return
+    }
+    let found: Option<u64> = .None
+    for at in 0..session.marks.len() {
+        if session.marks[at] == statement.mark { found = .Some(at) }
+    }
+    let .Some(at) = found else { return }
+    if statement.kind is .RollbackTo {
+        session.marks.truncate(at + 1)
+        session.failed = false
+    } else if statement.kind is .Release {
+        session.marks.truncate(at)
+    }
+}
+
+priv fn consim_statement(stage: ConStage, mut run: ConRun, who: u64, statement: ConStatement)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let server = run.sessions[who].server
+    let block = run.sessions[who].block
+    let index = block ?? run.history.txns.len()
+    let landed = run.history.landed.len()
+    if block is .None {
+        run.history.txns.push(ConTxn { server, from: landed })
+    } else if !run.sessions[who].ran {
+        run.history.txns[index].from = landed
+        run.sessions[who].ran = true
+    }
+    let answer = consim_said(stage, mut run, who, index, consim_sql(statement))
+    run.history.txns[index].steps.push(ConStep { statement: statement.clone(), answer: answer.clone() })
+    consim_collect(stage, mut run)
+    if block is .None {
+        run.history.txns[index].end = consim_end_of(answer.code)
+        run.history.txns[index].refusal = answer.code.clone()
+        run.history.txns[index].until = run.history.landed.len()
+    } else if answer.code != "" {
+        run.sessions[who].failed = true
+    } else {
+        if run.sessions[who].renewed { run.renewed_then_ran = true }
+        if statement.kind is .Savepoint | .RollbackTo | .Release {
+            consim_note_savepoint(mut run.sessions[who], statement)
+        }
+    }
+    consim_reconnect(stage, mut run, who, answer.code)?
+}
+
+priv fn consim_finish_block(stage: ConStage, mut run: ConRun, who: u64, rolls_back: bool)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let .Some(index) = run.sessions[who].block else { return }
+    let server = run.sessions[who].server
+    let had_failed = run.sessions[who].failed
+    let word = if rolls_back { "ROLLBACK" } else { "COMMIT" }
+    let answer = consim_said(stage, mut run, who, index, word)
+    let wanted = if rolls_back || had_failed { "ROLLBACK" } else { "COMMIT" }
+    let code = answer.code.clone()
+    if code == "" && answer.tag != wanted { code = "$word answered ${answer.tag}" }
+    if !rolls_back && !had_failed {
+        let statement = ConStatement { kind: .Commit }
+        run.history.txns[index].steps.push(ConStep { statement, answer: answer.clone() })
+    }
+    let end: ConEnd = if answer.code == "" && answer.tag == "ROLLBACK" { .RolledBack } else { consim_end_of(code) }
+    run.sessions[who] = ConSession { server }
+    consim_collect(stage, mut run)
+    run.history.txns[index].end = end
+    run.history.txns[index].refusal = code
+    run.history.txns[index].until = run.history.landed.len()
+    consim_reconnect(stage, mut run, who, answer.code)?
+}
+
+priv fn consim_renew(stage: ConStage, mut run: ConRun)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    std.sys.Clock.sleep(std.time.millis(CONSIM_IDLE_MS))
+    for server in 0..stage.servers {
+        let open = stage.holder.with_mutex { mut set => set.transactions[server].share() }
+        let moved = provide { storage.SimKvStore(stage.world, server) } {
+            provide { ConSimMistaken(stage.mistake, stage.oids) } {
+                open.renewals.renew_due(open.settings)
+            }
+        }
+        open.release()
+        let holding = run.sessions.count({ session => session.server == server && session.ran })
+        run.trace.push("server $server renewed $moved of $holding open transactions")
+        if holding == 0 || moved < holding { continue }
+        for who in 0..run.sessions.len() {
+            if run.sessions[who].server == server && run.sessions[who].ran { run.sessions[who].renewed = true }
+        }
+    }
+}
+
+priv enum ConMove {
+    Begin(u64)
+    Run(u64, ConStatement)
+    Commit(u64)
+    Rollback(u64)
+    Renew
+}
+
+priv fn consim_play(stage: ConStage, mut run: ConRun, step: ConMove)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interruption }
+    fails { wire.Report }
+{
+    match step {
+        .Begin(who) => consim_begin(stage, mut run, who)?,
+        .Run(who, statement) => consim_statement(stage, mut run, who, statement)?,
+        .Commit(who) => consim_finish_block(stage, mut run, who, false)?,
+        .Rollback(who) => consim_finish_block(stage, mut run, who, true)?,
+        .Renew => consim_renew(stage, mut run),
+    }
+    consim_collect(stage, mut run)
+}
+
+priv fn consim_settle(stage: ConStage, mut run: ConRun)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interruption }
+    fails { wire.Report }
+{
+    for who in 0..run.sessions.len() { consim_play(stage, mut run, .Rollback(who))? }
+    std.sys.Clock.sleep(std.time.seconds(CONSIM_SETTLE_S))
+    let _ = consim_read(stage, mut run.reader, .None)
+    consim_collect(stage, mut run)
+    let landed = run.history.landed.len()
+    let rows = consim_read(stage, mut run.reader, .None)
+    if rows is .Some(found) {
+        run.history.stored.push(ConSeen { landings: landed, rows: found.clone() })
+    } else {
+        run.history.unread += 1
+    }
+}
+
+priv fn consim_oid(cache: catalog.Cache, table: str) -> u32 needs { storage.KvStore, std.sys.Clock } {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    let c = catalog.TxnCatalog.open(cache)
+    let _command = t.begin_command()
+    let found = try c.look_up(mut t, { held, mut uses => oid_of_table(held, mut uses, table) })
+    c.close()
+    t.roll_back()
+    found.ok() ?? 0
+}
+
+priv fn consim_tables_made(prepared: PreparedDatabase, keys: ConKeys) -> ConOids
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE p (id int4 PRIMARY KEY, code int4 UNIQUE, note int4)", "CREATE TABLE | idle"),
+                (consim_kid_table(keys), "CREATE TABLE | idle"),
+                (consim_ward_table(keys), "CREATE TABLE | idle"),
+                ("CREATE INDEX ward_by_pid ON ward (pid)", "CREATE INDEX | idle"),
+                ("CREATE INDEX ward_by_pcode ON ward (pcode)", "CREATE INDEX | idle"),
+                (consim_node_table(keys), "CREATE TABLE | idle"),
+                (CONSIM_CHK_TABLE, "CREATE TABLE | idle"),
+                ("INSERT INTO p VALUES (1, 11, 0), (2, 12, 0), (3, 13, 0)", "INSERT 0 3 | idle"),
+                ("INSERT INTO kid VALUES (1, 2, 12)", "INSERT 0 1 | idle"),
+                ("INSERT INTO ward VALUES (1, 2, NULL)", "INSERT 0 1 | idle"),
+                ("INSERT INTO node VALUES (1, NULL), (2, 1)", "INSERT 0 2 | idle"),
+                ("INSERT INTO chk VALUES (1, 2, 2), (2, 3, 3)", "INSERT 0 2 | idle"),
+            ])
+        }
+        ConOids { database: cache.database, kid: consim_oid(cache, "kid"), chk: consim_oid(cache, "chk"), keys }
+    }
+}

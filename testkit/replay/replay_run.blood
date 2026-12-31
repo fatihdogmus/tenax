@@ -3,8 +3,18 @@ namespace testkit
 const REPLAY_DATABASE: str = "tenax_replay"
 const REPLAY_OPEN_TRANSACTIONS: u64 = 8
 const REPLAY_CONFLICTS_FROM: u64 = 1000
+const REPLAY_CAUSES_PREFIX: str = "replay-causes"
 
-priv fn replay_tenax_spec(options: ReplayOptions, cluster: str) -> TenaxSpec {
+pub fn replay_causes_file(pid: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("testkit/out")?
+    tenax_free_place(REPLAY_CAUSES_PREFIX, pid)?
+}
+
+pub fn replay_causes_finished(path: str, status: u8) needs { std.sys.Fs } {
+    if status == 0 { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn replay_tenax_spec(options: ReplayOptions, cluster: str, causes_file: str) -> TenaxSpec {
     let spec = TenaxSpec {
         program: options.tenax.clone(),
         cluster: cluster.clone(),
@@ -14,8 +24,31 @@ priv fn replay_tenax_spec(options: ReplayOptions, cluster: str) -> TenaxSpec {
             "-c", "server_version=$TENAX_SERVER_VERSION", "-c", "TimeZone=Etc/UTC",
         ],
     }
-    spec.options.append_move(ServeModes { mistake: options.mistake }.arguments())
+    let modes = ServeModes {
+        mistake: options.mistake,
+        causes: if options.causes { .Some(causes_file.clone()) } else { .None },
+    }
+    spec.options.append_move(modes.arguments())
     spec
+}
+
+pub fn check_replay(options: ReplayOptions) fails { BadSuite } {
+    let given: Vec<str> = []
+    if options.causes { given.push("--causes") }
+    if options.mistake != .None { given.push("--mistake") }
+    for mode in given {
+        if options.tenax.is_empty() { fail BadSuite { reason: "$mode needs --tenax testkit/out/testkit: no other program has it" } }
+    }
+    if options.causes && options.mistake != .None {
+        fail BadSuite { reason: "--causes cannot go with --mistake: a conflict that was made on purpose has no cause" }
+    }
+    if !options.orders && options.case != 0 { fail BadSuite { reason: "--case needs --orders" } }
+    if !options.orders && options.mistake == .WideRange {
+        fail BadSuite { reason: "--mistake wide-range needs --orders: only there it is known which transactions touch no row in common" }
+    }
+    if options.mistake == .LostSchemaRange {
+        fail BadSuite { reason: "--mistake lost-schema-range is found only by run --suite adapted: replay changes no schema" }
+    }
 }
 
 priv fn replay_must(mut client: ReplayClient, sql: str) -> () needs { WireNet, std.sys.Clock } fails { BadSuite } {
@@ -23,13 +56,20 @@ priv fn replay_must(mut client: ReplayClient, sql: str) -> () needs { WireNet, s
     if !answer.code.is_empty() { fail BadSuite { reason: "$sql: ${answer.code} ${answer.message}" } }
 }
 
-priv fn replay_setup_case(mut client: ReplayClient, tables: Vec<ReplayTable>) needs { WireNet, std.sys.Clock } fails { BadSuite } {
-    for table in tables {
-        replay_must(mut client, "DROP TABLE IF EXISTS ${table.name}")?
-    }
+priv fn replay_setup_case(mut client: ReplayClient, tables: Vec<ReplayTable>, may_refuse_rows: bool)
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
+    replay_drop_tables(mut client, tables)?
     for table in tables {
         replay_must(mut client, table.create_sql)?
-        if !table.rows_sql.is_empty() { replay_must(mut client, table.rows_sql)? }
+        for setup in table.setup_sql { replay_must(mut client, setup)? }
+        if table.rows_sql.is_empty() { continue }
+        if may_refuse_rows {
+            let _ = replay_query(mut client, table.rows_sql)?
+        } else {
+            replay_must(mut client, table.rows_sql)?
+        }
     }
 }
 
@@ -50,7 +90,8 @@ priv fn replay_order_reset(mut client: ReplayClient, table: ReplayTable)
 }
 
 priv fn replay_drop_tables(mut client: ReplayClient, tables: Vec<ReplayTable>) needs { WireNet, std.sys.Clock } fails { BadSuite } {
-    for table in tables {
+    for at in 0..tables.len() {
+        let table = tables[tables.len() - 1 - at].clone()
         replay_must(mut client, "DROP TABLE IF EXISTS ${table.name}")?
     }
 }
@@ -64,8 +105,7 @@ priv fn replay_read_tables(mut client: ReplayClient, tables: Vec<ReplayTable>)
     let columns: Vec<Vec<ReplayColumnShape>> = []
     for table in tables {
         let answer = replay_query(mut client, "SELECT * FROM ${table.name} ORDER BY id")?
-        if !answer.code.is_empty() { fail BadSuite { reason: "reading ${table.name}: ${answer.code} ${answer.message}" } }
-        rows.push(answer.rows.clone())
+        rows.push(replay_table_rows(answer))
         columns.push(answer.columns.clone())
     }
     (rows, columns)
@@ -84,14 +124,40 @@ priv fn replay_order_specs_for(options: ReplayOptions) -> Vec<ReplayOrderSpec> f
     [all[options.case - 1]]
 }
 
-priv fn replay_orders_tenax(options: ReplayOptions) -> Vec<ReplayHistory>
+priv fn replay_make_databases(user: str, databases: Vec<str>)
     needs { WireNet, std.sys.Clock }
     fails { BadSuite }
 {
+    let client = replay_connect(user, REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?
+    defer replay_close(client)
+    for at in 1..databases.len() {
+        replay_must(mut client, "DROP DATABASE IF EXISTS ${databases[at]}")?
+        replay_must(mut client, "CREATE DATABASE ${databases[at]}")?
+    }
+}
+
+priv fn replay_orders_tenax(options: ReplayOptions) -> Vec<ReplayHistory>
+    needs { WireNet, std.sys.Clock, std.tasks.Tasks }
+    fails { BadSuite }
+{
     let specs = replay_order_specs_for(options)?
+    let databases = replay_databases(options)
+    replay_make_databases(options.user, databases)?
+    let bounds = replay_part_bounds(specs.len(), databases.len())
+    let parts = std.tasks.for_n_bounded(databases.len(), databases.len()) { part =>
+        let (from, until) = bounds[part]
+        try replay_orders_tenax_part(options.user, databases[part], specs[from..until])
+    }
+    replay_joined(move parts)?
+}
+
+priv fn replay_orders_tenax_part(user: str, database: str, specs: [ReplayOrderSpec]) -> Vec<ReplayHistory>
+    needs { WireNet, std.sys.Clock }
+    fails { BadSuite }
+{
     let clients: Vec<ReplayClient> = []
     for _ in 0..REPLAY_MAX_SESSIONS {
-        clients.push(replay_connect(options.user, REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?)
+        clients.push(replay_connect(user, database, REPLAY_TIMEOUT_MS)?)
     }
     defer replay_close_all(clients)
     let table = replay_order_table()
@@ -127,19 +193,49 @@ priv fn replay_order_tally(history: ReplayHistory) -> (u64, u64) {
     (committed, conflicts)
 }
 
-pub fn replay_tally(histories: Vec<ReplayHistory>) -> (u64, u64) {
-    let committed: u64 = 0
-    let conflicts: u64 = 0
+@derive(Copy, Eq, Show)
+pub struct ReplayCounts {
+    pub cases: u64 = 0
+    pub committed: u64 = 0
+    pub conflicts: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayTally {
+    pub plain: ReplayCounts = ReplayCounts {}
+    pub constraints: ReplayCounts = ReplayCounts {}
+}
+
+pub fn replay_tally(histories: Vec<ReplayHistory>) -> ReplayTally {
+    let plain = ReplayCounts {}
+    let constraints = ReplayCounts {}
     for history in histories {
-        let (one_committed, one_conflict) = replay_order_tally(history)
-        committed += one_committed
-        conflicts += one_conflict
+        let is_constraints = history.case.is_constraints
+        let (committed, conflicts) = replay_order_tally(history)
+        if is_constraints {
+            constraints.cases += 1
+            constraints.committed += committed
+            constraints.conflicts += conflicts
+        } else {
+            plain.cases += 1
+            plain.committed += committed
+            plain.conflicts += conflicts
+        }
     }
-    (committed, conflicts)
+    ReplayTally { plain, constraints }
+}
+
+pub fn replay_causes_report(path: str, conflicts: u64) -> (str, Vec<str>)
+    needs { std.sys.Fs }
+    fails { BadSuite }
+{
+    let causes = load_causes(path)?
+    let line = causes_line(causes)
+    (line, cause_problems(conflicts, causes))
 }
 
 priv fn replay_tenax_all(options: ReplayOptions) -> Vec<ReplayHistory>
-    needs { WireNet, std.sys.Clock }
+    needs { WireNet, std.sys.Clock, std.tasks.Tasks }
     fails { BadSuite }
 {
     if options.orders { return replay_orders_tenax(options)? }
@@ -151,8 +247,8 @@ priv fn replay_tenax_all(options: ReplayOptions) -> Vec<ReplayHistory>
     let histories: Vec<ReplayHistory> = []
     for number in 0..options.cases {
         let t = std.tape.fresh(order_seed(options.seed, number))
-        let drawn = replay_draw_with_prefix(mut t, "c${number}_")
-        replay_setup_case(mut clients[0], drawn.tables)?
+        let drawn = replay_draw_any_with_prefix(mut t, "c${number}_")
+        replay_setup_case(mut clients[0], drawn.tables, options.mistake != .None)?
         let answers: Vec<ReplayAnswer> = []
         for step in drawn.steps.clone() {
             let answer = replay_query(mut clients[step.session], step.statement.sql)?
@@ -168,7 +264,7 @@ priv fn replay_tenax_all(options: ReplayOptions) -> Vec<ReplayHistory>
 }
 
 priv fn replay_tenax_result(options: ReplayOptions, port: u64) -> Result<Vec<ReplayHistory>, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
 {
     let target = WireTarget { port, timeout: REPLAY_ANSWER_SECONDS }
     provide { WireNet.Tcp(move target) } {
@@ -178,40 +274,74 @@ priv fn replay_tenax_result(options: ReplayOptions, port: u64) -> Result<Vec<Rep
     }
 }
 
-priv fn replay_postgres_all(options: ReplayOptions, mut histories: Vec<ReplayHistory>)
+priv struct ReplayPostgresRun {
+    answers: Vec<ReplayAnswer>
+    tables: Vec<Vec<Vec<Option<str>>>>
+    columns: Vec<Vec<ReplayColumnShape>>
+}
+
+priv fn replay_orders_postgres_part(user: str, database: str, histories: [ReplayHistory]) -> Vec<ReplayPostgresRun>
     needs { WireNet, std.sys.Clock }
     fails { BadSuite }
 {
-    if options.orders {
-        let client = replay_connect(options.user, REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?
-        defer replay_close(client)
-        let reset = replay_connect(options.user, REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?
-        defer replay_close(reset)
-        let table = replay_order_table()
-        replay_order_create(mut reset, table)?
-        for history in mut histories {
-            replay_order_reset(mut reset, table)?
-            let plan = replay_plan(history.case, history.tenax_answers)
-            let answers = replay_default_answers(history.case.steps.len())
-            for action in plan.actions {
-                for step in action.send_steps {
-                    let answer = replay_query(mut client, history.case.steps[step].statement.sql.clone())?
-                    answers[step] = answer
-                }
-                if action.rollback_after { replay_must(mut client, "ROLLBACK")? }
+    let client = replay_connect(user, database, REPLAY_TIMEOUT_MS)?
+    defer replay_close(client)
+    let reset = replay_connect(user, database, REPLAY_TIMEOUT_MS)?
+    defer replay_close(reset)
+    let table = replay_order_table()
+    replay_order_create(mut reset, table)?
+    let runs: Vec<ReplayPostgresRun> = []
+    for history in histories {
+        replay_order_reset(mut reset, table)?
+        let plan = replay_plan(history.case, history.tenax_answers)
+        let answers = replay_default_answers(history.case.steps.len())
+        for action in plan.actions {
+            for step in action.send_steps {
+                let answer = replay_query(mut client, history.case.steps[step].statement.sql.clone())?
+                answers[step] = answer
             }
-            let (tables, columns) = replay_read_tables(mut reset, history.case.tables.clone())?
-            history.postgres_answers = answers
-            history.postgres_tables = tables
-            history.postgres_columns = columns
+            if action.rollback_after { replay_must(mut client, "ROLLBACK")? }
         }
-        replay_drop_tables(mut reset, [table])?
+        let (tables, columns) = replay_read_tables(mut reset, history.case.tables)?
+        runs.push(ReplayPostgresRun { answers, tables, columns })
+    }
+    replay_drop_tables(mut reset, [table])?
+    runs
+}
+
+priv fn replay_orders_postgres(options: ReplayOptions, mut histories: Vec<ReplayHistory>)
+    needs { WireNet, std.sys.Clock, std.tasks.Tasks }
+    fails { BadSuite }
+{
+    let databases = replay_databases(options)
+    let bounds = replay_part_bounds(histories.len(), databases.len())
+    let parts = std.tasks.for_n_bounded(databases.len(), databases.len()) { part =>
+        let (from, until) = bounds[part]
+        try replay_orders_postgres_part(options.user, databases[part], histories[from..until])
+    }
+    let runs = replay_joined(move parts)?
+    let at: u64 = 0
+    for run in move runs {
+        let ReplayPostgresRun { answers, tables, columns } = run
+        histories[at].postgres_answers = answers
+        histories[at].postgres_tables = tables
+        histories[at].postgres_columns = columns
+        at += 1
+    }
+}
+
+priv fn replay_postgres_all(options: ReplayOptions, mut histories: Vec<ReplayHistory>)
+    needs { WireNet, std.sys.Clock, std.tasks.Tasks }
+    fails { BadSuite }
+{
+    if options.orders {
+        replay_orders_postgres(options, mut histories)?
         return
     }
     let client = replay_connect(options.user, REPLAY_DATABASE, REPLAY_TIMEOUT_MS)?
     defer replay_close(client)
     for history in mut histories {
-        replay_setup_case(mut client, history.case.tables)?
+        replay_setup_case(mut client, history.case.tables, false)?
         let plan = replay_plan(history.case, history.tenax_answers)
         let answers = replay_default_answers(history.case.steps.len())
         for action in plan.actions {
@@ -230,7 +360,7 @@ priv fn replay_postgres_all(options: ReplayOptions, mut histories: Vec<ReplayHis
 }
 
 priv fn replay_postgres_result(options: ReplayOptions, mut histories: Vec<ReplayHistory>) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
 {
     let target = WireTarget { host: options.host.clone(), port: options.port, timeout: REPLAY_ANSWER_SECONDS }
     provide { WireNet.Tcp(move target) } {
@@ -249,14 +379,13 @@ priv fn replay_all(options: ReplayOptions, cluster: str) -> u8
     }
     fails { std.sys.IoError, BadSuite, NotReady }
 {
-    if !options.orders && options.case != 0 { fail BadSuite { reason: "--case needs --orders" } }
-    if !options.orders && options.mistake == .WideRange {
-        fail BadSuite { reason: "--mistake wide-range needs --orders: only there it is known which transactions touch no row in common" }
+    check_replay(options)?
+    let causes_file: str = if options.causes {
+        replay_causes_file(std.sys.Process.pid())?
+    } else {
+        ""
     }
-    if options.mistake == .LostSchemaRange {
-        fail BadSuite { reason: "--mistake lost-schema-range is found only by run --suite adapted: replay changes no schema" }
-    }
-    let spec = replay_tenax_spec(options, cluster)
+    let spec = replay_tenax_spec(options, cluster, causes_file)
     let (taken, end): (Result<Vec<ReplayHistory>, str>, TenaxEnd) = with_tenax<Result<Vec<ReplayHistory>, str>>(spec, { server =>
         replay_tenax_result(options, server.port)
     })?
@@ -264,7 +393,9 @@ priv fn replay_all(options: ReplayOptions, cluster: str) -> u8
         .Ok(value) => value,
         .Err(reason) => fail BadSuite { reason: reason.clone() },
     }
-    let damage = database_damage(REPLAY_DATABASE)
+    let damage: Vec<str> = []
+    let databases = replay_databases(options)
+    for database in databases { damage.append_move(database_damage(database)) }
     let damaged = !damage.is_empty()
     for line in damage { say("DAMAGED DATA after replay: $line")? }
     let outcome: Result<(), str> = replay_postgres_result(options, mut histories)
@@ -287,24 +418,52 @@ priv fn replay_all(options: ReplayOptions, cluster: str) -> u8
             }
         }
     }
-    let (committed, conflicts) = replay_tally(histories)
-    let workload = if options.orders { "orders" } else { "replay" }
-    say("$workload: ${histories.len()} cases, $committed transactions committed, $conflicts ended with 40001, $failures failed")?
+    let tally = replay_tally(histories)
+    if options.orders {
+        say("orders: ${histories.len()} cases, ${tally.plain.committed} transactions committed, ${tally.plain.conflicts} ended with 40001, $failures failed")?
+    } else {
+        let plain = tally.plain
+        let constrained = tally.constraints
+        let summary = "replay: ${plain.cases} cases, ${plain.committed} transactions committed, ${plain.conflicts} ended with 40001; replay constraints: ${constrained.cases} cases, ${constrained.committed} transactions committed, ${constrained.conflicts} ended with 40001; $failures failed"
+        say(summary)?
+    }
     let ended = "tenax ended: ${end.how}, after ${end.log.lines} log lines"
     say(ended)?
     if options.mistake != .None {
         let status = report_mistake(options.mistake, shown)?
         return if damaged { 1 } else { status }
     }
-    let orders_missing = options.orders && options.case == 0 && (committed == 0 || conflicts == 0)
+    let causes_ok = true
+    if options.causes {
+        let (line, problems) = replay_causes_report(
+            causes_file, tally.plain.conflicts + tally.constraints.conflicts,
+        )?
+        say(line)?
+        for problem in problems { say(problem)? }
+        if !problems.is_empty() { causes_ok = false }
+    }
+    let orders_missing = options.orders && options.case == 0 && (tally.plain.committed == 0 || tally.plain.conflicts == 0)
     let ran_enough = if options.orders { options.case == 0 } else { options.cases >= REPLAY_CONFLICTS_FROM }
     let conflicts_allowed = true
     if ran_enough {
-        let (line, allowed) = conflict_verdict(load_conflicts(CONFLICTS)?, workload, conflicts, histories.len())?
-        say(line)?
-        conflicts_allowed = allowed
+        if options.orders {
+            let (line, allowed) = conflict_verdict(load_conflicts(CONFLICTS)?, "orders", tally.plain.conflicts, 0)?
+            say(line)?
+            conflicts_allowed = allowed
+        } else {
+            let listed = load_conflicts(CONFLICTS)?
+            let counts: Vec<(str, u64, u64)> = [
+                ("replay", tally.plain.conflicts, tally.plain.cases),
+                ("replay constraints", tally.constraints.conflicts, tally.constraints.cases),
+            ]
+            let (line, allowed) = conflict_verdicts(listed, counts)?
+            say(line)?
+            conflicts_allowed = allowed
+        }
     }
-    if failures == 0 && end.is_clean && !orders_missing && conflicts_allowed && !damaged { 0 } else { 1 }
+    let status = if failures == 0 && end.is_clean && !orders_missing && conflicts_allowed && causes_ok && !damaged { 0 } else { 1 }
+    if options.causes { replay_causes_finished(causes_file, status) }
+    status
 }
 
 pub fn run_replay(options: ReplayOptions, cluster: str) -> u8
@@ -314,17 +473,24 @@ pub fn run_replay(options: ReplayOptions, cluster: str) -> u8
     }
     fails { BadSuite }
 {
-    let (create_database, drop_database) = order_database_statements(REPLAY_DATABASE)?
     let admin = order_connect(options.host, options.port, options.user, "postgres")?
     defer admin.close()
     order_check_version(admin)?
-    order_execute(mut admin, create_database)?
-    let outcome: Result<u8, str> = try { .Ok(replay_all(options, cluster)?) } catch {
+    let drops: Vec<str> = []
+    let outcome: Result<u8, str> = try {
+        let databases = replay_databases(options)
+        for database in databases {
+            let (create_database, drop_database) = order_database_statements(database)?
+            order_execute(mut admin, create_database)?
+            drops.push(drop_database)
+        }
+        .Ok(replay_all(options, cluster)?)
+    } catch {
         BadSuite { reason } => .Err(reason),
         NotReady { reason } => .Err("the server is not ready: $reason"),
         std.sys.IoError { path, kind } => .Err("$path: $kind"),
     }
-    order_execute(mut admin, drop_database)?
+    for drop_database in drops { order_execute(mut admin, drop_database)? }
     match move outcome {
         .Ok(status) => status,
         .Err(reason) => fail BadSuite { reason: reason.clone() },

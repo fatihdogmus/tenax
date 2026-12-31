@@ -54,7 +54,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`timeouts --tenax`, `queries`, `replay`, `load` and `cluster`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `replay`, `load`, `cluster` and `locks`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -76,7 +76,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit run test_setup boolean` | Runs only these. Most tests need `test_setup` first |
 | `testkit/out/testkit run --suite isolation` | Runs PostgreSQL's isolation tests instead |
 | `testkit/out/testkit run --suite hermitage` | Runs the Hermitage scenarios, and the [serial-order check](#the-serial-order-check) |
-| `testkit/out/testkit run --suite adapted` | The same for PostgreSQL's isolation tests that were adapted for Tenax, in `isolation/` |
+| `testkit/out/testkit run --suite adapted` | The same for the isolation tests that were adapted for Tenax, in `isolation/` |
 | `testkit/out/testkit run --suite borrowed` | Runs the [scenarios borrowed from other databases](../docs/testing.md#borrowed-scenarios) |
 | `testkit/out/testkit run --tenax PROGRAM` | Runs the regression tests [against Tenax](#the-regression-tests-against-tenax), or with `--suite borrowed` those scenarios |
 | `testkit/out/testkit run --suite hermitage --tenax PROGRAM` | Runs an isolation suite [against Tenax](#the-stricter-rule-for-tenax): `isolation`, `hermitage` or `adapted` |
@@ -102,6 +102,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
 | `testkit/out/testkit catalog` | Checks that these [catalog rows](#catalog-data) are those of PostgreSQL 18.6 |
 | `testkit/out/testkit cluster --tenax PROGRAM` | Checks cancel requests, rows and long transactions with [two servers on one cluster](#two-servers-on-one-cluster) |
+| `testkit/out/testkit locks --tenax PROGRAM` | Checks [advisory locks between three servers](#advisory-locks-between-three-servers) on one cluster |
 | `testkit/out/testkit one-address` | Checks that clients are served at [one address](#one-address-for-clients) while servers stop, vanish and join |
 | `testkit/out/testkit faults` | Kills, freezes and cuts off processes of a [replicated cluster](#faults-on-a-real-cluster) while clients write, and judges what they were told |
 
@@ -167,6 +168,7 @@ them did not run.
 
 After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>`.
 Any such line fails the run, and `--record` then writes nothing; a finding already seen after an earlier file is not printed again.
+The check runs while the next file runs, and that file starts only once the check has its view of the data. A check that fails for a passing reason is tried again and may then see a later state, so the checker's last line says how many were repeated.
 
 ### The same tests under other settings
 
@@ -204,9 +206,10 @@ A refusal ("... is not supported yet") always counts for itself. The table of ca
 - psql runs with the flags, settings and environment of PostgreSQL's own runner, `pg_regress`.
 - A test may have several expected files, as in PostgreSQL. Any of them will do.
 - **Strict** means the output is the same byte for byte.
-- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top
-  and in the rows of `COPY table TO`, and only if everything else is the same. PostgreSQL's parser says
-  which queries those are. When in doubt, the comparison is strict.
+- **Order-aware** also accepts rows in another order, but only in a query without `ORDER BY` at the top,
+  in the rows of `COPY table TO`, and in an `EXECUTE` of a prepared query without `ORDER BY` at the top,
+  and only if everything else is the same. PostgreSQL's parser says which queries those are. When in
+  doubt, the comparison is strict.
 - A test always fails if psql fails, is killed or takes too long, even if the output looks right.
 - The runner refuses to start if a vendored file is not as PostgreSQL released it.
 - `ledger.toml` lists differences the owner has accepted. They are counted and shown, but still count as
@@ -260,7 +263,8 @@ For Tenax only one order counts, [that of the commits](../docs/decisions/0060-ju
 4. Every conflict needs a reason: after the first statement of the failed transaction and before the failure, another session has committed a write.
    Otherwise the answer is `needless conflict`.
 5. A transaction that wrote and used an object which another session's committed schema change altered in the meantime must have failed with a conflict;
-   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object.
+   otherwise the answer is `schema change missed`. For each schema-changing spec, `schema_changes.toml` says which step changes or uses which object. `lock-table` uses the same rule
+   for table locks: its `LOCK TABLE` counts as a change of the writes of the table.
 
 `isolation` is different: the specs in `tenax_isolation.toml` must print PostgreSQL's text byte for byte. The list also says what the others wait for.
 
@@ -348,7 +352,7 @@ The scripts are in two places:
 - `third_party/cockroach-wire/`: 39 of the 43 scripts of [CockroachDB v23.2.15](../docs/choices.md#code-from-cockroachdb), rewritten in this format, without the parts that only
   CockroachDB has. They are frozen like the other vendored tests.
 - `testkit/wire/`: our own, for the start of a connection, logins with a password, settings, queries over constants and on catalog tables
-  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), looked-up writes, locks and subqueries (`looked_up_writes.wire`, `looked_up_rows.wire`), volatile calls seen through nextval (`drawn_numbers.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
+  (`catalog_tables.wire`), untyped literals (`untyped_literals.wire`), constants that fail (`failing_constants.wire`), tables made over SQL (`tables_from_sql.wire`, `portals_in_use.wire`, `failed_portals.wire`, `first_statement.wire`, `remade_tables.wire`), text parameters of writes (`text_parameters.wire`), looked-up writes, locks and subqueries (`looked_up_writes.wire`, `looked_up_rows.wire`), names of relations moved into `pg_catalog` (`names_in_pg_catalog.wire`), volatile calls seen through nextval (`drawn_numbers.wire`), what real drivers send (`drivers.wire`), hostile input, cancel requests, large replies, messages in the middle of `COPY`, long names, the order of errors, pipelines, and the
   [session model](#scripts-from-the-session-model).
 
 **To write a script,** write everything except the lines that start with `<`, and run `record-wire`. Read what it recorded before you
@@ -601,7 +605,13 @@ testkit/out/testkit queries --tenax testkit/out/tenax --seed 7 --cases 5000
 testkit/out/testkit queries --tenax testkit/out/tenax --cases 50000 --piece comparisons
 testkit/out/testkit queries --tenax testkit/out/tenax --replay bt1_...
 testkit/out/testkit queries --tenax testkit/out/tenax --plain-tenax testkit/out/testkit
+testkit/out/testkit queries --tenax testkit/out/testkit --piece "foreign keys" --cases 10000 --mistake rolled-back-runs
+testkit/out/testkit queries --tenax testkit/out/testkit --piece "foreign keys" --cases 10000 --mistake due-forgotten
 ```
+
+`--mistake rolled-back-runs` and `--mistake due-forgotten` build one of the two mistakes of
+[deferred foreign key checks](#a-server-for-tests) into the usual Tenax server only, never the plain
+server, and the run succeeds only if a difference is found. They need `--tenax testkit/out/testkit`.
 
 It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** is a [wire script](#wire-scripts) with one login and a few steps. The same seed and number
 always give the same case. All cases run, also after a failure. Then the failures are grouped by the first reply that differs, is missing or is
@@ -621,7 +631,7 @@ It succeeds only if every case agrees, every piece was drawn and both `tenax` se
 It creates the database `tenax_queries` and drops it at the end, as `order` does with its own.
 The tables in `queries/written_tables.blood` are made on both servers before the first case. A case that writes empties them at its end.
 
-`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests, as the deep tests do.
+`run --tenax PROGRAM --queries testkit/out/queries/scoreboard.json` shows this rate below those of PostgreSQL's tests.
 
 To keep a failure as a wire script, copy it to `testkit/wire/` under a new name and run `record-wire` on it, because the database there has another name.
 
@@ -662,19 +672,19 @@ testkit/out/testkit replay --tenax testkit/out/tenax
 testkit/out/testkit replay --tenax testkit/out/tenax --seed 7 --cases 5000
 ```
 
-It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and two or three more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
+It starts [a cluster for Tenax](#a-cluster-for-tenax). A **case** creates one to three small tables with an `int4` primary key and a few more columns, zero to five first rows, and two to four sessions with one to three transactions of one to four statements. About a third of the transactions are single statements without `BEGIN`; the others end with `COMMIT` or `ROLLBACK` and may use `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`. The statements read, write, join, lock (`FOR UPDATE` and `FOR SHARE`) and fail on purpose with `23505`, `23502` or `22012`, and values come from a small set so that sessions often meet on one key. Half of the cases have constraints instead, with two or three tables and two or three sessions: a second `UNIQUE` column and a unique expression or partial index, foreign keys with every action, a table that references itself, several foreign keys on one child, `ON CONFLICT DO NOTHING` and `DO UPDATE`, multi-row writes, several writes in one `WITH`, and sessions that meet on a parent row, a child row or a unique value. A foreign key may be `DEFERRABLE` or `INITIALLY DEFERRED`, and blocks use `SET CONSTRAINTS`, by name or for `ALL`, and savepoints at any place. Some blocks put a check off and then repair it, leave it unrepaired, run it early, or roll back what brought it about. These statements are drawn so that PostgreSQL and Tenax cannot fail one for two different reasons. The same seed and number always draw the same case and the same order of turns: one statement is sent and answered before the next.
 
-Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change.
+Because the steps run one at a time, the order in which `COMMIT`s and single statements are answered is the order of the commits. A transaction that only read takes the place of its first statement, where its view begins. So does one whose `SET NOT NULL` or `DROP NOT NULL` met a column that was already so. Whether it was follows from the history: the table as created, the changes committed before, and the transaction's own. If another session changed the table in between, nobody knows, and the `ALTER` counts as a change. A transaction whose `COMMIT` a deferred check refused wrote nothing, and takes the place of its view too. `SET CONSTRAINTS ALL` does not begin the view, but `SET CONSTRAINTS` with a name does, because Tenax looks the constraint up.
 
 PostgreSQL gets the same tables, and each committed transaction runs as a whole in that order, including savepoints and statements that failed. Every answer, command tag and SQLSTATE must equal Tenax's, with rows as a multiset unless ordered by the whole key, and the tables at the end must agree. Transactions that ended in `40001` or were rolled back are left out of the commits, but their statements are still checked where their first statement took their view. A `40001` is a finding unless another session committed a writing transaction after the failed transaction's first statement and before its end.
 
 Each failed case prints one line: the seed and number that repeat it, all statements with their sessions, and both answers. It succeeds only if every case agrees and `tenax` ended cleanly. It creates the database `tenax_replay` and drops it at the end, and each case's own tables are dropped on both servers.
 
-The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows. A run of fewer than 1,000 drawn cases only prints the count. All adapted isolation tests with `--causes` are held to the same file.
+The command also counts the transactions that ended in `40001`, and fails if there are more than `testkit/conflicts.toml` allows: cases without constraints and cases with them are held to their own number, each scaled by the drawn cases of its kind, while a run of fewer than 1,000 drawn cases only prints the counts, and all adapted isolation tests with `--causes` are held to the same file. With `--tenax testkit/out/testkit`, `--causes` makes Tenax name the cause of every conflict, fails if a conflict has no cause or a cause has no commit behind it, prints a line that counts the causes by kind of place, and cannot be used together with `--mistake`.
 
-`--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case.
+`--orders` runs every order of two small transactions in place of the drawn cases: each transaction begins before its first act and commits after one or two acts over rows 1, 2 and 3 of one table, and every interleaving of their steps runs once. The cases are cut into four parts that follow each other and run at the same time, each with its own sessions and its own database on both servers: `tenax_replay`, `tenax_replay_2`, `tenax_replay_3` and `tenax_replay_4`. Their numbers and judging are those of one list of all cases. In each part the table is created once and refilled with `TRUNCATE` and one `INSERT` in its own session before each case, on both servers. A `40001` between transactions that touch no row in common fails too. The command prints how many cases ran, how many transactions committed and how many ended in `40001`, and fails if either count is zero; `--orders --case N` repeats one case, in `tenax_replay` alone.
 
-With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases. `wide-range` needs `--orders`; its case 1495 shows it at once.
+With `--tenax testkit/out/testkit`, `--mistake` builds a [mistake](#a-server-for-tests) in on purpose, and the command succeeds only if it is found. `lost-range` shows that a missing conflict range is noticed, also in the drawn cases, including the reference key and children key of a foreign key. `lost-entry` and `lost-cascade` show that a missing index entry and a missed referential action are noticed in the drawn cases, and `rolled-back-runs` and `due-forgotten` that a deferred check is noticed which runs although it was rolled back, or does not run although it is due. `wide-range` needs `--orders`; its case 1495 shows it at once. Under a mistake, Tenax may refuse the first rows of a case; the difference then shows in the tables.
 
 ## A server for tests
 
@@ -690,11 +700,17 @@ take `--tenax testkit/out/testkit`, except `passwords`, which needs `tenax user`
 | `--retry-once` | Refuses the first commit of every statement that may be repeated, so that the server must repeat it |
 | `--mistake stale-read` | After a commit of user rows, one new transaction does not see it |
 | `--mistake needless-conflict` | Every third commit of user rows fails with a conflict that nothing caused |
-| `--mistake lost-range` | FoundationDB never hears which rows and index entries of user tables were read |
+| `--mistake lost-range` | FoundationDB never hears which rows, index entries and foreign-key keys of user tables were read |
 | `--mistake lost-schema-range` | FoundationDB never hears which versions and names of the catalog a transaction used |
 | `--mistake wide-range` | A read of one row conflicts with every write to its table, and a read of an index entry with every write to its index |
 | `--mistake lost-write` | Now and then a commit is acknowledged without one row that it wrote to a user table |
+| `--mistake lost-entry` | Now and then a commit is acknowledged without one index entry that it wrote to a user index |
+| `--mistake lost-cascade` | Now and then a commit is acknowledged without what a referential action wrote to a child table |
 | `--mistake done-twice` | Now and then a commit that landed is reported as a conflict, so it is done again |
+| `--mistake rolled-back-runs` | `ROLLBACK TO` keeps the deferred foreign key checks of the changes it takes back, and they run |
+| `--mistake due-forgotten` | A deferred check that `SET CONSTRAINTS ... IMMEDIATE` ran behind a savepoint does not run again after `ROLLBACK TO` |
+
+`lost-cascade` sees keys and values, not statements. It takes the writes to a table as those of a referential action if the table has a foreign key to another table with `CASCADE`, `SET NULL` or `SET DEFAULT`, and every row of it that the commit writes referred, in what was committed before, to a parent key that the same commit takes away, and is now deleted or refers elsewhere. Every eighth commit with such a table loses that table's rows and index entries. A table that references itself is not struck for that key. This is right unless a transaction itself deletes or moves a child of a parent that it also removes; then its own writes can be lost, which is a mistake too.
 
 A line of the file has the `read_version` of the failed transaction, `is_renewal` if it only wanted to renew its snapshot, and `ranges`: each range that
 conflicted, with its place in words and the `commits_of_this_server` that wrote into it later. `explained` is `false` if there is no such commit.
@@ -769,10 +785,9 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
-| psycopg: `rollback()` after it has prepared a statement by itself | `DEALLOCATE ALL` | Milestone 5 |
 | JDBC: the type of a column that is not built into the driver, such as the `void` of `pg_sleep` | A query on `pg_type` | Milestone 2 |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
-| psql: `\d`, `\gdesc` | Queries on the catalog, `format_type` | Milestone 5 |
+| psql: `\d` | Queries on the catalog | Milestone 5 |
 
 ## Load test
 
@@ -887,6 +902,35 @@ to the bounds, and fails if a value is out of its bound.
 Each cancel request is sent once. A killed server does not give up its number, so its record stays until another server
 [removes it](../docs/server.md#the-server-number). The command does not wait for that.
 
+## Advisory locks between three servers
+
+An [advisory lock](../docs/transactions.md#advisory-locks) holds for all servers of a cluster. The simulations cannot show
+what happens with real processes, sockets, watches and clocks, so `locks` checks it with three real `tenax` programs, A, B
+and C. They run with `tenax.max_running_statements=4`.
+
+```
+blood build testkit.main -o testkit/out/testkit
+blood build tenax.main -o testkit/out/tenax
+testkit/out/testkit locks --tenax testkit/out/tenax
+```
+
+It starts [a cluster for Tenax](#a-cluster-for-tenax). Besides SQL it reads only the records of the servers and the keys
+of locks and waits in FoundationDB, so a cluster given with `--cluster-file` must have no other user of advisory locks.
+The command prints what it measured next to the bounds, and fails if a value is out of its bound or if the run takes longer
+than its time limit. Then it says what it was waiting for.
+
+| What happens | What must hold |
+|---|---|
+| B and then C ask for a lock that A holds, and it is unlocked twice | It goes to B and then to C, each soon enough to show that the server's watch works |
+| Many more sessions of B than it has places wait for one lock | Another session of B is answered at once, and all waiters get the shared lock together |
+| A wait has a `lock_timeout`, gets a cancel request through another server, or its client closes the socket | `55P03`, `57014`, and nothing stays in the line |
+| A session of A and one of B wait for each other | Exactly one fails with `40P01`, and after its `ROLLBACK` the other has its lock |
+| B is killed while it holds a lock that A waits for | A gets it, and only once the record of B is gone |
+| C is stopped with `SIGSTOP` while a transaction of one session holds a lock and has written a counter, and another session holds a second lock without an open transaction | A gets both locks once the record of C is gone and writes the counter. After `SIGCONT`, the `COMMIT` of the first session and a plain `INSERT` of the other into a second table fail with `57P01` or find their connection closed, the counter has grown once, the second table is empty, and a session of C without a lock goes on |
+| All sessions are closed | No key of a lock or a wait is left |
+
+B is killed and C is stopped at the same time, so the run waits only once for their records to be removed.
+
 ## One address for clients
 
 Clients reach all servers at [one address](../docs/architecture.md#how-clients-reach-a-server), through HAProxy. `one-address` starts the containers of
@@ -929,16 +973,23 @@ blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit faults
 testkit/out/testkit faults --seed 7 --only 3
 testkit/out/testkit faults --rounds 5
+testkit/out/testkit faults --clusters 2
 testkit/out/testkit faults --part flood
 ```
 
-It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`. Its containers are removed at the
+It needs the same as [`one-address`](#one-address-for-clients), and Linux. The project is called `tenax-faults-<process number>`, and those of a second and a third
+cluster `tenax-faults2-…` and `tenax-faults3-…`. Its containers are removed at the
 end, and the next run removes what a killed one left. It opens many files, so raise the limit first if it is lower (`ulimit -n 4096`).
-Do not run more than two at a time: every container keeps an ARP entry for each other one, and the kernel limits those of the whole computer
-(`net.ipv4.neigh.default.gc_thresh3`).
+Do not run more than two clusters at a time, counting those of every run: every container keeps an ARP entry for each other one, and the kernel limits those of the
+whole computer (`net.ipv4.neigh.default.gc_thresh3`). `--clusters 3` may need that limit raised.
 
 A round has 24 faults in 6 schedules, in an order that `--seed` draws. Each schedule has data of its own and is judged alone. `--only` runs one schedule of the
 round, and `--rounds` makes the run longer. The [flood](#the-flood) comes last. `--part schedules` and `--part flood` run only one of the two.
+
+`--clusters` plays the schedules on up to 3 clusters at the same time, and each cluster takes the next schedule that nobody has taken. What a schedule draws does not
+depend on the cluster that plays it. The flood runs alone, on the first cluster, after the schedules of all of them. The other clusters are taken down before it,
+unless something has failed already or a mistake is built in. If a schedule does not run to its end, its cluster plays nothing more, the others finish the schedule they are in, and the run
+fails. The clusters share the machine, so a schedule can take longer beside another one, and the judges that measure time have less room.
 
 | Fault | What it does | Who is hit |
 |---|---|---|
@@ -971,7 +1022,8 @@ At the end, a table shows how long nobody could commit after each kill. It fails
 if any pause is longer than the default of `tenax.queue_timeout`, or if too few commits of the whole run were left in doubt.
 
 A run that fails keeps the logs of every FoundationDB process in `testkit/out/faults-fdb-logs`. The deep tests upload them. They say what the cluster did
-during a long pause.
+during a long pause. With several clusters these are the logs of the ones that failed, or of all of them if only a judge over the whole run did, and those of the
+second and third cluster are in `cluster-2` and `cluster-3` below that folder.
 
 ### The flood
 
@@ -1004,7 +1056,6 @@ blood build testkit.main -o testkit/out/testkit
 blood build tenax.main -o testkit/out/tenax
 testkit/out/testkit moving
 testkit/out/testkit moving --small --seed 7
-testkit/out/testkit moving --small --mistake lost
 ```
 
 It needs the same as [`one-address`](#one-address-for-clients) and Linux. The project is called `tenax-moving-<process number>`. Its containers are removed at the end, and the next run removes what a killed one left.
@@ -1020,7 +1071,9 @@ A run creates `orders` (with its index `orders_customer`) and `confirmed` using 
 | Writers | Every SQLSTATE seen by writers is `40001`, no connection breaks, and every writer confirms writes in each of steps 4 to 6. The longest time without any confirmed write is shown as a note |
 | Data at the end | Every confirmed row of `confirmed` is read back once with its payload, no refused row is present, every row of `orders` matches its row number (and the shared row matches the confirmed updates), and a count with a condition on the indexed column, which is answered from the index alone, finds them all |
 
-`--mistake` builds in a mistake, and the run must fail: `lost` deletes one confirmed row behind the writers' back before reading back, and `still` neither adds nor excludes storage servers.
+When all of this holds, the run deletes one confirmed row itself and reads `confirmed` back again. It fails unless that second reading finds this row missing, and nothing else.
+
+`--mistake still` builds in a mistake, and the run must fail: it neither adds nor excludes storage servers.
 
 ## The simulated store against FoundationDB
 
@@ -1105,8 +1158,10 @@ The judge demands:
 testkit/out/testkit reseed --seed 7
 testkit/out/testkit reseed --seed 7 pkg/txn/simulation/simulation_tests.blood
 testkit/out/testkit reseed --seed 7 --share 5
+testkit/out/testkit reseed --seed 7 -- --skip-tag many_seeds pkg/txn
 ```
 
+- Of the named folders and files, `blood test` gets only the [test files that can draw something new](../docs/testing.md#new-seeds-in-every-run). Without a path, it gets all such files. Options go to it as they are. A word that names no file or folder also goes to it, and without any path it then runs what `blood test` would run. If no file is left, the command says so and succeeds.
 - The same number and the same files give the same seeds, so a failure of the deep tests is repeated with the number from its log, on the same commit.
 - `--share 5` runs a fifth of the trials. Tests that compare a count with a fixed number then fail too, which means nothing.
 - The command writes the seeds into the test files and puts the files back at the end, also after Ctrl-C. Do not edit test files while it runs. If it was killed, the next run refuses to start and names the files that still hold such seeds, and so does `blood test`.
@@ -1335,7 +1390,8 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
   matches its footer, or if it begins with the records of psql's expanded format. A record moves as a whole.
 - A query has no defined row order if it is a `SELECT` or `VALUES` without a top-level `ORDER BY`, or a change with `RETURNING`
   that is not fed by an ordered query; rows of `COPY table TO`, `COPY (query) TO` and `\copy` to stdout without `ORDER BY` count too.
-  `EXPLAIN`, `FETCH`, `EXECUTE` and text that does not parse are compared strictly.
+  `EXECUTE` takes the order of the query it was prepared with; a name that nobody prepared in that file is compared strictly.
+  `EXPLAIN`, `FETCH` and text that does not parse are compared strictly.
 - A statement that left no trace in either file is not scored: it comes after a `\quit`, or printed nothing under
   `\set ECHO none`. If it does print something, that counts as output of the statement before it and still fails the file.
 - The best of several expected files is the one with the most matching statements, not the fewest failures. Some are much
@@ -1378,14 +1434,14 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `locks/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
 - `waiting.toml`: the covered core files and the core statements that do not pass yet, with their milestone.
 - `selftest/`: a small suite whose expected files are wrong on purpose, and the verdicts that must come out.
   `selftest/isolation/` is the same for the isolation suites, and `selftest/wire/` for the wire scripts.
-- `hermitage/`: the Hermitage scenarios. `isolation/`: PostgreSQL's isolation tests, adapted for Tenax.
+- `hermitage/`: the Hermitage scenarios. `isolation/`: the isolation tests of PostgreSQL and YugabyteDB, adapted for Tenax.
 - `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.

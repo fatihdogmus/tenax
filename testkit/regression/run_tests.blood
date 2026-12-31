@@ -13,14 +13,52 @@ layer Psql.Fake: Psql needs { std.sys.Fs } {
 }
 
 layer DataCheck.Fake: DataCheck needs { std.sys.Fs } {
-    fn after(name: str) -> Vec<str> {
+    fn after(name: str, _view_is_fixed: std.sync.Channel<bool>) -> Look {
         let bytes = std.sys.Fs.read("damage/$name") ?? []
         let lines: Vec<str> = []
         for line in std.text.from_utf8_lossy(bytes).lines() {
             if !line.is_empty() { lines.push(line.clone()) }
         }
-        lines
+        Look { damage: lines, was_repeated: std.sys.Fs.exists("repeated/$name") ?? false }
     }
+}
+
+priv layer Psql.Told(log: std.sync.Channel<str>, ran: std.sync.Channel<str>): Psql needs { Psql } {
+    fn run(tool: Tool, name: str, path: str) -> Output {
+        let _ = log.try_send("run $name")
+        let _ = ran.try_send(name.clone())
+        Psql.run(tool, name, path)
+    }
+    ..
+}
+
+priv layer DataCheck.UntilNextRan(log: std.sync.Channel<str>, ran: std.sync.Channel<str>, move last: str): DataCheck {
+    fn after(name: str, view_is_fixed: std.sync.Channel<bool>) -> Look {
+        let _ = log.try_send("look $name")
+        let _ = view_is_fixed.try_send(true)
+        if name != last {
+            while (try ran.recv()) is .Ok(said) && said == name {}
+        }
+        let _ = log.try_send("looked $name")
+        Look { damage: ["after $name"] }
+    }
+}
+
+priv layer DataCheck.SlowToFix(log: std.sync.Channel<str>, ran: std.sync.Channel<str>): DataCheck {
+    fn after(name: str, view_is_fixed: std.sync.Channel<bool>) -> Look {
+        std.tasks.fiber_sleep(1_000_000)
+        let _ = log.try_send("the view of $name is fixed")
+        let _ = view_is_fixed.try_send(true)
+        let _ = ran.recv() ?? ""
+        let _ = log.try_send("the look after $name ends")
+        Look {}
+    }
+}
+
+priv fn told_in_order(log: std.sync.Channel<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    while log.try_recv() is .Ok(line) { lines.push(line.clone()) }
+    lines
 }
 
 const SCRIPT: str = "select 1;\nselect 2;\n"
@@ -28,7 +66,7 @@ const RIGHT: str = "select 1;\nA\nselect 2;\nB\n"
 const WRONG: str = "select 1;\nA\nselect 2;\nC\n"
 
 priv fn write_files(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for dir in ["s/sql", "s/expected", "printed", "problem", "damage"] { std.sys.Fs.make_dir_all(dir)? }
+    for dir in ["s/sql", "s/expected", "printed", "problem", "damage", "repeated"] { std.sys.Fs.make_dir_all(dir)? }
     for (path, text) in files { std.sys.write_text(path, text)? }
 }
 
@@ -96,6 +134,32 @@ test "a psql copy after comments passes in another order" {
     }
 }
 
+test "rows of an EXECUTE pass in another order when its prepared query has no ORDER BY" {
+    provide { std.sys.MemFs, Psql.Fake, DataCheck.Nothing, std.tasks.PoolTasks, parser_ffi.Libpg } {
+        write_suite()?
+        let script = "PREPARE q AS SELECT * FROM t;\nEXECUTE q;\n"
+        let expected = "PREPARE q AS SELECT * FROM t;\nEXECUTE q;\n a \n---\n 1\n 2\n(2 rows)\n\n"
+        let swapped = "PREPARE q AS SELECT * FROM t;\nEXECUTE q;\n a \n---\n 2\n 1\n(2 rows)\n\n"
+        write_files([("s/sql/a.sql", script), ("s/expected/a.out", expected), ("printed/a", swapped)])?
+        let finished = run_group(load_suite("s", .Psql)?, ["a"], false)?
+        assert finished[0].score.order_aware && !finished[0].score.strict
+    }
+}
+
+test "rows of an EXECUTE stay in order when its prepared query has ORDER BY" {
+    provide { std.sys.MemFs, Psql.Fake, DataCheck.Nothing, std.tasks.PoolTasks, parser_ffi.Libpg } {
+        write_suite()?
+        let script = "PREPARE q AS SELECT * FROM t ORDER BY a;\nEXECUTE q;\n"
+        let expected = "PREPARE q AS SELECT * FROM t ORDER BY a;\nEXECUTE q;\n a \n---\n 1\n 2\n(2 rows)\n\n"
+        let swapped = "PREPARE q AS SELECT * FROM t ORDER BY a;\nEXECUTE q;\n a \n---\n 2\n 1\n(2 rows)\n\n"
+        write_files([("s/sql/a.sql", script), ("s/expected/a.out", expected), ("printed/a", swapped)])?
+        let finished = run_group(load_suite("s", .Psql)?, ["a"], false)?
+        assert !finished[0].score.order_aware && !finished[0].score.strict
+        assert finished[0].score.failed.len() == 1
+        assert finished[0].score.failed[0].first_line == 2 && !finished[0].score.failed[0].order_aware
+    }
+}
+
 test "any of the expected files will do" {
     provide { std.sys.MemFs, Psql.Fake, DataCheck.Nothing, std.tasks.PoolTasks, parser_ffi.Libpg } {
         write_suite()?
@@ -148,13 +212,159 @@ test "damage found after a test stays with it, is named once, and fails the run"
         assert finished[1].score.name == "a" && finished[1].damage == ["index 1 has no entry"]
         let report = DamageReport.new()
         for done in finished {
-            report.note(done.score.name, done.damage)
+            report.note(done.score.name, done.damage, done.look_was_repeated)
         }
-        report.note("c", finished[1].damage)
+        report.note("c", finished[1].damage, false)
         assert report.lines == ["DAMAGED DATA after a: index 1 has no entry"]
         assert report.looked == 3 && report.found == 1
         assert report.failed()
         assert report.summary() == "the data checker looked at the data 3 times and found 1 problems"
+    }
+}
+
+test "a look that had to be repeated stays with its file and is counted in the summary" {
+    provide { std.sys.MemFs, Psql.Fake, DataCheck.Fake, std.tasks.PoolTasks, parser_ffi.Libpg } {
+        write_suite()?
+        write_files([("repeated/a", "")])?
+        let finished = run_group(load_suite("s", .Psql)?, ["b", "a", "c"], false)?
+        assert [it.look_was_repeated for it in finished] == [false, true, false]
+        let report = DamageReport.new()
+        for done in finished {
+            report.note(done.score.name, done.damage, done.look_was_repeated)
+        }
+        assert report.summary() == "the data checker looked at the data 3 times and found 0 problems, and had to repeat 1 of its looks"
+    }
+}
+
+@timeout(ms: 30_000)
+test "the next file runs while the data is looked at, one look at a time, and the last look is waited for" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let ran = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move ran)
+    provide { std.sys.MemFs, Psql.Fake, Psql.Told(log, ran), DataCheck.UntilNextRan(log, ran, "c"), std.tasks.PoolTasks, parser_ffi.Libpg } {
+        write_suite()?
+        let finished = run_group(load_suite("s", .Psql)?, ["b", "a", "c"], false)?
+        assert [it.score.name.clone() for it in finished] == ["b", "a", "c"]
+        assert [it.damage.clone() for it in finished] == [["after b"], ["after a"], ["after c"]]
+    }
+    assert told_in_order(log) == ["run b", "look b", "run a", "looked b", "look a", "run c", "looked a", "look c", "looked c"]
+}
+
+@timeout(ms: 30_000)
+test "a file that cannot be judged ends the run after the look that is running has ended" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let ran = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move ran)
+    provide { std.sys.MemFs, Psql.Fake, Psql.Told(log, ran), DataCheck.UntilNextRan(log, ran, "a"), std.tasks.PoolTasks, parser_ffi.Libpg } {
+        write_suite()?
+        std.sys.Fs.remove("s/expected/c.out")?
+        assert (try run_group(load_suite("s", .Psql)?, ["a", "c"], false)).is_err()
+    }
+    assert told_in_order(log) == ["run a", "look a", "looked a"]
+}
+
+@timeout(ms: 30_000)
+test "what runs beside a look starts only once the look has its view, and before the look ends" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let ran = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move ran)
+    provide { std.tasks.Tasks.Deterministic, DataCheck.SlowToFix(log, ran) } {
+        std.tasks.fiber_sleep(1)
+        assert std.tasks.fiber_now() > 0
+        let _ = look_beside("a", { =>
+            let _ = log.try_send("the next file runs")
+            let _ = ran.try_send("next")
+        })
+    }
+    assert told_in_order(log) == ["the view of a is fixed", "the next file runs", "the look after a ends"]
+}
+
+priv layer AuditWaitsForRun(reading: std.sync.Channel<str>, running: std.sync.Channel<str>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "s/sql/a.sql" {
+            let _ = reading.try_send(path.clone())
+            let _ = running.recv() ?? ""
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv layer Psql.RunWaitsForAudit(reading: std.sync.Channel<str>, running: std.sync.Channel<str>): Psql needs { Psql } {
+    fn run(tool: Tool, name: str, path: str) -> Output {
+        let _ = running.try_send(name.clone())
+        let _ = reading.recv() ?? ""
+        Psql.run(tool, name, path)
+    }
+    ..
+}
+
+priv fn no_rules() -> Rules needs { std.sys.Fs } fails { std.sys.IoError, BadSuite } {
+    write_files([("rules.toml", "closed = []\n")])?
+    load_rules("rules.toml")?
+}
+
+priv fn audited_problem(tests: Vec<str>) -> str
+    needs { Psql, DataCheck, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, parser_ffi.Libpg }
+    fails { std.sys.IoError, BadSuite }
+{
+    let suite = load_suite("s", .Psql)?
+    let rules = no_rules()?
+    std.sys.Fs.make_dir_all("out/results")?
+    try {
+        let _ = run_beside_audit(suite, .Some(rules), [tests.clone()], Map.new(), false, "out")?
+        "nothing"
+    } catch {
+        BadSuite { reason } => reason,
+        std.sys.IoError { path, .. } => path,
+    }
+}
+
+@timeout(ms: 30_000)
+test "the audit reads the whole suite while the tests run, neither before nor after them" {
+    let reading = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move reading)
+    let running = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move running)
+    provide {
+        std.sys.MemFs, AuditWaitsForRun(reading, running), std.sys.Stdio.Capture, std.sys.Process.Test, Psql.Fake,
+        Psql.RunWaitsForAudit(reading, running), DataCheck.Nothing, std.tasks.PoolTasks, parser_ffi.Libpg,
+    } {
+        write_suite()?
+        let suite = load_suite("s", .Psql)?
+        let rules = no_rules()?
+        std.sys.Fs.make_dir_all("out/results")?
+        let (ran, audits) = run_beside_audit(suite, .Some(rules), [["b"]], Map.new(), false, "out")?
+        assert [it.score.name.clone() for it in ran.all] == ["b"]
+        assert [it.name.clone() for it in audits] == ["b", "a", "c"]
+    }
+}
+
+test "an error of the audit is shown only after the tests have run" {
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, Psql.Fake, DataCheck.Nothing, std.tasks.PoolTasks,
+        parser_ffi.Libpg,
+    } {
+        write_suite()?
+        std.sys.Fs.remove("s/expected/c.out")?
+        assert audited_problem(["b", "a"])? == "c has no expected output"
+        assert std.sys.Fs.exists("out/results/b.out")?
+        assert std.sys.Fs.exists("out/results/a.out")?
+    }
+}
+
+test "when the tests and the audit both fail, the error of the tests is shown" {
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, Psql.Fake, DataCheck.Nothing, std.tasks.PoolTasks,
+        parser_ffi.Libpg,
+    } {
+        write_suite()?
+        std.sys.Fs.remove("s/expected/b.out")?
+        std.sys.Fs.remove("s/expected/a.out")?
+        assert audited_problem(["a"])? == "a has no expected output"
     }
 }
 

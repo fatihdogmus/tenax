@@ -11,12 +11,14 @@ pub fn check_data(
     needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones }
     fails { catalog.Error, txn.Error }
 {
-    provide { types.NeverStopped } { dc_check_data(cache, renewals, built_ins)? }
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    provide { types.NeverStopped } { dc_check_data(cache, mut t, built_ins)? }
 }
 
 priv fn dc_check_data(
     cache: catalog.Cache,
-    renewals: txn.Renewals,
+    mut t: txn.ActiveTxn,
     built_ins: std.sync.Shared<catalog.BuiltIns>,
 ) -> Vec<str>
     needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones, types.StopSign }
@@ -25,8 +27,6 @@ priv fn dc_check_data(
     let database = cache.database
     let c = catalog.TxnCatalog.open(cache)
     defer c.close()
-    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
-    defer txn.ActiveTxn.roll_back(move t)
     c.refresh(mut t)?
     let context = match dc_new_context() {
         .Ok(found) => found,
@@ -34,6 +34,9 @@ priv fn dc_check_data(
     }
     let read = t.start_scan(storage.tables_span(database), false, .Latest)?
     let lines: Vec<str> = []
+    let reports: Vec<DcReport> = []
+    let order: Vec<DcOutput> = []
+    let constraints = dc_new_constraint_state()
     let has_table = false
     let current_table: u32 = 0
     let entries: Vec<DcEntry> = []
@@ -46,19 +49,21 @@ priv fn dc_check_data(
             match table_key {
                 .None => {
                     if has_table {
-                        lines.append_move(dc_check_table(
-                            c, database, current_table, entries, built_ins, mut context,
+                        order.push(.Report(reports.len()))
+                        reports.push(dc_check_table(
+                            c, database, current_table, entries, built_ins, mut constraints, mut context,
                         ))
                         entries.clear()
                         has_table = false
                     }
-                    lines.push("table ? (0): unreadable key ${std.enc.hex_str(key)}")
+                    order.push(.Line("table ? (0): unreadable key ${std.enc.hex_str(key)}"))
                 },
                 .Some(found_key) => {
                     if !has_table || found_key.table != current_table {
                         if has_table {
-                            lines.append_move(dc_check_table(
-                                c, database, current_table, entries, built_ins, mut context,
+                            order.push(.Report(reports.len()))
+                            reports.push(dc_check_table(
+                                c, database, current_table, entries, built_ins, mut constraints, mut context,
                             ))
                             entries.clear()
                         }
@@ -77,11 +82,27 @@ priv fn dc_check_data(
     }
     t.stop_read(read)
     if has_table {
-        lines.append_move(dc_check_table(
-            c, database, current_table, entries, built_ins, mut context,
+        order.push(.Report(reports.len()))
+        reports.push(dc_check_table(
+            c, database, current_table, entries, built_ins, mut constraints, mut context,
         ))
     }
+    dc_finish_constraints(mut constraints, mut reports)
+    for part in order {
+        match part {
+            .Line(line) => lines.push(line.clone()),
+            .Report(at) => {
+                let report = std.mem.replace(mut reports[at], dc_new_report("", 0))
+                lines.append_move(dc_finish_report(mut report))
+            },
+        }
+    }
     lines
+}
+
+priv enum DcOutput {
+    Line(str)
+    Report(u64)
 }
 
 priv fn dc_new_context() -> Result<builtins.Context, str> needs { types.Zones } {
@@ -103,10 +124,16 @@ priv fn dc_report_text(report: wire.Report) -> str {
     "${report.sqlstate} ${std.text.from_utf8_lossy(report.message)}"
 }
 
-pub fn check_database(name: str) -> Vec<str>
+pub fn check_database(name: str, view_is_fixed: () -> ()) -> Vec<str>
     needs { storage.KvStore, std.sys.Clock, parser_ffi.SqlParser, types.Zones }
     fails { catalog.Error, txn.Error }
 {
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    defer txn.ActiveTxn.roll_back(move t)
+    let _ = t.open_view()?
+    view_is_fixed()
     let settings = catalog.Settings {}
     let .Some(found) = catalog.find_database(name, settings)? else {
         return ["there is no database $name"]
@@ -118,9 +145,7 @@ pub fn check_database(name: str) -> Vec<str>
     }
     let built_ins = std.sync.Shared.new<catalog.BuiltIns>(loaded)
     defer std.sync.Shared.release<catalog.BuiltIns>(move built_ins)
-    let renewals = txn.Renewals.new()
-    defer txn.Renewals.release(move renewals)
-    check_data(cache, renewals, built_ins)?
+    provide { types.NeverStopped } { dc_check_data(cache, mut t, built_ins)? }
 }
 
 pub fn check_data_lines(
@@ -139,6 +164,7 @@ pub fn check_data_lines(
         txn.Error.NoRandomBytes => [dc_txn_failed_line(txn.Error.NoRandomBytes)],
         txn.Error.Damaged(damaged) => [dc_txn_failed_line(txn.Error.Damaged(move damaged))],
         txn.Error.UnknownFormat(unknown) => [dc_txn_failed_line(txn.Error.UnknownFormat(move unknown))],
+        txn.Error.LockLost => [dc_txn_failed_line(txn.Error.LockLost)],
         error => {
             let code = error.sqlstate()
             ["the data check failed: $code $error"]
@@ -188,6 +214,7 @@ priv struct DcIndexCheck {
 
 priv struct DcTableInfo {
     name: str
+    relation: catalog.Relation
     layout: storage.RowLayout
     columns: Vec<catalog.Column>
     indexes: Vec<DcIndexCheck>
@@ -220,6 +247,24 @@ priv fn dc_push_index(mut report: DcReport, index_name: str, index_oid: u32, mes
         "table ${report.table_name} (${report.table_oid}) index $index_name ($index_oid): $message",
     )
 }
+
+priv fn dc_push_constraint(mut report: DcReport, constraint_name: str, message: str) {
+    dc_push(
+        mut report,
+        "table ${report.table_name} (${report.table_oid}) constraint $constraint_name: $message",
+    )
+}
+
+priv fn dc_push_constraint_at(mut reports: Vec<DcReport>, report_at: u64, constraint_name: str, message: str) {
+    let line = "table ${reports[report_at].table_name} (${reports[report_at].table_oid}) constraint $constraint_name: $message"
+    if reports[report_at].lines.len() < DC_MOST_LINES {
+        reports[report_at].lines.push(line)
+    } else {
+        reports[report_at].more += 1
+    }
+}
+
+priv fn dc_report_oid(report: DcReport) -> u32 { report.table_oid }
 
 priv fn dc_finish_report(mut report: DcReport) -> Vec<str> {
     if report.more > 0 {
@@ -300,7 +345,8 @@ priv fn dc_table_info(
     indexes.sort_by({ a, b => a.oid.cmp(b.oid) })
     let columns = [
         catalog.Column { is_not_null: catalog.holds_no_null(relation, column), ..column.clone() }
-        for column in relation.columns
+        for column in relation.columns.clone()
     ]
-    .Some(DcTableInfo { name: relation.name.clone(), layout, columns, indexes })
+    let table_name = relation.name.clone()
+    .Some(DcTableInfo { name: table_name, relation, layout, columns, indexes })
 }
