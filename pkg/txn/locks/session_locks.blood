@@ -1,0 +1,200 @@
+namespace txn
+
+priv const LOCK_LEFT_BYTES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct LockServer {
+    pub start_id: [u8; 16]
+    pub number: u16
+    pub until: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdvisoryTake {
+    Taken
+    Refused
+    WouldWait
+    Deadlock
+}
+
+@derive(Copy)
+priv struct LockLeft {
+    name: storage.LockName
+    kept: storage.LockModes
+    is_gone: bool
+}
+
+pub struct SessionLocks {
+    priv database: u32
+    priv session: u64
+    priv seat: Option<LockSeat>
+    priv held: HeldLocks
+    priv leaving: Vec<LockLeft>
+    priv has_changed_session_locks: bool
+}
+
+pub fn SessionLocks.new(database: u32, session: u64) -> SessionLocks {
+    SessionLocks {
+        database,
+        session,
+        seat: .None,
+        held: HeldLocks.new(),
+        leaving: [],
+        has_changed_session_locks: false,
+    }
+}
+
+pub fn SessionLocks.has_left(s: SessionLocks) -> bool { !s.leaving.is_empty() }
+
+pub fn SessionLocks.has_changed_session_locks(s: SessionLocks) -> bool { s.has_changed_session_locks }
+
+pub fn SessionLocks.held_bytes(s: SessionLocks) -> u64 { s.held.held_bytes() + s.leaving.len() * LOCK_LEFT_BYTES }
+
+pub fn SessionLocks.release_all_session(mut s: SessionLocks) {
+    if s.held.has_session_locks() { s.has_changed_session_locks = true }
+    let changes = s.held.unlock_all()
+    s.leave_behind(changes, false)
+}
+
+pub fn SessionLocks.leave_left(mut s: SessionLocks, settings: Settings) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let left = std.mem.take(mut s.leaving)
+    let keeps_some = left.any({ lock => lock.kept.shared || lock.kept.exclusive })
+    if s.seat is .Some(seat) {
+        let is_lost = false
+        for lock in left {
+            let outcome = try leave_lock(seat.holder, lock.name, lock.kept, settings)
+            if outcome is .Err(_) && !lock.is_gone { is_lost = true }
+        }
+        if is_lost { fail Error.LockLost }
+    }
+    keeps_some
+}
+
+priv fn SessionLocks.note(mut s: SessionLocks, name: storage.LockName, mode: storage.LockMode, term: LockTerm) {
+    if term is .Session { s.has_changed_session_locks = true }
+    s.held.note(name, mode, term)
+}
+
+priv fn SessionLocks.leave_behind(mut s: SessionLocks, changes: Vec<LockChange>, is_gone: bool) {
+    for change in changes { s.leaving.push(LockLeft { name: change.name, kept: change.left, is_gone }) }
+}
+
+priv fn SessionLocks.give_back(mut s: SessionLocks, name: storage.LockName, mode: storage.LockMode) -> bool {
+    match s.held.unlock(name, mode) {
+        .NotHeld => return false,
+        .StillHeld => (),
+        .Changed(change) => s.leave_behind([change], false),
+    }
+    s.has_changed_session_locks = true
+    true
+}
+
+priv fn end_transaction_locks(mut locks: SessionLocks, is_gone: bool) {
+    let changes = locks.held.end_transaction()
+    locks.leave_behind(changes, is_gone)
+}
+
+priv fn roll_back_locks(mut locks: SessionLocks, savepoint: u32) {
+    let changes = locks.held.roll_back_to(savepoint)
+    locks.leave_behind(changes, false)
+}
+
+pub fn ActiveTxn.carry_locks(mut t: ActiveTxn, move locks: SessionLocks) {
+    let carried = move locks
+    carried.has_changed_session_locks = false
+    t.locks = move carried
+}
+
+pub fn ActiveTxn.end_locks(mut t: ActiveTxn) -> SessionLocks {
+    end_transaction_locks(mut t.locks, false)
+    std.mem.replace<SessionLocks>(mut t.locks, SessionLocks.new(0, 0))
+}
+
+pub fn RestingTxn.end_locks(mut r: RestingTxn) -> SessionLocks {
+    end_transaction_locks(mut r.locks, false)
+    std.mem.replace<SessionLocks>(mut r.locks, SessionLocks.new(0, 0))
+}
+
+pub fn RestingTxn.has_left_locks(r: RestingTxn) -> bool { r.locks.has_left() }
+
+pub fn RestingTxn.has_changed_session_locks(r: RestingTxn) -> bool { r.locks.has_changed_session_locks }
+
+pub fn ActiveTxn.advisory_name(t: ActiveTxn, keys: Vec<i64>) -> storage.LockName {
+    if keys.len() == 1 { return storage.LockName.of_int8(t.locks.database, keys[0]) }
+    storage.LockName.of_int4s(t.locks.database, keys[0].to_i32(), keys[1].to_i32())
+}
+
+pub fn ActiveTxn.take_advisory_lock(
+    mut t: ActiveTxn,
+    name: storage.LockName,
+    mode: storage.LockMode,
+    term: LockTerm,
+    waits: bool,
+) -> AdvisoryTake needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let held = t.locks.held.modes_of(name)
+    if has_lock_mode(held, mode) {
+        t.locks.note(name, mode, term)
+        return .Taken
+    }
+    let seat = t.lock_seat()?
+    match (try take_lock(seat, name, mode, held, waits, t.settings)) {
+        .Ok(.Granted) => {
+            t.locks.note(name, mode, term)
+            if (try t.renew_after_lock(.Taken)) is .Err(error) {
+                if term is .Session { let _ = t.locks.give_back(name, mode) }
+                fail error.clone()
+            }
+            .Taken
+        },
+        .Ok(.Refused) => .Refused,
+        .Ok(.Waits(_)) => {
+            t.locks.leave_behind([LockChange { name, left: held }], false)
+            .WouldWait
+        },
+        .Ok(.Deadlock) => .Deadlock,
+        .Ok(.Lost) => fail Error.LockLost,
+        .Err(error) => {
+            t.locks.leave_behind([LockChange { name, left: held }], false)
+            fail error.clone()
+        },
+    }
+}
+
+pub fn ActiveTxn.release_advisory_lock(mut t: ActiveTxn, name: storage.LockName, mode: storage.LockMode) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if !t.locks.give_back(name, mode) { return false }
+    t.leave_left_locks()?
+    true
+}
+
+pub fn ActiveTxn.release_session_advisory_locks(mut t: ActiveTxn)
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    t.locks.release_all_session()
+    t.leave_left_locks()?
+}
+
+pub fn ActiveTxn.leave_left_locks(mut t: ActiveTxn) needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    if t.locks.leave_left(t.settings)? {
+        t.renew_after_lock(.Reduced) catch {
+            Error.Serialization | Error.Cancelled | Error.Store(_) => return,
+            _ => ?,
+        }
+    }
+}
+
+priv fn ActiveTxn.lock_seat(mut t: ActiveTxn) -> LockSeat needs { std.sys.Clock } fails { Error } {
+    if !t.locks.held.is_empty() && t.locks.seat is .Some(seat) { return seat }
+    let .Some(server) = t.renewals.lock_server() else { fail Error.LockLost }
+    if std.sys.Clock.now() >= server.until { fail Error.LockLost }
+    let holder = storage.LockHolder { start_id: server.start_id, session: t.locks.session }
+    let seat = LockSeat { holder, server: server.number }
+    t.locks.seat = .Some(seat)
+    seat
+}

@@ -32,6 +32,7 @@ priv fn seqrun_shown(value: types.Value) -> str {
         .Bool(flag) => if flag { "true" } else { "false" },
         .Int8(number) => "$number",
         .Int4(number) => "$number",
+        .Text(text) => "'${std.text.from_utf8_lossy(text)}'",
         _ => "?",
     }
 }
@@ -126,7 +127,47 @@ test "a sequence at its limit stops with 2200H, and an undefined currval stops w
     }
 }
 
-priv const SEQRUN_REFUSED_LOCK: str = "(0A000 advisory locks are not supported)"
+priv const SEQRUN_LOCK_SERVER: u16 = 3
+priv const SEQRUN_NOT_WAITING: str = "(0A000 waiting for an advisory lock is not supported yet)"
+
+priv fn seqrun_start_id() -> [u8; 16] {
+    let start_id: [u8; 16] = b"a locking server"
+    start_id
+}
+
+priv fn seqrun_holder(session: u64) -> storage.LockHolder { storage.LockHolder { start_id: seqrun_start_id(), session } }
+
+priv fn seqrun_store(rows: Vec<(Vec<u8>, Vec<u8>)>) needs { storage.KvStore } fails { storage.KvError } {
+    let tx = storage.KvStore.begin(storage.Begin { timeout_ms: 1_000 })?
+    for (key, value) in rows { storage.KvStore.set(tx, key, value) }
+    match (try storage.KvStore.commit(move tx)) {
+        .Ok(_) => (),
+        .Err(failed) => fail failed.error,
+    }
+}
+
+priv fn seqrun_lockable(memory: txn.Renewals) needs { storage.KvStore } fails { storage.KvError } {
+    memory.keep_lock_server(txn.LockServer { start_id: seqrun_start_id(), number: SEQRUN_LOCK_SERVER, until: std.u64.MAX })
+    seqrun_store([
+        (storage.format_version_key(), storage.format_version_value()),
+        (storage.server_key(SEQRUN_LOCK_SERVER), storage.server_record_value(seqrun_start_id(), 1)),
+    ])?
+}
+
+priv fn seqrun_taken_elsewhere(name: storage.LockName) needs { storage.KvStore } fails { storage.KvError } {
+    let exclusive = storage.LockModes { exclusive: true }
+    seqrun_store([
+        (storage.lock_owner_key(name, seqrun_holder(9)), storage.lock_owner_value(SEQRUN_LOCK_SERVER, exclusive)),
+    ])?
+}
+
+priv fn seqrun_answer_of(action: plan.LockAction) -> str {
+    match action {
+        .Take { waits, .. } => if waits { "''" } else { "true" },
+        .Release { .. } => "false",
+        .ReleaseAll => "''",
+    }
+}
 
 priv fn seqrun_lock(number: u32, action: plan.LockAction, move arguments: Vec<plan.Expression>) -> plan.SequenceCall {
     plan.SequenceCall.Lock { number, call: plan.LockCall { name: "a_lock_function", action, arguments } }
@@ -165,21 +206,59 @@ priv fn seqrun_correlated(move key: plan.Expression) -> plan.Operator {
     one_column(answered, 4, answer_of_subquery(2))
 }
 
-test "every lock call with its keys is refused until locks can be taken" {
+test "every lock call with its keys answers each row" {
     let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
     defer std.sync.Shared.release_mutex(move world)
     provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
         let memory = txn.Renewals.new()
         defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
         for action in seqrun_every_action() {
             let counts: Vec<u64> = if action is .ReleaseAll { [0] } else { [1, 2] }
             for count in counts {
                 let arguments: Vec<plan.Expression> = []
                 for at in 0..count { arguments.push(if count == 1 { bound_of(7) } else { number_of(at.to_i32()) }) }
                 let operator = seqrun_keys(rows_of([10, 20]), action, arguments)
-                std.test.assert_eq("${action}", seqrun_run(operator, memory)?, [SEQRUN_REFUSED_LOCK.clone()])
+                let answer = seqrun_answer_of(action)
+                std.test.assert_eq("${action}", seqrun_run(operator, memory)?, ["10,$answer", "20,$answer"])
             }
         }
+    }
+}
+
+test "a lock that another session holds is refused to try, and the blocking call cannot wait yet" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        seqrun_taken_elsewhere(storage.LockName.of_int8(0, 7))?
+        let trying = seqrun_keys(rows_of([10]), .Take { mode: .Shared, term: .Session, waits: false }, [bound_of(7)])
+        std.test.assert_eq("try", seqrun_run(trying, memory)?, ["10,false"])
+        let waiting = seqrun_keys(rows_of([10]), seqrun_take(), [bound_of(7)])
+        std.test.assert_eq("blocking", seqrun_run(waiting, memory)?, [SEQRUN_NOT_WAITING.clone()])
+    }
+}
+
+test "a taking that would close a circle of two holders of a shared mode is a deadlock" {
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
+        let memory = txn.Renewals.new()
+        defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
+        let name = storage.LockName.of_int8(0, 7)
+        let shared = storage.LockModes { shared: true }
+        let place = storage.LockPlace { class: 0, ticket: 1 }
+        let exclusive: storage.LockMode = .Exclusive
+        seqrun_store([
+            (storage.lock_owner_key(name, seqrun_holder(0)), storage.lock_owner_value(SEQRUN_LOCK_SERVER, shared)),
+            (storage.lock_owner_key(name, seqrun_holder(9)), storage.lock_owner_value(SEQRUN_LOCK_SERVER, shared)),
+            (storage.lock_waiter_key(name, place), storage.lock_waiter_value(seqrun_holder(9), SEQRUN_LOCK_SERVER, exclusive)),
+        ])?
+        let operator = seqrun_keys(rows_of([10]), seqrun_take(), [bound_of(7)])
+        std.test.assert_eq("rows", seqrun_run(operator, memory)?, ["(40P01 deadlock detected)"])
     }
 }
 
@@ -189,6 +268,7 @@ test "a lock call with a NULL key gives NULL and takes nothing, row by row" {
     provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
         let memory = txn.Renewals.new()
         defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
         let with_a_null: Vec<Vec<plan.Expression>> = [
             [null_of(INT8_TYPE)],
             [null_of(INT4_TYPE), number_of(1)],
@@ -203,12 +283,12 @@ test "a lock call with a NULL key gives NULL and takes nothing, row by row" {
         std.test.assert_eq(
             "a NULL key in one row only",
             seqrun_run(operator, memory)?,
-            ["null,null", SEQRUN_REFUSED_LOCK.clone()],
+            ["null,null", "5,''"],
         )
     }
 }
 
-test "every key of a lock call is worked out before NULL or the refusal is decided" {
+test "every key of a lock call is worked out before NULL is decided" {
     let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
     defer std.sync.Shared.release_mutex(move world)
     provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
@@ -252,6 +332,7 @@ test "a lock call in a correlated subquery takes its key from the outer row" {
     provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped, storage.SimKvStore(world, 0) } {
         let memory = txn.Renewals.new()
         defer txn.Renewals.release(move memory)
+        seqrun_lockable(memory)?
         std.test.assert_eq_str(
             "a NULL outer key",
             std.text.join(seqrun_run(seqrun_correlated(null_of(INT4_TYPE)), memory)?, "; "),
@@ -260,7 +341,7 @@ test "a lock call in a correlated subquery takes its key from the outer row" {
         std.test.assert_eq_str(
             "an outer key",
             std.text.join(seqrun_run(seqrun_correlated(number_of(7)), memory)?, "; "),
-            SEQRUN_REFUSED_LOCK,
+            "''",
         )
     }
 }

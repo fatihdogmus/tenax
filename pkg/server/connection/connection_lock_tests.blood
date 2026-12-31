@@ -1,0 +1,335 @@
+namespace server
+
+priv const LOCKWIRE_CLIENT: u64 = 3_145_731
+priv const LOCKWIRE_KEY: i64 = 11
+priv const LOCKWIRE_TAKE: str = "SELECT pg_advisory_xact_lock(11)"
+priv const LOCKWIRE_KEEP: str = "SELECT pg_advisory_lock(11)"
+priv const LOCKWIRE_TAKEN: str = "open / open / columns | row | SELECT 1 | ready T [held]"
+priv const LOCKWIRE_GONE: str = "end / closed [free]"
+
+priv layer LockwireRefuses(refused: std.sync.Shared<std.sync.Mutex<u64>>): storage.KvStore needs { storage.KvStore } {
+    fn begin_unless(_options: storage.Begin, _interrupts: storage.Interrupts, _key: u64) -> storage.Transaction
+        fails { storage.KvError }
+    {
+        refused.with_mutex { mut count => count += 1 }
+        fail storage.KvError { code: 4_000 }
+    }
+    ..
+}
+
+priv fn lockwire_caller() -> Caller needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    let caller = new_caller()
+    caller.connection.client = LOCKWIRE_CLIENT
+    let _ = caller.say(startup_for("postgres"))
+    caller
+}
+
+priv fn lockwire_need(need: Need) -> str {
+    match need {
+        .NewStatement => "new",
+        .OpenTransaction => "open",
+        .TransactionEnd => "end",
+    }
+}
+
+priv fn lockwire_state(world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, name: storage.LockName) -> str {
+    let key = storage.lock_owner_key(name, lockrun_holder(LOCKWIRE_CLIENT))
+    if lockrun_stored(world, key) is .Some(_) { "held" } else { "free" }
+}
+
+priv fn lockwire_trace(mut c: Caller, world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>, name: storage.LockName) -> str
+    needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let trace: Vec<str> = []
+    for _ in 0..MOST_STEPS {
+        let step = provide { types.Zones.Drawn } { c.connection.next() }
+        match step {
+            .Run(need) => {
+                trace.push(lockwire_need(need))
+                provide { types.Zones.Drawn } { c.connection.run() }
+            },
+            .Send(bytes) => trace.push("${shown_bytes(bytes, 0)} [${lockwire_state(world, name)}]"),
+            .Pause(_) => {
+                trace.push("pause")
+                return std.text.join(trace, " / ")
+            },
+            .Close => {
+                trace.push("closed [${lockwire_state(world, name)}]")
+                return std.text.join(trace, " / ")
+            },
+            _ => return std.text.join(trace, " / "),
+        }
+    }
+    "endless"
+}
+
+priv fn lockwire_say(
+    mut c: Caller,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    name: storage.LockName,
+    query: str,
+) -> str needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    c.connection.push(query_bytes(query))
+    lockwire_trace(mut c, world, name)
+}
+
+priv fn lockwire_opening(
+    mut c: Caller,
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    name: storage.LockName,
+    queries: Vec<str>,
+) needs { Directory, parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
+    for query in queries { let _ = lockwire_say(mut c, world, name, query) }
+}
+
+test "an answer that ends a transaction is sent only when its advisory locks are given up" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                lockrun_numbered()?
+                let caller = lockwire_caller()
+                let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                std.test.assert_eq_str(
+                    "a statement of its own",
+                    lockwire_say(mut caller, world, name, LOCKWIRE_TAKE),
+                    "new / open / end / columns | row | SELECT 1 | ready I [free]",
+                )
+                lockwire_opening(mut caller, world, name, ["BEGIN"])
+                std.test.assert_eq_str("taken", lockwire_say(mut caller, world, name, LOCKWIRE_TAKE), LOCKWIRE_TAKEN)
+                std.test.assert_eq_str(
+                    "a failed statement",
+                    lockwire_say(mut caller, world, name, "SELECT 1/0"),
+                    "open / open / ERROR 22012 division by zero | ready E [free]",
+                )
+                std.test.assert_eq_str(
+                    "nothing left to give up",
+                    lockwire_say(mut caller, world, name, "ROLLBACK"),
+                    "end / ROLLBACK | ready I [free]",
+                )
+                let ends: Vec<(Vec<str>, str, str)> = [
+                    (["BEGIN"], "ROLLBACK", "end / ROLLBACK | ready I [free]"),
+                    (["BEGIN"], "COMMIT", "end / end / COMMIT | ready I [free]"),
+                    (["BEGIN", "SAVEPOINT s"], "ROLLBACK TO s", "end / ROLLBACK | ready T [free]"),
+                ]
+                for (before, ending, wanted) in ends {
+                    lockwire_opening(mut caller, world, name, before)
+                    std.test.assert_eq_str(ending, lockwire_say(mut caller, world, name, LOCKWIRE_TAKE), LOCKWIRE_TAKEN)
+                    std.test.assert_eq_str(ending, lockwire_say(mut caller, world, name, ending), wanted)
+                    lockwire_opening(mut caller, world, name, ["ROLLBACK"])
+                }
+            }
+        }
+    }
+}
+
+test "a cancel gives up the locks of the failed block before its error is sent" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                lockrun_numbered()?
+                let caller = lockwire_caller()
+                let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                lockwire_opening(mut caller, world, name, ["BEGIN", LOCKWIRE_TAKE])
+                std.test.assert_eq_str(
+                    "asleep",
+                    lockwire_say(mut caller, world, name, wire.sleep_query("9")),
+                    "open / open / pause",
+                )
+                caller.connection.cancel()
+                std.test.assert_eq_str(
+                    "cancelled",
+                    lockwire_trace(mut caller, world, name),
+                    "end / columns | ${CANCELED} | ready E [free]",
+                )
+            }
+        }
+    }
+}
+
+test "a lost client, a closed connection and a shutdown give up every lock before the connection ends" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, Vec<str>, u64, str)> = [
+            ("lost in a block", ["BEGIN", LOCKWIRE_TAKE], 0, LOCKWIRE_GONE),
+            ("lost with a session lock", [LOCKWIRE_KEEP], 0, LOCKWIRE_GONE),
+            ("lost while asleep", ["BEGIN", LOCKWIRE_TAKE, wire.sleep_query("9")], 0, LOCKWIRE_GONE),
+            ("Terminate", [LOCKWIRE_KEEP, "BEGIN"], 1, LOCKWIRE_GONE),
+            ("shutdown in a block", ["BEGIN", LOCKWIRE_TAKE], 2, "end / ${SHUT_DOWN} [free] / closed [free]"),
+            ("shutdown while asleep", [LOCKWIRE_KEEP, wire.sleep_query("9")], 2, "end / columns | ${SHUT_DOWN} [free] / closed [free]"),
+        ]
+        for (label, before, ending, wanted) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                    lockrun_numbered()?
+                    let caller = lockwire_caller()
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    lockwire_opening(mut caller, world, name, before.clone())
+                    std.test.assert_eq_str(label, lockwire_state(world, name), "held")
+                    match ending {
+                        0 => caller.connection.lose_client(),
+                        1 => caller.connection.push(framed('X', [])),
+                        _ => caller.connection.shut_down(),
+                    }
+                    std.test.assert_eq_str(label, lockwire_trace(mut caller, world, name), wanted)
+                }
+            }
+        }
+    }
+}
+
+test "a statement that a cancel or its deadline ends gives up the locks of its block in the same run" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let interrupts = storage.Interrupts.new()
+        defer storage.Interrupts.release(move interrupts)
+        let cases: Vec<(storage.InterruptedBy, str)> = [(.Request, CANCELED), (.Deadline, TIMED_OUT)]
+        for (by, wanted) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped, storage.Interruptible(interrupts, 1) } {
+                    interrupts.enter(1)
+                    lockrun_numbered()?
+                    let caller = lockwire_caller()
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    lockwire_opening(mut caller, world, name, ["BEGIN", LOCKWIRE_TAKE])
+                    caller.connection.push(query_bytes("SELECT 1"))
+                    let step = provide { types.Zones.Drawn } { caller.connection.next() }
+                    assert step is .Run(_)
+                    let job = job_of(std.mem.replace(mut caller.connection, new_connection()))
+                    provide { Interruption.Live(interrupts, 1), ParserInterrupted(interrupts, by), types.Zones.Drawn } { job.run() }
+                    std.test.assert_msg(interrupts.patience(1, std.sys.Clock.now()) is .Over, "nothing interrupts any more")
+                    std.test.assert_eq_str("the lock after ${by}", lockwire_state(world, name), "free")
+                    std.test.assert_eq_str("the answer after ${by}", shown_bytes(job.output.view_of(), 0), "${wanted} | ready E")
+                    let Job { connection: later, .. } = move job
+                    caller.connection = later
+                    interrupts.enter(1)
+                    std.test.assert_eq_str(
+                        "the session goes on after ${by}",
+                        lockwire_say(mut caller, world, name, "ROLLBACK"),
+                        "end / ROLLBACK | ready I [free]",
+                    )
+                }
+            }
+        }
+    }
+}
+
+test "a session that holds no lock ends with the steps that it had before" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, u64, str)> = [
+            ("lost", 0, "closed [free]"),
+            ("Terminate", 1, "closed [free]"),
+            ("shutdown", 2, "${SHUT_DOWN} [free] / closed [free]"),
+        ]
+        for (label, ending, wanted) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                    lockrun_numbered()?
+                    let caller = lockwire_caller()
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    lockwire_opening(mut caller, world, name, ["BEGIN", "SELECT 1"])
+                    match ending {
+                        0 => caller.connection.lose_client(),
+                        1 => caller.connection.push(framed('X', [])),
+                        _ => caller.connection.shut_down(),
+                    }
+                    std.test.assert_eq_str(label, lockwire_trace(mut caller, world, name), wanted)
+                }
+            }
+        }
+    }
+}
+
+test "after a conflict, a statement that took or gave back a session lock is not repeated, one with a transaction lock is" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, Vec<str>, str, bool, str, str)> = [
+            ("a session lock taken", [], "pg_advisory_lock(11)", true, "held", "100"),
+            ("a session lock given back", [LOCKWIRE_KEEP], "pg_advisory_unlock(11)", true, "free", "100"),
+            ("a transaction lock", [], "pg_advisory_xact_lock(11)", false, "free", "101"),
+        ]
+        for (label, before, call, is_refused, state, value) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                    lockrun_numbered()?
+                    let caller = lockwire_caller()
+                    let other = logged_in()
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    let table: Vec<str> = ["CREATE TABLE guarded (value int)", "INSERT INTO guarded VALUES (0)"]
+                    lockwire_opening(mut other, world, name, table)
+                    lockwire_opening(mut caller, world, name, before)
+                    repeated_send(mut caller, query_bytes("UPDATE guarded SET value = value + 1 RETURNING ${call}"))
+                    std.test.assert_msg(repeated_drive(mut caller, .BeforeCommit), label)
+                    lockwire_opening(mut other, world, name, ["UPDATE guarded SET value = value + 100"])
+                    let answer = repeated_finish(mut caller)
+                    std.test.assert_eq(label, answer.contains(REPEATED_CONFLICT), is_refused)
+                    std.test.assert_eq_str(label, lockwire_state(world, name), state)
+                    let _ = other.say(query_bytes("SELECT value FROM guarded"))
+                    std.test.assert_eq(label, row_cells(other.heard), [value.clone()])
+                }
+            }
+        }
+    }
+}
+
+test "a lock that cannot be given up ends the session" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        let refused: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move refused)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), types.NeverStopped } {
+                lockrun_numbered()?
+                provide { LockwireRefuses(refused) } {
+                    let caller = lockwire_caller()
+                    let name = storage.LockName.of_int8(cache.database, LOCKWIRE_KEY)
+                    lockwire_opening(mut caller, world, name, ["BEGIN", LOCKWIRE_TAKE])
+                    std.test.assert_eq_str(
+                        "ended",
+                        lockwire_say(mut caller, world, name, "ROLLBACK"),
+                        "end / ROLLBACK | ready I | ${SHUT_DOWN} [held] / closed [held]",
+                    )
+                    let tried = refused.with_mutex { mut count => count }
+                    std.test.assert_eq("releases tried", tried, 1)
+                }
+            }
+        }
+    }
+}
