@@ -104,6 +104,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **`cbrt`, `exp`, `ln`, `log10` and `power` on `float8`** may differ in the last digit, so `cbrt(0.5)` ends in `7` and not in `8`. PostgreSQL calls the C library here, and Tenax the functions of Blood. `numeric` is exact. The comparison with PostgreSQL rounds these functions. Whether this stays is decided in [Milestone 6](plan/milestone-6.md#to-decide-with-the-owner).
 * **A syntax error in the name of a type,** such as `'int4 int4'::text::regtype`, has no position when it is found while the statement runs. PostgreSQL then gives the position inside the name, as if it were one in the statement.
 * **A message** may have at most 64 MiB, and 1 GB in PostgreSQL ([server.md](server.md#limits)).
+* **`DISCARD PLANS`** checks its context and does nothing else because Tenax keeps no cached plans, so a kept statement with a literal whose reading depends on a setting, or like `'now'`, keeps its bound value.
 * **A JSON text** may nest at most 15,000 arrays and objects, and fails with PostgreSQL's `54001` beyond that. PostgreSQL's limit follows from `max_stack_depth`, and is slightly lower with its default.
 
 Not supported yet, and refused with `0A000`:
