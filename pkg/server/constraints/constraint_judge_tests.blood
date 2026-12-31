@@ -44,11 +44,22 @@ priv struct ConSeen {
 }
 
 priv struct ConHistory {
+    keys: ConKeys = .NotDeferrable
     txns: Vec<ConTxn> = []
     landed: Vec<u64> = []
     stored: Vec<ConSeen> = []
     unread: u64 = 0
     faulted: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConSituation {
+    DueAgain
+    CheckUndone
+    ChildFirst
+    ParentFirst
+    ParentLeft
+    BeatenAtCommit
 }
 
 priv struct ConReplay {
@@ -57,6 +68,7 @@ priv struct ConReplay {
     failed: Vec<str>
     reads: Vec<str>
     writes: Vec<str>
+    situations: Vec<ConSituation>
 }
 
 priv fn consim_is_store_code(code: str) -> bool {
@@ -70,7 +82,25 @@ priv fn consim_fits(answer: ConAnswer, effect: ConEffect) -> bool {
     answer.code == "" && answer.tag == effect.tag && answer.rows == effect.rows
 }
 
-priv fn consim_last_mark(marks: Vec<(u64, ConModel, u64)>, mark: u64) -> Option<u64> {
+priv fn consim_step(keys: ConKeys, state: ConState, statement: ConStatement, is_block: bool) -> ConEffect {
+    let effect = consim_apply(keys, state, statement)
+    if is_block || !effect.refusals.is_empty() { return effect }
+    let commit = consim_apply(keys, effect.attempted, ConStatement { kind: .Commit })
+    let reads = effect.reads.clone()
+    reads.append_move(commit.reads.clone())
+    let writes = effect.writes.clone()
+    writes.append_move(commit.writes.clone())
+    ConEffect {
+        attempted: commit.attempted.clone(),
+        refusals: commit.refusals.clone(),
+        tag: effect.tag.clone(),
+        rows: effect.rows.clone(),
+        reads,
+        writes,
+    }
+}
+
+priv fn consim_last_mark(marks: Vec<(u64, ConState, u64)>, mark: u64) -> Option<u64> {
     let at = marks.len()
     while at > 0 {
         at -= 1
@@ -79,16 +109,48 @@ priv fn consim_last_mark(marks: Vec<(u64, ConModel, u64)>, mark: u64) -> Option<
     .None
 }
 
-priv fn consim_replay(start: ConModel, tx: ConTxn, has_landed: bool) -> ConReplay {
-    let current = start.clone()
-    let marks: Vec<(u64, ConModel, u64)> = []
+priv fn consim_note_commit(
+    state: ConState,
+    revived: Vec<ConCheck>,
+    is_undone: bool,
+    code: str,
+    mut situations: Vec<ConSituation>,
+) {
+    if code == "" {
+        if is_undone { situations.push(.CheckUndone) }
+        if state.pending.any({ check => check.was_early && consim_child_holds(state.model, check) }) {
+            situations.push(.ChildFirst)
+        }
+        if state.pending.any({ check =>
+            check.was_early && check.child is .None
+                && !consim_has_key(state.model, consim_fk_parent(check.fk), check.value)
+        }) {
+            situations.push(.ParentFirst)
+        }
+    } else if code == "23503" {
+        if revived.any({ check => consim_fails(state.model, check) }) { situations.push(.DueAgain) }
+        if state.pending.any({ check => check.was_early && check.child is .None && consim_fails(state.model, check) }) {
+            situations.push(.ParentLeft)
+        }
+    } else if code == "40001" && !state.pending.is_empty() {
+        situations.push(.BeatenAtCommit)
+    }
+}
+
+priv fn consim_replay(keys: ConKeys, start: ConModel, tx: ConTxn, has_landed: bool) -> ConReplay {
+    let current = consim_state(keys, start)
+    let marks: Vec<(u64, ConState, u64)> = []
     let wrong: Vec<str> = []
     let failed: Vec<str> = []
     let reads: Vec<str> = []
     let writes: Vec<str> = []
+    let situations: Vec<ConSituation> = []
+    let revived: Vec<ConCheck> = []
+    let is_undone = false
     for step in tx.steps {
         let statement = step.statement.clone()
-        let is_commit_unknown = !tx.is_block && step.answer.code == "08007"
+        let commits = !tx.is_block || statement.kind is .Commit
+        let is_commit_unknown = commits && step.answer.code == "08007"
         if step.answer.code != "" && !is_commit_unknown {
             failed.push("${consim_sql(statement)} answered ${step.answer.code}")
         }
@@ -98,7 +160,16 @@ priv fn consim_replay(start: ConModel, tx: ConTxn, has_landed: bool) -> ConRepla
                 marks.push((statement.mark, current.clone(), failed.len()))
             } else if consim_last_mark(marks, statement.mark) is .Some(found) {
                 if statement.kind is .RollbackTo {
-                    current = marks[found].1.clone()
+                    let restored = marks[found].1.clone()
+                    for check in restored.pending {
+                        if !current.pending.contains(check) { revived.push(check) }
+                    }
+                    if current.pending.any({ check =>
+                        !restored.pending.contains(check) && consim_fails(current.model, check)
+                    }) {
+                        is_undone = true
+                    }
+                    current = restored.clone()
                     failed.truncate(marks[found].2)
                     marks.truncate(found + 1)
                 } else {
@@ -107,10 +178,14 @@ priv fn consim_replay(start: ConModel, tx: ConTxn, has_landed: bool) -> ConRepla
             }
             continue
         }
-        consim_footprint(current, statement, mut reads, mut writes)
+        let effect = consim_step(keys, current, statement, tx.is_block)
+        for key in effect.reads { consim_note(mut reads, key) }
+        for key in effect.writes { consim_note(mut writes, key) }
+        if statement.kind is .Commit {
+            consim_note_commit(current, revived, is_undone, step.answer.code, mut situations)
+        }
         if is_commit_unknown {
             if has_landed {
-                let effect = consim_apply(current, statement)
                 if effect.refusals.is_empty() {
                     current = effect.attempted.clone()
                 } else {
@@ -120,18 +195,18 @@ priv fn consim_replay(start: ConModel, tx: ConTxn, has_landed: bool) -> ConRepla
             continue
         }
         if consim_is_store_code(step.answer.code) { continue }
-        let effect = consim_apply(current, statement)
         if !consim_fits(step.answer, effect) {
             wrong.push("${consim_sql(statement)} answered ${step.answer}, the model says ${effect.tag} ${effect.refusals}")
         }
         if effect.refusals.is_empty() && step.answer.code == "" { current = effect.attempted.clone() }
     }
-    ConReplay { model: current, wrong, failed, reads, writes }
+    ConReplay { model: current.model.clone(), wrong, failed, reads, writes, situations }
 }
 
 priv fn consim_landing_places(landed: Vec<u64>, which: u64) -> u64 { landed.count({ one => one == which }) }
 
 priv fn consim_judge_unlanded(
+    keys: ConKeys,
     tx: ConTxn,
     states: Vec<ConModel>,
     which: u64,
@@ -142,7 +217,7 @@ priv fn consim_judge_unlanded(
     let is_unchanged = false
     let said: Vec<str> = []
     for place in std.num.min(tx.from, last)..std.num.min(tx.until, last) + 1 {
-        let replay = consim_replay(states[place].clone(), tx, false)
+        let replay = consim_replay(keys, states[place].clone(), tx, false)
         if !replay.wrong.is_empty() {
             said = replay.wrong.clone()
             continue
@@ -171,7 +246,7 @@ priv fn consim_judge_conflict(
     let last = states.len() - 1
     let reads: Vec<str> = []
     for place in std.num.min(tx.from, last)..std.num.min(tx.until, last) + 1 {
-        let replay = consim_replay(states[place].clone(), tx, false)
+        let replay = consim_replay(h.keys, states[place].clone(), tx, false)
         for key in replay.reads { consim_note(mut reads, key) }
     }
     for at in tx.from..std.num.min(tx.until, h.landed.len()) {
@@ -199,7 +274,7 @@ priv fn consim_problems(h: ConHistory) -> Vec<str> {
     let states: Vec<ConModel> = [consim_initial()]
     let written: Vec<Vec<str>> = []
     for at in 0..h.landed.len() {
-        let replay = consim_replay(states[at].clone(), h.txns[h.landed[at]], true)
+        let replay = consim_replay(h.keys, states[at].clone(), h.txns[h.landed[at]], true)
         for one in replay.wrong { problems.push("$CONSIM_ANSWER: transaction ${h.landed[at]}: $one") }
         for one in replay.failed { problems.push("$CONSIM_AFTER_FAILURE: transaction ${h.landed[at]}: $one") }
         written.push(replay.writes.clone())
@@ -218,7 +293,7 @@ priv fn consim_problems(h: ConHistory) -> Vec<str> {
         let tx = h.txns[which].clone()
         let places = consim_landing_places(h.landed, which)
         if places == 0 {
-            consim_judge_unlanded(tx, states, which, mut problems)
+            consim_judge_unlanded(h.keys, tx, states, which, mut problems)
         } else if places > 1 {
             problems.push("$CONSIM_TWICE: transaction $which")
         } else if tx.end is .RolledBack | .Refused {
@@ -259,7 +334,10 @@ priv fn consim_delete_row(table: ConTable, id: i64) -> ConStatement { ConStateme
 
 priv fn consim_select_row(table: ConTable, id: i64) -> ConStatement { ConStatement { kind: .Select, table, ids: [id] } }
 
-priv fn consim_after(statement: ConStatement) -> ConModel { consim_apply(consim_initial(), statement).attempted.clone() }
+priv fn consim_after(statement: ConStatement) -> ConModel {
+    let start = consim_state(.NotDeferrable, consim_initial())
+    consim_apply(.NotDeferrable, start, statement).attempted.model.clone()
+}
 
 priv fn consim_two(first: ConTxn, second: ConTxn, landed: Vec<u64>) -> ConHistory {
     ConHistory { txns: [first.clone(), second.clone()], landed: landed.clone() }
@@ -415,6 +493,137 @@ test "the constraint judge reads the answer of a lone statement's commit as the 
         consim_finds(ConHistory { txns: [ConTxn { until: 1, steps: [lost_family] }], landed: [0] }, CONSIM_ANSWER),
         "a child without its parent in a statement that also adds a parent was not found",
     )
+}
+
+priv fn consim_add_parent(id: i64, code: i64) -> ConStatement {
+    ConStatement { kind: .Insert, table: .P, rows: [ConRow { id, x: .Some(code), y: .Some(0) }] }
+}
+
+priv fn consim_delete_parents(ids: Vec<i64>) -> ConStatement { ConStatement { kind: .Delete, table: .P, ids: ids.clone() } }
+
+priv fn consim_switch_all(is_deferred: bool) -> ConStatement { ConStatement { kind: .SetConstraints, is_deferred } }
+
+priv fn consim_savepoint(mark: u64) -> ConStatement { ConStatement { kind: .Savepoint, mark } }
+
+priv fn consim_rollback_to(mark: u64) -> ConStatement { ConStatement { kind: .RollbackTo, mark } }
+
+priv fn consim_commit() -> ConStatement { ConStatement { kind: .Commit } }
+
+priv fn consim_block(steps: Vec<ConStep>) -> ConTxn { ConTxn { is_block: true, until: 1, steps: steps.clone() } }
+
+priv fn consim_refused_block(code: str, steps: Vec<ConStep>) -> ConTxn {
+    ConTxn { is_block: true, until: 1, end: .Refused, refusal: code.clone(), steps: steps.clone() }
+}
+
+priv fn consim_landed_alone(keys: ConKeys, tx: ConTxn) -> Vec<str> {
+    consim_problems(ConHistory { keys, txns: [tx.clone()], landed: [0] })
+}
+
+priv fn consim_never_landed(keys: ConKeys, tx: ConTxn) -> Vec<str> {
+    consim_problems(ConHistory { keys, txns: [tx.clone()] })
+}
+
+priv fn consim_names_rule(problems: Vec<str>, rule: str) -> bool {
+    problems.any({ problem => problem.starts_with(rule) })
+}
+
+test "the constraint judge runs the checks that are due at COMMIT and at SET CONSTRAINTS, and follows savepoints" {
+    let orphan = consim_did(consim_add_child(.Kid, 10, 4), consim_ok("INSERT 0 1"))
+    let parent = consim_did(consim_add_parent(4, 14), consim_ok("INSERT 0 1"))
+    let committed = consim_did(consim_commit(), consim_ok("COMMIT"))
+    let refused = consim_did(consim_commit(), consim_refused("23503", "kid_pid_fkey"))
+    let saved = consim_did(consim_savepoint(1), consim_ok("SAVEPOINT"))
+    let undone = consim_did(consim_rollback_to(1), consim_ok("ROLLBACK"))
+    let checked = consim_did(consim_switch_all(false), consim_ok("SET CONSTRAINTS"))
+    let unchecked = consim_did(consim_switch_all(false), consim_refused("23503", "kid_pid_fkey"))
+
+    let child_first = consim_block([orphan.clone(), parent.clone(), committed.clone()])
+    std.test.assert_eq("a child before its parent", consim_landed_alone(.InitiallyDeferred, child_first), [])
+    std.test.assert_msg(
+        consim_names_rule(consim_landed_alone(.NotDeferrable, child_first), CONSIM_ANSWER),
+        "a child before its parent passed under a key that is not deferrable",
+    )
+    let never_checked = consim_block([orphan.clone(), committed.clone()])
+    std.test.assert_msg(
+        consim_names_rule(consim_landed_alone(.InitiallyDeferred, never_checked), CONSIM_ANSWER),
+        "a COMMIT that forgot a check was not found",
+    )
+    let still_alone = consim_refused_block("23503", [orphan.clone(), refused.clone()])
+    std.test.assert_eq("a child that stayed alone", consim_never_landed(.InitiallyDeferred, still_alone), [])
+
+    let rolled_back = consim_block([saved.clone(), orphan.clone(), undone.clone(), committed.clone()])
+    std.test.assert_eq("a check that was rolled back", consim_never_landed(.InitiallyDeferred, rolled_back), [])
+    let ran_although_rolled_back =
+        consim_refused_block("23503", [saved.clone(), orphan.clone(), undone.clone(), refused.clone()])
+    std.test.assert_msg(
+        consim_names_rule(consim_never_landed(.InitiallyDeferred, ran_although_rolled_back), CONSIM_VIEW),
+        "a check that was rolled back and still ran was not found",
+    )
+
+    let due_again = consim_refused_block(
+        "23503",
+        [orphan.clone(), saved.clone(), parent.clone(), checked.clone(), undone.clone(), refused],
+    )
+    std.test.assert_eq("a check that is due again", consim_never_landed(.InitiallyDeferred, due_again), [])
+    let forgotten = consim_block(
+        [orphan.clone(), saved.clone(), parent.clone(), checked, undone.clone(), committed.clone()],
+    )
+    std.test.assert_msg(
+        consim_names_rule(consim_landed_alone(.InitiallyDeferred, forgotten), CONSIM_ANSWER),
+        "a check that was due again and forgotten was not found",
+    )
+
+    let went_on = consim_block([orphan, saved, unchecked, undone, parent, committed])
+    std.test.assert_eq("a block that goes on after a failed check", consim_landed_alone(.InitiallyDeferred, went_on), [])
+}
+
+test "the constraint judge runs actions and RESTRICT with their statement while other checks wait" {
+    let delete = consim_did(consim_delete_row(.P, 2), consim_ok("DELETE 1"))
+    let repoint = consim_did(consim_set_cell(.Kid, 1, .First, 1), consim_ok("UPDATE 1"))
+    let committed = consim_did(consim_commit(), consim_ok("COMMIT"))
+    let repaired = consim_block([delete.clone(), repoint, committed.clone()])
+    std.test.assert_eq("a child moved before COMMIT", consim_landed_alone(.InitiallyDeferred, repaired), [])
+    let left = consim_block([delete, committed])
+    std.test.assert_msg(
+        consim_names_rule(consim_landed_alone(.InitiallyDeferred, left), CONSIM_ANSWER),
+        "a COMMIT that left a child without its parent was not found",
+    )
+
+    let onto_default = consim_did(consim_set_cell(.Ward, 1, .First, 1), consim_ok("UPDATE 1"))
+    let at_once = consim_did(consim_delete_row(.P, 1), consim_refused("23503", "ward_pid_fkey"))
+    let default_lost = consim_refused_block("23503", [onto_default.clone(), at_once])
+    std.test.assert_eq("SET DEFAULT onto the deleted key", consim_never_landed(.InitiallyDeferred, default_lost), [])
+    let put_off = consim_did(consim_delete_row(.P, 1), consim_ok("DELETE 1"))
+    std.test.assert_msg(
+        consim_names_rule(
+            consim_never_landed(.InitiallyDeferred, consim_refused_block("40001", [onto_default, put_off])),
+            CONSIM_VIEW,
+        ),
+        "a SET DEFAULT onto the deleted key that was put off was not found",
+    )
+
+    let added = consim_did(
+        ConStatement { kind: .Insert, table: .Kid, rows: [ConRow { id: 10, x: .Some(2), y: .Some(11) }] },
+        consim_ok("INSERT 0 1"),
+    )
+    let too_early = consim_did(consim_delete_parents([1, 2]), consim_refused("23503", "kid_pcode_fkey"))
+    let in_order = consim_refused_block("23503", [added, too_early])
+    std.test.assert_eq("a check before a later cascade", consim_never_landed(.Deferrable, in_order), [])
+}
+
+test "the constraint judge wants a key that a check at COMMIT read" {
+    let added = consim_did(consim_add_child(.Kid, 10, 3), consim_ok("INSERT 0 1"))
+    let beaten = consim_did(consim_commit(), consim_refused("40001", ""))
+    let add = consim_refused_block("40001", [added, beaten])
+    let renamed = ConTxn { until: 1, steps: [consim_did(consim_set_cell(.P, 3, .Second, 5), consim_ok("UPDATE 1"))] }
+    let removed = ConTxn { until: 1, steps: [consim_did(consim_delete_row(.P, 3), consim_ok("DELETE 1"))] }
+    let met_a_rename = ConHistory { keys: .InitiallyDeferred, txns: [add.clone(), renamed], landed: [1] }
+    std.test.assert_msg(
+        consim_finds(met_a_rename, CONSIM_CONFLICT),
+        "a COMMIT that was refused because its parent's note changed was not found",
+    )
+    let met_a_delete = ConHistory { keys: .InitiallyDeferred, txns: [add, removed], landed: [1] }
+    std.test.assert_eq("a check at COMMIT that met a delete of its parent", consim_problems(met_a_delete), [])
 }
 
 test "the constraint judge wants a key that both sides of a 40001 may conflict on" {

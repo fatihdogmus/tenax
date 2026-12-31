@@ -25,7 +25,7 @@ Records: [ADR-0014](decisions/0014-one-foundationdb-transaction.md), [ADR-0015](
 Every SQL transaction maps to one FDB transaction at a time through v1.0. Only the last one writes. A transaction that outlives FDB's five seconds [renews its snapshot](#renewing-the-snapshot).
 
 * All isolation levels execute with FDB's strict serializability. `SHOW transaction_isolation` reports the level the client asked for (default `read committed`), as PostgreSQL does.
-* **The view of the data begins at the first statement, not at `BEGIN`,** as in PostgreSQL. `BEGIN`, `SET` and `SHOW` do not fetch the read version. Idle time after `BEGIN` therefore does not count towards the 5 seconds. In `tenax-txn` the first read, write or lock begins it.
+* **The view of the data begins at the first statement, not at `BEGIN`,** as in PostgreSQL. `BEGIN`, `SET` and `SHOW` do not fetch the read version. Idle time after `BEGIN` therefore does not count towards the 5 seconds. In `tenax-txn` the first read, write or lock begins it. `SET CONSTRAINTS` with names begins it too, because the names are looked up in the catalog of that view ([ADR-0054](decisions/0054-transaction-keeps-its-catalog.md)), while `SET CONSTRAINTS ALL` does not; PostgreSQL begins it with neither.
 * Commit-time conflicts map to SQLSTATE `40001` (`serialization_failure`).
 * Keep `tenax-txn` and `tenax-storage` capability interfaces cleanly decoupled from raw FDB handles, so that [long transactions](future/long-transactions.md) can be added after v1.0 without altering the binder, planner, or executor ([ADR-0040](decisions/0040-long-transactions-later.md)).
 

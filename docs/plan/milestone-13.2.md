@@ -8,6 +8,7 @@ The [audit](../audit/tier-a-dependencies.md#decisions-of-the-owner) put these fe
 * **Objects made by users:** aggregates, operators, operator classes and families, casts, base types, and conversions between encodings.
 * **Queries:** `TABLESAMPLE`, and `SEARCH` and `CYCLE` in recursive queries.
 * **Constraints:** `UNIQUE` and `PRIMARY KEY` that are checked at `COMMIT`, and keys and foreign keys over ranges (`WITHOUT OVERLAPS`, `PERIOD`). PostgreSQL builds the latter on GiST indexes, which Tenax does not have, so they need a way of their own.
+* **Deferrable keys:** they come with their part of `SET CONSTRAINTS`. The index of a deferrable key proves nothing about uniqueness, as in PostgreSQL (`pg_index.indimmediate` is false), also when no check is pending, since one that is pending lets a lookup by the key return two rows. So it must not count in `unique_keys_of`, in the removal of a `LEFT JOIN`, in lookups that expect one row, or in `GROUP BY` on a primary key (`42803`), and it can be neither the parent key of a foreign key nor an arbiter of `ON CONFLICT`, not even of `DO NOTHING` without a target (both `55000`).
 * **Large objects** (`lo_*`), stored in pieces like large rows.
 * **Event triggers,** and `ALTER SYSTEM`, `ALTER DATABASE` and the other settings of a server or database.
 * **`psql`:** the remaining listings.

@@ -1,7 +1,7 @@
 # Adapted isolation specs
 
 These are adapted copies of isolation test specs from PostgreSQL 18.6, under the PostgreSQL License (see COPYRIGHT), and of
-`fk-relationship` and `check-constraint-locking` from YugabyteDB
+`fk-relationship`, `check-constraint-locking` and `fk_triggers_use_latest_snapshot` from YugabyteDB
 (commit `4a76dd6331da1e5fc2bcb563e4aefc50b549833d`, Copyright (c) YugabyteDB, Inc., Apache License 2.0, see `LICENSE`).
 The first line of each spec describes its source.
 
@@ -24,6 +24,7 @@ The first line of each spec describes its source.
 - Permutations are written out explicitly with BEGIN steps first and final last.
 - From YugabyteDB, `SET yb_transaction_priority_lower_bound`, `SET yb_transaction_priority_upper_bound` and `SET yb_max_query_layer_retries` are removed, and `PRIMARY KEY((product_id) HASH, date_added)` becomes `PRIMARY KEY (product_id, date_added)`.
 - fk-relationship and check-constraint-locking keep the trailing reads as their final and read only their own table; check-constraint-locking drops the leading read before BEGIN and keeps the read inside the transaction for the repeatable-read and read-committed permutations.
+- fk_triggers_use_latest_snapshot keeps all 37 permutations, including the 16 with SET CONSTRAINTS ALL DEFERRED. `BEGIN TRANSACTION ISOLATION LEVEL ...` becomes `BEGIN ISOLATION LEVEL ...`; where s1 also begins a transaction, it takes the same level as s2 (`s1_rc`, `s1_rr`, `s1_sr`), and in permutations without a BEGIN of s2 it is READ COMMITTED. The reads of pk_rel and fk_rel move to final, and the read inside s2 keeps an ORDER BY.
 - A step that waits for a lock in PostgreSQL stays in place. PostgreSQL waits and then completes or fails; Tenax does not wait and reports `40001`, and the serial-order judge accepts a conflict with a reason.
 
 ## Files
