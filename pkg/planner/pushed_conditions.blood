@@ -1,0 +1,426 @@
+namespace planner
+
+priv fn expression_used_numbers(expression: plan.Expression, subqueries: Vec<plan.Subquery>) -> Vec<u32> {
+    let numbers: Vec<u32> = []
+    for number in expression.columns() { add_dependency(mut numbers, number) }
+    for number in expression_outer_numbers(expression) { add_dependency(mut numbers, number) }
+    for number in part_dependencies(expression, subqueries) { add_dependency(mut numbers, number) }
+    numbers
+}
+
+priv fn note_used(expression: plan.Expression, subqueries: Vec<plan.Subquery>, mut used: Vec<u32>) {
+    for number in expression_used_numbers(expression, subqueries) {
+        add_dependency(mut used, number)
+    }
+}
+
+priv fn query_level_used(query: plan.Query) -> Vec<u32> {
+    let used: Vec<u32> = []
+    for target in query.targets { note_used(target.value, query.subqueries, mut used) }
+    for key in query.groups { note_used(key.value, query.subqueries, mut used) }
+    for key in query.distinct_on { note_used(key.value, query.subqueries, mut used) }
+    for call in query.aggregates {
+        for argument in call.arguments { note_used(argument, query.subqueries, mut used) }
+        for key in call.order { note_used(key.value, query.subqueries, mut used) }
+        if call.filter is .Some(condition) { note_used(condition, query.subqueries, mut used) }
+    }
+    if query.filter is .Some(condition) { note_used(condition, query.subqueries, mut used) }
+    if query.having is .Some(condition) { note_used(condition, query.subqueries, mut used) }
+    if query.limit is .Some(condition) { note_used(condition, query.subqueries, mut used) }
+    if query.offset is .Some(condition) { note_used(condition, query.subqueries, mut used) }
+    for source in query.sources {
+        for number in source_outer_numbers(source) { add_dependency(mut used, number) }
+    }
+    used
+}
+
+priv fn table_column_number(table: plan.TableSource, column: u16) -> Option<u32> {
+    for known in table.columns {
+        if known.column == column { return .Some(known.number) }
+    }
+    Option.None
+}
+
+priv fn key_column_numbers(table: plan.TableSource, parts: Vec<storage.KeyPart>) -> Option<Vec<u32>> {
+    if parts.is_empty() { return .None }
+    let numbers: Vec<u32> = []
+    for part in parts {
+        let .Column(column) = part.source else { return .None }
+        let .Some(number) = table_column_number(table, column) else { return .None }
+        numbers.push(number)
+    }
+    Option.Some(numbers)
+}
+
+priv fn unique_keys_of(table: plan.TableSource) -> Vec<Vec<u32>> {
+    let keys: Vec<Vec<u32>> = []
+    match key_column_numbers(table, table.layout.parts) {
+        .Some(key) => keys.push(key),
+        .None => (),
+    }
+    for index in table.indexes {
+        if !index.layout.is_unique || index.predicate is .Some(_) || !index.expressions.is_empty() { continue }
+        match key_column_numbers(table, index.layout.parts) {
+            .Some(key) => keys.push(key),
+            .None => (),
+        }
+    }
+    keys
+}
+
+priv fn key_side_is(side: plan.Expression, key_number: u32, other: plan.Expression, right_numbers: Vec<u32>) -> bool {
+    let .Some((number, _)) = join_key_column(side) else { return false }
+    if number != key_number { return false }
+    if !is_computed_alone(other) { return false }
+    !other.columns().any({ number => right_numbers.contains(number) })
+}
+
+priv fn key_fixed_by(parts: Vec<plan.Expression>, key_number: u32, right_numbers: Vec<u32>) -> bool {
+    for part in parts {
+        let .Some((first, second)) = compared_by_key(part) else { continue }
+        if !key_bytes_decide(part) { continue }
+        if key_side_is(first, key_number, second, right_numbers) { return true }
+        if key_side_is(second, key_number, first, right_numbers) { return true }
+    }
+    false
+}
+
+priv fn keys_fixed_by(
+    parts: Vec<plan.Expression>,
+    keys: Vec<Vec<u32>>,
+    right_numbers: Vec<u32>,
+) -> bool {
+    for key in keys {
+        if !key.is_empty() && key.all({ number => key_fixed_by(parts, number, right_numbers) }) { return true }
+    }
+    false
+}
+
+priv fn query_unique_keys(query: plan.Query) -> Vec<Vec<u32>> {
+    if query.targets.any({ target => builtins.has_set_returning_call(target.value) }) { return [] }
+    let keys: Vec<Vec<u32>> = []
+    if query.is_distinct {
+        let key = [target.number for target in query.targets if !target.is_hidden]
+        if !key.is_empty() { keys.push(key) }
+        return keys
+    }
+    if query.groups.is_empty() { return keys }
+    for key in query.groups {
+        let plain = query.targets.any({ target =>
+            target.number == key.number && !target.is_hidden
+                && target.value is .Column { number: column, .. } && column == key.number
+        })
+        if !plain { return [] }
+    }
+    keys.push([key.number for key in query.groups])
+    keys
+}
+
+priv fn left_join_removable(join: plan.JoinSource) -> bool {
+    let .Some(condition) = join.condition.clone() else { return false }
+    let parts = top_parts(as_condition(condition))
+    let right_numbers = source_numbers(join.right)
+    let keys: Vec<Vec<u32>> = match join.right {
+        .Table(table) => {
+            if !table.children.is_empty() { return false }
+            unique_keys_of(table)
+        },
+        .Query(nested) if nested.query.pull_up is .Allowed => query_unique_keys(nested.query),
+        _ => [],
+    }
+    keys_fixed_by(parts, keys, right_numbers)
+}
+
+priv fn removed_has_effect(join: plan.JoinSource, subqueries: Vec<plan.Subquery>) -> bool {
+    if is_volatile_source(join.right) { return true }
+    if join.condition is .Some(written) {
+        if !expression_subquery_numbers(written).is_empty() { return true }
+        return has_effects(written, subqueries)
+    }
+    false
+}
+
+priv fn source_without_left_joins(
+    source: plan.Source,
+    move used: Vec<u32>,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<plan.Source> {
+    let .Join(join) = source else { return .None }
+    let condition_used: Vec<u32> = if join.condition is .Some(condition) {
+        expression_used_numbers(condition, subqueries)
+    } else {
+        []
+    }
+    let right_outer = source_outer_numbers(join.right)
+    let left_outer = source_outer_numbers(join.left)
+    let right_used = source_numbers(join.right).any({ number => used.contains(number) })
+    let can_remove = join.kind is .Left && !right_used && removed_has_effect(join, subqueries)
+        && left_join_removable(join)
+    if can_remove {
+        let left = source_without_left_joins(join.left, move used, subqueries)
+        return match move left {
+            .Some(found) => Option.Some(found),
+            .None => Option.Some(join.left.clone()),
+        }
+    }
+    let used_left = used.clone()
+    let used_right = used
+    for number in condition_used {
+        add_dependency(mut used_left, number)
+        add_dependency(mut used_right, number)
+    }
+    for number in right_outer { add_dependency(mut used_left, number) }
+    for number in left_outer { add_dependency(mut used_right, number) }
+    let left = source_without_left_joins(join.left, move used_left, subqueries)
+    let right = source_without_left_joins(join.right, move used_right, subqueries)
+    if left is .None && right is .None { return .None }
+    let joined_left = match move left {
+        .Some(found) => found,
+        .None => join.left.clone(),
+    }
+    let joined_right = match move right {
+        .Some(found) => found,
+        .None => join.right.clone(),
+    }
+    Option.Some(plan.Source.Join(plan.JoinSource {
+        kind: join.kind,
+        left: joined_left,
+        right: joined_right,
+        condition: join.condition.clone(),
+    }))
+}
+
+priv fn has_left_join_source(source: plan.Source) -> bool {
+    match source {
+        .Join(join) => join.kind is .Left || has_left_join_source(join.left)
+            || has_left_join_source(join.right),
+        _ => false,
+    }
+}
+
+priv fn without_useless_left_joins(query: plan.Query) -> Option<plan.Query> {
+    if query.locking is .Some(_) || !query.sources.any({ source => has_left_join_source(source) }) {
+        return .None
+    }
+    let used = query_level_used(query)
+    let changed: Vec<Option<plan.Source>> = []
+    let any_changed = false
+    for source in query.sources {
+        let found = source_without_left_joins(source, used.clone(), query.subqueries)
+        if found is .Some(_) { any_changed = true }
+        changed.push(found)
+    }
+    if !any_changed { return .None }
+    let sources = query.sources.clone()
+    for at in 0..changed.len() {
+        match std.mem.replace(mut changed[at], .None) {
+            .Some(updated) => sources[at] = updated,
+            .None => (),
+        }
+    }
+    Option.Some(plan.Query { sources, ..query.clone() })
+}
+
+priv fn unsafe_outside_subqueries(part: plan.Expression) -> bool {
+    match part {
+        .Call(call) => call.function.volatility is .Volatile || !call.function.is_leakproof,
+        .ViaText { .. } => true,
+        .Extreme { function, .. } => function.volatility is .Volatile || !function.is_leakproof,
+        .IsDistinct(call) => call.function.volatility is .Volatile || !call.function.is_leakproof,
+        .InList(list) => list.function.volatility is .Volatile || !list.function.is_leakproof,
+        .Subquery { .. } => false,
+        .Outer { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn safe_outside_subqueries(part: plan.Expression) -> bool {
+    !part.any({ item => unsafe_outside_subqueries(item) })
+}
+
+priv fn movable_push_subquery(subquery: plan.Subquery) -> bool {
+    subquery.kind is .Scalar && subquery.comparison is .None && subquery.outer.is_empty()
+        && query_outer_numbers(subquery.query).is_empty()
+}
+
+priv fn can_push_part(part: plan.Expression, subqueries: Vec<plan.Subquery>) -> bool {
+    if part.columns().is_empty() || part.is_volatile() { return false }
+    if !expression_outer_numbers(part).is_empty() || builtins.has_set_returning_call(part) { return false }
+    let selected = selected_subqueries(part, subqueries)
+    if selected.is_empty() { return part.is_safe() }
+    if !selected.any({ subquery => is_volatile_subquery(subquery) }) { return false }
+    if !selected.all({ subquery => movable_push_subquery(subquery) }) { return false }
+    safe_outside_subqueries(part)
+}
+
+priv fn target_expression_runs_on_every_row(query: plan.Query) -> bool {
+    if query.filter is .Some(_) || query.limit is .Some(_) || query.offset is .Some(_)
+        || !query.groups.is_empty() || !query.aggregates.is_empty() || query.having is .Some(_)
+        || query.locking is .Some(_) || query.work_table is .Some(_) || query.shared_rows is .Some(_)
+        || !query.shared.is_empty() || !query.recursive_union.is_empty() || query.sources.len() != 1 {
+        return false
+    }
+    query.sources[0] is .Table(_)
+}
+
+priv fn mapped_runs_below(query: plan.Query, mapped: plan.Expression, allow_subquery: bool) -> bool {
+    if mapped.is_volatile() || builtins.has_set_returning_call(mapped) { return false }
+    if mapped.any({ part => part is .Outer { .. } }) { return false }
+    if !allow_subquery && mapped.any({ part => part is .Subquery { .. } }) { return false }
+    if mapped.can_fail() && !target_expression_runs_on_every_row(query) { return false }
+    true
+}
+
+priv fn may_push_condition_into_query(part: plan.Expression, query: plan.Query) -> bool {
+    if !may_enter_query(part, query) { return false }
+    if has_set_operation(query) {
+        let .SetOperation(set) = query.sources[0] else { return false }
+        let values = target_values(query)
+        if !may_enter_set(with_constants(part, values), set) { return false }
+    }
+    true
+}
+
+priv fn mapped_uses_aggregate(query: plan.Query, mapped: plan.Expression) -> bool {
+    let aggregates = [call.number for call in query.aggregates]
+    mapped.columns().any({ number => aggregates.contains(number) })
+}
+
+priv fn condition_with(
+    move existing: Option<plan.Expression>,
+    move mapped: plan.Expression,
+) -> Option<plan.Expression> {
+    match move existing {
+        .Some(known) => .Some(plan.Expression.And { parts: [known, mapped], at: .None }),
+        .None => .Some(mapped),
+    }
+}
+
+priv fn pushed_query(query: plan.Query, move mapped: plan.Expression) -> plan.Query {
+    if mapped_uses_aggregate(query, mapped) {
+        let having = condition_with(query.having.clone(), move mapped)
+        return plan.Query { having, ..query.clone() }
+    }
+    let filter = condition_with(query.filter.clone(), move mapped)
+    plan.Query { filter, ..query.clone() }
+}
+
+priv fn push_into_member(part: plan.Expression, numbers: Vec<u32>, member: plan.Query) -> Option<plan.Query> {
+    if !may_enter_member(part, numbers, member) { return .None }
+    let terms = in_member_terms(part, numbers, member)
+    let values = target_values(member)
+    let mapped = with_constants(terms, values)
+    if !mapped_runs_below(member, mapped, false) { return .None }
+    Option.Some(pushed_query(member, move mapped))
+}
+
+priv fn push_into_join(
+    join: plan.JoinSource,
+    part: plan.Expression,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<plan.Source> {
+    let read = part.columns()
+    let left_numbers = source_numbers(join.left)
+    let right_numbers = source_numbers(join.right)
+    let can_enter_left = join.kind is .Inner || join.kind is .Left || join.kind is .Semi || join.kind is .Anti
+    let can_enter_right = join.kind is .Inner
+    if can_enter_left && holds_all(left_numbers, read) {
+        let .Some(left) = push_into_source(join.left, part, subqueries) else { return .None }
+        return Option.Some(plan.Source.Join(plan.JoinSource { left, ..join.clone() }))
+    }
+    if can_enter_right && holds_all(right_numbers, read) {
+        let .Some(right) = push_into_source(join.right, part, subqueries) else { return .None }
+        return Option.Some(plan.Source.Join(plan.JoinSource { right, ..join.clone() }))
+    }
+    Option.None
+}
+
+priv fn push_into_source(
+    source: plan.Source,
+    part: plan.Expression,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<plan.Source> {
+    match source {
+        .Query(nested) => {
+            if !holds_all(nested.numbers, part.columns()) { return .None }
+            if !is_volatile_query(nested.query) { return .None }
+            if !may_push_condition_into_query(part, nested.query) { return .None }
+            let values = target_values(nested.query)
+            let mapped = with_constants(part, values)
+            let selected = selected_subqueries(part, subqueries)
+            if !mapped_runs_below(nested.query, mapped, !selected.is_empty()) { return .None }
+            let query = pushed_query(nested.query, move mapped)
+            for subquery in selected {
+                if !query.subqueries.any({ known => known.number == subquery.number }) {
+                    query.subqueries.push(subquery.clone())
+                }
+            }
+            Option.Some(plan.Source.Query(plan.QuerySource { query, ..nested.clone() }))
+        },
+        .SetOperation(set) => {
+            if !holds_all(set.numbers, part.columns()) { return .None }
+            if !expression_subquery_numbers(part).is_empty() { return .None }
+            if !is_volatile_query(set.left) && !is_volatile_query(set.right) { return .None }
+            if !may_enter_set(part, set) { return .None }
+            let .Some(left) = push_into_member(part, set.numbers, set.left) else { return .None }
+            let .Some(right) = push_into_member(part, set.numbers, set.right) else { return .None }
+            Option.Some(plan.Source.SetOperation(plan.SetSource { left, right, ..set.clone() }))
+        },
+        .Join(join) => push_into_join(join, part, subqueries),
+        _ => Option.None,
+    }
+}
+
+priv fn push_into_sources(
+    sources: Vec<plan.Source>,
+    part: plan.Expression,
+    subqueries: Vec<plan.Subquery>,
+) -> Option<Vec<plan.Source>> {
+    for at in 0..sources.len() {
+        match push_into_source(sources[at], part, subqueries) {
+            .Some(updated) => {
+                let changed = sources.clone()
+                changed[at] = updated
+                return .Some(changed)
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn with_pushed_conditions(query: plan.Query) -> Option<plan.Query> {
+    let .Some(written) = query.filter else { return .None }
+    if !query.sources.any({ source => is_volatile_source(source) }) { return .None }
+    let parts = top_parts(written)
+    if !parts.any({ part => can_push_part(part, query.subqueries) }) { return .None }
+    let pushed_sources: Option<Vec<plan.Source>> = .None
+    let kept: Vec<plan.Expression> = []
+    for part in parts {
+        let pushed = false
+        if can_push_part(part, query.subqueries) {
+            let attempt = if pushed_sources is .Some(current) {
+                push_into_sources(current, part, query.subqueries)
+            } else {
+                push_into_sources(query.sources, part, query.subqueries)
+            }
+            match move attempt {
+                .Some(updated) => {
+                    pushed_sources = .Some(updated)
+                    pushed = true
+                },
+                .None => (),
+            }
+        }
+        if !pushed { kept.push(part.clone()) }
+    }
+    let .Some(sources) = pushed_sources else { return .None }
+    let filter: Option<plan.Expression> = if kept.is_empty() {
+        .None
+    } else if kept.len() == 1 {
+        .Some(kept[0].clone())
+    } else {
+        .Some(plan.Expression.And { parts: kept, at: .None })
+    }
+    Option.Some(plan.Query { sources, filter, ..query.clone() })
+}

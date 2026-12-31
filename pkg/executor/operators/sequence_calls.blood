@@ -5,21 +5,19 @@ priv enum OpenedSequenceCall {
     Set { sequence: plan.Sequence, value: builtins.Ready, is_called: builtins.Ready }
     Current { sequence: plan.Sequence }
     Last
+    Value { value: builtins.Ready }
 }
 
 priv struct OpenedSequenceCalls {
     below: Opened
     calls: Vec<OpenedSequenceCall>
+    guards: Vec<Option<builtins.Ready>>
     width: u64
+    one_row_at_a_time: bool
 }
 
 priv enum SequenceOutcome {
     Value(i64)
-    Report(wire.Report)
-}
-
-priv enum SequenceValueResult {
-    Value(types.Value)
     Report(wire.Report)
 }
 
@@ -52,10 +50,34 @@ priv fn open_sequence_calls(
                     sequence, value: value_ready, is_called: called_ready,
                 })
             },
+            .Value { value, .. } => {
+                let ready = open_expression(value, input, mut run, mut context)?
+                opened.push(OpenedSequenceCall.Value { value: ready })
+            },
         }
     }
     let width = input.len() + opened.len()
-    OpenedSequenceCalls { below, calls: opened, width }
+    let guards: Vec<Option<builtins.Ready>> = []
+    for call in calls.calls {
+        let guard = calls.guards.find_index({ guard => guard.number == call.number() })
+        if guard is .Some(at) {
+            guards.push(.Some(open_expression(calls.guards[at].condition, input, mut run, mut context)?))
+        } else {
+            guards.push(.None)
+        }
+    }
+    OpenedSequenceCalls { below, calls: opened, guards, width, one_row_at_a_time: calls.one_row_at_a_time }
+}
+
+priv fn guard_holds(
+    guard: Option<builtins.Ready>,
+    parameters: plan.ValueList,
+    input: plan.Batch,
+    row: u64,
+    mut context: builtins.Context,
+) -> bool needs { types.Zones, types.StopSign } {
+    let .Some(condition) = guard else { return true }
+    condition.is_true(parameters, input, row, mut context) catch { wire.Report { .. } => false }
 }
 
 priv fn sequence_place(sequence: plan.Sequence, context: builtins.Context) -> txn.SequencePlace {
@@ -73,6 +95,11 @@ priv fn read_only_report(context: builtins.Context, word: str, is_temporary: boo
     if !is_read_only { return .None }
     if is_temporary { return .None }
     .Some(executor_error("25006", "cannot execute $word() in a read-only transaction"))
+}
+
+priv fn sequence_permission_report(context: builtins.Context, sequence: plan.Sequence) -> Option<wire.Report> {
+    if context.is_superuser || sequence.is_temporary { return .None }
+    .Some(executor_error("42501", "permission denied for sequence ${sequence.name}"))
 }
 
 priv fn last_value_used(mut t: txn.ActiveTxn, command: u32, context: builtins.Context) -> Option<i64>
@@ -197,18 +224,32 @@ priv fn evaluate_sequence_call(
     mut t: txn.ActiveTxn,
     input: plan.Batch,
     row: u64,
+    mut out: plan.ValueList,
     mut context: builtins.Context,
-) -> SequenceValueResult
+) -> Option<wire.Report>
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
     let memory = t.sequences()
     defer txn.SequenceMemory.release(move memory)
     match call {
+        .Value { value } => {
+            let computed = try {
+                let held = context.hold_waiting(out)?
+                defer context.let_go(held)
+                if value.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+                value.evaluate(run.parameters, input, row, mut out, mut context)?
+            }
+            if move computed is .Err(report) { return .Some(report) }
+            Option.None
+        },
         .Next { sequence } => {
-            if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
+            if sequence.refusal is .Some(refusal) { return .Some(builtins.type_report(refusal.error, .None)) }
+            if sequence_permission_report(context, sequence) is .Some(report) {
+                return .Some(report)
+            }
             match read_only_report(context, "nextval", sequence.is_temporary) {
-                .Some(report) => return SequenceValueResult.Report(report),
+                .Some(report) => return .Some(report),
                 .None => (),
             }
             let wanted = counts.get_cloned(sequence.oid) ?? 1
@@ -217,51 +258,70 @@ priv fn evaluate_sequence_call(
             match outcome {
                 .Value(number) => {
                     context.sequence_values.record_nextval(sequence, number)
-                    SequenceValueResult.Value(types.Value.Int8(number))
+                    out.push(.Int8(number))
+                    Option.None
                 },
-                .Report(report) => SequenceValueResult.Report(report),
+                .Report(report) => .Some(report),
             }
         },
         .Current { sequence } => {
-            if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
+            if sequence.refusal is .Some(refusal) { return .Some(builtins.type_report(refusal.error, .None)) }
+            if sequence_permission_report(context, sequence) is .Some(report) {
+                return .Some(report)
+            }
             match context.sequence_values.currval(sequence.oid) {
-                .Some(number) => SequenceValueResult.Value(types.Value.Int8(number)),
+                .Some(number) => {
+                    out.push(.Int8(number))
+                    Option.None
+                },
                 .None => {
                     let message = "currval of sequence \"${sequence.name}\" is not yet defined in this session"
-                    SequenceValueResult.Report(executor_error("55000", message))
+                    .Some(executor_error("55000", message))
                 },
             }
         },
         .Last => {
+            if context.sequence_values.last_used() is .Some(last) {
+                if sequence_permission_report(context, last) is .Some(report) {
+                    return .Some(report)
+                }
+            }
             match last_value_used(mut t, run.command, context)? {
-                .Some(number) => SequenceValueResult.Value(types.Value.Int8(number)),
-                .None => SequenceValueResult.Report(executor_error("55000", "lastval is not yet defined in this session")),
+                .Some(number) => {
+                    out.push(.Int8(number))
+                    Option.None
+                },
+                .None => .Some(executor_error("55000", "lastval is not yet defined in this session")),
             }
         },
         .Set { sequence, value, is_called } => {
             if sequence.refusal is .Some(refusal) && refusal.is_of_argument {
-                return .Report(builtins.type_report(refusal.error, .None))
+                return .Some(builtins.type_report(refusal.error, .None))
             }
             let value_out = plan.ValueList.new()
             let value_failed: Option<wire.Report> = try {
                 value.evaluate(run.parameters, input, row, mut value_out, mut context)?
                 Option.None
             } catch { report => .Some(report) }
-            if move value_failed is .Some(report) { return SequenceValueResult.Report(report) }
+            if move value_failed is .Some(report) { return .Some(report) }
             let called_out = plan.ValueList.new()
             let called_failed: Option<wire.Report> = try {
                 is_called.evaluate(run.parameters, input, row, mut called_out, mut context)?
                 Option.None
             } catch { report => .Some(report) }
-            if move called_failed is .Some(report) { return SequenceValueResult.Report(report) }
+            if move called_failed is .Some(report) { return .Some(report) }
             let given = value_out.at(0)
             let called = called_out.at(0)
             if given is .Null || called is .Null {
-                SequenceValueResult.Value(types.Value.Null)
+                out.push(.Null)
+                Option.None
             } else {
-                if sequence.refusal is .Some(refusal) { return .Report(builtins.type_report(refusal.error, .None)) }
+                if sequence.refusal is .Some(refusal) { return .Some(builtins.type_report(refusal.error, .None)) }
+                if sequence_permission_report(context, sequence) is .Some(report) {
+                    return .Some(report)
+                }
                 match read_only_report(context, "setval", sequence.is_temporary) {
-                    .Some(report) => return SequenceValueResult.Report(report),
+                    .Some(report) => return .Some(report),
                     .None => (),
                 }
                 let number = sequence_integer(given)
@@ -271,8 +331,11 @@ priv fn evaluate_sequence_call(
                     memory, mut t, run.command, sequence, place, number, flag, mut context
                 )?
                 match outcome {
-                    .Value(shown) => SequenceValueResult.Value(types.Value.Int8(shown)),
-                    .Report(report) => SequenceValueResult.Report(report),
+                    .Value(shown) => {
+                        out.push(.Int8(shown))
+                        Option.None
+                    },
+                    .Report(report) => .Some(report),
                 }
             }
         },
@@ -289,17 +352,20 @@ priv fn step_sequence_calls(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    let pulled = next_batch(opened.below, mut run, mut t, mut context, most)?
+    let wanted = if opened.one_row_at_a_time { 1 } else { most }
+    let pulled = next_batch(opened.below, mut run, mut t, mut context, wanted)?
     let .Some(input) = pulled else { return .None }
     let output = plan.Batch.new(opened.width)
     let counts: Map<u32, u64> = Map.new()
-    for call in opened.calls.clone() {
-        match call {
-            .Next { sequence } => {
-                let known = counts.get_cloned(sequence.oid) ?? 0
-                counts.insert(sequence.oid, known + input.count())
-            },
-            _ => (),
+    if !opened.guards.any({ guard => guard is .Some(_) }) {
+        for call in opened.calls.clone() {
+            match call {
+                .Next { sequence } => {
+                    let known = counts.get_cloned(sequence.oid) ?? 0
+                    counts.insert(sequence.oid, known + input.count())
+                },
+                _ => (),
+            }
         }
     }
     for row in 0..input.count() {
@@ -316,20 +382,23 @@ priv fn step_sequence_calls(
                 return .Some(output)
             }
         }
-        for call in opened.calls {
-            let computed = evaluate_sequence_call(
-                call, counts, mut run, mut t, input, row, mut context
+        for at in 0..opened.calls.len() {
+            if !guard_holds(opened.guards[at], run.parameters, input, row, mut context) {
+                output.values.push(.Null)
+                continue
+            }
+            let failed = evaluate_sequence_call(
+                opened.calls[at], counts, mut run, mut t, input, row, mut output.values, mut context
             )?
-            match move computed {
-                .Value(value) => output.values.push(value),
-                .Report(report) => {
-                    output.drop_row()
-                    output.stop(report)
-                    return .Some(output)
-                },
+            if move failed is .Some(report) {
+                output.drop_row()
+                output.stop(report)
+                return .Some(output)
             }
         }
         output.end_row()
+        let written_row = output.count() - 1
+        plan.Batch.copy_troubles_from(mut output, input, row, written_row)
     }
     let trouble = input.take_trouble()
     if move trouble is .Some(report) { output.stop(report) }
