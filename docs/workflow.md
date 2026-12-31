@@ -62,7 +62,7 @@ A planted mistake that only a real server can show gets a branch and a draft of 
 `.github/workflows/deep.yaml` holds the large sizes. It is a part of every CI run, and starts once the programs are built.
 
 * The number of the run is the seed, so every run draws other input. The log of each step shows it as `SEED`, and the same seed shows a failure again. `gh workflow run ci.yaml --ref BRANCH` draws once more for the same commit.
-* All Blood tests run again [with new seeds](testing.md#new-seeds-in-every-run). If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
+* The Blood tests that can draw something new run again [with new seeds](testing.md#new-seeds-in-every-run), in the same parts as in `ci.yaml`. The tests tagged `many_seeds` are left out there, and run with many seeds in jobs of their own. If one fails, the log ends with the command that repeats the run on any machine. A broken rule also shows its `bt1_` token.
 * A failure may come from new input and not from the change that was pushed. It gets a regression test like any other bug. Do not start the run again until it passes.
 
 ### Before each milestone gate
