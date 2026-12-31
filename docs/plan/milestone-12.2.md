@@ -15,3 +15,4 @@
 * [ ] In the Tier B test files about triggers, views, rules, generated columns and `MERGE`, every statement passes in order-aware mode that needs only features built by now. Each exception is listed with its reason.
 * [ ] Generated statements on tables with triggers, foreign keys with actions, and generated columns run everything in PostgreSQL's order and leave the same rows.
 * [ ] The isolation spec `matview-write-skew` of [group 1](../audit/isolation-specs.md#group-1-true-as-it-is), and those of group 2 about triggers and `MERGE`, pass under the rules of [ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md).
+* [ ] Foreign keys are checked in the order of their triggers, and the generated queries draw a key that is enforced after a younger one.
