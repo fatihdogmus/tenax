@@ -125,6 +125,8 @@ Not supported yet, and refused with `0A000`:
 * A name as `regclass` or another `reg*` type in a `FunctionCall` message.
 * `FunctionCall` messages for volatile functions and for functions that Tenax does not have.
 * Operators and functions on `json` and `jsonb`, and comparing, sorting, grouping or keys on `jsonb` (for `json`, PostgreSQL has no equality or ordering either, and Tenax gives its errors).
+* `information_schema._pg_expandarray` works only in `FROM`, in direct `.x`/`.n` field selection, or as a subquery column whose `.x`/`.n` fields the outer query selects; everything else is refused.
+* `current_schema` and `current_schemas` when `pg_temp` is the first schema of `search_path` that exists or could be made, and the session has no temporary object yet (PostgreSQL makes the temporary schema then).
 
 Missing without an error: the `NOTICE` for an identifier in a statement that is cut to 63 bytes.
 
