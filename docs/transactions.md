@@ -86,8 +86,33 @@ Row-locking clauses conflict instead of waiting.
 * `NOWAIT` and `SKIP LOCKED` raise `0A000`, because silently ignoring them would break job queues.
 * **`SKIP LOCKED` has an opt-in:** `SET tenax.skip_locked = for_update` treats the clause like plain `FOR UPDATE`. It does **not** skip: workers that ask for the next job at the same time get the same one, and all but one fail with `40001` at `COMMIT`. The data stays right, but more workers do not make a queue faster, and work outside the database may be done twice. The user documentation must say so. `NOWAIT` has no opt-in.
 * Rows that a scan only read ahead, and that were not returned or passed over by `OFFSET`, never cause a conflict. Nor do rows kept for a half-read [portal or cursor](execution.md#executor) over a single scan of the table's own keys, unless they change before a renewal of the snapshot; other plans count all that they read.
-* **`LOCK TABLE` does not wait either.** All eight modes answer at once, and the lock keeps nobody out while the transaction runs. It promises only this: if `COMMIT` succeeds, nobody has committed a change since `LOCK TABLE` that the mode forbids. Whoever commits first wins. So do not use what you read under the lock outside the database before `COMMIT` has succeeded, and repeat the transaction on `40001`. A transaction that changes nothing is checked only if it took `SHARE UPDATE EXCLUSIVE` or a stronger mode, so the three weaker modes alone promise it nothing.
-* **How the lock is laid out.** Each of PostgreSQL's eight table lock modes is a set of conflict ranges on keys behind the table's [schema key](storage.md#key-layout), so they merge with the schema key that every statement on the table declares. Each mode reads the keys of the modes it conflicts with and writes its own key, or the schema key itself for `ACCESS EXCLUSIVE`; `SHARE` and the stronger modes also read all rows of the table, so a `FOR UPDATE` that commits first makes a later `SHARE`, `SHARE ROW EXCLUSIVE`, `EXCLUSIVE` or `ACCESS EXCLUSIVE` lock fail with `40001`, although PostgreSQL's modes alone do not conflict. Row locks and foreign key checks of the parent read up to `EXCLUSIVE`, a transaction that writes rows reads up to `SHARE`, and one that changes or truncates the table reads up to `SHARE UPDATE EXCLUSIVE` and writes the schema key. If a transaction does something that another one's lock on the table forbids, the one that commits later fails with `40001`. A transaction that only reads and commits before an `ACCESS EXCLUSIVE` lock does not make the lock fail, and one that only reads, and took no mode from `SHARE UPDATE EXCLUSIVE` up, never fails at its commit; both fit one order of the transactions. After `ROLLBACK TO` the conflict ranges of `LOCK TABLE` stay, which can only cause a needless `40001`, while a schema change that was rolled back disturbs nobody. A view is locked itself and every table and view in it, at every depth, in the same mode.
+
+### LOCK TABLE
+
+A table lock is a set of conflict ranges on keys behind the table's [schema key](storage.md#key-layout), and `table_lock_rule` in `pkg/txn/table_lock.blood` says which mode touches which.
+
+**What a client gets**
+
+* Every mode answers at once.
+* If `COMMIT` succeeds, nobody has committed a change since `LOCK TABLE` that the mode forbids.
+* Whoever commits first wins. A transaction that does what another one's lock forbids, or that loses to such a commit, gets `40001` and has to be repeated.
+* From `SHARE UPDATE EXCLUSIVE` up, a transaction that only locked and read is checked too, also a `READ ONLY` one. Its `COMMIT` can fail, and others can fail because of it: one that ran beside it, did what the mode forbids and commits after it.
+* A view is locked itself, with every table and view in it, at every depth, in the same mode. A table is locked with its children, unless `ONLY` is written.
+
+**What it does not get**
+
+* **No turn.** Under steady writes, a transaction that locks in `SHARE` or a stronger mode can lose again and again, because every writer that commits first makes it fail. In PostgreSQL it waits once and then wins.
+* **Nobody is kept out** while the transaction runs. Do not use what you read under the lock outside the database before `COMMIT` has succeeded. For work outside the database, such as sending a mail or letting only one worker run, take an [advisory lock](#advisory-locks), not `LOCK TABLE`.
+* The modes below `SHARE UPDATE EXCLUSIVE` promise nothing to a transaction that changes nothing, because it is not checked at `COMMIT`.
+
+**Differences from PostgreSQL**
+
+* `LOCK TABLE` does not renew the [view of the data](#isolation-and-the-view-of-the-data). If the transaction has read before, it keeps that view: it does not see what others have committed since, and such a change counts like one made after the lock. As the first statement, `LOCK TABLE` begins the view.
+* A transaction that only read the locked table, locked its rows with `FOR SHARE` or `FOR KEY SHARE`, or checked a foreign key against it can commit first without failing the lock's transaction, whatever the mode. In PostgreSQL `EXCLUSIVE` keeps out those row locks and checks, and `ACCESS EXCLUSIVE` the readers too.
+* A transaction that only reads, and took no mode from `SHARE UPDATE EXCLUSIVE` up, never fails at its commit, also after an `ACCESS EXCLUSIVE` lock that ran beside it has committed. This and the point above both fit one order of the transactions.
+* A `FOR UPDATE` or `FOR NO KEY UPDATE` that commits first makes a `SHARE` or stronger lock that ran beside it fail, also in the modes that do not conflict with it in PostgreSQL.
+* After `ROLLBACK TO SAVEPOINT` the lock's conflict ranges stay, which can only cause a needless `40001`. A schema change that was rolled back disturbs nobody.
+* `NOWAIT`, and a lock on a catalog table, raise `0A000`.
 
 ## Advisory locks
 
