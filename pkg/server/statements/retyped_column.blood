@@ -1,7 +1,13 @@
 namespace server
 
+priv struct DetachedCheck {
+    table: u32
+    name: str
+    text: str
+}
+
 priv struct Detached {
-    checks: Vec<(u32, str)> = []
+    checks: Vec<DetachedCheck> = []
     indexes: Vec<DetachedIndex> = []
     foreign_keys: Vec<DetachedForeignKey> = []
 }
@@ -22,6 +28,363 @@ priv struct DetachedForeignKey {
     parent_index: str
 }
 
+priv struct PlannedType {
+    table: u32
+    binding: binder.BoundType
+    keeps_values: bool
+}
+
+priv struct TypeAction {
+    change: u64
+    name: str
+    columns: Vec<PlannedType>
+}
+
+priv struct TypeTable {
+    oid: u32
+    found: binder.FoundTable
+}
+
+priv struct TypePlan {
+    actions: Vec<TypeAction> = []
+    tables: Vec<TypeTable> = []
+}
+
+priv fn refuse_inherited_type_change(
+    found: binder.FoundTable,
+    target: u32,
+    relation: catalog.Relation,
+    is_only: bool,
+    inherited: bool,
+    tree: Vec<u32>,
+    edges: Vec<catalog.InheritEdge>,
+    name: str,
+    wanted_type: parser.TypeName,
+) fails { wire.Report } {
+    if target == found.oid {
+        if !inherited { return }
+        let target_number = binder.find_alter_column(relation, name)?
+        let parent = relation.columns[target_number.to_u64() - 1].clone()
+        if parent.inh_count > 0 {
+            fail wire.Report {
+                position: .Some(wanted_type.at),
+                ..server_error("42P16", "cannot alter inherited column \"$name\"")
+            }
+        }
+        if is_only && !direct_children(found.oid, edges).is_empty() {
+            fail server_error("42P16", "type of inherited column \"$name\" must be changed in child tables too")
+        }
+        return
+    }
+    let target_number = binder.find_alter_column(relation, name)?
+    let child = relation.columns[target_number.to_u64() - 1].clone()
+    if child.inh_count > tree_parents(target, tree, edges) {
+        fail server_error(
+            "42P16", "cannot alter inherited column \"$name\" of relation \"${relation.name}\"",
+        )
+    }
+}
+
+priv fn bound_type_of_table(
+    b: Backend,
+    mut lent: SessionTransaction,
+    table: parser.TableName,
+    target_found: binder.FoundTable,
+    relation: catalog.Relation,
+    name: str,
+    wanted_type: parser.TypeName,
+    using: Option<parser.Expression>,
+    collation: Option<parser.CollationName>,
+    schemas: Vec<plan.BoundName>,
+    body: parser.StatementBody,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+) -> binder.BoundType
+    needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let around = surroundings(b)?
+    around.schemas = schemas.clone()
+    let bound_result = facts.with({ known =>
+        try binder.bind_column_type(
+            table, target_found, relation, name, wanted_type, using, collation, around, known,
+        )
+    })
+    match move bound_result {
+        .Ok(bound) => bound,
+        .Err(report) => fail stored_function_refusal(mut lent, body, report, around)?,
+    }
+}
+
+priv fn plan_type_action(
+    b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    table: parser.TableName,
+    is_only: bool,
+    tables: Vec<TypeTable>,
+    edges: Vec<catalog.InheritEdge>,
+    tree: Vec<u32>,
+    inherited: bool,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    at: u64,
+    name: str,
+    wanted_type: parser.TypeName,
+    using: Option<parser.Expression>,
+    collation: Option<parser.CollationName>,
+) -> TypeAction
+    needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let body = match using {
+        .Some(expression) => expression_body(expression),
+        .None => empty_select_body(),
+    }
+    let schemas = look_up_schemas(mut lent, body, surroundings(b)?)?
+    let action = TypeAction { change: at, name: name.clone(), columns: [] }
+    for one in tables {
+        refuse_inherited_type_change(
+            found, one.oid, one.found.relation, is_only, inherited, tree, edges, name, wanted_type,
+        )?
+        let binding = bound_type_of_table(
+            b, mut lent, table, one.found, one.found.relation, name, wanted_type, using,
+            collation, schemas, body, facts,
+        )?
+        let old_column = one.found.relation.columns[binding.number.to_u64() - 1].clone()
+        let keeps_values = facts.with({ known =>
+            binder.keeps_stored_values(known, old_column, binding.type_oid, binding.modifier, using)
+        })
+        action.columns.push(PlannedType { table: one.oid, binding, keeps_values })
+    }
+    action
+}
+
+priv fn plan_type_changes(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    wanted: parser.AlterTable,
+    edges: Vec<catalog.InheritEdge>,
+) -> TypePlan
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let plan = TypePlan {}
+    let has_types = wanted.changes.any({ change => change is .SetType { .. } })
+    if !has_types { return plan }
+    let tree = tree_oids(found, false)
+    for target in tree_oids(found, wanted.is_only) {
+        let known = fresh_found(mut lent, found, target)?
+        plan.tables.push(TypeTable { oid: target, found: known.clone() })
+    }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let inherited = table_is_in_inheritance(found, edges)
+    for at in 0..wanted.changes.len() {
+        match wanted.changes[at] {
+            .SetType { name, type: wanted_type, using, collation } => {
+                let action = plan_type_action(
+                    b, mut lent, found, wanted.table, wanted.is_only, plan.tables, edges, tree, inherited,
+                    facts, at, name, wanted_type, using, collation,
+                )?
+                plan.actions.push(action)
+            },
+            _ => (),
+        }
+    }
+    plan
+}
+
+priv fn rewrite_type_target(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    plan: TypePlan,
+    table: TypeTable,
+    mut pending: Pending,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if pending.row_error is .Some(_) { return }
+    let target = table.oid
+    let old_relation = table.found.relation
+    let relation = current_relation(mut lent, target)?
+    let changes: Vec<binder.BoundType> = []
+    for action in plan.actions {
+        for column in action.columns {
+            if column.table == target { changes.push(column.binding.clone()) }
+        }
+    }
+    let around = surroundings(b)?
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    let target_found = fresh_found(mut lent, found, target)?
+    let indexed = binder.FoundTable { indexes: current_indexes(mut lent, target)?, ..target_found }
+    let update = facts.with({ known =>
+        binder.rewrite_types(indexed, old_relation, relation, around, known, changes)
+    })
+    run_rewrite(mut b, mut lent, relation, update, mut pending)?
+}
+
+priv fn detach_typed_target(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    command: u32,
+    found: binder.FoundTable,
+    target: u32,
+    name: str,
+    wanted_type: parser.TypeName,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut detached: Detached,
+    pending: Pending,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, target)?
+    let .Some(_) = live_named(relation, name) else {
+        fail server_error("42703", "column \"$name\" of relation \"${relation.name}\" does not exist")
+    }
+    alter_identity_column_type(mut b, mut lent, command, relation, name, wanted_type, facts)?
+    detach_from_column(mut b, mut lent, command, found, target, name, mut detached, pending)?
+}
+
+priv fn detach_typed_columns(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    wanted: parser.AlterTable,
+    plan: TypePlan,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut detached: Detached,
+    pending: Pending,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let typed: Set<str> = Set.new()
+    let command = lent.t.begin_command()
+    errdefer lent.t.end_command(command)
+    for action in plan.actions {
+        if !typed.insert(action.name.clone()) {
+            fail server_error("0A000", "cannot alter type of column \"${action.name}\" twice")
+        }
+        let .SetType { type: wanted_type, .. } = wanted.changes[action.change] else {
+            fail server_error("XX000", "a planned type change is missing")
+        }
+        for column in action.columns {
+            detach_typed_target(
+                mut b, mut lent, command, found, column.table, action.name, wanted_type, facts, mut detached,
+                pending,
+            )?
+        }
+    }
+    lent.t.end_command(command)
+}
+
+priv fn change_typed_column(
+    mut lent: SessionTransaction,
+    command: u32,
+    planned: PlannedType,
+    path: Vec<u32>,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut pending: Pending,
+)
+    needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let relation = current_relation(mut lent, planned.table)?
+    let column = relation.columns[planned.binding.number.to_u64() - 1].clone()
+    let definition = match facts.with({ known =>
+        try binder.changed_default(relation, column, planned.binding.type_oid, planned.binding.modifier, known)
+    }) {
+        .Ok(text) => text,
+        .Err(report) => fail report.clone(),
+    }
+    lent.held.change_column_type(
+        mut lent.t, command, planned.table, planned.binding.number, planned.binding.type_oid,
+        planned.binding.modifier, planned.binding.collation, definition, path,
+    ) catch { error => fail change_report(error) }
+    if !planned.keeps_values { pending.rewritten.push(planned.table) }
+    if column.is_not_null { pending.add_not_null(planned.table, planned.binding.number) }
+}
+
+priv fn change_typed_columns(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    plan: TypePlan,
+    facts: std.sync.Shared<catalog.BuiltIns>,
+    mut pending: Pending,
+)
+    needs { parser_ffi.SqlParser, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
+{
+    let command = lent.t.begin_command()
+    errdefer lent.t.end_command(command)
+    let around = surroundings(b)?
+    for action in plan.actions {
+        let path = lent.held.look_up(mut lent.t, { held, mut uses => binder.schemas_on_path(held, mut uses, around) }) catch {
+            error => fail store_report(error),
+        }
+        for column in action.columns {
+            change_typed_column(mut lent, command, column, path, facts, mut pending)?
+        }
+    }
+    lent.t.end_command(command)
+}
+
+priv fn run_type_pass(
+    mut b: Backend,
+    mut lent: SessionTransaction,
+    found: binder.FoundTable,
+    wanted: parser.AlterTable,
+    plan: TypePlan,
+    mut detached: Detached,
+    mut pending: Pending,
+)
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    if plan.actions.is_empty() { return }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    detach_typed_columns(mut b, mut lent, found, wanted, plan, facts, mut detached, pending)?
+    for table in plan.tables {
+        rewrite_type_target(mut b, mut lent, found, plan, table, mut pending)?
+        pending.finish_rewrite(table.oid)
+    }
+    change_typed_columns(mut b, mut lent, plan, facts, mut pending)?
+}
+
+priv fn detach_checks(
+    relation: catalog.Relation,
+    target: u32,
+    name: str,
+    mut detached: Detached,
+) needs { parser_ffi.SqlParser, Databases, types.Zones } fails { wire.Report } {
+    let check_names = binder.checks_using_column(relation.checks, name)
+    if check_names.is_empty() { return }
+    let facts = Databases.built_ins()
+    defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
+    for check_name in check_names {
+        if detached.checks.any({ one => one.table == target && one.name == check_name }) { continue }
+        let .Some(check) = find_check(relation, check_name) else {
+            fail server_error(
+                "XX001", "the check constraint \"$check_name\" of relation \"${relation.name}\" is missing"
+            )
+        }
+        let written = parser.expression(check.text)?
+        let written_text = facts.with({ known =>
+            try binder.condition_with_casts(relation, written, known)
+        })
+        let text = match move written_text {
+            .Ok(found) => found,
+            .Err(report) => fail report,
+        }
+        detached.checks.push(DetachedCheck { table: target, name: check_name.clone(), text })
+    }
+}
+
 priv fn detach_from_column(
     mut b: Backend,
     mut lent: SessionTransaction,
@@ -30,13 +393,14 @@ priv fn detach_from_column(
     target: u32,
     name: str,
     mut detached: Detached,
+    pending: Pending,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
     let relation = current_relation(mut lent, target)?
     let .Some(column) = live_named(relation, name) else { return }
-    for check in binder.checks_using_column(relation.checks, name) { detached.checks.push((target, check.clone())) }
+    detach_checks(relation, target, name, mut detached)?
     let indexes: Vec<plan.FoundIndex> = []
     for index in current_indexes(mut lent, target)? {
         if binder.is_rebuilt_for(index, column.number, name)? { indexes.push(index.clone()) }
@@ -47,7 +411,10 @@ priv fn detach_from_column(
     for index in indexes {
         detach_index(mut b, mut lent, command, target, relation, index, index.is_primary && is_key, mut detached)?
     }
-    if is_key { set_table_key(mut b, mut lent, command, found, target, [], [])? }
+    if is_key {
+        let columns = table_columns_to_copy(pending, target, relation)
+        set_table_key(mut b, mut lent, command, found, target, [], [], columns)?
+    }
 }
 
 priv fn detach_foreign_keys(
@@ -109,7 +476,7 @@ priv fn detach_index(
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
     let described = provide { NamesInCatalog(lent.held, lent.facts, binder.name_place(around), lent.asked) } {
-        facts.with({ known => try binder.index_definition(relation, index, around, known) })
+        facts.with({ known => try binder.retyped_index_definition(relation, index, around, known) })
     }
     let _ = declare_names(mut lent)?
     let definition = match move described {
@@ -153,7 +520,7 @@ priv fn restore_detached(
 {
     let command = lent.t.begin_command()
     errdefer lent.t.end_command(command)
-    for (table, name) in detached.checks { restore_check(b, mut lent, command, found, table, name, mut pending)? }
+    for check in detached.checks { restore_check(b, mut lent, command, found, check, mut pending)? }
     for index in detached.indexes {
         if index.is_primary || index.is_constraint {
             restore_index(mut b, mut lent, command, found, index, mut pending)?
@@ -173,24 +540,32 @@ priv fn restore_check(
     mut lent: SessionTransaction,
     command: u32,
     found: binder.FoundTable,
-    table: u32,
-    name: str,
+    detached: DetachedCheck,
     mut pending: Pending,
 )
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
     fails { wire.Report }
 {
+    let table = detached.table
     let target = fresh_found(mut lent, found, table)?
     let relation = target.relation.clone()
-    let .Some(check) = find_check(relation, name) else {
-        fail server_error("XX001", "the check constraint \"$name\" of relation \"${relation.name}\" is missing")
+    let .Some(check) = find_check(relation, detached.name) else {
+        fail server_error(
+            "XX001", "the check constraint \"${detached.name}\" of relation \"${relation.name}\" is missing"
+        )
     }
-    let (bound, _) = bound_stored_check(b, mut lent, target, name)?
-    if check.is_validated { pending.checks.push((table, name.clone())) }
-    let _ = lent.held.drop_check(mut lent.t, command, table, name) catch { error => fail change_report(error) }
+    let (bound, _) = bound_check_text(b, mut lent, target, detached.name, detached.text)?
+    if check.is_validated { pending.checks.push((table, detached.name.clone())) }
+    let _ = lent.held.drop_check(mut lent.t, command, table, detached.name) catch {
+        error => fail change_report(error),
+    }
     let oids = Databases.oids()
     defer catalog.OidSource.release(move oids)
-    let rebound = catalog.CheckConstraint { uses: bound.uses.clone(), ..check.clone() }
+    let rebound = catalog.CheckConstraint {
+        text: detached.text.clone(),
+        uses: bound.uses.clone(),
+        ..check.clone()
+    }
     lent.held.add_check(mut lent.t, oids, command, table, rebound) catch { error => fail change_report(error) }
 }
 
