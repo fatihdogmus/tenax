@@ -1,0 +1,849 @@
+namespace executor
+
+priv const CBT_SEED: u64 = 7_403
+priv const CBT_TRIALS: u64 = 1_000
+priv const CBT_INDEX_OID: u32 = 300
+priv const CBT_SEQ_OID: u32 = 401
+priv const CBT_MOST_ASKS: u64 = 64
+priv const CBT_GOAL_NOTHING_NONE: str = "DO NOTHING without a target"
+priv const CBT_GOAL_NOTHING_PRIMARY: str = "DO NOTHING on the primary key"
+priv const CBT_GOAL_NOTHING_INDEX: str = "DO NOTHING on the second unique index"
+priv const CBT_GOAL_UPDATE_PRIMARY: str = "DO UPDATE on the primary key"
+priv const CBT_GOAL_UPDATE_INDEX: str = "DO UPDATE on the second unique index"
+priv const CBT_GOAL_UPDATE_FILTER: str = "DO UPDATE skipped a row by its WHERE"
+priv const CBT_GOAL_DUPLICATE_BATCH: str = "two rows of one batch have the same key"
+priv const CBT_GOAL_UPDATE_OWN: str = "DO UPDATE met a row that the same statement changed"
+priv const CBT_GOAL_WAIT_ROOM: str = "a read had to wait for room"
+priv const CBT_GOAL_DRAWN_KEY: str = "a key drawn from a sequence"
+priv const CBT_GOAL_ERROR: str = "a statement ended with an error"
+priv const CBT_GOAL_DECLARED_SAME: str = "declared conflicts do not depend on batch size"
+
+priv const CBT_GOALS: [str; 12] = [
+    CBT_GOAL_NOTHING_NONE, CBT_GOAL_NOTHING_PRIMARY, CBT_GOAL_NOTHING_INDEX,
+    CBT_GOAL_UPDATE_PRIMARY, CBT_GOAL_UPDATE_INDEX, CBT_GOAL_UPDATE_FILTER,
+    CBT_GOAL_DUPLICATE_BATCH, CBT_GOAL_UPDATE_OWN, CBT_GOAL_WAIT_ROOM,
+    CBT_GOAL_DRAWN_KEY, CBT_GOAL_ERROR, CBT_GOAL_DECLARED_SAME,
+]
+
+@derive(Copy, Eq, Show)
+priv enum CbtMode {
+    NothingNone
+    NothingPrimary
+    NothingIndex
+    UpdatePrimary
+    UpdateIndex
+}
+
+@derive(Copy, Eq, Show)
+priv struct CbtRow {
+    id: i32
+    k: i32
+    v: i32
+    own: bool = false
+}
+
+@derive(Eq, Show)
+priv struct CbtRanges {
+    reads: Vec<storage.Span> = []
+    writes: Vec<storage.Span> = []
+}
+
+@derive(Eq, Show)
+priv struct CbtExpect {
+    outputs: Vec<str> = []
+    error_code: str = ""
+    error_text: str = ""
+    stored: Vec<str> = []
+    duplicate_in_batch: bool = false
+}
+
+@derive(Show)
+priv struct CbtCase {
+    mode: CbtMode
+    drawn_key: bool
+    batch_rows: u64
+    read_bytes: u64
+    rows: Vec<CbtRow>
+}
+
+@derive(Show)
+priv struct CbtSeen {
+    outputs: Vec<str> = []
+    output_ids: Vec<i32> = []
+    error_code: str = ""
+    error_text: str = ""
+    stored: Vec<str> = []
+    open_after: u64 = 0
+    open_keys_after: u64 = 0
+    queued_after: u64 = 0
+    waited_for_room: bool = false
+    ranges: CbtRanges = CbtRanges {}
+    currval: str = ""
+    next_number: str = ""
+    commit_word: str = ""
+}
+
+priv struct CbtSteps {
+    open_keys: u64 = 0
+    step_reads: u64 = 0
+    step_open: u64 = 0
+    step_most_open: u64 = 0
+    tags: Vec<(u64, u64)> = []
+}
+
+priv fn cbt_mode_updates(mode: CbtMode) -> bool {
+    match mode {
+        .UpdatePrimary | .UpdateIndex => true,
+        _ => false,
+    }
+}
+
+priv fn cbt_targets_primary(mode: CbtMode) -> bool {
+    match mode {
+        .NothingNone | .NothingPrimary | .UpdatePrimary => true,
+        _ => false,
+    }
+}
+
+priv fn cbt_targets_index(mode: CbtMode) -> bool {
+    match mode {
+        .NothingNone | .NothingIndex | .UpdateIndex => true,
+        _ => false,
+    }
+}
+
+priv fn cbt_index_place() -> storage.IndexPlace {
+    storage.IndexPlace { database: 1, table: 7, index: CBT_INDEX_OID }
+}
+
+priv fn cbt_table_span() -> storage.Span {
+    let prefix: Vec<u8> = []
+    storage.push_row_prefix(mut prefix, TABLE_PLACE)
+    storage.prefix_span(prefix)
+}
+
+priv fn cbt_index_span() -> storage.Span {
+    let prefix: Vec<u8> = []
+    storage.push_index_prefix(mut prefix, cbt_index_place())
+    storage.prefix_span(prefix)
+}
+
+priv fn cbt_in_span(key: [u8], span: storage.Span) -> bool {
+    !(std.bytes.cmp(key, span.begin) is .Less) && std.bytes.cmp(key, span.end) is .Less
+}
+
+priv fn cbt_is_key_read(read: storage.Read) -> bool {
+    match read {
+        .Get { key, .. } => cbt_in_span(key, cbt_table_span()) || cbt_in_span(key, cbt_index_span()),
+        .Range { span, .. } => cbt_in_span(span.begin, cbt_table_span())
+            || cbt_in_span(span.begin, cbt_index_span()),
+        _ => false,
+    }
+}
+
+priv fn cbt_is_marker_key(key: [u8]) -> bool {
+    key.len() == 31 && key[0] == 115 && key[1] == 121 && key[2] == 115
+        && key[3] == 0 && key[4] == 109 && key[5] == 0
+}
+
+priv fn cbt_take_tag(mut held: CbtSteps, id: u64, tag: u64) {
+    let place = held.tags.find_index({ one => one.0 == id && one.1 == tag })
+    if place is .Some(at) {
+        let _ = held.tags.try_remove(at)
+        if held.open_keys > 0 { held.open_keys -= 1 }
+        if held.step_open > 0 { held.step_open -= 1 }
+    }
+}
+
+priv layer CbtRecording(
+    ranges: std.sync.Shared<std.sync.Mutex<CbtRanges>>,
+    steps: std.sync.Shared<std.sync.Mutex<CbtSteps>>,
+): storage.KvStore needs { storage.KvStore } {
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        if cbt_is_key_read(read) {
+            let id = tx.id
+            steps.with_mutex { mut held =>
+                held.open_keys += 1
+                held.step_reads += 1
+                held.step_open += 1
+                held.step_most_open = std.num.max(held.step_most_open, held.step_open)
+                held.tags.push((id, tag))
+            }
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let id = tx.id
+        let answer = storage.KvStore.wait_answer(tx)
+        let .Some(heard) = answer else { return answer }
+        steps.with_mutex { mut held => cbt_take_tag(mut held, id, heard.tag) }
+        answer
+    }
+    fn stop_read(tx: storage.Transaction, tag: u64) {
+        let id = tx.id
+        steps.with_mutex { mut held => cbt_take_tag(mut held, id, tag) }
+        storage.KvStore.stop_read(tx, tag)
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if !cbt_is_marker_key(begin) {
+            let span = storage.Span { begin: begin.to_vec(), end: end.to_vec() }
+            ranges.with_mutex { mut held =>
+                if access is .Read { held.reads.push(span.clone()) } else { held.writes.push(span) }
+            }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    ..
+}
+
+priv fn cbt_span_order(one: storage.Span, other: storage.Span) -> Ordering {
+    if std.bytes.eq(one.begin, other.begin) {
+        std.bytes.cmp(one.end, other.end)
+    } else {
+        std.bytes.cmp(one.begin, other.begin)
+    }
+}
+
+priv fn cbt_same_span(one: storage.Span, other: storage.Span) -> bool {
+    std.bytes.eq(one.begin, other.begin) && std.bytes.eq(one.end, other.end)
+}
+
+priv fn cbt_normal_spans(spans: Vec<storage.Span>) -> Vec<storage.Span> {
+    let ordered = spans.clone()
+    ordered.sort_by({ one, other => cbt_span_order(one, other) })
+    let unique: Vec<storage.Span> = []
+    for span in move ordered {
+        if unique.is_empty() || !cbt_same_span(unique[unique.len() - 1], span) {
+            unique.push(span)
+        }
+    }
+    unique
+}
+
+priv fn cbt_normal_ranges(ranges: CbtRanges) -> CbtRanges {
+    CbtRanges {
+        reads: cbt_normal_spans(ranges.reads),
+        writes: cbt_normal_spans(ranges.writes),
+    }
+}
+
+priv fn cbt_shown(value: types.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Int8(number) => "$number",
+        .Int4(number) => "$number",
+        .Text(text) => std.text.from_utf8_lossy(text),
+        _ => "?",
+    }
+}
+
+priv fn cbt_batch_row(batch: plan.Batch, row: u64) -> str {
+    let cells: Vec<str> = []
+    for column in 0..batch.width() { cells.push(cbt_shown(batch.value(row, column))) }
+    std.text.join(cells, ",")
+}
+
+priv fn cbt_batch_int(batch: plan.Batch, row: u64, at: u64) -> i32 {
+    match batch.value(row, at) {
+        .Int4(number) => number,
+        .Int8(number) => number.to_i32(),
+        _ => 0,
+    }
+}
+
+priv fn cbt_option(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => "$number",
+        .None => "none",
+    }
+}
+
+priv fn cbt_check_error(row: CbtRow) -> str {
+    "ERROR 23514 new row for relation \"t\" violates check constraint \"t_v_check\"\nDETAIL Failing row contains (${row.id}, ${row.k}, ${row.v}).\nSCHEMA public\nTABLE t\nCONSTRAINT t_v_check"
+}
+
+priv fn cbt_primary_error(id: i32) -> str {
+    "ERROR 23505 duplicate key value violates unique constraint \"t_pkey\"\nDETAIL Key (id)=($id) already exists.\nSCHEMA public\nTABLE t\nCONSTRAINT t_pkey"
+}
+
+priv fn cbt_index_error(k: i32) -> str {
+    "ERROR 23505 duplicate key value violates unique constraint \"t_k_key\"\nDETAIL Key (k)=($k) already exists.\nSCHEMA public\nTABLE t\nCONSTRAINT t_k_key"
+}
+
+priv fn cbt_twice_error() -> str {
+    "ERROR 21000 ON CONFLICT DO UPDATE command cannot affect row a second time\nHINT Ensure that no rows proposed for insertion within the same command have duplicate constrained values."
+}
+
+priv fn cbt_row_out(row: CbtRow) -> str { "${row.id},${row.k},${row.v}" }
+
+priv fn cbt_find_id(rows: Vec<CbtRow>, id: i32) -> Option<u64> {
+    for at in 0..rows.len() {
+        if rows[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+priv fn cbt_find_k(rows: Vec<CbtRow>, k: i32) -> Option<u64> {
+    for at in 0..rows.len() {
+        if rows[at].k == k { return .Some(at) }
+    }
+    .None
+}
+
+priv fn cbt_id_order(one: i32, other: i32) -> Ordering {
+    if one < other {
+        .Less
+    } else if one > other {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cbt_initial_rows() -> Vec<CbtRow> {
+    [
+        CbtRow { id: 1, k: 4, v: 2 },
+        CbtRow { id: 2, k: 3, v: 1 },
+        CbtRow { id: 3, k: 2, v: 2 },
+        CbtRow { id: 4, k: 1, v: 1 },
+    ]
+}
+
+priv fn cbt_model(initial: Vec<CbtRow>, input: Vec<CbtRow>, mode: CbtMode, batch_rows: u64) -> CbtExpect {
+    let expect = CbtExpect {}
+    let rows = initial.clone()
+    let processed: Vec<u64> = []
+    let width = if batch_rows == 0 { 1 } else { batch_rows }
+    for at in 0..input.len() {
+        let given = input[at]
+        if given.v == 0 {
+            expect.error_code = "23514"
+            expect.error_text = cbt_check_error(given)
+            break
+        }
+        let batch = at / width
+        for other in 0..processed.len() {
+            let earlier = processed[other]
+            if earlier / width == batch {
+                let prior = input[earlier]
+                if prior.id == given.id || prior.k == given.k {
+                    expect.duplicate_in_batch = true
+                }
+            }
+        }
+        processed.push(at)
+        let primary_at = cbt_find_id(rows, given.id)
+        let index_at = cbt_find_k(rows, given.k)
+        let target_primary = cbt_targets_primary(mode)
+        let target_index = cbt_targets_index(mode)
+        let arbiter_at: Option<u64> = .None
+        if target_primary && primary_at is .Some(_) { arbiter_at = primary_at }
+        if arbiter_at is .None && target_index && index_at is .Some(_) { arbiter_at = index_at }
+        if arbiter_at is .Some(found_at) {
+            if cbt_mode_updates(mode) {
+                let old = rows[found_at]
+                if old.own {
+                    expect.error_code = "21000"
+                    expect.error_text = cbt_twice_error()
+                    break
+                }
+                if old.v != 1 { continue }
+                let next_row = CbtRow { id: old.id, k: given.k, v: old.v + given.v, own: true }
+                let taken: bool = false
+                if old.k != next_row.k {
+                    for other in 0..rows.len() {
+                        if other != found_at && rows[other].k == next_row.k {
+                            expect.error_code = "23505"
+                            expect.error_text = cbt_index_error(next_row.k)
+                            taken = true
+                            break
+                        }
+                    }
+                }
+                if taken { break }
+                rows[found_at] = next_row
+                expect.outputs.push(cbt_row_out(next_row))
+            }
+        } else {
+            if !target_primary && primary_at is .Some(_) {
+                expect.error_code = "23505"
+                expect.error_text = cbt_primary_error(given.id)
+                break
+            }
+            if !target_index && index_at is .Some(_) {
+                expect.error_code = "23505"
+                expect.error_text = cbt_index_error(given.k)
+                break
+            }
+            let inserted = CbtRow { id: given.id, k: given.k, v: given.v, own: true }
+            rows.push(inserted)
+            expect.outputs.push(cbt_row_out(inserted))
+        }
+    }
+    let final_rows = if expect.error_code == "" { rows.clone() } else { initial.clone() }
+    let sorted = final_rows
+    sorted.sort_by({ one, other => cbt_id_order(one.id, other.id) })
+    for row in move sorted { expect.stored.push(cbt_row_out(row)) }
+    expect
+}
+
+priv fn cbt_columns() -> Vec<plan.WrittenColumn> {
+    [
+        plan.WrittenColumn {
+            column: plan.TableColumn { number: 1, column: 1, type: INT4_TYPE },
+            name: "id",
+            is_not_null: true,
+        },
+        plan.WrittenColumn {
+            column: plan.TableColumn { number: 2, column: 2, type: INT4_TYPE },
+            name: "k",
+            is_not_null: true,
+        },
+        plan.WrittenColumn {
+            column: plan.TableColumn { number: 3, column: 3, type: INT4_TYPE },
+            name: "v",
+            is_not_null: true,
+        },
+    ]
+}
+
+priv fn cbt_unique_index() -> plan.WrittenIndex {
+    plan.WrittenIndex {
+        name: "t_k_key",
+        place: cbt_index_place(),
+        layout: storage.IndexLayout {
+            parts: [storage.KeyPart { source: .Column(2), kind: .Int4 }],
+            is_unique: true,
+        },
+    }
+}
+
+priv fn cbt_check() -> plan.PlannedCheck {
+    plan.PlannedCheck {
+        name: "t_v_check",
+        condition: call_of(IS_NOT_ZERO, [column_of(3)], BOOL_TYPE),
+    }
+}
+
+priv fn cbt_old_columns() -> Vec<plan.TableColumn> {
+    [
+        plan.TableColumn { number: 11, column: 1, type: INT4_TYPE },
+        plan.TableColumn { number: 12, column: 2, type: INT4_TYPE },
+        plan.TableColumn { number: 13, column: 3, type: INT4_TYPE },
+    ]
+}
+
+priv fn cbt_filter() -> plan.Expression {
+    call_of(EQUALS, [column_of(13), number_of(1)], BOOL_TYPE)
+}
+
+priv fn cbt_assigned() -> Vec<plan.Target> {
+    [
+        plan.Target { number: 1, value: column_of(11) },
+        plan.Target { number: 2, value: column_of(2) },
+        plan.Target {
+            number: 3,
+            value: call_of(ADD, [column_of(13), column_of(3)], INT4_TYPE),
+        },
+    ]
+}
+
+priv fn cbt_on_conflict(mode: CbtMode) -> plan.OnConflict {
+    let action: plan.ConflictAction = if !cbt_mode_updates(mode) {
+        .DoNothing
+    } else {
+        .DoUpdate(plan.ConflictUpdate {
+            filter: .Some(cbt_filter()),
+            assigned: cbt_assigned(),
+            old_columns: cbt_old_columns(),
+        })
+    }
+    let arbiter_primary = cbt_targets_primary(mode)
+    let arbiter_indexes: Vec<u32> = if cbt_targets_index(mode) { [CBT_INDEX_OID] } else { [] }
+    plan.OnConflict { action, arbiter_primary, arbiter_indexes }
+}
+
+priv fn cbt_sequence() -> plan.Sequence {
+    plan.Sequence {
+        database: 1,
+        oid: CBT_SEQ_OID,
+        name: "s",
+        increment: 1,
+        min: 1,
+        max: 1_000_000,
+        cycle: false,
+        cache: 1,
+    }
+}
+
+priv fn cbt_insert_operator(rows: Vec<CbtRow>, conflict: Option<plan.OnConflict>, drawn_key: bool) -> plan.Operator {
+    let given: Vec<Vec<plan.Expression>> = []
+    for row in rows {
+        if drawn_key {
+            given.push([number_of(row.k), number_of(row.v)])
+        } else {
+            given.push([number_of(row.id), number_of(row.k), number_of(row.v)])
+        }
+    }
+    let numbers: Vec<u32> = if drawn_key { [2, 3] } else { [1, 2, 3] }
+    let below_rows = plan.Operator.Rows(plan.Rows { numbers, rows: given })
+    let below: plan.Operator = if drawn_key {
+        let sequence = cbt_sequence()
+        plan.Operator.SequenceCalls(plan.SequenceCalls {
+            below: below_rows,
+            calls: [plan.SequenceCall.Next { number: 1, sequence }],
+            one_row_at_a_time: false,
+            guards: [],
+        })
+    } else {
+        below_rows
+    }
+    plan.Operator.InsertRows(plan.InsertRows {
+        below,
+        place: TABLE_PLACE,
+        layout: table_layout(),
+        columns: cbt_columns(),
+        schema: "public",
+        table: "t",
+        key_name: "t_pkey",
+        width: 3,
+        indexes: [cbt_unique_index()],
+        checks: [cbt_check()],
+        on_conflict: conflict.clone(),
+        foreign_keys: [],
+        references: [],
+    })
+}
+
+priv fn cbt_scan_operator() -> plan.Operator {
+    let columns: Vec<plan.TableColumn> = [
+        plan.TableColumn { number: 1, column: 1, type: INT4_TYPE },
+        plan.TableColumn { number: 2, column: 2, type: INT4_TYPE },
+        plan.TableColumn { number: 3, column: 3, type: INT4_TYPE },
+    ]
+    plan.Operator.Scan(plan.Scan {
+        place: TABLE_PLACE,
+        layout: table_layout(),
+        ranges: [whole_table()],
+        columns,
+    })
+}
+
+priv fn cbt_sizes(case: CbtCase, row_by_row: bool) -> Sizes {
+    Sizes {
+        batch_rows: if row_by_row { 1 } else { case.batch_rows },
+        read_bytes: case.read_bytes,
+        ..Sizes {}
+    }
+}
+
+priv fn cbt_put_initial(rows: Vec<CbtRow>, renewals: txn.Renewals)
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, types.Zones, types.StopSign, std.test.Asserts }
+    fails { wire.Report, txn.Error }
+{
+    put_rows(cbt_insert_operator(rows, .None, false), renewals)?
+}
+
+priv fn cbt_seed_sequence() needs { storage.KvStore } fails { storage.KvError } {
+    seqrun_seed(1, CBT_SEQ_OID, 1, false, 1)?
+}
+
+priv fn cbt_probe_next(renewals: txn.Renewals) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, types.Zones, types.StopSign }
+    fails { wire.Report, txn.Error }
+{
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    errdefer txn.ActiveTxn.roll_back(move t)
+    let sequence = cbt_sequence()
+    let operator = plan.Operator.SequenceCalls(plan.SequenceCalls {
+        below: plan.Operator.Rows(plan.Rows { numbers: [], rows: [[]] }),
+        calls: [plan.SequenceCall.Next { number: 1, sequence }],
+        one_row_at_a_time: false,
+        guards: [],
+    })
+    let context = fresh_context()?
+    let execution = Execution.open(operator, plan.ValueList.new(), Sizes {}, mut t, mut context)?
+    let given = execution.next(mut t, mut context, 1)?
+    let shown = ""
+    match given {
+        .Some(batch) => {
+            if batch.count() > 0 { shown = cbt_shown(batch.value(0, 0)) }
+        },
+        .None => (),
+    }
+    execution.close(mut t)
+    txn.ActiveTxn.roll_back(move t)
+    shown
+}
+
+priv fn cbt_read_stored(renewals: txn.Renewals) -> Vec<str>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random, types.Zones, types.StopSign }
+    fails { wire.Report, txn.Error }
+{
+    let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+    errdefer txn.ActiveTxn.roll_back(move t)
+    let found = run_statement(cbt_scan_operator(), Sizes {}, mut t)?
+    txn.ActiveTxn.roll_back(move t)
+    found.rows
+}
+
+priv fn cbt_end_transaction(move t: txn.ActiveTxn, succeeded: bool) -> str
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    if succeeded { return commit_word(move t) }
+    txn.ActiveTxn.roll_back(move t)
+    "rolled back"
+}
+
+priv fn cbt_run_one(case: CbtCase, row_by_row: bool) -> CbtSeen
+    needs { std.sys.Clock, std.sys.Random, types.Zones, types.StopSign, std.test.Asserts }
+    fails { wire.Report, txn.Error, storage.KvError }
+{
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    let renewals = txn.Renewals.new()
+    defer txn.Renewals.release(move renewals)
+    let uses = std.sync.Shared.new_mutex<StoreUse>(StoreUse {})
+    defer std.sync.Shared.release_mutex<StoreUse>(move uses)
+    let ranges = std.sync.Shared.new_mutex<CbtRanges>(CbtRanges {})
+    defer std.sync.Shared.release_mutex<CbtRanges>(move ranges)
+    let steps = std.sync.Shared.new_mutex<CbtSteps>(CbtSteps {})
+    defer std.sync.Shared.release_mutex<CbtSteps>(move steps)
+    let seen = CbtSeen {}
+    let sizes = cbt_sizes(case, row_by_row)
+    let most: u64 = if row_by_row { 1 } else { std.u64.MAX }
+    let id_at: u64 = if case.drawn_key { 2 } else { 0 }
+    provide { storage.SimKvStore(world, 0) } {
+        cbt_put_initial(cbt_initial_rows(), renewals)?
+        if case.drawn_key { cbt_seed_sequence()? }
+        provide { CountedStore(uses) } {
+            provide { CbtRecording(ranges, steps) } {
+                let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+                errdefer txn.ActiveTxn.roll_back(move t)
+                let guard = t.begin_command()
+                t.write(guard, b"cbt_guard", .Set([1]))?
+                t.end_command(guard)
+                let context = fresh_context()?
+                let operator = cbt_insert_operator(case.rows, .Some(cbt_on_conflict(case.mode)), case.drawn_key)
+                let execution = Execution.open(operator, plan.ValueList.new(), sizes, mut t, mut context)?
+                let command = execution.command()
+                for _ in 0..CBT_MOST_ASKS {
+                    steps.with_mutex { mut held =>
+                        held.step_reads = 0
+                        held.step_open = held.open_keys
+                        held.step_most_open = held.step_open
+                    }
+                    let given = execution.next(mut t, mut context, most)?
+                    let step_reads = steps.with_mutex { mut held => held.step_reads }
+                    let step_most = steps.with_mutex { mut held => held.step_most_open }
+                    if step_most >= 2 && step_reads > step_most { seen.waited_for_room = true }
+                    let .Some(batch) = given else { break }
+                    for row in 0..batch.count() {
+                        seen.outputs.push(cbt_batch_row(batch, row))
+                        seen.output_ids.push(cbt_batch_int(batch, row, id_at))
+                    }
+                    let trouble = batch.take_trouble()
+                    if trouble is .Some(report) {
+                        seen.error_code = report.sqlstate.clone()
+                        seen.error_text = shown_report(report)
+                        break
+                    }
+                }
+                execution.close(mut t)
+                if case.drawn_key {
+                    seen.currval = cbt_option(context.sequence_values.currval(CBT_SEQ_OID))
+                }
+                let queue = txn.ReadQueue { statement: command, bytes: sizes.read_bytes }
+                seen.queued_after = t.queue_bytes(queue)
+                let succeeded = seen.error_code == ""
+                seen.commit_word = cbt_end_transaction(move t, succeeded)
+            }
+        }
+        seen.open_after = uses.with_mutex { mut held => held.open }
+        seen.open_keys_after = steps.with_mutex { mut held => held.open_keys }
+        seen.ranges = cbt_normal_ranges(ranges.with_mutex { mut held => held.clone() })
+        if case.drawn_key && seen.error_code == "" { seen.next_number = cbt_probe_next(renewals)? }
+        seen.stored = cbt_read_stored(renewals)?
+    }
+    seen
+}
+
+priv fn cbt_draw_case(mut t: std.Tape) -> CbtCase {
+    let mode: CbtMode = match t.pick(5) {
+        0 => .NothingNone,
+        1 => .NothingPrimary,
+        2 => .NothingIndex,
+        3 => .UpdatePrimary,
+        _ => .UpdateIndex,
+    }
+    let drawn_key = t.pick(5) == 0
+    let batch_rows: u64 = match t.pick(6) {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 8,
+        4 => 16,
+        _ => 1000,
+    }
+    let read_bytes: u64 = match t.pick(4) {
+        0 => 0,
+        1 => 1024,
+        2 => 2048,
+        _ => 4096,
+    }
+    let first_count = t.pick(30)
+    let second_count = t.pick(30)
+    let third_count = t.pick(30)
+    let row_count: u64 = 1 + std.num.min(first_count, std.num.min(second_count, third_count))
+    let rows: Vec<CbtRow> = []
+    for _ in 0..row_count {
+        let id = 1 + t.pick(6).to_i32()
+        let k = 1 + t.pick(6).to_i32()
+        let v_pick = t.pick(20)
+        let v: i32 = if v_pick == 0 {
+            0
+        } else if v_pick <= 10 {
+            1
+        } else {
+            2
+        }
+        rows.push(CbtRow { id, k, v })
+    }
+    CbtCase { mode, drawn_key, batch_rows, read_bytes, rows }
+}
+
+priv fn cbt_seen_matches_model(seen: CbtSeen, expect: CbtExpect) -> bool {
+    seen.outputs == expect.outputs && seen.error_code == expect.error_code
+        && seen.error_text == expect.error_text && seen.stored == expect.stored
+}
+
+priv fn cbt_runs_agree(whole: CbtSeen, row: CbtSeen) -> bool {
+    whole.outputs == row.outputs && whole.error_code == row.error_code
+        && whole.error_text == row.error_text && whole.stored == row.stored
+}
+
+priv fn cbt_property(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool
+    needs { std.sys.Clock, std.sys.Random, types.Zones, types.StopSign, std.test.Asserts }
+    fails { wire.Report, txn.Error, storage.KvError }
+{
+    let case = cbt_draw_case(mut t)
+    let whole = cbt_run_one(case, false)?
+    let row = cbt_run_one(case, true)?
+    if whole.open_after != 0 || whole.open_keys_after != 0 || whole.queued_after != 0
+        || row.open_after != 0 || row.open_keys_after != 0 || row.queued_after != 0 {
+        t.show("case", case)
+        t.show("whole open", whole.open_after)
+        t.show("row open", row.open_after)
+        t.show("whole open keys", whole.open_keys_after)
+        t.show("row open keys", row.open_keys_after)
+        t.show("whole queued", whole.queued_after)
+        t.show("row queued", row.queued_after)
+        return false
+    }
+    if !cbt_runs_agree(whole, row) {
+        t.show("case", case)
+        t.show("whole outputs", whole.outputs)
+        t.show("row outputs", row.outputs)
+        t.show("whole error", whole.error_text)
+        t.show("row error", row.error_text)
+        t.show("whole stored", whole.stored)
+        t.show("row stored", row.stored)
+        return false
+    }
+    let expected = cbt_model(cbt_initial_rows(), case.rows, case.mode, case.batch_rows)
+    if !case.drawn_key
+        && !(cbt_seen_matches_model(whole, expected) && cbt_seen_matches_model(row, expected)) {
+        t.show("case", case)
+        t.show("whole outputs", whole.outputs)
+        t.show("row outputs", row.outputs)
+        t.show("model outputs", expected.outputs)
+        t.show("whole error", whole.error_text)
+        t.show("row error", row.error_text)
+        t.show("model error", expected.error_text)
+        t.show("whole stored", whole.stored)
+        t.show("row stored", row.stored)
+        t.show("model stored", expected.stored)
+        return false
+    }
+    if case.drawn_key && whole.error_code == "" && row.error_code == "" {
+        if whole.currval != row.currval || whole.next_number != row.next_number {
+            t.show("case", case)
+            t.show("whole currval", whole.currval)
+            t.show("row currval", row.currval)
+            t.show("whole next", whole.next_number)
+            t.show("row next", row.next_number)
+            return false
+        }
+    }
+    if whole.error_code == "" && whole.commit_word != "committed" {
+        t.show("case", case)
+        t.show("whole commit", whole.commit_word)
+        return false
+    }
+    if row.error_code == "" && row.commit_word != "committed" {
+        t.show("case", case)
+        t.show("row commit", row.commit_word)
+        return false
+    }
+    let ranges_same = if whole.error_code == "" && row.error_code == "" {
+        if whole.ranges != row.ranges {
+            t.show("case", case)
+            t.show("whole ranges", whole.ranges)
+            t.show("row ranges", row.ranges)
+            return false
+        }
+        true
+    } else {
+        false
+    }
+    let row_count = case.rows.len()
+    let nothing_skip = whole.error_code == "" && whole.outputs.len() < row_count
+    let update_skip = whole.error_code == "" && cbt_mode_updates(case.mode)
+        && whole.outputs.len() < row_count
+    let updated = cbt_mode_updates(case.mode)
+        && whole.output_ids.any({ id => id >= 1 && id <= 4 })
+    let _ = reached.sometimes(CBT_GOAL_NOTHING_NONE, case.mode is .NothingNone && nothing_skip)
+    let _ = reached.sometimes(CBT_GOAL_NOTHING_PRIMARY, case.mode is .NothingPrimary && nothing_skip)
+    let _ = reached.sometimes(CBT_GOAL_NOTHING_INDEX, case.mode is .NothingIndex && nothing_skip)
+    let _ = reached.sometimes(CBT_GOAL_UPDATE_PRIMARY, case.mode is .UpdatePrimary && updated)
+    let _ = reached.sometimes(CBT_GOAL_UPDATE_INDEX, case.mode is .UpdateIndex && updated)
+    let _ = reached.sometimes(CBT_GOAL_UPDATE_FILTER, update_skip)
+    let _ = reached.sometimes(
+        CBT_GOAL_DUPLICATE_BATCH,
+        !case.drawn_key && expected.duplicate_in_batch,
+    )
+    let _ = reached.sometimes(
+        CBT_GOAL_UPDATE_OWN,
+        cbt_mode_updates(case.mode) && whole.error_code == "21000",
+    )
+    let _ = reached.sometimes(CBT_GOAL_WAIT_ROOM, whole.waited_for_room)
+    let _ = reached.sometimes(CBT_GOAL_DRAWN_KEY, case.drawn_key && whole.error_code == "")
+    let _ = reached.sometimes(CBT_GOAL_ERROR, whole.error_code != "")
+    let _ = reached.sometimes(CBT_GOAL_DECLARED_SAME, ranges_same && case.batch_rows >= 8)
+    true
+}
+
+test "cbt_ ON CONFLICT batches agree with a plain model and one row at a time" {
+    let reached = verify.ReachTracker.new()
+    for goal in CBT_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, types.NeverStopped } {
+        verify.property(name: "cbt conflict batches", seed: CBT_SEED, trials: CBT_TRIALS) { mut t =>
+            cbt_property(mut t, mut reached) catch {
+                wire.Report { sqlstate, message, .. } => {
+                    t.show("problem", "$sqlstate ${std.text.from_utf8_lossy(message)}")
+                    false
+                },
+                storage.KvError { code } => {
+                    t.show("store error", code)
+                    false
+                },
+                error => {
+                    t.show("transaction error", "$error")
+                    false
+                },
+            }
+        }
+        reached.assert_all()
+    }
+}

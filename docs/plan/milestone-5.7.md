@@ -28,3 +28,7 @@ Two gaps in the memory budget are already known, and this part closes them:
 * [ ] Every confirmed bug and every confirmed weakness in security is repaired, with a test that fails before the repair.
 * [ ] Every other confirmed finding is repaired, or has a place in a later milestone.
 * [ ] The tests take less time than before and still check the same things: no property, goal or statement was lost.
+
+## After this part
+
+**The full comparison with CockroachDB, YugabyteDB and PostgreSQL** ([how it is run](../benchmarks/others/README.md)) runs on real machines, because it is [too heavy for the development machine](../choices.md#one-development-machine). `testkit bench-cluster` puts all nodes on one machine, so it must first learn to use several. Every database runs every workload at `SERIALIZABLE`. The results are committed, and nothing is published before.
