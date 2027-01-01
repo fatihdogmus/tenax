@@ -8,7 +8,7 @@ replay the traffic of Gitea and Keycloak.
 
 ## Set up
 
-You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16 or newer, `make`,
+You need Linux on x86-64 (arm64 has [a workflow of its own](../docs/workflow.md#ci)), [Blood](https://github.com/anomalyco/blood) 0.0.30, Clang 16 or newer, `make`,
 `curl`, `diff`, `setpriv` (in util-linux) and Docker with Compose. Run everything from the root of the repository.
 
 1. Build `libpg_query` once, as [pkg/parser-ffi/README.md](../pkg/parser-ffi/README.md) says.
