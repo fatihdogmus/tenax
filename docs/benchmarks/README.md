@@ -141,7 +141,7 @@ Notes:
 * **TPC-C:** For headline results use the specification's keying and thinking times (BenchBase's `preExecutionWait` and `postExecutionWait`, commented out in its sample file). They cap throughput at 12.86 tpmC per warehouse, and **efficiency** is the share of that cap achieved. The result is the largest number of warehouses that stays at or above 85% efficiency. Runs without waits are contention stress tests; label them so.
 * **TPC-C size on the development machine:** A warehouse takes roughly 80 MB per copy, so start with 100 warehouses (about 24 GB with three copies). With waits, 100 warehouses cap at 1,286 tpmC, which shows efficiency and latency but probably not the machine's limit. Use the runs without waits to compare maximum throughput between databases.
 * **TPC-C tables:** They have the foreign keys of the specification, on every database that is compared.
-* **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after every run. BenchBase does not do this itself.
+* **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after loading and after every round. BenchBase does not do this itself.
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
 * **Scan and write:** Report the share of scanning transactions that commit, for Tenax and for PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE`. The mix follows [Wang and others](https://arxiv.org/pdf/1605.04292), section 8.4. There, a database that checks reads only at commit, like FoundationDB, fell below 20% of the throughput of snapshot isolation at 60 threads. That one ran in memory and kept a single version of each row, so its number is a warning and not a prediction.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.
@@ -152,7 +152,7 @@ Notes:
 
 | Tool | Licence | Use |
 |---|---|---|
-| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so a commit is pinned. It already retries `40001`. For YCSB every database has its type `NOISEPAGE`, because with `POSTGRES` it reads the tables' description from catalogs that Tenax does not have. Which type TPC-C gets is not decided. |
+| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so a commit is pinned. It already retries `40001`. YCSB keeps the type `NOISEPAGE` on every database, so that its results stay comparable with the earlier runs. TPC-C uses `POSTGRES`, whose tables have the foreign keys. |
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 

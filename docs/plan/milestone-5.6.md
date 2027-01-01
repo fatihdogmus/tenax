@@ -31,7 +31,7 @@ No new kind of SQL. This part runs what others wrote against all of Milestone 5 
 * [x] All borrowed scenarios pass in order-aware mode. YugabyteDB's three isolation specs, and PostgreSQL's own of groups 1 and 2 for which Phase 1 is enough, pass under the rules of [ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md).
 * [ ] The recorded statements of Gitea, Keycloak, Temporal, Redmine and Nextcloud replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [x] `pgbench` creates its tables (`pgbench -i -I dtp`), a script of ours loads the same rows in pieces, because `pgbench -i` loads them all in one transaction, which is [too large](../foundationdb.md#limits), and `pgbench` runs its TPC-B-like workload against a 4-node Tenax cluster, the smallest that keeps running with three copies when it loses a machine.
-* [ ] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
+* [x] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] For each workload, a run shows the time of every phase of a statement and the functions that use the most processor time. The phases add up to the time that the client sees, except for the network, and measuring them slows no workload by more than the spread between runs.
 * [ ] The [scan and write](../benchmarks/README.md#3-workloads) workload is measured, and the owner has the share of scanning transactions that commit, next to PostgreSQL's.
 * [x] The fault schedules of Milestone 4.2 hold all invariants with the TPC-C derived workload, and the data checker finds nothing afterwards.

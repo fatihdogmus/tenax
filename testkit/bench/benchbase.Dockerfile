@@ -1,4 +1,4 @@
-# BenchBase, unmodified, for YCSB (docs/benchmarks/README.md). Its last release is old, so this is one commit.
+# BenchBase, unmodified, for YCSB and TPC-C derived (docs/benchmarks/README.md). Its last release is old, so this is one commit.
 FROM eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1 AS java
 
 FROM java AS build
