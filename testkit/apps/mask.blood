@@ -1,0 +1,246 @@
+namespace testkit
+
+@derive(Copy)
+priv struct MaskRule {
+    name_param: u64 = 0
+    value_param: u64 = 0
+}
+
+priv struct MaskSession {
+    statements: Map<str, Vec<MaskRule>> = Map.new()
+}
+
+priv fn mask_secret_column(name: str) -> bool {
+    match std.text.lower(name) {
+        "secret" | "secret_data" | "registration_token" | "privatekey" | "private_key" => true,
+        _ => false,
+    }
+}
+
+priv fn mask_config_name(text: str) -> bool {
+    let lower = std.text.lower(text)
+    lower == "privatekey" || lower == "secret"
+}
+
+priv fn mask_config_name_bytes(bytes: Vec<u8>) -> bool {
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return false
+    mask_config_name(text)
+}
+
+priv fn mask_parameter(message: WireMessage, number: u64) -> Option<Vec<u8>> {
+    if number == 0 { return .None }
+    for field in message.fields {
+        if field.name != "parameters" { continue }
+        if field.value is .List(items) {
+            if number - 1 >= items.len() { return .None }
+            if items[number - 1] is .Bytes(bytes) { return .Some(bytes.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn mask_typed_boolean(message: WireMessage, number: u64) -> bool {
+    if number == 0 { return false }
+    for field in message.fields {
+        if field.name != "types" { continue }
+        if field.value is .List(items) {
+            if number - 1 >= items.len() { return false }
+            if items[number - 1] is .Number(oid) { return oid == 16 }
+        }
+        return false
+    }
+    false
+}
+
+priv fn mask_param_number(expr: std.json.DocNode) -> Option<u64> {
+    let .Some((kind, body)) = tagged(expr) else { return .None }
+    if kind != "ParamRef" { return .None }
+    let .Some(number) = body.get("number") else { return .None }
+    number.as_u64()
+}
+
+priv fn mask_const_text(expr: std.json.DocNode) -> Option<str> {
+    let .Some((kind, body)) = tagged(expr) else { return .None }
+    if kind != "A_Const" { return .None }
+    let .Some(value) = body.get("sval") else { return .None }
+    let .Some(text) = value.get("sval") else { return .None }
+    text.as_str()
+}
+
+priv fn mask_insert_row(mut rules: Vec<MaskRule>, cols: Vec<str>, items: std.json.DocNode) {
+    let name_expr: Option<std.json.DocNode> = .None
+    let value_expr: Option<std.json.DocNode> = .None
+    for i in 0..cols.len() {
+        let .Some(expr) = items.at(i) else { continue }
+        let lower = std.text.lower(cols[i])
+        if lower == "name" { name_expr = .Some(expr); continue }
+        if lower == "value" { value_expr = .Some(expr); continue }
+        if mask_secret_column(cols[i]) {
+            if mask_param_number(expr) is .Some(number) && number > 0 {
+                rules.push(MaskRule { value_param: number })
+            }
+        }
+    }
+    if name_expr is .Some(name) {
+        if value_expr is .Some(value) {
+            if mask_param_number(value) is .Some(value_param) && value_param > 0 {
+                if mask_const_text(name) is .Some(text) && mask_config_name(text) {
+                    rules.push(MaskRule { value_param: value_param })
+                } else if mask_param_number(name) is .Some(name_param) && name_param > 0 {
+                    rules.push(MaskRule { name_param: name_param, value_param: value_param })
+                }
+            }
+        }
+    }
+}
+
+priv fn mask_insert_rules(mut rules: Vec<MaskRule>, body: std.json.DocNode) {
+    let .Some(cols_node) = body.get("cols") else { return }
+    let cols: Vec<str> = []
+    for i in 0..cols_node.len() {
+        let .Some(item) = cols_node.at(i) else { continue }
+        let .Some((kind, column)) = tagged(item) else { continue }
+        if kind != "ResTarget" { continue }
+        let .Some(name) = column.get("name") else { continue }
+        let .Some(text) = name.as_str() else { continue }
+        cols.push(text.clone())
+    }
+    let .Some(select) = body.get("selectStmt") else { return }
+    let .Some((kind, select_body)) = tagged(select) else { return }
+    if kind != "SelectStmt" { return }
+    let .Some(lists) = select_body.get("valuesLists") else { return }
+    for r in 0..lists.len() {
+        let .Some(row) = lists.at(r) else { continue }
+        let .Some((row_kind, row_body)) = tagged(row) else { continue }
+        if row_kind != "List" { continue }
+        let .Some(items) = row_body.get("items") else { continue }
+        mask_insert_row(mut rules, cols, items)
+    }
+}
+
+priv fn mask_statement_rules(sql: str) -> Vec<MaskRule> needs { parser_ffi.Libpg } fails { BadSuite } {
+    let rules: Vec<MaskRule> = []
+    let tree = try { parse_tree(sql)? } catch {
+        parser_ffi.Error { .. } => fail BadSuite { reason: "a prepared statement cannot be parsed" }
+    }
+    let .Some(list) = tree.root().get("stmts") else { return rules }
+    for i in 0..list.len() {
+        let .Some(raw) = list.at(i) else { continue }
+        let .Some(statement) = raw.get("stmt") else { continue }
+        let .Some((kind, body)) = tagged(statement) else { continue }
+        if kind == "InsertStmt" { mask_insert_rules(mut rules, body) }
+    }
+    rules
+}
+
+priv fn mask_process_request(mut session: MaskSession, message: WireMessage, mut secrets: Vec<Vec<u8>>)
+    needs { parser_ffi.Libpg }
+    fails { BadSuite }
+{
+    if message.name == "Parse" {
+        let name = app_text(message, "name", "")?
+        let sql = app_text(message, "query", "")?
+        let rules = mask_statement_rules(sql)?
+        let kept: Vec<MaskRule> = []
+        for rule in rules {
+            if !mask_typed_boolean(message, rule.value_param) { kept.push(rule) }
+        }
+        session.statements.insert(name, kept)
+        return
+    }
+    if message.name == "Close" {
+        if app_text(message, "kind", "")? == "S" {
+            let _ = session.statements.remove(app_text(message, "name", "")?)
+        }
+        return
+    }
+    if message.name == "Query" {
+        let _ = session.statements.remove("")
+        return
+    }
+    if message.name != "Bind" { return }
+    let statement_name = app_text(message, "statement", "")?
+    let .Some(rules) = session.statements.get_cloned(statement_name) else { return }
+    for rule in rules {
+        if rule.name_param != 0 {
+            let .Some(name_bytes) = mask_parameter(message, rule.name_param) else { continue }
+            if !mask_config_name_bytes(name_bytes) { continue }
+        }
+        let .Some(value) = mask_parameter(message, rule.value_param) else { continue }
+        if value.len() > 0 && !secrets.contains(value.clone()) { secrets.push(value) }
+    }
+}
+
+priv fn mask_run_pass(cycles: Vec<AppCycle>) -> Vec<Vec<u8>> needs { parser_ffi.Libpg } fails { BadSuite } {
+    let sessions: Map<u64, MaskSession> = Map.new()
+    let secrets: Vec<Vec<u8>> = []
+    for at in 0..cycles.len() {
+        let connection = cycles[at].connection
+        let session = sessions.remove(connection) ?? MaskSession {}
+        for i in 0..cycles[at].requests.len() {
+            mask_process_request(mut session, cycles[at].requests[i], mut secrets)?
+        }
+        sessions.insert(connection, session)
+    }
+    secrets
+}
+
+priv fn mask_secret_contains(secrets: Vec<Vec<u8>>, bytes: [u8]) -> bool {
+    for known in secrets {
+        if std.bytes.eq(known.view_of(), bytes) { return true }
+    }
+    false
+}
+
+priv fn mask_scrub_value(value: WireValue, secrets: Vec<Vec<u8>>) -> (WireValue, u64) {
+    match value {
+        .Bytes(bytes) => {
+            if mask_secret_contains(secrets, bytes.view_of()) {
+                let masked: Vec<u8> = Vec.filled(bytes.len(), 'x')
+                (.Bytes(masked), 1)
+            } else {
+                (.Bytes(bytes.clone()), 0)
+            }
+        },
+        other => (other.clone(), 0),
+    }
+}
+
+priv fn mask_scrub_message(mut message: WireMessage, secrets: Vec<Vec<u8>>) -> u64 {
+    if message.name != "Bind" && message.name != "DataRow" { return 0 }
+    let field_name = if message.name == "Bind" { "parameters" } else { "values" }
+    let count: u64 = 0
+    for field in mut message.fields {
+        if field.name != field_name { continue }
+        let value = std.mem.replace(mut field.value, .Null)
+        match value {
+            .List(items) => {
+                let out: Vec<WireValue> = []
+                for item in items {
+                    let (scrubbed, hits) = mask_scrub_value(item, secrets)
+                    out.push(scrubbed)
+                    count += hits
+                }
+                field.value = .List(out)
+            },
+            other => field.value = other,
+        }
+    }
+    count
+}
+
+pub fn mask_app_secrets(mut cycles: Vec<AppCycle>) -> u64 needs { parser_ffi.Libpg } fails { BadSuite } {
+    let secrets = mask_run_pass(cycles)?
+    if secrets.is_empty() { return 0 }
+    let count: u64 = 0
+    for at in 0..cycles.len() {
+        for i in 0..cycles[at].requests.len() {
+            count += mask_scrub_message(mut cycles[at].requests[i], secrets)
+        }
+        for i in 0..cycles[at].replies.len() {
+            count += mask_scrub_message(mut cycles[at].replies[i], secrets)
+        }
+    }
+    count
+}

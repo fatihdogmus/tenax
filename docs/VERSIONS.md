@@ -51,11 +51,12 @@ those of the Rust crates.
 
 ## Recorded applications
 
-Only `testkit/apps/record.py` makes recordings from it; [`testkit replay-app`](../testkit/README.md#recorded-applications) replays the saved file and needs no Gitea image.
+Only `testkit/apps/record.py` makes recordings from them; [`testkit replay-app`](../testkit/README.md#recorded-applications) replays the saved file and needs no application image.
 
 | What | Version | Pinned by | Where | Licence |
 |---|---|---|---|---|
 | Gitea, for [recorded applications](../testkit/README.md#recorded-applications) | 28.5.0, source commit `e8593fc0200c32cf9a6511de73fe87d93f8fceb2` | image `gitea/gitea@sha256:619803f3608fee9d3689e7747343f09ca341230a0c32122740802609b097fa3d` | `testkit/apps/record.py`, `docs/audit/application-sql.md` | MIT |
+| Keycloak, for [recorded applications](../testkit/README.md#recorded-applications) | 26.8.2, source commit `e514445f9dcdabc5bdcf67cab56c1e49655de067` | image `quay.io/keycloak/keycloak@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406` | `testkit/apps/keycloak.py`, `testkit/apps/test_keycloak.py`, `docs/audit/application-sql.md` | Apache 2.0 |
 
 ## Benchmarks
 
@@ -85,7 +86,3 @@ The other Java libraries, which BenchBase's own build downloads, have exact vers
 - The PostgreSQL image adds a compiler from Debian to build the regression suite's helper library and `isolationtester`. The server and `psql` are not
   built from source.
 - The image of the drivers adds Debian's Python 3.13, and a compiler for the `libpq` program.
-
-## Used once
-
-Keycloak 26.8.2 was used for [audit/application-sql.md](audit/application-sql.md), which has its digest. Milestone 7 pins its own.
