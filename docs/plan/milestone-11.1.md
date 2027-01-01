@@ -2,7 +2,7 @@
 
 [Back to Milestone 11](milestone-11.md)
 
-* **Arrays,** begun in [Milestone 5.5](milestone-5.5.md): table columns, multi-dimensional arrays, slicing, changing single elements, array operators and aggregates, `unnest`, and `VARIADIC`.
+* **Arrays,** begun in [Milestone 5.5](milestone-5.5.md): table columns, multi-dimensional arrays, slicing, changing single elements, array operators and aggregates, `unnest`, and `VARIADIC`. Also what `int2vector` and `oidvector` still lack: table columns, arrays of them, their order, and `UNION`, `INTERSECT`, `EXCEPT` and `PARTITION BY` over `oidvector`.
 * **Types made by users:** enums (also adding a value later), domains with their constraints, and composite types, with rows as values and tables as types.
 * **Range and multirange types,** built in and made with `CREATE TYPE ... AS RANGE`.
 * **Network addresses:** `inet` and `cidr`, which Healthchecks needs, and `macaddr` and `macaddr8`.
