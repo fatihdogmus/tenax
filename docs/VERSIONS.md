@@ -10,7 +10,7 @@ the same change.
 | Blood | 0.0.28 | release archive for x86-64, SHA-256 `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b` | `workspace.blood`, `.github/actions/tools/action.yaml`, `AGENTS.md` (skill) |
 | Blood for arm64 | 0.0.28 | release archive, SHA-256 `657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce` | `.github/actions/tools/action.yaml` |
 | Blood packages `pg` (with `crypto` and `tls`), `syntax`, `toml`, `verify` | tag `v0.0.28` | commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `package.lock` |
-| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/regression/psql.blood`, `compose.bench.yaml` |
+| PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/bench/sysbench.Dockerfile`, `testkit/regression/psql.blood`, `compose.bench.yaml` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
 | PostgreSQL isolation suite | 18.6 | one SHA-256 for each file | `third_party/postgres-isolation.sha256` |
@@ -60,13 +60,20 @@ Only `testkit/apps/record.py` makes recordings from them; [`testkit replay-app`]
 
 ## Benchmarks
 
-Only [`testkit bench-cluster`](benchmarks/others/README.md) uses them. Java is the one of the drivers above. The build of BenchBase's image fails if a checksum differs.
+Only [`testkit bench-cluster`](benchmarks/others/README.md) uses them. Java is the one of the drivers above. A wrong checksum fails the build of BenchBase's image and of sysbench's image.
 The other Java libraries, which BenchBase's own build downloads, have exact versions but no checksum of ours, which the owner accepted.
 
 | What | Version | Pinned by | Where | Licence |
 |---|---|---|---|---|
 | BenchBase | commit `33c00473807ebd49304d114a6d769d2d2b2bbb34` | source archive, SHA-256 `804c9b3018f2f230f4ebbb5d0ebfed28ca417650037736f13fe9212d406fc4bc` | `testkit/bench/benchbase.Dockerfile`, `testkit/bench/cluster/rivals_types.blood` | Apache 2.0 |
 | HSQLDB, in which BenchBase describes its tables | 2.7.4, the version that BenchBase asks for | `hsqldb-2.7.4.jar`, SHA-256 `5fab2bb4384ac06b762638c8fa2740c944b8d080e4796c0c6c2af8b90dd4e5ad` | `testkit/bench/benchbase.Dockerfile`, `testkit/bench/cluster/rivals_run.blood` | BSD |
+| sysbench | 1.0.20+ds-7 | `sysbench_1.0.20+ds-7_amd64.deb`, SHA-256 `153583af3e01787d4150c943d25acb741f4a7344dda29d241ed6d527424a920f` | `testkit/bench/sysbench.Dockerfile` | GPL-2.0-or-later |
+| `libluajit-5.1-2` | 2.1.0+openresty20250117-2 | `libluajit-5.1-2_2.1.0+openresty20250117-2_amd64.deb`, SHA-256 `bff40b395d3036deb69e55d25ccf780e01b4e874c7738bea3e1a824be01c3f09` | `testkit/bench/sysbench.Dockerfile` | MIT |
+| `libluajit-5.1-common` | 2.1.0+openresty20250117-2 | `libluajit-5.1-common_2.1.0+openresty20250117-2_all.deb`, SHA-256 `4e3434e50f7a5b54454217e18bd7ce0c03296d21bcb4f2e0ad8d44dbcc7b3f4f` | `testkit/bench/sysbench.Dockerfile` | MIT |
+| `libaio1t64` | 0.3.113-8+b1 | `libaio1t64_0.3.113-8+b1_amd64.deb`, SHA-256 `490c8a2d116001a5f3b0a6d7a7aabf6a7b629366590dc5c3f75b078e931dd129` | `testkit/bench/sysbench.Dockerfile` | LGPL-2.1-or-later |
+| `mysql-common` | 5.8+1.1.1 | `mysql-common_5.8+1.1.1_all.deb`, SHA-256 `a4e36be39be45d6f5267ac71b92d7eecd40a15f25d52a0bfb9c5eaca1b90e534` | `testkit/bench/sysbench.Dockerfile` | GPL-2.0 (configuration files only) |
+| `libmariadb3` | 11.8.10+ds-0+deb13u1 | `libmariadb3_11.8.10+ds-0+deb13u1_amd64.deb`, SHA-256 `3b369e2ccfcf7477021874d8ef25816ec2685a99994e4b1041f67934bfc95d80` | `testkit/bench/sysbench.Dockerfile` | LGPL-2.1-or-later |
+| `mariadb-common` | 11.8.10+ds-0+deb13u1 | `mariadb-common_11.8.10+ds-0+deb13u1_all.deb`, SHA-256 `f4a2e66456dbc983f7c26514896e656e11f61a2e25bf5eca56d06700b26c5644` | `testkit/bench/sysbench.Dockerfile` | GPL-2.0 (configuration files only) |
 | CockroachDB | v26.4.3 | image `cockroachdb/cockroach:v26.4.3@sha256:e65ed42aecf4ff3090301a06c3bfcc1e7a079bc97878cefb844b7b811f40c764` | `compose.bench.yaml` | CockroachDB Software License, [our reading](choices.md#the-databases-to-beat) |
 | YugabyteDB | 2026.1.3.3-b3 | image `yugabytedb/yugabyte:2026.1.3.3-b3@sha256:5a7ac6780b76cc4953b5d1eabf9112c77d551a3eaf1af08742181c2e40919383` | `compose.bench.yaml` | Apache 2.0, and Polyform Free Trial for the parts that manage clusters |
 
