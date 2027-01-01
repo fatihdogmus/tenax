@@ -126,7 +126,7 @@ The test reads it with `let left = bloodarch.without_recorded(problems, std.sys.
 
 ## Limits
 
-Tried with Blood 0.0.28.
+Tried with Blood 0.0.30.
 
 - Operations of a service cannot be named, only the service: a rule names `std.sys.Fs`, not
   `std.sys.Fs.read_text`.
