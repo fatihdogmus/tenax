@@ -107,7 +107,7 @@ Records: [published benchmarks](../choices.md#published-benchmarks) on which ben
 | Development machine | Every benchmark, before milestone gates | Tracking Tenax over time, and comparing it with other databases run on the same machine |
 | Rented cloud machines | Optional. Runs that match the published setups | Comparing with the vendors' published numbers |
 
-**Everything required for v1.0 runs on the development machine,** except the [first full comparison of clusters](../plan/milestone-5.6.md#after-this-part). This is a solo project without a hardware budget, so no milestone gate may need rented machines. If the owner ever wants a rented run, they approve its expected cost first.
+**Everything required for v1.0 runs on the development machine,** except the [first full comparison of clusters](../plan/milestone-5.7.md#after-this-part). This is a solo project without a hardware budget, so no milestone gate may need rented machines. If the owner ever wants a rented run, they approve its expected cost first.
 
 **The machine** (December 2026): a virtual machine with 32 CPUs, 60 GB of memory and no swap, and one 250 GB virtual disk with 66 GB free. Other work was using about 30 GB of the memory.
 
