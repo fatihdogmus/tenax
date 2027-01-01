@@ -126,6 +126,80 @@ class PostgresServerTests(unittest.TestCase):
         self.assertFalse(any("trust" in value.lower() for value in envs.values()))
 
 
+class RawRequestTests(unittest.TestCase):
+    def test_raw_request_sends_path_query_headers_and_basic_auth(self):
+        response = mock.Mock()
+        response.read.return_value = b"ok"
+        response.status = 200
+        response.getheaders.return_value = [("X-Test", "yes")]
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        with mock.patch.object(
+            record.http.client, "HTTPConnection", return_value=connection,
+        ) as connection_type:
+            status, headers, body = record._raw_request(
+                "GET",
+                "http://127.0.0.1:18080/status.php?x=1",
+                headers={"X-Request": "yes"},
+                username="user",
+                password="secret",
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers, [("X-Test", "yes")])
+        self.assertEqual(body, b"ok")
+        connection_type.assert_called_once_with("127.0.0.1", 18080, timeout=30)
+        self.assertEqual(connection.request.call_args.args[0], "GET")
+        self.assertEqual(connection.request.call_args.args[1], "/status.php?x=1")
+        sent = connection.request.call_args.kwargs["headers"]
+        self.assertEqual(sent["X-Request"], "yes")
+        self.assertTrue(sent["Authorization"].startswith("Basic "))
+        connection.close.assert_called_once()
+
+
+class LoopbackTests(unittest.TestCase):
+    def test_listens_only_on_ipv4_loopback(self):
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+
+        def entry(address):
+            return f"   0: {address} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0"
+
+        port = f"{18080:04X}"
+        loopback = header + "\n" + entry(f"0100007F:{port}") + "\n"
+        wildcard = header + "\n" + entry(f"00000000:{port}") + "\n"
+        ipv6_wildcard = header + "\n" + entry(f"{'0' * 32}:{port}") + "\n"
+        both = header + "\n" + entry(f"0100007F:{port}") + "\n" + entry(f"00000000:{port}") + "\n"
+        self.assertTrue(record._listens_on_loopback_only(18080, loopback, ""))
+        self.assertFalse(record._listens_on_loopback_only(18080, wildcard, ""))
+        self.assertFalse(record._listens_on_loopback_only(18080, header + "\n", ipv6_wildcard))
+        self.assertFalse(record._listens_on_loopback_only(18080, header + "\n", ""))
+        self.assertFalse(record._listens_on_loopback_only(18080, both, ""))
+
+    def test_require_loopback_names_the_application(self):
+        with mock.patch.object(record.Path, "read_text", return_value=""):
+            with self.assertRaisesRegex(
+                RuntimeError, "Nextcloud is not listening only on 127.0.0.1",
+            ):
+                record._require_loopback("Nextcloud", 18080)
+        with mock.patch.object(record.Path, "read_text", side_effect=OSError):
+            with self.assertRaisesRegex(
+                RuntimeError, "Nextcloud listening addresses could not be read",
+            ):
+                record._require_loopback("Nextcloud", 18080)
+
+
+class CommandEnvironmentTests(unittest.TestCase):
+    def test_env_merges_with_process_and_none_keeps_default(self):
+        result = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(record.subprocess, "run", return_value=result) as run:
+            record._command(["docker", "run"], timeout=5, env={"SECRET": "value"})
+        env = run.call_args.kwargs.get("env")
+        self.assertEqual(env.get("SECRET"), "value")
+        self.assertEqual(env.get("PATH"), record.os.environ.get("PATH"))
+        with mock.patch.object(record.subprocess, "run", return_value=result) as run:
+            record._command(["docker", "run"])
+        self.assertIsNone(run.call_args.kwargs.get("env"))
+
+
 class RecordingLifecycleTests(unittest.TestCase):
     def test_failure_keeps_output_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as tmp, patched_services() as (exits, work_dirs):

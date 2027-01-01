@@ -29,8 +29,9 @@ COMMAND_TIMEOUT = 60
 START_TIMEOUT = 120
 
 
-def _command(args, timeout=COMMAND_TIMEOUT):
+def _command(args, timeout=COMMAND_TIMEOUT, env=None):
     label = " ".join(args[:2]) if args[0] == "docker" else Path(args[0]).name
+    environment = None if env is None else {**os.environ, **env}
     try:
         result = subprocess.run(
             args,
@@ -39,6 +40,7 @@ def _command(args, timeout=COMMAND_TIMEOUT):
             text=True,
             timeout=timeout,
             check=False,
+            env=environment,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{label} timed out") from None
@@ -99,6 +101,41 @@ def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def _listens_on_loopback_only(port, tcp, tcp6):
+    addresses = []
+    for text in (tcp, tcp6):
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != "0A":
+                continue
+            address, _, port_hex = parts[1].partition(":")
+            if not port_hex:
+                continue
+            try:
+                if int(port_hex, 16) == port:
+                    addresses.append(address)
+            except ValueError:
+                continue
+    return (
+        "0100007F" in addresses
+        and all(address == "0100007F" for address in addresses)
+    )
+
+
+def _require_loopback(application, port):
+    try:
+        tcp = Path("/proc/net/tcp").read_text()
+        tcp6 = Path("/proc/net/tcp6").read_text()
+    except OSError:
+        raise RuntimeError(
+            f"{application} listening addresses could not be read"
+        ) from None
+    if not _listens_on_loopback_only(port, tcp, tcp6):
+        raise RuntimeError(
+            f"{application} is not listening only on 127.0.0.1"
+        )
 
 
 def _wait_gitea(port, name):
@@ -266,6 +303,38 @@ def capture_proxy(upstream_port, stop_path, wire_path):
                 raise RuntimeError(f"capture-app failed with status {code}") from None
             if not wire_path.exists():
                 raise RuntimeError("capture-app wrote no wire file") from None
+
+
+def _raw_request(method, url, *, body=None, headers=None,
+                 username=None, password=None):
+    parts = urllib.parse.urlsplit(url)
+    request_headers = {"Accept": "text/html,application/json"}
+    if headers:
+        request_headers.update(headers)
+    if username is not None:
+        token = base64.b64encode(
+            f"{username}:{password}".encode("utf-8")
+        ).decode("ascii")
+        request_headers["Authorization"] = f"Basic {token}"
+    connection = http.client.HTTPConnection(
+        parts.hostname, parts.port or 80, timeout=30
+    )
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    try:
+        connection.request(method, target, body=body, headers=request_headers)
+        response = connection.getresponse()
+        raw = response.read()
+        status = response.status
+        response_headers = response.getheaders()
+    except (http.client.HTTPException, OSError):
+        raise RuntimeError(
+            f"HTTP request failed: {method} {parts.path}"
+        ) from None
+    finally:
+        connection.close()
+    return status, response_headers, raw
 
 
 def http_request(method, url, *, body=None, headers=None, username=None, password=None):
@@ -451,6 +520,8 @@ def main(argv=None):
     commands.add_parser("gitea").add_argument("--out", required=True)
     commands.add_parser("keycloak").add_argument("--out", required=True)
     commands.add_parser("temporal").add_argument("--out", required=True)
+    commands.add_parser("redmine").add_argument("--out", required=True)
+    commands.add_parser("nextcloud").add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "gitea":
@@ -463,6 +534,14 @@ def main(argv=None):
             import temporal
 
             temporal.record_temporal(args.out)
+        elif args.command == "redmine":
+            import redmine
+
+            redmine.record_redmine(args.out)
+        elif args.command == "nextcloud":
+            import nextcloud
+
+            nextcloud.record_nextcloud(args.out)
         return 0
     except Exception as error:
         sys.stderr.write(f"{error}\n")

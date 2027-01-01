@@ -835,7 +835,11 @@ Start `record.py temporal` with that environment's Python:
 testkit/out/temporal-venv/bin/python -B testkit/apps/record.py temporal --out testkit/out/temporal.wire.gz
 ```
 
-On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the startup option
+Redmine 7.0.4 and Nextcloud 35.0.4 are recorded with `record.py redmine` and `record.py nextcloud` and replayed with
+`--recording FILE`. Their recordings stay on your computer because of their licences (see
+[Recordings count as code](../docs/choices.md#recordings-count-as-code)).
+
+On Tenax, the replays of Keycloak and Nextcloud send `-c tenax.skip_locked=for_update` as the startup option
 ([ADR-0046](../docs/decisions/0046-skip-locked-opt-in.md)).
 
 `capture-app` finds non-boolean bound parameters in `INSERT`s: values for columns named `secret`, `secret_data`,
