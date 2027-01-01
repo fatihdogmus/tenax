@@ -817,9 +817,13 @@ testkit/out/testkit replay-app gitea
 
 `testkit/apps/recordings/gitea.wire.gz` is the checked-in recording; `--recording FILE` replays another, such as one
 just recorded. `--first N` and `--last M` score executions N to M (both inclusive, from 1), while the prerequisite
-prefix through M runs. `--check` fails if any identity in `testkit/apps/passed/gitea.txt` is missing; it requires
-complete Git history and cannot go with `--first` or `--last`. CI runs `--check` and compares the new `passed.txt`
-byte for byte with that file, so a newly passing execution fails until its line is recorded.
+prefix through M runs. A passed list begins with `# recording=<sha256 of the uncompressed wire text> distinct=<passed>/<all>`,
+followed by one line for each passed execution identity. `--check` requires complete Git history and cannot go with
+`--first` or `--last`; it rejects a working list whose recording digest is stale or whose list is malformed, empty or
+missing a header. Every older headed list must keep at least its distinct share, and an earlier list with the same
+recording digest must also keep all of its execution identities. Lists without a header are protected through the
+first headed list and later versions with its recording. CI runs `--check` and compares the new `passed.txt` byte for
+byte with that file, so a newly passing execution or changed header fails until it is recorded.
 
 Each execution is one SQL statement with its setup exchanges and non-null parameter bytes. The command starts its own
 PostgreSQL and [Tenax cluster](#a-cluster-for-tenax), replays the script twice on fresh PostgreSQL databases, and fails
