@@ -28,6 +28,15 @@ priv enum RowOutcome {
     Refused(wire.Report)
 }
 
+priv struct ConflictRow {
+    made: MadeRow
+    first_place: u64
+}
+
+priv fn conflict_reads_row(opened: OpenedInsert, conflict: OpenedConflict) -> bool {
+    !opened.into.key_order.is_empty() && conflict.arbiter_primary && conflict.action is .DoUpdate(_)
+}
+
 priv fn true_expression() -> plan.Expression {
     let stored: Vec<u8> = []
     types.Value.Bool(true).write(mut stored)
@@ -131,8 +140,34 @@ priv fn step_insert_with_conflict(
     let refused: Option<wire.Report> = .None
     let refused_at: u64 = 0
     let input_trouble = batch.take_trouble()
+    let checks = KeyChecks { reader: txn.QueueReader.new(read_queue(run.command, run.sizes)) }
+    defer stop_key_checks(checks, mut t)
+    let reads_a_row = conflict_reads_row(opened, conflict)
+    let made_rows: Vec<ConflictRow> = []
     for row in 0..batch.count() {
-        let outcome = conflict_row(opened, conflict, batch, row, mut run, mut t, mut context)?
+        let made = checked_row(opened, batch, row, run.parameters, mut context, run.sizes.row_limits) catch {
+            report => {
+                refused = .Some(report)
+                refused_at = made_rows.len()
+                break
+            },
+        }
+        let first_place = if !opened.into.key_order.is_empty() {
+            check_place(mut checks, mut t, made.key, reads_a_row)?
+        } else {
+            next_check_place(checks)
+        }
+        for at in 0..made.indexes.len() {
+            let .Made(entry) = made.indexes[at] else { continue }
+            if !entry.checks_unique { continue }
+            let _ = check_place(mut checks, mut t, entry.key, false)?
+        }
+        made_rows.push(ConflictRow { made, first_place })
+    }
+    for row in 0..made_rows.len() {
+        let outcome = conflict_row(
+            opened, conflict, batch, row, made_rows[row], mut checks, mut run, mut t, mut context,
+        )?
         match outcome {
             .Inserted => {
                 for column in 0..batch.width() { output.values.push(batch.value(row, column)) }
@@ -171,6 +206,8 @@ priv fn conflict_row(
     conflict: OpenedConflict,
     batch: plan.Batch,
     row: u64,
+    done: ConflictRow,
+    mut checks: KeyChecks,
     mut run: Run,
     mut t: txn.ActiveTxn,
     mut context: builtins.Context,
@@ -178,30 +215,46 @@ priv fn conflict_row(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    let proposed = checked_row(opened, batch, row, run.parameters, mut context, run.sizes.row_limits) catch {
-        report => return .Refused(report),
-    }
-    let queue = read_queue(run.command, run.sizes)
     let chosen_key: Option<Vec<u8>> = .None
+    let stored_row: Option<txn.StoredRow> = .None
     let arbiter_found = false
     let ordinary: Option<wire.Report> = .None
     let key_report: Option<wire.Report> = .None
+    let reads_a_row = conflict_reads_row(opened, conflict)
+    let place = done.first_place
     if !opened.into.key_order.is_empty() {
-        let found = read_key(mut t, queue, proposed.key)?
-        if found is .Some(_) {
-            if conflict.arbiter_primary {
-                chosen_key = .Some(proposed.key.clone())
-                arbiter_found = true
-            } else {
-                key_report = .Some(duplicate_key(opened.into, batch, row, context))
+        let key_place = place
+        place = place + 1
+        if reads_a_row {
+            let taken = take_row_value(mut checks, mut t, key_place, done.made.key) catch {
+                storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
+                _ => ?,
+            }
+            match move taken {
+                .Some(found_row) => {
+                    chosen_key = .Some(done.made.key.clone())
+                    stored_row = .Some(found_row)
+                    arbiter_found = true
+                },
+                .None => (),
+            }
+        } else {
+            let found = take_key_value(mut checks, mut t, key_place)?
+            if found is .Some(_) {
+                if conflict.arbiter_primary {
+                    chosen_key = .Some(done.made.key.clone())
+                    arbiter_found = true
+                } else {
+                    key_report = .Some(duplicate_key(opened.into, batch, row, context))
+                }
             }
         }
     }
     for at in 0..opened.indexes.len() {
         let index = opened.indexes[at].written.clone()
         if !index.before_row_key && ordinary is .None { ordinary = key_report.clone() }
-        let .Made(entry) = proposed.indexes[at] else {
-            if proposed.indexes[at] is .Failed(report) {
+        let .Made(entry) = done.made.indexes[at] else {
+            if done.made.indexes[at] is .Failed(report) {
                 if conflict.arbiter_indexes.contains(index.place.index) {
                     if !arbiter_found { return .Refused(report.clone()) }
                 } else if ordinary is .None {
@@ -211,7 +264,9 @@ priv fn conflict_row(
             continue
         }
         if !entry.checks_unique { continue }
-        let stored = match read_key(mut t, queue, entry.key)? {
+        let index_place = place
+        place = place + 1
+        let stored = match take_key_value(mut checks, mut t, index_place)? {
             .Some(value) => value,
             .None => continue,
         }
@@ -241,19 +296,21 @@ priv fn conflict_row(
         match conflict.action {
             .DoNothing => return .Skipped,
             .DoUpdate(update) => {
-                return conflict_update(opened, update, batch, row, key, mut run, mut t, mut context)?
+                return conflict_update(
+                    opened, update, batch, row, key, move stored_row, mut run, mut t, mut context,
+                )?
             },
         }
     }
     if ordinary is .None { ordinary = key_report }
     if move ordinary is .Some(report) { return .Refused(report) }
     let bytes = bytes_of_row(opened.into, batch, row)
-    t.write_row(run.command, proposed.key, 0, bytes, run.sizes.row_limits) catch {
+    t.write_row(run.command, done.made.key, 0, bytes, run.sizes.row_limits) catch {
         storage.TooLarge { size, limit, .. } => return .Refused(row_too_big(size, limit)),
         _ => ?,
     }
     for at in 0..opened.indexes.len() {
-        let .Made(entry) = proposed.indexes[at] else { continue }
+        let .Made(entry) = done.made.indexes[at] else { continue }
         if write_index_entry(
             opened.into, opened.indexes[at].written, entry, 0, run.command, run.sizes.row_limits, mut t,
         )? is .Some(report) {
@@ -263,7 +320,7 @@ priv fn conflict_row(
     if !opened.foreign_keys.is_empty() {
         record_inserted_foreign_keys(
             mut run.foreign_keys, opened.foreign_keys, opened.into, batch, row,
-            proposed.key, run.command, run.sizes.row_limits, mut context,
+            done.made.key, run.command, run.sizes.row_limits, mut context,
         ) catch { report => return .Refused(report) }
     }
     return .Inserted
@@ -275,6 +332,7 @@ priv fn conflict_update(
     batch: plan.Batch,
     row: u64,
     existing_key: Vec<u8>,
+    move existing_row: Option<txn.StoredRow>,
     mut run: Run,
     mut t: txn.ActiveTxn,
     mut context: builtins.Context,
@@ -286,14 +344,20 @@ priv fn conflict_update(
         return .Refused(on_conflict_twice())
     }
     let queue = read_queue(run.command, run.sizes)
-    let read = t.start_row(existing_key, .Latest)?
-    queue_lone_read(mut t, queue, read)
-    let taken = t.take_row(read, existing_key) catch {
-        storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
-        _ => ?,
-    }
-    let .Some(stored) = taken else {
-        return .Refused(damaged_data("a conflicting row is missing"))
+    let stored: txn.StoredRow = match move existing_row {
+        .Some(found) => found,
+        .None => {
+            let read = t.start_row(existing_key, .Latest)?
+            queue_lone_read(mut t, queue, read)
+            let taken = t.take_row(read, existing_key) catch {
+                storage.UnknownFormat { place, version } => return .Refused(unknown_format(place, version)),
+                _ => ?,
+            }
+            let .Some(read_row) = taken else {
+                return .Refused(damaged_data("a conflicting row is missing"))
+            }
+            read_row
+        },
     }
     let below_width = batch.width()
     let combined = plan.Batch.new(below_width + update.old_columns.len())
