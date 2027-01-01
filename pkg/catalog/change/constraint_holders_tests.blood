@@ -1,0 +1,1140 @@
+namespace catalog
+
+priv const CH_CREATE_TABLE: u64 = 0
+priv const CH_ADD_CHECK: u64 = 1
+priv const CH_ADD_NOT_NULL: u64 = 2
+priv const CH_ADD_UNIQUE: u64 = 3
+priv const CH_ADD_PRIMARY: u64 = 4
+priv const CH_ADD_FOREIGN_KEY: u64 = 5
+priv const CH_RENAME: u64 = 6
+priv const CH_DROP_CONSTRAINT: u64 = 7
+priv const CH_ADOPT: u64 = 8
+priv const CH_DROP_COLUMN: u64 = 9
+priv const CH_DROP_TABLE: u64 = 10
+priv const CH_SAVEPOINT: u64 = 11
+
+priv struct ChTable {
+    oid: u32
+    live_columns: Vec<u16>
+}
+
+priv struct ChState {
+    table: Option<ChTable> = .None
+    next: u64 = 0
+}
+
+priv struct ChResult {
+    known: Vec<u32>
+    held: Vec<(u32, Relation)>
+}
+
+priv struct ChMade {
+    table: u32
+    constraint: u32
+    kind: u8
+    index: u32
+    name: str
+    held: Vec<(u32, Relation)>
+}
+
+@derive(Copy)
+priv enum ChKind {
+    Check
+    NotNull
+    ForeignKey
+    Primary
+    Unique
+}
+
+priv fn ch_rows(mut t: txn.ActiveTxn, database: u32) -> Vec<ConstraintRow>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let rows: Vec<ConstraintRow> = []
+    for found in txn_rows(mut t, database, PG_CONSTRAINT, [])? {
+        rows.push(read_constraint(found.row) catch { types.Damaged { reason } => fail damaged(reason) })
+    }
+    rows
+}
+
+priv fn ch_committed_rows(world: Shared<Mutex<storage.SimWorld>>, database: u32) -> Vec<ConstraintRow>
+    fails { Error }
+{
+    let rows: Vec<ConstraintRow> = []
+    for row in cat_rows(world, database, PG_CONSTRAINT)? {
+        rows.push(read_constraint(row) catch { types.Damaged { reason } => fail damaged(reason) })
+    }
+    rows
+}
+
+priv fn ch_relation(mut c: TxnCatalog, mut t: txn.ActiveTxn, oid: u32) -> Relation
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    settled(c.look_up(mut t, { found, mut uses => try held_relation(found, oid, mut uses) })?)?
+}
+
+priv fn ch_txn<T>(
+    database: u32,
+    settings: Settings,
+    run: (mut TxnCatalog, mut txn.ActiveTxn) -> Result<T, Error>,
+) -> Result<T, Error>
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let opened = try Cache.open(database, settings)
+    match move opened {
+        .Ok(cache) => {
+            let renewals = txn.Renewals.new()
+            let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+            let c = TxnCatalog.open(cache)
+            let outcome = run(mut c, mut t)
+            c.close()
+            let ended = match move outcome {
+                .Ok(found) => {
+                    if cat_finish(move t, .Ok(())) == "committed" {
+                        .Ok(found)
+                    } else {
+                        .Err(damaged("the transaction was not committed"))
+                    }
+                },
+                .Err(error) => {
+                    let _ = cat_finish(move t, .Err(error.clone()))
+                    .Err(error)
+                },
+            }
+            txn.Renewals.release(move renewals)
+            cache.release()
+            ended
+        },
+        .Err(error) => .Err(error),
+    }
+}
+
+priv fn ch_fresh(
+    database: u32,
+    settings: Settings,
+    rows: Vec<ConstraintRow>,
+    check: (TxnCatalog, Vec<ConstraintRow>) -> bool,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let opened = try Cache.open(database, settings)
+    match move opened {
+        .Ok(cache) => {
+            let checked = TxnCatalog.open(cache)
+            let ok = check(checked, rows)
+            checked.close()
+            cache.release()
+            ok
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn ch_holder_of_row(row: ConstraintRow) -> u32 {
+    if row.kind == 'p' || row.kind == 'u' { row.index } else { row.relation }
+}
+
+priv fn ch_holds_row(relation: Relation, row: ConstraintRow) -> bool {
+    if row.kind == 'c' {
+        relation.checks.any({ one => one.oid == row.oid && one.name == row.name })
+    } else if row.kind == 'n' {
+        relation.not_nulls.any({ one => one.oid == row.oid && one.name == row.name })
+    } else if row.kind == 'f' {
+        relation.foreign_keys.any({ one => one.oid == row.oid && one.name == row.name })
+    } else if relation.body is .Index { constraint, is_deferrable, is_deferred, .. } {
+        constraint == row.oid && is_deferrable == row.is_deferrable && is_deferred == row.is_deferred
+    } else {
+        false
+    }
+}
+
+priv fn ch_remember(mut known: Vec<u32>, rows: Vec<ConstraintRow>) {
+    for row in rows {
+        if !known.contains(row.oid) { known.push(row.oid) }
+    }
+}
+
+priv fn ch_verify_held(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    database: u32,
+    known: Vec<u32>,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let rows = ch_rows(mut t, database)?
+    let present: Vec<u32> = []
+    for row in rows.clone() {
+        present.push(row.oid)
+        let holder = ch_holder_of_row(row)
+        if c.holder_of_part(row.oid) != .Some(holder) { return false }
+        let relation = ch_relation(mut c, mut t, holder)?
+        if !ch_holds_row(relation, row) { return false }
+    }
+    for oid in known {
+        if !present.contains(oid) && c.holder_of_part(oid) is .Some(_) { return false }
+    }
+    true
+}
+
+priv fn ch_after(mut c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, mut known: Vec<u32>) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let rows = ch_rows(mut t, database)?
+    ch_remember(mut known, rows)
+    ch_verify_held(mut c, mut t, database, known)?
+}
+
+priv fn ch_choices(state: ChState, rows: Vec<ConstraintRow>, with_savepoint: bool) -> Vec<u64> {
+    if state.table is .None { return [CH_CREATE_TABLE] }
+    let .Some(table) = state.table.clone() else { return [CH_CREATE_TABLE] }
+    let choices: Vec<u64> = [CH_ADD_CHECK, CH_ADD_UNIQUE]
+    if !table.live_columns.is_empty() {
+        choices.push(CH_ADD_NOT_NULL)
+        choices.push(CH_ADOPT)
+        if table.live_columns.len() > 1 { choices.push(CH_DROP_COLUMN) }
+    }
+    if !rows.any({ row => row.kind == 'p' }) { choices.push(CH_ADD_PRIMARY) }
+    if !table.live_columns.is_empty() && rows.any({ row => row.kind == 'p' || row.kind == 'u' }) {
+        choices.push(CH_ADD_FOREIGN_KEY)
+    }
+    if !rows.is_empty() {
+        choices.push(CH_RENAME)
+        choices.push(CH_DROP_CONSTRAINT)
+    }
+    choices.push(CH_DROP_TABLE)
+    if with_savepoint { choices.push(CH_SAVEPOINT) }
+    choices
+}
+
+priv fn ch_execute(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    database: u32,
+    mut state: ChState,
+    mut tape: std.Tape,
+    rows: Vec<ConstraintRow>,
+    choice: u64,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    if choice == CH_CREATE_TABLE {
+        let name = "ct${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        let table = c.create_table(mut t, oids, command, NewTable {
+            schema: PUBLIC_SCHEMA,
+            name: name.clone(),
+            columns: [
+                NewColumn { name: "a", type_oid: 23 },
+                NewColumn { name: "b", type_oid: 23 },
+                NewColumn { name: "c", type_oid: 23 },
+            ],
+        })?
+        t.end_command(command)
+        state.table = .Some(ChTable { oid: table, live_columns: [1, 2, 3] })
+        true
+    } else if choice == CH_ADD_CHECK {
+        let .Some(table) = state.table.clone() else { return false }
+        let name = "cc${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        c.add_check(mut t, oids, command, table.oid, CheckConstraint { name: name.clone(), text: "(\"a\" > 0)" })?
+        t.end_command(command)
+        true
+    } else if choice == CH_ADD_NOT_NULL {
+        let .Some(table) = state.table.clone() else { return false }
+        if table.live_columns.is_empty() { return false }
+        let column = table.live_columns[tape.pick(table.live_columns.len())]
+        let name = "cc${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        c.add_not_null(mut t, oids, command, table.oid, NotNullConstraint { name: name.clone(), column })?
+        t.end_command(command)
+        true
+    } else if choice == CH_ADD_UNIQUE {
+        let .Some(table) = state.table.clone() else { return false }
+        if table.live_columns.is_empty() { return false }
+        let column = table.live_columns[tape.pick(table.live_columns.len())]
+        let name = "ci${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        let _ = c.create_index(mut t, oids, command, NewIndex {
+            table: table.oid,
+            name: name.clone(),
+            columns: [IndexColumn { column }],
+            is_unique: true,
+            is_constraint: true,
+        })?
+        t.end_command(command)
+        true
+    } else if choice == CH_ADD_PRIMARY {
+        let .Some(table) = state.table.clone() else { return false }
+        if table.live_columns.is_empty() { return false }
+        let column = table.live_columns[tape.pick(table.live_columns.len())]
+        let name = "ci${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        let _ = c.create_index(mut t, oids, command, NewIndex {
+            table: table.oid,
+            name: name.clone(),
+            columns: [IndexColumn { column }],
+            is_unique: true,
+            is_primary: true,
+        })?
+        t.end_command(command)
+        true
+    } else if choice == CH_ADD_FOREIGN_KEY {
+        let .Some(table) = state.table.clone() else { return false }
+        let candidates = rows.clone().filter({ row => row.kind == 'p' || row.kind == 'u' })
+        if candidates.is_empty() { return false }
+        let target = candidates[tape.pick(candidates.len())].clone()
+        if target.keys.is_empty() { return false }
+        let column = target.keys[0]
+        if !table.live_columns.contains(column) { return false }
+        let name = "cc${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        let _ = c.add_foreign_key(mut t, oids, command, table.oid, NewForeignKey {
+            name: name.clone(),
+            columns: [column],
+            parent: table.oid,
+            parent_columns: [column],
+            parent_index: target.index,
+            on_delete: .NoAction,
+            on_update: .NoAction,
+            set_columns: [],
+            match_full: false,
+        })?
+        t.end_command(command)
+        true
+    } else if choice == CH_RENAME {
+        if rows.is_empty() { return false }
+        let target = rows[tape.pick(rows.len())].clone()
+        let is_index = target.kind == 'p' || target.kind == 'u'
+        let name = if is_index { "ci${state.next}" } else { "cc${state.next}" }
+        state.next += 1
+        let command = t.begin_command()
+        let did = if is_index {
+            c.rename_relation(mut t, command, target.index, name)?
+            true
+        } else {
+            c.rename_constraint(mut t, command, target.relation, target.name, name)?
+        }
+        t.end_command(command)
+        did
+    } else if choice == CH_DROP_CONSTRAINT {
+        if rows.is_empty() { return false }
+        let target = rows[tape.pick(rows.len())].clone()
+        let command = t.begin_command()
+        let did = if target.kind == 'c' {
+            c.drop_check(mut t, command, target.relation, target.name)?
+        } else if target.kind == 'n' {
+            c.drop_not_null(mut t, command, target.relation, target.name)?
+        } else if target.kind == 'f' {
+            c.drop_foreign_key(mut t, command, target.relation, target.name)?
+        } else {
+            let _ = c.drop(mut t, command, Drop {
+                class: .Relation,
+                oids: [target.index],
+                behavior: .Cascade,
+                is_constraint: true,
+            })?
+            true
+        }
+        t.end_command(command)
+        did
+    } else if choice == CH_ADOPT {
+        let .Some(table) = state.table.clone() else { return false }
+        if table.live_columns.is_empty() { return false }
+        let column = table.live_columns[tape.pick(table.live_columns.len())]
+        let name = "ci${state.next}"
+        state.next += 1
+        let command = t.begin_command()
+        let index = c.create_index(mut t, oids, command, NewIndex {
+            table: table.oid,
+            name: name.clone(),
+            columns: [IndexColumn { column }],
+            is_unique: true,
+        })?
+        t.end_command(command)
+        let adopt_primary = !rows.any({ row => row.kind == 'p' }) && tape.pick(2) == 0
+        let command = t.begin_command()
+        c.adopt_index(mut t, oids, command, index, adopt_primary)?
+        t.end_command(command)
+        true
+    } else if choice == CH_DROP_COLUMN {
+        let .Some(table) = state.table.clone() else { return false }
+        if table.live_columns.len() <= 1 { return false }
+        let column = table.live_columns[tape.pick(table.live_columns.len())]
+        let command = t.begin_command()
+        let _ = c.drop_column(mut t, command, table.oid, column, [], .Cascade, [])?
+        t.end_command(command)
+        let next_live = table.live_columns.clone().filter({ one => one != column })
+        state.table = .Some(ChTable { live_columns: next_live, ..table.clone() })
+        true
+    } else if choice == CH_DROP_TABLE {
+        let .Some(table) = state.table.clone() else { return false }
+        let command = t.begin_command()
+        let _ = c.drop_relation(mut t, command, table.oid, .Cascade)?
+        t.end_command(command)
+        state.table = .None
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ch_rollback_round(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    database: u32,
+    mut state: ChState,
+    mut tape: std.Tape,
+    mut known: Vec<u32>,
+) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let saved_table = state.table.clone()
+    let saved_next = state.next
+    let savepoint = t.savepoint()
+    for _ in 0..1 + tape.pick(3) {
+        let inner_rows = ch_rows(mut t, database)?
+        let inner_choices = ch_choices(state, inner_rows, false)
+        if inner_choices.is_empty() { break }
+        let inner_chosen = inner_choices[tape.pick(inner_choices.len())]
+        let _ = ch_execute(mut c, mut t, oids, database, mut state, mut tape, inner_rows, inner_chosen)?
+        if !ch_after(mut c, mut t, database, mut known)? { return false }
+    }
+    c.rollback_to(mut t, savepoint)
+    state.table = saved_table
+    state.next = saved_next
+    ch_after(mut c, mut t, database, mut known)?
+}
+
+priv fn ch_run(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    database: u32,
+    mut tape: std.Tape,
+) -> ChResult
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let columns: Vec<NewColumn> = [
+        NewColumn { name: "a", type_oid: 23 },
+        NewColumn { name: "b", type_oid: 23 },
+        NewColumn { name: "c", type_oid: 23 },
+    ]
+    let command = t.begin_command()
+    let parent = c.create_table(mut t, oids, command, NewTable {
+        schema: PUBLIC_SCHEMA,
+        name: "chp",
+        columns,
+        checks: [CheckConstraint { name: "cp", text: "(\"a\" > 0)" }],
+        not_nulls: [NotNullConstraint { name: "np", column: 1 }],
+    })?
+    t.end_command(command)
+    let command = t.begin_command()
+    let child = c.create_table(mut t, oids, command, NewTable {
+        schema: PUBLIC_SCHEMA,
+        name: "chc",
+        columns: [
+            NewColumn { name: "a", type_oid: 23, is_local: false },
+            NewColumn { name: "b", type_oid: 23 },
+            NewColumn { name: "c", type_oid: 23 },
+        ],
+        checks: [CheckConstraint { name: "cp", text: "(\"a\" > 0)", is_local: false }],
+        not_nulls: [NotNullConstraint { name: "np", column: 1, is_local: false }],
+    })?
+    t.end_command(command)
+    let command = t.begin_command()
+    c.add_inherit(mut t, command, child, parent, [1], ["cp"], ["np"])?
+    t.end_command(command)
+    let state = ChState {
+        table: .Some(ChTable { oid: child, live_columns: [1, 2, 3] }),
+        next: 0,
+    }
+    let known: Vec<u32> = []
+    if !ch_after(mut c, mut t, database, mut known)? { fail damaged("the inherited constraints have the wrong holders") }
+    if !ch_rollback_round(mut c, mut t, oids, database, mut state, mut tape, mut known)? {
+        fail damaged("a savepoint lost a constraint holder")
+    }
+    for _ in 0..1 + tape.pick(6) {
+        let rows = ch_rows(mut t, database)?
+        let choices = ch_choices(state, rows, true)
+        let chosen = choices[tape.pick(choices.len())]
+        if chosen == CH_SAVEPOINT {
+            if !ch_rollback_round(mut c, mut t, oids, database, mut state, mut tape, mut known)? {
+                fail damaged("a savepoint lost a constraint holder")
+            }
+        } else {
+            let _ = ch_execute(mut c, mut t, oids, database, mut state, mut tape, rows, chosen)?
+            if !ch_after(mut c, mut t, database, mut known)? { fail damaged("a change lost a constraint holder") }
+        }
+    }
+    let final_rows = ch_rows(mut t, database)?
+    let holders: Vec<u32> = []
+    for row in final_rows {
+        let holder = ch_holder_of_row(row)
+        if !holders.contains(holder) { holders.push(holder) }
+    }
+    let held: Vec<(u32, Relation)> = []
+    for holder in holders {
+        held.push((holder, ch_relation(mut c, mut t, holder)?))
+    }
+    ChResult { known: known.clone(), held }
+}
+
+priv fn ch_base_relation(c: TxnCatalog, oid: u32) -> Option<Relation> {
+    let uses = new_uses()
+    let .Some(version) = c.object(oid, mut uses) else { return .None }
+    let found = version.with({ held =>
+        match held.content {
+            .Relation(relation) => .Some(relation.clone()),
+            .Schema(_) => .None,
+        }
+    })
+    Shared.release<ObjectVersion>(move version)
+    found
+}
+
+priv fn ch_same_constraint_object(held: Relation, fresh: Relation) -> bool {
+    if held.checks != fresh.checks || held.not_nulls != fresh.not_nulls || held.foreign_keys != fresh.foreign_keys {
+        return false
+    }
+    if held.body is .Index { constraint: held_constraint, is_deferrable: held_deferrable, is_deferred: held_deferred, .. } {
+        fresh.body is .Index { constraint: fresh_constraint, is_deferrable: fresh_deferrable, is_deferred: fresh_deferred, .. }
+            && held_constraint == fresh_constraint
+            && held_deferrable == fresh_deferrable
+            && held_deferred == fresh_deferred
+    } else {
+        true
+    }
+}
+
+priv fn ch_verify_held_base(c: TxnCatalog, rows: Vec<ConstraintRow>) -> bool {
+    for row in rows {
+        if c.holder_of_part(row.oid) != .Some(ch_holder_of_row(row)) { return false }
+    }
+    true
+}
+
+priv fn ch_verify_committed(c: TxnCatalog, rows: Vec<ConstraintRow>, found: ChResult) -> bool {
+    let ChResult { known, held } = found
+    let present: Vec<u32> = []
+    for row in rows.clone() {
+        present.push(row.oid)
+        if c.holder_of_part(row.oid) != .Some(ch_holder_of_row(row)) { return false }
+    }
+    for oid in known {
+        if !present.contains(oid) && c.holder_of_part(oid) is .Some(_) { return false }
+    }
+    for (holder, relation) in held {
+        let .Some(fresh) = ch_base_relation(c, holder) else { return false }
+        if !ch_same_constraint_object(relation, fresh) { return false }
+    }
+    true
+}
+
+priv fn ch_case_in_world(world: Shared<Mutex<storage.SimWorld>>, mut tape: std.Tape) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let found = ch_txn(database, Settings {}, { mut c, mut t =>
+        try ch_run(mut c, mut t, oids, database, mut tape)
+    })?
+    let rows = ch_committed_rows(world, database)?
+    ch_fresh(database, Settings {}, rows, { checked, rows =>
+        ch_verify_committed(checked, rows, found)
+    })?
+}
+
+priv fn ch_case(mut tape: std.Tape) -> bool needs { std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        match (try ch_case_in_world(world, mut tape)) {
+            .Ok(ok) => ok,
+            .Err(error) => {
+                std.test.assert_msg(false, "the constraint holder case failed: $error")
+                false
+            },
+        }
+    }
+}
+
+test "holder_of_part follows every constraint row through changes and savepoints" {
+    let outer = cat_world([])
+    defer Shared.release_mutex(move outer)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(outer, 0) } {
+        verify.property(name: "constraint holders", seed: 46_500, trials: 50) { mut tape => ch_case(mut tape) }
+    }
+}
+
+priv fn ch_single_make(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    database: u32,
+    kind: ChKind,
+) -> ChMade
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let columns: Vec<NewColumn> = [
+        NewColumn { name: "a", type_oid: 23 },
+        NewColumn { name: "b", type_oid: 23 },
+    ]
+    let command = t.begin_command()
+    let table = c.create_table(mut t, oids, command, NewTable {
+        schema: PUBLIC_SCHEMA,
+        name: "t",
+        columns: columns.clone(),
+    })?
+    t.end_command(command)
+    let parent_table: u32 = 0
+    let parent_index: u32 = 0
+    if kind is .ForeignKey {
+        let command = t.begin_command()
+        parent_table = c.create_table(mut t, oids, command, NewTable {
+            schema: PUBLIC_SCHEMA,
+            name: "p",
+            columns: columns.clone(),
+            key: [1],
+        })?
+        parent_index = c.create_index(mut t, oids, command, NewIndex {
+            table: parent_table,
+            name: "p_pkey",
+            columns: [IndexColumn { column: 1 }],
+            is_unique: true,
+            is_primary: true,
+        })?
+        t.end_command(command)
+    }
+    let command = t.begin_command()
+    if kind is .Check {
+        c.add_check(mut t, oids, command, table, CheckConstraint { name: "con", text: "(\"a\" > 0)" })?
+    } else if kind is .NotNull {
+        c.add_not_null(mut t, oids, command, table, NotNullConstraint { name: "con", column: 1 })?
+    } else if kind is .ForeignKey {
+        let _ = c.add_foreign_key(mut t, oids, command, table, NewForeignKey {
+            name: "con",
+            columns: [1],
+            parent: parent_table,
+            parent_columns: [1],
+            parent_index,
+            on_delete: .NoAction,
+            on_update: .NoAction,
+            set_columns: [],
+            match_full: false,
+        })?
+    } else if kind is .Primary {
+        let _ = c.create_index(mut t, oids, command, NewIndex {
+            table,
+            name: "con",
+            columns: [IndexColumn { column: 1 }],
+            is_unique: true,
+            is_primary: true,
+        })?
+    } else {
+        let _ = c.create_index(mut t, oids, command, NewIndex {
+            table,
+            name: "con",
+            columns: [IndexColumn { column: 1 }],
+            is_unique: true,
+            is_constraint: true,
+        })?
+    }
+    t.end_command(command)
+    let rows = ch_rows(mut t, database)?
+    let matching = rows.clone().filter({ row => row.relation == table && row.name == "con" })
+    if matching.len() != 1 { fail damaged("the made constraint row is missing") }
+    let target = matching[0].clone()
+    let holder = ch_holder_of_row(target)
+    if c.holder_of_part(target.oid) != .Some(holder) {
+        fail damaged("the holder of a created constraint is wrong")
+    }
+    let held_before = ch_relation(mut c, mut t, holder)?
+    if !ch_holds_row(held_before, target) {
+        fail damaged("the created relation does not hold its constraint")
+    }
+    let command = t.begin_command()
+    let renamed_ok = if target.kind == 'p' || target.kind == 'u' {
+        c.rename_relation(mut t, command, target.index, "renamed")?
+        true
+    } else {
+        c.rename_constraint(mut t, command, table, "con", "renamed")?
+    }
+    t.end_command(command)
+    if !renamed_ok { fail damaged("the constraint was not renamed") }
+    let renamed_rows = ch_rows(mut t, database)?
+    let renamed = renamed_rows.clone().filter({ row => row.oid == target.oid })
+    if renamed.len() != 1 || renamed[0].name != "renamed" {
+        fail damaged("the renamed constraint row is wrong")
+    }
+    let held_after = ch_relation(mut c, mut t, holder)?
+    if !ch_holds_row(held_after, renamed[0].clone()) {
+        fail damaged("the held relation lost its constraint on rename")
+    }
+    let holders: Vec<u32> = []
+    for row in renamed_rows.clone() {
+        let one = ch_holder_of_row(row)
+        if !holders.contains(one) { holders.push(one) }
+    }
+    let held: Vec<(u32, Relation)> = []
+    for one in holders {
+        held.push((one, ch_relation(mut c, mut t, one)?))
+    }
+    ChMade {
+        table,
+        constraint: target.oid,
+        kind: target.kind,
+        index: target.index,
+        name: renamed[0].name.clone(),
+        held,
+    }
+}
+
+priv fn ch_single_drop(mut c: TxnCatalog, mut t: txn.ActiveTxn, database: u32, made: ChMade) -> bool
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    let did = if made.kind == 'p' || made.kind == 'u' {
+        let _ = c.drop(mut t, command, Drop {
+            class: .Relation,
+            oids: [made.index],
+            behavior: .Restrict,
+            is_constraint: true,
+        })?
+        true
+    } else if made.kind == 'c' {
+        c.drop_check(mut t, command, made.table, made.name)?
+    } else if made.kind == 'n' {
+        c.drop_not_null(mut t, command, made.table, made.name)?
+    } else {
+        c.drop_foreign_key(mut t, command, made.table, made.name)?
+    }
+    t.end_command(command)
+    if !did { return false }
+    if c.holder_of_part(made.constraint) is .Some(_) { return false }
+    let rows = ch_rows(mut t, database)?
+    !rows.any({ row => row.oid == made.constraint })
+}
+
+priv fn ch_single(kind: ChKind, world: Shared<Mutex<storage.SimWorld>>) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let made = ch_txn(database, Settings {}, { mut c, mut t =>
+        try ch_single_make(mut c, mut t, oids, database, kind)
+    })?
+    let rows = ch_committed_rows(world, database)?
+    let fresh_ok = ch_fresh(database, Settings {}, rows, { checked, rows =>
+        ch_verify_held_base(checked, rows) && ch_holds_same_held(checked, made.held.clone())
+    })?
+    if !fresh_ok { return false }
+    let dropped = ch_txn(database, Settings {}, { mut c, mut t =>
+        try ch_single_drop(mut c, mut t, database, made.clone())
+    })?
+    if !dropped { return false }
+    let final_rows = ch_committed_rows(world, database)?
+    ch_fresh(database, Settings {}, final_rows, { checked, rows =>
+        ch_verify_held_base(checked, rows)
+            && !rows.any({ row => row.oid == made.constraint })
+            && checked.holder_of_part(made.constraint) is .None
+    })?
+}
+
+priv fn ch_holds_same_held(c: TxnCatalog, held: Vec<(u32, Relation)>) -> bool {
+    for (holder, expected) in held {
+        let .Some(fresh) = ch_base_relation(c, holder) else { return false }
+        if fresh != expected { return false }
+    }
+    true
+}
+
+priv fn ch_adopt_make(
+    mut c: TxnCatalog,
+    mut t: txn.ActiveTxn,
+    oids: OidSource,
+    database: u32,
+    is_primary: bool,
+) -> ChMade
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error }
+{
+    let command = t.begin_command()
+    let table = c.create_table(mut t, oids, command, NewTable {
+        schema: PUBLIC_SCHEMA,
+        name: "t",
+        columns: [NewColumn { name: "a", type_oid: 23 }],
+    })?
+    let index = c.create_index(mut t, oids, command, NewIndex {
+        table,
+        name: "u_idx",
+        columns: [IndexColumn { column: 1 }],
+        is_unique: true,
+    })?
+    t.end_command(command)
+    let held_before = ch_relation(mut c, mut t, index)?
+    let was_plain = if held_before.body is .Index { constraint, is_constraint, .. } {
+        constraint == 0 && !is_constraint
+    } else {
+        false
+    }
+    if !was_plain { fail damaged("a new plain index has no constraint") }
+    let command = t.begin_command()
+    c.adopt_index(mut t, oids, command, index, is_primary)?
+    t.end_command(command)
+    let rows = ch_rows(mut t, database)?
+    let matching = rows.clone().filter({ row => row.index == index && (row.kind == 'p' || row.kind == 'u') })
+    if matching.len() != 1 { fail damaged("the adopted constraint row is missing") }
+    let row = matching[0].clone()
+    let expected_kind = if is_primary { 'p' } else { 'u' }
+    if row.kind != expected_kind { fail damaged("the adopted constraint has the wrong kind") }
+    if c.holder_of_part(row.oid) != .Some(index) {
+        fail damaged("the adopted constraint has the wrong holder")
+    }
+    let held = ch_relation(mut c, mut t, index)?
+    let body_matches = if held.body is .Index { constraint, is_constraint, is_primary: held_primary, is_deferrable, is_deferred, .. } {
+        constraint == row.oid && is_constraint == !is_primary && held_primary == is_primary
+            && !is_deferrable && !is_deferred
+    } else {
+        false
+    }
+    if !body_matches { fail damaged("the adopted index body has the wrong constraint") }
+    let held_list: Vec<(u32, Relation)> = []
+    held_list.push((index, held))
+    ChMade {
+        table,
+        constraint: row.oid,
+        kind: row.kind,
+        index,
+        name: "u_idx",
+        held: held_list,
+    }
+}
+
+priv fn ch_adopt_case(is_primary: bool, world: Shared<Mutex<storage.SimWorld>>) -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    let made = ch_txn(database, Settings {}, { mut c, mut t =>
+        try ch_adopt_make(mut c, mut t, oids, database, is_primary)
+    })?
+    let rows = ch_committed_rows(world, database)?
+    let constraint_oid = made.constraint
+    let index_oid = made.index
+    ch_fresh(database, Settings {}, rows, { checked, rows =>
+        ch_verify_held_base(checked, rows) && ch_holds_same_held(checked, made.held.clone())
+            && checked.holder_of_part(constraint_oid) == .Some(index_oid)
+    })?
+}
+
+priv fn ch_adopt_world(is_primary: bool) -> bool
+    needs { std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        ch_adopt_case(is_primary, world)?
+    }
+}
+
+test "adopting an index gives its primary or unique row the index as holder and keeps the OID in the held object" {
+    provide { std.sys.Clock.Test, CatRandom } {
+        assert ch_adopt_world(true)?
+        assert ch_adopt_world(false)?
+    }
+}
+
+priv fn ch_temporary_case() -> bool
+    needs { storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let oids = OidSource.new()
+    defer OidSource.release(move oids)
+    let database = cat_database(oids)?
+    ch_txn(database, Settings {}, { mut c, mut t => try {
+        c.adopt(TemporaryObjects.new(1, 5))
+        let command = t.begin_command()
+        let schema = c.create_temporary_schema(oids, command, "pg_temp_5")?
+        let table = c.create_table(mut t, oids, command, NewTable {
+            schema,
+            name: "t",
+            temporary: true,
+            columns: [NewColumn { name: "a", type_oid: 23 }],
+            checks: [CheckConstraint { name: "ck", text: "(\"a\" > 0)" }],
+            not_nulls: [NotNullConstraint { name: "nn", column: 1 }],
+        })?
+        let index = c.create_index(mut t, oids, command, NewIndex {
+            table,
+            name: "t_pkey",
+            columns: [IndexColumn { column: 1 }],
+            is_unique: true,
+            is_primary: true,
+        })?
+        t.end_command(command)
+        let held_table = ch_relation(mut c, mut t, table)?
+        let table_ok = held_table.checks.len() == 1 && held_table.checks[0].oid == 0
+            && held_table.not_nulls.len() == 1 && held_table.not_nulls[0].oid == 0
+        let held_index = ch_relation(mut c, mut t, index)?
+        let index_ok = if held_index.body is .Index { constraint, is_primary, .. } {
+            constraint == 0 && is_primary
+        } else {
+            false
+        }
+        let rows_now = ch_rows(mut t, database)?
+        let no_rows = !rows_now.any({ row => row.relation == table || row.index == index })
+        let no_holder = c.holder_of_part(0) is .None
+        table_ok && index_ok && no_rows && no_holder
+    } })?
+}
+
+priv fn ch_temporary_world() -> bool
+    needs { std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        ch_temporary_case()?
+    }
+}
+
+test "a temporary table's constraints carry no row OID" {
+    provide { std.sys.Clock.Test, CatRandom } {
+        assert ch_temporary_world()?
+    }
+}
+
+priv fn ch_single_case(kind: ChKind) -> bool
+    needs { std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0) } {
+        ch_single(kind, world)?
+    }
+}
+
+test "each kind of constraint has its holder and loses it when dropped" {
+    let kinds: Vec<ChKind> = [.Check, .NotNull, .ForeignKey, .Primary, .Unique]
+    provide { std.sys.Clock.Test, CatRandom } {
+        for kind in kinds { assert ch_single_case(kind)? }
+    }
+}
+
+priv layer ChOidGap(
+    turns: Shared<Mutex<u64>>,
+    block: Shared<Mutex<OidBlock>>,
+    on_turn: u64,
+    taken: Shared<Mutex<Vec<u32>>>,
+    settings: Settings,
+): storage.KvStore needs { storage.KvStore, std.sys.Clock } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        if cat_is_turn(turns, on_turn) {
+            let same = OidSource { block: block.share() }
+            let answer = try same.take(settings)
+            same.release()
+            if answer is .Ok(oid) { taken.with_mutex { mut seen => seen.push(oid) } }
+        }
+        storage.KvStore.commit(move tx)?
+    }
+    ..
+}
+
+priv fn ch_new_view(table: u32, name: str, definition: str) -> NewView {
+    NewView {
+        schema: PUBLIC_SCHEMA,
+        name: name.clone(),
+        columns: [NewColumn { name: "a", type_oid: 23 }],
+        definition: definition.clone(),
+        uses: [ViewUse { relation: table, columns: [1] }],
+    }
+}
+
+priv fn ch_view_rule(relation: Relation) -> u32 fails { Error } {
+    let .View { rule, .. } = relation.body else { fail damaged("the relation is not a view") }
+    rule
+}
+
+priv fn ch_committed_rule(world: Shared<Mutex<storage.SimWorld>>, database: u32, view: u32) -> u32 fails { Error } {
+    for row in cat_rows(world, database, PG_REWRITE)? {
+        let stored = read_rule(row) catch { types.Damaged { reason } => fail damaged(reason) }
+        if stored.view_oid == view { return stored.oid }
+    }
+    fail damaged("the view has no rule")
+}
+
+test "a view's rule OID has the view as holder through replace and drop" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let made = ch_txn(database, Settings {}, { mut c, mut t => try {
+            let command = t.begin_command()
+            let table = c.create_table(mut t, oids, command, NewTable {
+                schema: PUBLIC_SCHEMA,
+                name: "t",
+                columns: [NewColumn { name: "a", type_oid: 23 }],
+            })?
+            t.end_command(command)
+            let command = t.begin_command()
+            let view = c.create_view(mut t, oids, command, ch_new_view(table, "v", "view v"))?
+            t.end_command(command)
+            let rule = ch_view_rule(ch_relation(mut c, mut t, view)?)?
+            assert rule != 0
+            assert c.holder_of_part(rule) == .Some(view)
+            (table, view, rule)
+        } })?
+        let (table, view, rule) = made
+        let catalog_rule = ch_committed_rule(world, database, view)?
+        assert catalog_rule == rule
+        let rows = ch_committed_rows(world, database)?
+        assert ch_fresh(database, Settings {}, rows, { checked, rows =>
+            ch_verify_held_base(checked, rows) && checked.holder_of_part(catalog_rule) == .Some(view)
+        })?
+        let replaced_rule = ch_txn(database, Settings {}, { mut c, mut t => try {
+            let command = t.begin_command()
+            c.replace_view(mut t, command, view, ch_new_view(table, "v", "view v replaced"))?
+            t.end_command(command)
+            let replaced = ch_view_rule(ch_relation(mut c, mut t, view)?)?
+            assert replaced == rule
+            assert c.holder_of_part(replaced) == .Some(view)
+            replaced
+        } })?
+        assert replaced_rule == rule
+        let current_rule = ch_committed_rule(world, database, view)?
+        assert current_rule == rule
+        let rows_replaced = ch_committed_rows(world, database)?
+        assert ch_fresh(database, Settings {}, rows_replaced, { checked, rows =>
+            ch_verify_held_base(checked, rows) && checked.holder_of_part(current_rule) == .Some(view)
+        })?
+        let dropped = ch_txn(database, Settings {}, { mut c, mut t => try {
+            let command = t.begin_command()
+            let _ = c.drop_relation(mut t, command, view, .Restrict)?
+            t.end_command(command)
+            c.holder_of_part(rule) is .None
+        } })?
+        assert dropped
+        let final_rows = ch_committed_rows(world, database)?
+        assert ch_fresh(database, Settings {}, final_rows, { checked, rows =>
+            ch_verify_held_base(checked, rows) && checked.holder_of_part(rule) is .None
+        })?
+    }
+}
+
+test "a view's rule holder follows rollback to savepoints before and after the view" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let database = cat_database(oids)?
+        let pair = ch_txn(database, Settings {}, { mut c, mut t => try {
+            let command = t.begin_command()
+            let table = c.create_table(mut t, oids, command, NewTable {
+                schema: PUBLIC_SCHEMA,
+                name: "t",
+                columns: [NewColumn { name: "a", type_oid: 23 }],
+            })?
+            t.end_command(command)
+            let before_view = t.savepoint()
+            let command = t.begin_command()
+            let thrown_view = c.create_view(mut t, oids, command, ch_new_view(table, "v", "view v"))?
+            t.end_command(command)
+            let thrown_rule = ch_view_rule(ch_relation(mut c, mut t, thrown_view)?)?
+            assert c.holder_of_part(thrown_rule) == .Some(thrown_view)
+            c.rollback_to(mut t, before_view)
+            assert c.holder_of_part(thrown_rule) is .None
+            let command = t.begin_command()
+            let view = c.create_view(mut t, oids, command, ch_new_view(table, "v", "view v"))?
+            t.end_command(command)
+            let rule = ch_view_rule(ch_relation(mut c, mut t, view)?)?
+            assert c.holder_of_part(rule) == .Some(view)
+            let after_view = t.savepoint()
+            let command = t.begin_command()
+            let _ = c.drop_relation(mut t, command, view, .Restrict)?
+            t.end_command(command)
+            assert c.holder_of_part(rule) is .None
+            c.rollback_to(mut t, after_view)
+            assert c.holder_of_part(rule) == .Some(view)
+            (view, rule)
+        } })?
+        let (view, rule) = pair
+        let rows = ch_committed_rows(world, database)?
+        assert ch_fresh(database, Settings {}, rows, { checked, rows =>
+            ch_verify_held_base(checked, rows) && checked.holder_of_part(rule) == .Some(view)
+        })?
+    }
+}
+
+test "a view's rule OID need not be next to the view OID" {
+    let world = cat_world([])
+    defer Shared.release_mutex(move world)
+    let turns = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move turns)
+    let taken = Shared.new_mutex<Vec<u32>>([])
+    defer Shared.release_mutex(move taken)
+    let settings = Settings { oids_at_once: 1, ..Settings {} }
+    provide { std.sys.Clock.Test, CatRandom, storage.SimKvStore(world, 0) } {
+        let db_oids = OidSource.new()
+        defer OidSource.release(move db_oids)
+        let database = cat_database(db_oids)?
+        let oids = OidSource.new()
+        defer OidSource.release(move oids)
+        let made = ch_txn(database, settings.clone(), { mut c, mut t => try {
+            let command = t.begin_command()
+            let table = c.create_table(mut t, oids, command, NewTable {
+                schema: PUBLIC_SCHEMA,
+                name: "t",
+                columns: [NewColumn { name: "a", type_oid: 23 }],
+            })?
+            t.end_command(command)
+            let command = t.begin_command()
+            let view = provide { ChOidGap(turns, oids.block, 2, taken, settings.clone()) } {
+                c.create_view(mut t, oids, command, ch_new_view(table, "v", "view v"))?
+            }
+            t.end_command(command)
+            let rule = ch_view_rule(ch_relation(mut c, mut t, view)?)?
+            assert c.holder_of_part(rule) == .Some(view)
+            (view, rule)
+        } })?
+        let (view, rule) = made
+        let rivals = taken.with_mutex { mut seen => seen.clone() }
+        assert rivals.len() == 1
+        assert rule == view + 2
+        assert rivals[0] == view + 1
+        let catalog_rule = ch_committed_rule(world, database, view)?
+        assert catalog_rule == rule
+        let rows = ch_committed_rows(world, database)?
+        assert ch_fresh(database, settings.clone(), rows, { checked, rows =>
+            ch_verify_held_base(checked, rows) && checked.holder_of_part(catalog_rule) == .Some(view)
+        })?
+    }
+}
