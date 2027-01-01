@@ -152,7 +152,7 @@ Notes:
 
 | Tool | Licence | Use |
 |---|---|---|
-| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so a commit is pinned. It already retries `40001`. YCSB keeps the type `NOISEPAGE` on every database, so that its results stay comparable with the earlier runs. TPC-C uses `POSTGRES`, whose tables have the foreign keys. |
+| [BenchBase](https://github.com/cmu-db/benchbase) | Apache-2.0 | Run unmodified. Its latest tagged release is old, so a commit is pinned. It already retries `40001`. YCSB keeps the type `NOISEPAGE` on every database, so that its results stay comparable with the earlier runs. TPC-C uses the tables of `POSTGRES`, which have the foreign keys, on every database. |
 | `pgbench` | PostgreSQL | From the pinned PostgreSQL 18 |
 | [sysbench](https://github.com/akopytov/sysbench) | GPL-2.0 | Run as a separate program. Never copy its code or scripts into this repository. |
 
