@@ -22,6 +22,8 @@ These hold for FDB 8.0.1+ and API version 800. Verify exact numeric limits again
 
 **Storage engine.** Fault tests and benchmarks run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`) from Milestone 4 on ([RocksDB](choices.md#rocksdb-for-fault-tests-and-benchmarks)). Tenax itself never depends on the engine.
 
+**One stateless process to spare.** Run at least one stateless process more than the database has `commit_proxies` (3 by default), or nobody may be able to commit for up to half a minute after the cluster controller is lost. Its successor first waits for the full number. If it has seen more than five connections to the lost process close within 30 seconds, it does not count that process again until the oldest of them is 30 seconds ago, and each time the process reports back, the wait begins anew.
+
 ## The client
 
 Records: [ADR-0030](decisions/0030-two-foundationdb-clients.md), [ADR-0001](decisions/0001-fdb-callbacks.md)
