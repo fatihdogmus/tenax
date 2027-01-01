@@ -9,7 +9,7 @@ Parallelizable agent loop (one failing Tier A file per agent, leveraging Blood's
 3. Classify: missing feature, engine bug, or legitimate Tier C/ledger candidate.
 4. Fix the general behavior, add a shrinking PBT or `bt1_` regression test, and rerun Tier A.
 
-At the start, the owner sets the share of the [core statements](../testing.md#the-core-statements) that must pass. The loop then covers those too.
+Of the [core statements](../testing.md#the-core-statements), 93% must pass, set by the owner. The loop covers those too. Most of the others need features of Milestones 11 to 13.
 
 Not split into parts, because it is one loop that ends when the numbers are reached. Some work in it can be seen in advance:
 
@@ -24,6 +24,6 @@ Not split into parts, because it is one loop that ends when the numbers are reac
 ## Exit criteria
 
 * [ ] 100% of Tier A passes in order-aware mode serially and under PostgreSQL's `parallel_schedule` concurrency, with the ledger empty or owner-approved.
-* [ ] The owner's share of the core statements passes in order-aware mode, and CI fails if it ever falls.
+* [ ] 93% of the core statements pass in order-aware mode, and CI fails if the share ever falls.
 * [ ] Small deliberate changes to the engine have been tried in every package. Each one that no test noticed has led to a new test, or to a written reason why it does not matter.
 * [ ] Strict-mode Tier A rate and full-suite (Tier A + B + C) pass rates publish on every commit.
