@@ -21,7 +21,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 | Option | What it does |
 |---|---|
 | `--database NAME` | Only this database: `tenax-rocksdb`, `tenax-redwood`, `cockroach`, `yugabyte`, `yugabyte-range` or `postgres`. Can be given several times |
-| `--only kv` | Only this work: `kv`, `ycsb` or `statements` |
+| `--only kv` | Only this work: `kv`, `ycsb`, `statements` or `tpcb` (only Tenax, four nodes) |
 | `--small` | Little data and short rounds on a machine of any size, to see that everything works. Saves nothing |
 | `--draft` | Also with uncommitted changes, on a busy machine or with other sizes (`--rows`, `--rounds`, `--seconds`, `--clients`). Saves nothing |
 
