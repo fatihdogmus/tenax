@@ -126,6 +126,19 @@ class PostgresServerTests(unittest.TestCase):
         self.assertFalse(any("trust" in value.lower() for value in envs.values()))
 
 
+class CommandEnvironmentTests(unittest.TestCase):
+    def test_env_merges_with_process_and_none_keeps_default(self):
+        result = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(record.subprocess, "run", return_value=result) as run:
+            record._command(["docker", "run"], timeout=5, env={"SECRET": "value"})
+        env = run.call_args.kwargs.get("env")
+        self.assertEqual(env.get("SECRET"), "value")
+        self.assertEqual(env.get("PATH"), record.os.environ.get("PATH"))
+        with mock.patch.object(record.subprocess, "run", return_value=result) as run:
+            record._command(["docker", "run"])
+        self.assertIsNone(run.call_args.kwargs.get("env"))
+
+
 class RecordingLifecycleTests(unittest.TestCase):
     def test_failure_keeps_output_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as tmp, patched_services() as (exits, work_dirs):
