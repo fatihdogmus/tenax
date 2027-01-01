@@ -71,7 +71,7 @@ testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only
 
 With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
 
-sysbench is under GPL-2.0-or-later and runs only as a separate, unmodified program from Debian's packages. None of its code, its Lua scripts or its text is in this repository.
+sysbench is under GPL-2.0-or-later and runs only as a separate, unmodified program from Debian's packages. None of its code or Lua scripts is in this repository; our tests only hold made-up numbers in the format of its output.
 
 The command checks the data after loading and after every workload. It also plants the mistake that each check looks for inside a transaction, expects the check to find it, and rolls the mistake back:
 
