@@ -63,8 +63,9 @@ River's number is too low: one migration creates a trigger that a later one drop
   `uuid_generate_v4()` from the extension `uuid-ossp` in another.
 * **Temporal's search database** needs `DO` blocks and a function in PL/pgSQL ([12.1](../plan/milestone-12.1.md)), reading parts of `jsonb`
   ([11.2](../plan/milestone-11.2.md)), stored generated columns ([12.2](../plan/milestone-12.2.md)), and `tsvector` and GIN indexes
-  ([11.3](../plan/milestone-11.3.md)). Its GIN indexes begin with a `char` column, which needs the extension `btree_gin`. That one is only
-  planned [after v1.0](../future/extensions.md), although [12.4](../plan/milestone-12.4.md) ends with this database working.
+  ([11.3](../plan/milestone-11.3.md)). Its GIN indexes begin with a `char` column, which needs the extension `btree_gin`. It is the
+  only extension that comes [before v1.0](../choices.md#btree_gin-before-the-other-extensions), also in 11.3, because
+  [12.4](../plan/milestone-12.4.md) ends with this database working.
 * **Advisory locks:** Redmine, Umami and Unleash send them at their first start, River and Vikunja only in tests. By their source, at least 12 of the
   applications that were only read use them too, mostly so that two servers do not change the schema at once.
 * `NOWAIT` was never sent.
