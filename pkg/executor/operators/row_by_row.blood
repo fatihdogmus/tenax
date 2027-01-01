@@ -1,0 +1,333 @@
+namespace executor
+
+@derive(Copy)
+priv struct VolatileFacts {
+    volatile_expression: bool = false
+    project_flag: bool = false
+    sequence_calls: u64 = 0
+    sequence_state: bool = false
+    calls_force_row_by_row: bool = false
+    shared_rows: bool = false
+}
+
+pub fn has_volatile_part(operator: plan.Operator) -> bool {
+    let facts = VolatileFacts {}
+    walk_volatile(operator, { expression => expression.is_volatile() }, false, mut facts)
+    facts.volatile_expression || facts.project_flag || facts.sequence_calls > 0
+}
+
+pub fn writes_row_by_row(operator: plan.Operator) -> bool {
+    let facts = VolatileFacts {}
+    walk_volatile(operator, { expression => visible_volatile_expression(expression) }, false, mut facts)
+    row_by_row_facts(facts) || (facts.sequence_calls > 0 && may_fail_above_write(operator))
+}
+
+pub fn may_fail_above_write(operator: plan.Operator) -> bool {
+    match operator {
+        .InsertRows(_) | .UpdateRows(_) | .DeleteRows(_) => false,
+        .Project(project) => {
+            if !project.below.writes() { return false }
+            let fails = project.columns.any({ column => expression_may_fail(column.value) })
+            fails || may_fail_above_write(project.below)
+        },
+        .SharedQueries(shared) => {
+            let writes = shared.items.any({ item => item.query.writes() })
+            if !writes { return may_fail_above_write(shared.below) }
+            let item_may_fail = shared.items.any({ item =>
+                if item.query.writes() {
+                    may_fail_above_write(item.query) || reads_shared_rows(item.query)
+                } else {
+                    !reads_without_failing(item.query)
+                }
+            })
+            item_may_fail || !reads_without_failing(shared.below)
+        },
+        _ => operator.writes(),
+    }
+}
+
+priv fn expression_may_fail(expression: plan.Expression) -> bool {
+    expression.can_fail() || expression.any({ part => part is .Subquery { .. } })
+}
+
+priv fn optional_expression_may_fail(expression: Option<plan.Expression>) -> bool {
+    match expression {
+        .Some(given) => expression_may_fail(given),
+        .None => false,
+    }
+}
+
+priv fn reads_shared_rows(operator: plan.Operator) -> bool {
+    let facts = VolatileFacts {}
+    walk_volatile(operator, { _ => false }, false, mut facts)
+    facts.shared_rows
+}
+
+priv fn reads_without_failing(operator: plan.Operator) -> bool {
+    match operator {
+        .SharedRows(_) => true,
+        .Project(project) => !project.is_volatile
+            && !project.columns.any({ column => expression_may_fail(column.value) })
+            && reads_without_failing(project.below),
+        .Filter(filter) => !expression_may_fail(filter.condition)
+            && reads_without_failing(filter.below),
+        .Sort(sort) => reads_without_failing(sort.below),
+        .Aggregate(aggregate) => {
+            let calls_ok = aggregate.calls.all({ call =>
+                (call.oid == 2803 || call.oid == 2147)
+                    && !call.arguments.any({ argument => expression_may_fail(argument) })
+                    && !call.order.any({ key => expression_may_fail(key.value) })
+                    && !optional_expression_may_fail(call.filter)
+            })
+            let keys_ok = !aggregate.keys.any({ key => expression_may_fail(key.value) })
+            let carries_ok = !aggregate.carries.any({ key => expression_may_fail(key.value) })
+            calls_ok && keys_ok && carries_ok && reads_without_failing(aggregate.below)
+        },
+        _ => false,
+    }
+}
+
+priv fn writes_row_by_row_insert(insert: plan.InsertRows, fail_above: bool) -> bool {
+    let facts = VolatileFacts {}
+    walk_insert(insert, { expression => visible_volatile_expression(expression) }, mut facts)
+    row_by_row_facts(facts) || (fail_above && facts.sequence_calls > 0)
+}
+
+priv fn writes_row_by_row_update(update: plan.UpdateRows, fail_above: bool) -> bool {
+    let facts = VolatileFacts {}
+    walk_update(update, { expression => visible_volatile_expression(expression) }, mut facts)
+    row_by_row_facts(facts) || (fail_above && facts.sequence_calls > 0)
+}
+
+priv fn row_by_row_facts(facts: VolatileFacts) -> bool {
+    facts.volatile_expression
+        || facts.calls_force_row_by_row
+        || facts.sequence_calls > 1
+        || (facts.sequence_calls > 0 && facts.sequence_state)
+}
+
+priv fn visible_volatile_expression(expression: plan.Expression) -> bool {
+    expression.any { part => visible_volatile_part(part) }
+}
+
+priv fn visible_volatile_part(part: plan.Expression) -> bool {
+    match part {
+        .Call(call) => visible_volatile_function(call.function),
+        .Extreme { function, .. } => visible_volatile_function(function),
+        .IsDistinct(call) => visible_volatile_function(call.function),
+        .InList(list) => visible_volatile_function(list.function),
+        .AnyAll(quantified) => visible_volatile_function(quantified.function),
+        _ => false,
+    }
+}
+
+priv fn visible_volatile_function(function: plan.Function) -> bool {
+    function.volatility is .Volatile && !harmless_volatile(function.oid)
+}
+
+priv fn harmless_volatile(oid: u32) -> bool {
+    match oid {
+        1598 | 2649 | 3432 | 6339 | 6340 | 6341 | 6428 | 6429 | 6430 => true,
+        _ => false,
+    }
+}
+
+priv fn note_volatile(
+    expression: plan.Expression,
+    ask: plan.Expression -> bool,
+    mut facts: VolatileFacts,
+) {
+    if ask(expression) { facts.volatile_expression = true }
+}
+
+priv fn note_index_expressions(
+    index: plan.WrittenIndex,
+    ask: plan.Expression -> bool,
+    mut facts: VolatileFacts,
+) {
+    for expression in index.expressions { note_volatile(expression, ask, mut facts) }
+    match index.predicate {
+        .Some(condition) => note_volatile(condition, ask, mut facts),
+        .None => (),
+    }
+}
+
+priv fn walk_insert(
+    insert: plan.InsertRows,
+    ask: plan.Expression -> bool,
+    mut facts: VolatileFacts,
+) {
+    walk_volatile(insert.below, ask, true, mut facts)
+    for check in insert.checks { note_volatile(check.condition, ask, mut facts) }
+    for index in insert.indexes { note_index_expressions(index, ask, mut facts) }
+    let .Some(conflict) = insert.on_conflict else { return }
+    match conflict.action {
+        .DoUpdate(update) => {
+            match update.filter {
+                .Some(condition) => note_volatile(condition, ask, mut facts),
+                .None => (),
+            }
+            match update.filter_pre {
+                .Some(condition) => note_volatile(condition, ask, mut facts),
+                .None => (),
+            }
+            for target in update.assigned { note_volatile(target.value, ask, mut facts) }
+            for item in update.filter_subqueries {
+                walk_volatile(item.query, ask, false, mut facts)
+                match item.comparison {
+                    .Some(comparison) => note_volatile(comparison, ask, mut facts),
+                    .None => (),
+                }
+            }
+            for item in update.assigned_subqueries {
+                walk_volatile(item.query, ask, false, mut facts)
+                match item.comparison {
+                    .Some(comparison) => note_volatile(comparison, ask, mut facts),
+                    .None => (),
+                }
+            }
+        },
+        .DoNothing => (),
+    }
+}
+
+priv fn walk_update(
+    update: plan.UpdateRows,
+    ask: plan.Expression -> bool,
+    mut facts: VolatileFacts,
+) {
+    walk_volatile(update.below, ask, true, mut facts)
+    for check in update.checks { note_volatile(check.condition, ask, mut facts) }
+    for index in update.indexes { note_index_expressions(index, ask, mut facts) }
+}
+
+priv fn note_sequence_calls(
+    calls: plan.SequenceCalls,
+    ask: plan.Expression -> bool,
+    inside_chain: bool,
+    mut facts: VolatileFacts,
+) {
+    if !inside_chain { facts.calls_force_row_by_row = true }
+    if calls.one_row_at_a_time || !calls.guards.is_empty() { facts.calls_force_row_by_row = true }
+    for guard in calls.guards { note_volatile(guard.condition, ask, mut facts) }
+    for call in calls.calls.clone() {
+        match call {
+            .Next { sequence, .. } => {
+                if sequence.cycle { facts.calls_force_row_by_row = true }
+            },
+            .Set { value, is_called, .. } => {
+                facts.calls_force_row_by_row = true
+                note_volatile(value, ask, mut facts)
+                note_volatile(is_called, ask, mut facts)
+            },
+            .Lock { call: lock, .. } => {
+                facts.calls_force_row_by_row = true
+                for argument in lock.arguments { note_volatile(argument, ask, mut facts) }
+            },
+            .Value { value, .. } => {
+                if ask(value) { facts.calls_force_row_by_row = true }
+                note_volatile(value, ask, mut facts)
+            },
+            .Current { .. } | .Last { .. } => (),
+        }
+    }
+}
+
+priv fn walk_volatile(
+    operator: plan.Operator,
+    ask: plan.Expression -> bool,
+    inside_chain: bool,
+    mut facts: VolatileFacts,
+) {
+    match operator {
+        .Rows(given) => for row in given.rows {
+            for value in row { note_volatile(value, ask, mut facts) }
+        },
+        .FunctionRows(rows) => for argument in rows.arguments {
+            note_volatile(argument, ask, mut facts)
+        },
+        .Scan(_) | .IndexScan(_) => (),
+        .Filter(filter) => {
+            note_volatile(filter.condition, ask, mut facts)
+            walk_volatile(filter.below, ask, false, mut facts)
+        },
+        .Project(project) => {
+            if project.is_volatile { facts.project_flag = true }
+            for column in project.columns { note_volatile(column.value, ask, mut facts) }
+            walk_volatile(project.below, ask, inside_chain, mut facts)
+        },
+        .Limit(limit) => walk_volatile(limit.below, ask, false, mut facts),
+        .Sort(sort) => walk_volatile(sort.below, ask, false, mut facts),
+        .NumberRows(rows) => walk_volatile(rows.below, ask, false, mut facts),
+        .NestedLoop(nested) => {
+            walk_volatile(nested.outer, ask, false, mut facts)
+            walk_volatile(nested.inner, ask, false, mut facts)
+        },
+        .HashJoin(hash) => {
+            walk_volatile(hash.outer, ask, false, mut facts)
+            walk_volatile(hash.inner, ask, false, mut facts)
+        },
+        .MergeJoin(merge) => {
+            walk_volatile(merge.outer, ask, false, mut facts)
+            walk_volatile(merge.inner, ask, false, mut facts)
+        },
+        .LateralJoin(lateral) => {
+            walk_volatile(lateral.outer, ask, false, mut facts)
+            walk_volatile(lateral.inner, ask, false, mut facts)
+            match lateral.condition {
+                .Some(condition) => note_volatile(condition, ask, mut facts),
+                .None => (),
+            }
+        },
+        .SetProjection(projection) => {
+            for column in projection.columns { note_volatile(column.value, ask, mut facts) }
+            walk_volatile(projection.below, ask, false, mut facts)
+        },
+        .SetRows(rows) => {
+            walk_volatile(rows.left, ask, false, mut facts)
+            walk_volatile(rows.right, ask, false, mut facts)
+        },
+        .KeptRows(rows) => walk_volatile(rows.below, ask, false, mut facts),
+        .RecursiveUnion(rows) => {
+            walk_volatile(rows.first, ask, false, mut facts)
+            walk_volatile(rows.recursive, ask, false, mut facts)
+        },
+        .WorkTable(_) => (),
+        .SharedRows(_) => facts.shared_rows = true,
+        .SharedQueries(shared) => {
+            walk_volatile(shared.below, ask, false, mut facts)
+            for item in shared.items { walk_volatile(item.query, ask, false, mut facts) }
+        },
+        .Subqueries(subqueries) => {
+            walk_volatile(subqueries.below, ask, false, mut facts)
+            for item in subqueries.items {
+                walk_volatile(item.query, ask, false, mut facts)
+                match item.comparison {
+                    .Some(comparison) => note_volatile(comparison, ask, mut facts),
+                    .None => (),
+                }
+            }
+        },
+        .Aggregate(aggregate) => {
+            for call in aggregate.calls {
+                for argument in call.arguments { note_volatile(argument, ask, mut facts) }
+                for key in call.order { note_volatile(key.value, ask, mut facts) }
+                match call.filter {
+                    .Some(condition) => note_volatile(condition, ask, mut facts),
+                    .None => (),
+                }
+            }
+            walk_volatile(aggregate.below, ask, false, mut facts)
+        },
+        .InsertRows(insert) => walk_insert(insert, ask, mut facts),
+        .DeleteRows(delete) => walk_volatile(delete.below, ask, false, mut facts),
+        .UpdateRows(update) => walk_update(update, ask, mut facts),
+        .LockRows(lock) => walk_volatile(lock.below, ask, false, mut facts),
+        .SequenceCalls(calls) => {
+            facts.sequence_calls += 1
+            note_sequence_calls(calls, ask, inside_chain, mut facts)
+            walk_volatile(calls.below, ask, false, mut facts)
+        },
+        .SequenceState(_) => facts.sequence_state = true,
+    }
+}

@@ -189,7 +189,7 @@ From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`
   stores a key.
 * *Turned down:* SQLite, which FoundationDB mentions only as the slower engine, and Redwood as the main engine, because it is in production but has no maintainer
   ([feature status at 8.0.1](https://github.com/apple/foundationdb/blob/8.0.1/design/feature-status.md)).
-* Look again after the [full comparison](plan/milestone-5.6.md#after-this-part). (0109)
+* Look again after the [full comparison](plan/milestone-5.7.md#after-this-part). (0109)
 
 ## Applications and benchmarks
 
@@ -274,7 +274,7 @@ We run the same kinds of benchmarks that CockroachDB and YugabyteDB publish, so 
 Everything that v1.0 needs runs on the development machine, because this is one person's project without a budget for hardware. PostgreSQL 18, CockroachDB and YugabyteDB run there too, one at a time, with the same
 limits. The cost: all nodes share one machine and disk, so such runs show no real network cost, no large scale and no hardware failure, and every report says so.
 
-**One exception:** the first full comparison of clusters runs on real machines, [after Milestone 5.6](plan/milestone-5.6.md#after-this-part). It keeps the development machine busy for hours, and nothing else can run meanwhile. If the
+**One exception:** the first full comparison of clusters runs on real machines, [after Milestone 5.7](plan/milestone-5.7.md#after-this-part). It keeps the development machine busy for hours, and nothing else can run meanwhile. If the
 machines are rented, the owner approves the cost first.
 
 *Before:* comparisons on rented machines. All others stay optional, and the owner approves the cost first. (0061, 0063)

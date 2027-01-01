@@ -8,7 +8,7 @@
 
 ## Run it
 
-**Do not start a full run on the development machine:** it takes hours, and nothing else can run meanwhile. The [plan](../../plan/milestone-5.6.md#after-this-part) says when and where it runs. `--small` is fine at any time.
+**Do not start a full run on the development machine:** it takes hours, and nothing else can run meanwhile. The [plan](../../plan/milestone-5.7.md#after-this-part) says when and where it runs. `--small` is fine at any time.
 
 You need what the [other benchmarks](../README.md#run-the-benchmarks) need, and also Docker Compose, 32 processors, 40 GB of free memory and 20 GB of free disk. Do steps 1 to 3 there, then:
 
@@ -69,7 +69,10 @@ There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions
 testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only sysbench
 ```
 
-With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
+With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others. Two of them need help with the load:
+
+* **CockroachDB** gives `SERIAL` columns large numbers, but sysbench looks for the ids from 1 to N. The command sets `sql.defaults.serial_normalization = 'sql_sequence_cached'`, so that they come from a sequence, of which each session takes 256 at a time.
+* **YugabyteDB** gets its tables from one thread. When two sessions create a table at the same time, it can repeat one `CREATE TABLE` by itself and then refuse it, because the table already exists. The table is missing afterwards, and sysbench still reports success.
 
 sysbench is under GPL-2.0-or-later and runs only as a separate, unmodified program from Debian's packages. None of its code or Lua scripts is in this repository; our tests only hold made-up numbers in the format of its output.
 
@@ -92,7 +95,7 @@ testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only
 
 With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
 
-For every database BenchBase uses the type `POSTGRES` with its own tables, and every database runs at `TRANSACTION_SERIALIZABLE`. BenchBase rolls back 1% of NewOrder transactions on purpose.
+Every database gets the same tables, BenchBase's own for `POSTGRES`, and runs at `TRANSACTION_SERIALIZABLE`. BenchBase's type is `POSTGRES`, and `COCKROACHDB` for CockroachDB: a table without a primary key has a hidden column `rowid` there, which only that type leaves out. With `POSTGRES`, `history` stays empty and BenchBase still reports success. CockroachDB's own table file is not used, because it adds an index that no other database gets. BenchBase rolls back 1% of NewOrder transactions on purpose.
 
 The command checks the twelve consistency conditions of TPC-C, in SQL, after loading and after every round:
 
@@ -109,9 +112,9 @@ The command checks the twelve consistency conditions of TPC-C, in SQL, after loa
 11. In every district, orders minus new orders minus 2100 equals the sum of `c_delivery_cnt`, which still holds after a run: a delivery removes one row from `new_order` and raises one customer's `c_delivery_cnt` by one, and a new order adds one row to both tables.
 12. Every customer's `c_balance + c_ytd_payment` equals the delivered `order_line.ol_amount` of its orders; `c_ytd_payment` is `float`, so it is rounded to two decimals as `numeric`.
 
-After loading and after every round, every check runs without a planted mistake. After the last round, the command plants the mistake that each check looks for inside a transaction, expects the check to find it, and rolls it back. The checks also compare the loaded row counts and the confirmed transactions: for W warehouses, warehouse has W rows, item 100,000, stock 100,000 W, district 10 W, customer 30,000 W, `oorder` 30,000 W + completed NewOrder, `history` 30,000 W + completed Payment, and the database has ten foreign keys. The loader does not retry and hides failed batches, so the checks after loading catch a partial load.
+After loading and after every round, every check runs without a planted mistake. After the last round, the command plants the mistake that each check looks for inside a transaction, expects the check to find it, and rolls it back. CockroachDB and YugabyteDB do not roll back a dropped foreign key, so there the command adds it again. The checks also compare the loaded row counts and the confirmed transactions: for W warehouses, warehouse has W rows, item 100,000, stock 100,000 W, district 10 W, customer 30,000 W, `oorder` 30,000 W + completed NewOrder, `history` 30,000 W + completed Payment, and the database has ten foreign keys. The loader does not retry and hides failed batches, so the checks after loading catch a partial load.
 
-A round is refused if any transaction kind has an unexpected error, or if NewOrder or Payment completed none; the command also refuses a non-zero BenchBase exit status and a missing result file. `raw_summary` and `raw_histograms` keep BenchBase's files for each round.
+BenchBase repeats a transaction only after 40001. It gives one up after a deadlock (40P01), which YugabyteDB reports often, and counts it as an unexpected error. The command reads these from BenchBase's log and shows them in their own column. A round is refused if any transaction kind has another unexpected error, or if NewOrder or Payment completed none; the command also refuses a non-zero BenchBase exit status and a missing result file. `raw_summary` and `raw_histograms` keep BenchBase's files for each round.
 
 ## Reading the `.json` file
 
