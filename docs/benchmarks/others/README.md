@@ -8,7 +8,7 @@
 
 ## Run it
 
-**Do not start a full run on the development machine:** it takes hours, and nothing else can run meanwhile. The [plan](../../plan/milestone-5.6.md#after-this-part) says when and where it runs. `--small` is fine at any time.
+**Do not start a full run on the development machine:** it takes hours, and nothing else can run meanwhile. The [plan](../../plan/milestone-5.7.md#after-this-part) says when and where it runs. `--small` is fine at any time.
 
 You need what the [other benchmarks](../README.md#run-the-benchmarks) need, and also Docker Compose, 32 processors, 40 GB of free memory and 20 GB of free disk. Do steps 1 to 3 there, then:
 

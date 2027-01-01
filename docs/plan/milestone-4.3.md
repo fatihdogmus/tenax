@@ -13,4 +13,4 @@
 * [x] Live storage-node addition and exclusion complete under load with only retryable client errors.
 * [x] After each move of data, FoundationDB's own consistency check runs to the end and finds nothing.
 * [x] [Large runs without faults](../testing.md#simulation-generated-input-and-model-checking) load several gigabytes, go just below and just above every limit, and split ranges on the way. Everything that was acknowledged is read back unchanged.
-* [x] KV and YCSB run to completion against the 3 SQL nodes at small sizes, on the RocksDB engine and on `ssd`, and all checks of the data pass. The full comparison comes [after Milestone 5.6](milestone-5.6.md#after-this-part).
+* [x] KV and YCSB run to completion against the 3 SQL nodes at small sizes, on the RocksDB engine and on `ssd`, and all checks of the data pass. The full comparison comes [after Milestone 5.7](milestone-5.7.md#after-this-part).
