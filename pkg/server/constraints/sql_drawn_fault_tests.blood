@@ -1,0 +1,825 @@
+namespace server
+
+priv const DRAWN_SQL_SEED: u64 = 5_600
+priv const DRAWN_SQL_TRIALS: u64 = 150
+priv const DRAWN_SQL_NODES: u64 = 3
+priv const DRAWN_SQL_STORE_CONFLICT: i32 = 1020
+priv const DRAWN_SQL_SCHEMA: str = "an old writer met another server's schema conflict"
+priv const DRAWN_SQL_DUEL: str = "two open transactions contested the same unique key"
+priv const DRAWN_SQL_DUE: str = "a deferred foreign key failed at COMMIT"
+priv const DRAWN_SQL_REPAIRED: str = "a repaired deferred foreign key committed"
+priv const DRAWN_SQL_CUT: str = "a store reply was cut"
+priv const DRAWN_SQL_DONE: str = "an unknown commit landed"
+priv const DRAWN_SQL_LOST: str = "an unknown commit did not land"
+
+@derive(Copy, Eq, Show)
+priv enum DrawnSqlAction {
+    Begin
+    Commit
+    Rollback
+    Savepoint
+    Back
+    Parent
+    Child
+    Unique
+    Cascade
+    Deferred
+    Repair
+    Nextval
+    Identity
+    CreateIndex
+    DropIndex
+    AddForeignKey
+    DropForeignKey
+    Death
+    Survivor
+}
+
+priv const DRAWN_SQL_ACTIONS: [DrawnSqlAction; 18] = [
+    .Begin, .Commit, .Rollback, .Savepoint, .Back, .Parent, .Child, .Unique, .Cascade,
+    .Deferred, .Repair, .Nextval, .Identity, .CreateIndex, .DropIndex, .AddForeignKey, .DropForeignKey, .Death,
+]
+
+@derive(Copy, Eq, Show)
+priv enum DrawnSqlFault { NoFault, Done, Lost }
+
+@derive(Copy)
+priv struct DrawnSqlMove {
+    who: u64
+    action: DrawnSqlAction
+    weight: u64
+}
+
+@derive(Copy, Eq)
+priv struct DrawnSqlUnique {
+    slot: i64
+    code: i64
+}
+
+@derive(Copy)
+priv struct DrawnSqlWrites {
+    any: bool = false
+    child: bool = false
+    deferred: Option<i64> = .None
+    repaired: bool = false
+    unique: Option<DrawnSqlUnique> = .None
+}
+
+priv struct DrawnSqlTransaction {
+    client: history.Transaction
+    writes: DrawnSqlWrites = DrawnSqlWrites {}
+    saved: DrawnSqlWrites = DrawnSqlWrites {}
+    schema_crossed: bool = false
+    unique_crossed: Option<DrawnSqlUnique> = .None
+    refused: bool = false
+    store_writes: Vec<storage.Span> = []
+    conflicts: Vec<storage.Span> = []
+}
+
+priv struct DrawnSqlStoreSeen {
+    fault: DrawnSqlFault = .NoFault
+    marker: Option<u64> = .None
+    marker_unknown: bool = false
+    version: Option<i64> = .None
+    trouble: Vec<history.Trouble> = []
+    writes_of: Option<u64> = .None
+    writes: Vec<storage.Span> = []
+    conflicts: Vec<storage.Span> = []
+}
+
+priv struct DrawnSqlRun {
+    sql: SqlFaultRun
+    sessions: Vec<ConSession>
+    txns: Vec<DrawnSqlTransaction> = []
+    reached: Vec<DrawnSqlAction> = []
+    faults: Vec<DrawnSqlFault> = []
+    has_index: bool = false
+    has_foreign: bool = false
+    schema_conflict: bool = false
+    unique_duel: bool = false
+    cut_hit: bool = false
+    deferred_refused: bool = false
+    deferred_repaired: bool = false
+    started: u64
+    step: u64 = 0
+}
+
+priv fn drawn_sql_trouble(mut seen: DrawnSqlStoreSeen, error: storage.KvError, committing: bool) {
+    let trouble: history.Trouble =
+        if committing && error.commit_outcome() is .Unknown { .CommitInDoubt }
+        else if error.code == txn.SNAPSHOT_TOO_OLD { .SnapshotExpired }
+        else if error.code == DRAWN_SQL_STORE_CONFLICT { .Conflict }
+        else { .StoreFailed }
+    if !seen.trouble.contains(trouble) { seen.trouble.push(trouble) }
+}
+
+priv fn drawn_sql_point(key: [u8]) -> storage.Span {
+    let end = key.to_vec()
+    end.push(0)
+    storage.Span { begin: key.to_vec(), end }
+}
+
+priv fn drawn_sql_note_write(mut seen: DrawnSqlStoreSeen, id: u64, move span: storage.Span) {
+    if seen.writes_of != .Some(id) {
+        seen.writes.clear()
+        seen.writes_of = .Some(id)
+    }
+    seen.writes.push(move span)
+}
+
+priv fn drawn_sql_note_read(
+    seen: std.sync.Shared<std.sync.Mutex<DrawnSqlStoreSeen>>,
+    answer: Option<storage.Answer>,
+) {
+    if answer is .Some(got) && got.found is .Failed(error) {
+        seen.with_mutex { mut held => drawn_sql_trouble(mut held, error, false) }
+    }
+}
+
+priv layer DrawnSqlStore(
+    fault: DrawnSqlFault, seen: std.sync.Shared<std.sync.Mutex<DrawnSqlStoreSeen>>,
+): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin(storage.Begin { reports_conflicts: true, ..options.clone() }) catch {
+            error => {
+                seen.with_mutex { mut held => drawn_sql_trouble(mut held, error, false) }
+                fail error
+            },
+        }
+        let version = tx.version
+        seen.with_mutex { mut got => if got.version.is_none() { got.version = .Some(version) } }
+        move tx
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.take_answer(tx)
+        drawn_sql_note_read(seen, answer)
+        answer
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        drawn_sql_note_read(seen, answer)
+        answer
+    }
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if access is .Write {
+            let id = tx.id
+            seen.with_mutex { mut got =>
+                drawn_sql_note_write(mut got, id, storage.Span { begin: begin.to_vec(), end: end.to_vec() })
+            }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        let id = tx.id
+        let version = tx.version
+        seen.with_mutex { mut got =>
+            if sqlfault_marker(key) && std.bytes.eq(value, b"\x01") {
+                got.marker = .Some(id)
+                got.version = .Some(version)
+            }
+            if got.marker == .Some(id) { drawn_sql_note_write(mut got, id, drawn_sql_point(key)) }
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, key: [u8]) {
+        let id = tx.id
+        seen.with_mutex { mut got =>
+            if got.marker == .Some(id) { drawn_sql_note_write(mut got, id, drawn_sql_point(key)) }
+        }
+        storage.KvStore.clear(tx, key)
+    }
+    fn clear_range(tx: storage.Transaction, begin: [u8], end: [u8]) {
+        let id = tx.id
+        seen.with_mutex { mut got =>
+            if got.marker == .Some(id) {
+                drawn_sql_note_write(mut got, id, storage.Span { begin: begin.to_vec(), end: end.to_vec() })
+            }
+        }
+        storage.KvStore.clear_range(tx, begin, end)
+    }
+    fn mutate(tx: storage.Transaction, atomic: storage.Atomic, key: [u8], operand: [u8]) {
+        let id = tx.id
+        seen.with_mutex { mut got =>
+            if got.marker == .Some(id) { drawn_sql_note_write(mut got, id, drawn_sql_point(key)) }
+        }
+        storage.KvStore.mutate(tx, atomic, key, operand)
+    }
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let id = tx.id
+        let armed = seen.with_mutex { mut got => got.marker == .Some(id) && got.fault == .NoFault }
+        if armed && fault is .Lost {
+            storage.KvStore.cancel(move tx)
+            seen.with_mutex { mut got =>
+                got.fault = .Lost
+                got.marker_unknown = true
+                got.trouble.push(.CommitInDoubt)
+            }
+            fail storage.CommitError { error: storage.KvError { code: 1021 }, conflicts: [] }
+        }
+        match move (try storage.KvStore.commit(move tx)) {
+            .Ok(commit) => {
+                if commit is .Some(_) && armed && fault is .Done {
+                    seen.with_mutex { mut got =>
+                        got.fault = .Done
+                        got.marker_unknown = true
+                        got.trouble.push(.CommitInDoubt)
+                    }
+                    fail storage.CommitError { error: storage.KvError { code: 1021 }, conflicts: [] }
+                }
+                commit
+            },
+            .Err(error) => {
+                let store_error = error.error
+                seen.with_mutex { mut got =>
+                    drawn_sql_trouble(mut got, store_error, true)
+                    if got.marker == .Some(id) {
+                        got.marker_unknown = store_error.commit_outcome() is .Unknown
+                        got.conflicts = error.conflicts.clone()
+                    }
+                }
+                fail error
+            },
+        }
+    }
+    ..
+}
+
+priv fn drawn_sql_ddl(action: DrawnSqlAction) -> bool {
+    action is .CreateIndex | .DropIndex | .AddForeignKey | .DropForeignKey
+}
+
+priv fn drawn_sql_rival(run: DrawnSqlRun, who: u64) -> Option<DrawnSqlUnique> {
+    let server = run.sessions[who].server
+    for session in run.sessions {
+        if session.server == server { continue }
+        if session.block is .Some(index) && !session.failed {
+            if run.txns[index].writes.unique is .Some(value) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+priv fn drawn_sql_weight(run: DrawnSqlRun, who: u64, action: DrawnSqlAction) -> u64 {
+    if run.sessions[who].block is .Some(index) {
+        let writes = run.txns[index].writes
+        let has_mark = !run.sessions[who].marks.is_empty()
+        if run.sessions[who].failed {
+            if action is .Back && has_mark { return 2 }
+            return if action is .Rollback | .Commit { 1 } else { 0 }
+        }
+        return match action {
+            .Begin | .CreateIndex | .DropIndex | .AddForeignKey | .DropForeignKey => 0,
+            .Commit => {
+                let hot = writes.repaired
+                    || writes.unique.is_some()
+                        && (drawn_sql_rival(run, who).is_some() || run.txns[index].unique_crossed.is_some())
+                if hot { 14 } else if writes.any { 4 } else { 1 }
+            },
+            .Death => if writes.any { 1 } else { 0 },
+            .Savepoint => if has_mark { 0 } else { 2 },
+            .Back => if has_mark { 2 } else { 0 },
+            .Deferred => if writes.deferred.is_some() { 0 } else { 2 },
+            .Repair => if writes.deferred.is_some() { 8 } else { 0 },
+            .Unique => {
+                if writes.unique.is_some() { 0 }
+                else if drawn_sql_rival(run, who).is_some() { 10 }
+                else { 2 }
+            },
+            _ => 1,
+        }
+    }
+    if action is .Commit | .Rollback | .Savepoint | .Back | .Deferred | .Repair | .Death { return 0 }
+    if action is .CreateIndex && run.has_index || action is .DropIndex && !run.has_index { return 0 }
+    if action is .AddForeignKey && run.has_foreign || action is .DropForeignKey && !run.has_foreign { return 0 }
+    if action is .Begin { return if drawn_sql_rival(run, who).is_some() { 6 } else { 4 } }
+    1
+}
+
+priv fn drawn_sql_pick(mut tape: std.Tape, run: DrawnSqlRun) -> DrawnSqlMove {
+    let options: Vec<DrawnSqlMove> = []
+    let total: u64 = 0
+    for who in 0..run.sessions.len() {
+        for action in DRAWN_SQL_ACTIONS {
+            let weight = drawn_sql_weight(run, who, action)
+            if weight == 0 { continue }
+            total += weight
+            options.push(DrawnSqlMove { who, action, weight })
+        }
+    }
+    let pick = tape.pick(total)
+    for step in options {
+        if pick < step.weight { return step }
+        pick -= step.weight
+    }
+    options[0]
+}
+
+priv fn drawn_sql_fault(mut tape: std.Tape, run: DrawnSqlRun, action: DrawnSqlAction, index: u64) -> DrawnSqlFault {
+    if action is .Begin | .Rollback | .Savepoint | .Back | .Death | .Survivor { return .NoFault }
+    let txn = run.txns[index]
+    let can_commit = action is .Commit && txn.writes.any
+        || run.sessions[txn.client.session].block.is_none() && !(action is .Nextval)
+    if !can_commit { return .NoFault }
+    match tape.pick(10) {
+        1 => .Done,
+        2 => .Lost,
+        _ => .NoFault,
+    }
+}
+
+priv struct DrawnSqlCommand {
+    text: str
+    changed: DrawnSqlWrites = DrawnSqlWrites {}
+}
+
+priv fn drawn_sql_unique_prefix(oids: SqlFaultOids) -> Vec<u8> {
+    let key: Vec<u8> = []
+    storage.push_index_prefix(mut key, storage.IndexPlace { database: oids.database, table: oids.child, index: oids.unique })
+    key
+}
+
+priv fn drawn_sql_command(mut tape: std.Tape, run: DrawnSqlRun, selected: DrawnSqlMove, index: u64) -> DrawnSqlCommand {
+    let who = selected.who
+    let parent = consim_draw_id(mut tape)
+    let cell = tape.pick(4).to_i64()
+    let command = DrawnSqlCommand { text: "" }
+    match selected.action {
+        .Begin => command.text = "BEGIN",
+        .Commit => command.text = "COMMIT",
+        .Rollback => command.text = "ROLLBACK",
+        .Savepoint => command.text = consim_sql(ConStatement { kind: .Savepoint, mark: run.step }),
+        .Back => command.text = consim_sql(ConStatement { kind: .RollbackTo, mark: run.sessions[who].marks[0] }),
+        .Parent => {
+            command.text = "INSERT INTO sf_p VALUES ($parent, 0) ON CONFLICT DO NOTHING"
+            command.changed.any = true
+        },
+        .Child => {
+            let slot = 40 + cell
+            command.text = "INSERT INTO sf_c (slot, id, code, pid) VALUES ($slot, -$slot, $slot, $parent)"
+            command.changed = DrawnSqlWrites { any: true, child: true }
+        },
+        .Unique => {
+            let rival = drawn_sql_rival(run, who)
+            let slot: i64 = if rival is .Some(value) { 61 - value.slot } else { 30 + cell % 2 }
+            let code = if rival is .Some(value) { value.code } else { 100 + run.step.to_i64() }
+            command.text = "UPDATE sf_c SET code = $code WHERE slot = $slot"
+            command.changed = DrawnSqlWrites { any: true, child: true, unique: .Some(DrawnSqlUnique { slot, code }) }
+        },
+        .Cascade => {
+            let key: i64 = 1 + cell % 2
+            command.text = "DELETE FROM sf_p WHERE id = $key"
+            command.changed = DrawnSqlWrites { any: true, child: true }
+        },
+        .Deferred => {
+            let slot = 70 + who.to_i64() + 6 * (cell % 2)
+            let missing = 100 + parent
+            command.text = "INSERT INTO sf_c (slot, id, code, due) VALUES ($slot, -$slot, $slot, $missing)"
+            command.changed = DrawnSqlWrites { any: true, child: true, deferred: .Some(slot) }
+        },
+        .Repair => {
+            let slot = run.txns[index].writes.deferred ?? 0
+            command.text = "UPDATE sf_c SET due = NULL WHERE slot = $slot"
+            command.changed = DrawnSqlWrites { any: true, child: true }
+        },
+        .Nextval => command.text = SQLFAULT_NEXT.clone(),
+        .Identity => {
+            let slot = 50 + cell
+            command.text = "INSERT INTO sf_c (slot, code, pid) VALUES ($slot, $slot, 3) RETURNING id"
+            command.changed = DrawnSqlWrites { any: true, child: true }
+        },
+        .CreateIndex => command.text = "CREATE INDEX sf_drawn ON sf_c (id, code)",
+        .DropIndex => command.text = "DROP INDEX sf_drawn",
+        .AddForeignKey => command.text = "ALTER TABLE sf_c ADD CONSTRAINT sf_drawn_fk FOREIGN KEY (later) REFERENCES sf_p",
+        .DropForeignKey => command.text = "ALTER TABLE sf_c DROP CONSTRAINT sf_drawn_fk",
+        .Death => (),
+        .Survivor => {
+            command.text = "UPDATE sf_p SET note = note WHERE id = 3 RETURNING id"
+            command.changed.any = true
+        },
+    }
+    if drawn_sql_ddl(selected.action) { command.changed.any = true }
+    command
+}
+
+priv fn drawn_sql_send(
+    stage: ConStage, mut run: DrawnSqlRun, selected: DrawnSqlMove, index: u64,
+    command: DrawnSqlCommand, fault: DrawnSqlFault,
+    seen: std.sync.Shared<std.sync.Mutex<DrawnSqlStoreSeen>>,
+) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let who = selected.who
+    let server = run.sessions[who].server
+    stage.log.with_mutex { mut held => held.current = index }
+    let said = provide { storage.SimKvStore(stage.world, server) } {
+        provide { DrawnSqlStore(fault, seen) } {
+            provide { ConSimRecording(server, stage.log) } {
+                provide { SeqSimDatabases(server, stage.facts.share(), stage.holder) } {
+                    provide { ConSimSizes(.NoMistake) } { run.sql.clients[who].ask(command.text) }
+                }
+            }
+        }
+    }
+    run.sql.trace.push("client $who on server $server: ${command.text} -> $said")
+    said
+}
+
+priv fn drawn_sql_note_writes(mut writes: DrawnSqlWrites, action: DrawnSqlAction, changed: DrawnSqlWrites) {
+    if changed.any { writes.any = true }
+    if changed.child { writes.child = true }
+    if changed.unique.is_some() { writes.unique = changed.unique }
+    if changed.deferred.is_some() || action is .Repair { writes.deferred = changed.deferred }
+    if action is .Repair { writes.repaired = true }
+}
+
+priv fn drawn_sql_effect(mut run: DrawnSqlRun, selected: DrawnSqlMove, index: u64, said: str, command: DrawnSqlCommand)
+    -> bool
+{
+    let who = selected.who
+    let server = run.sessions[who].server
+    let action = selected.action
+    let answer = consim_answer(said)
+    let wanted = match action {
+        .Begin => "BEGIN",
+        .Commit => if run.sessions[who].failed { "ROLLBACK" } else { "COMMIT" },
+        .Rollback | .Back => "ROLLBACK",
+        .Savepoint => "SAVEPOINT",
+        .Parent | .Child | .Identity | .Deferred => "INSERT 0 1",
+        .Unique | .Repair | .Survivor => "UPDATE 1",
+        .Cascade => "DELETE 1",
+        .Nextval => "SELECT 1",
+        .CreateIndex => "CREATE INDEX",
+        .DropIndex => "DROP INDEX",
+        .AddForeignKey | .DropForeignKey => "ALTER TABLE",
+        .Death => "",
+    }
+    if answer.code != "" { return false }
+    if answer.tag != wanted {
+        let no_row = action is .Parent && answer.tag == "INSERT 0 0"
+            || action is .Cascade && answer.tag == "DELETE 0"
+            || (action is .Repair | .Unique) && answer.tag == "UPDATE 0"
+        if !no_row { run.sql.problems.push("wanted $wanted for ${command.text}, got $said") }
+        return false
+    }
+    match action {
+        .Begin => run.sessions[who].block = .Some(index),
+        .Savepoint => {
+            consim_note_savepoint(mut run.sessions[who], ConStatement { kind: .Savepoint, mark: run.step })
+            run.txns[index].saved = run.txns[index].writes
+        },
+        .Back => {
+            let mark = run.sessions[who].marks[0]
+            consim_note_savepoint(mut run.sessions[who], ConStatement { kind: .RollbackTo, mark })
+            run.txns[index].writes = run.txns[index].saved
+        },
+        .Nextval => sqlfault_numbers(mut run.sql, said, false, 1, server),
+        .Identity => sqlfault_numbers(mut run.sql, said, true, 1, server),
+        .Survivor => {
+            if seqsim_numbers(said) != [3] { run.sql.problems.push("survivor read: $said") }
+        },
+        .CreateIndex | .DropIndex | .AddForeignKey | .DropForeignKey => {
+            if action is .CreateIndex | .DropIndex { run.has_index = action is .CreateIndex }
+            else { run.has_foreign = action is .AddForeignKey }
+            for session in run.sessions {
+                if session.server == server { continue }
+                if session.block is .Some(other) && run.txns[other].writes.child {
+                    run.txns[other].schema_crossed = true
+                }
+            }
+        },
+        _ => (),
+    }
+    drawn_sql_note_writes(mut run.txns[index].writes, action, command.changed)
+    true
+}
+
+priv fn drawn_sql_allowed(action: DrawnSqlAction, code: str, cut: bool) -> bool {
+    match code {
+        "" | "40001" | "08007" => true,
+        "23505" => action is .Child | .Unique | .Deferred | .Identity,
+        "23503" => action is .Child | .Cascade | .Commit,
+        "58030" | "57014" => cut,
+        _ => false,
+    }
+}
+
+priv fn drawn_sql_death(stage: ConStage, mut run: DrawnSqlRun, who: u64)
+    needs { std.sys.Clock }
+    fails { catalog.Error, wire.Report }
+{
+    let server = run.sessions[who].server
+    let abandoned = consim_restart_server(stage, server)?
+    let ended = std.sys.Clock.now() - run.started
+    for at in 0..run.sessions.len() {
+        if run.sessions[at].server != server { continue }
+        if run.sessions[at].block is .Some(index) { run.txns[index].client.ended = ended }
+        run.sessions[at] = ConSession { server }
+        run.sql.clients[at] = select_client(stage.oids.database)?
+    }
+    run.sql.trace.push("server $server restarted and abandoned $abandoned open transactions")
+    if abandoned > 0 && !run.reached.contains(.Death) { run.reached.push(.Death) }
+}
+
+priv fn drawn_sql_inspect(stage: ConStage, mut run: DrawnSqlRun)
+    needs { parser_ffi.SqlParser, std.sys.Clock, types.Zones }
+    fails { catalog.Error, txn.Error }
+{
+    let inspection = provide { storage.SimKvStore(stage.world, stage.servers) } {
+        check_database("postgres", { => () })?
+    }
+    if inspection.checked != 2 || inspection.incomplete.is_some() {
+        run.sql.problems.push("incomplete data check: ${inspection.checked}, ${inspection.incomplete}")
+    }
+    for damage in inspection.damage { run.sql.problems.push(damage.clone()) }
+}
+
+priv fn drawn_sql_step(
+    mut tape: std.Tape, stage: ConStage, oids: SqlFaultOids, mut run: DrawnSqlRun, selected: DrawnSqlMove,
+    seen: std.sync.Shared<std.sync.Mutex<DrawnSqlStoreSeen>>,
+    track: bool = true,
+) needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption, types.Zones }
+    fails { catalog.Error, txn.Error, wire.Report }
+{
+    run.step += 1
+    let who = selected.who
+    let server = run.sessions[who].server
+    let action = selected.action
+    if action is .Death { return drawn_sql_death(stage, mut run, who)? }
+    let prior = run.sessions[who].block
+    let index = prior ?? run.txns.len()
+    if prior.is_none() {
+        let began = std.sys.Clock.now() - run.started
+        run.txns.push(DrawnSqlTransaction {
+            client: history.Transaction { session: who, began, ended: began, told: .RolledBack },
+        })
+    }
+    let command = drawn_sql_command(mut tape, run, selected, index)
+    let fault = drawn_sql_fault(mut tape, run, action, index)
+    let cuts_before = stage.world.with_mutex { mut world => world.counts().cut_messages }
+    let said = drawn_sql_send(stage, mut run, selected, index, command, fault, seen)
+    let observed = seen.with_mutex { mut got => std.mem.replace(mut got, DrawnSqlStoreSeen {}) }
+    let cut = stage.world.with_mutex { mut world => world.counts().cut_messages > cuts_before }
+    let ended = std.sys.Clock.now() - run.started
+    let answer = consim_answer(said)
+    let code = answer.code.clone()
+    if observed.fault != .NoFault && !run.faults.contains(observed.fault) { run.faults.push(observed.fault) }
+    if observed.marker.is_some() || run.txns[index].client.version.is_none() {
+        run.txns[index].client.version = observed.version
+    }
+    for trouble in observed.trouble {
+        if !run.txns[index].client.met.contains(trouble) { run.txns[index].client.met.push(trouble) }
+    }
+    if cut {
+        run.cut_hit = true
+        if !run.txns[index].client.met.contains(.StoreFailed) { run.txns[index].client.met.push(.StoreFailed) }
+    }
+    if !drawn_sql_allowed(action, code, cut || observed.trouble.contains(.StoreFailed)) {
+        run.sql.problems.push("unexpected SQL answer for ${command.text}: $said")
+    }
+    let achieved = drawn_sql_effect(mut run, selected, index, said, command)
+    let committed = code == "" && answer.tag == "COMMIT"
+    if track && achieved && !(action is .Survivor)
+        && (!(action is .Commit) || committed && observed.marker.is_some()) && !run.reached.contains(action) {
+        run.reached.push(action)
+    }
+    if action is .Commit && code == "23503" && answer.name == "sf_due" { run.deferred_refused = true }
+    if committed {
+        if run.txns[index].writes.repaired && run.txns[index].writes.deferred.is_none() { run.deferred_repaired = true }
+        if run.txns[index].writes.unique is .Some(winner) {
+            for session in run.sessions {
+                if session.server == server { continue }
+                if session.block is .Some(other) && run.txns[other].writes.unique is .Some(rival)
+                    && rival.slot != winner.slot && rival.code == winner.code {
+                    run.txns[other].unique_crossed = .Some(rival)
+                }
+            }
+        }
+    }
+    let unique = run.txns[index].writes.unique
+    if action is .Commit && unique.is_some() && run.txns[index].unique_crossed == unique {
+        let prefix = drawn_sql_unique_prefix(oids)
+        if committed || code == "40001" && observed.conflicts.any({ span => sqlfault_starts(span.begin, prefix) }) {
+            run.unique_duel = true
+        }
+        if committed { drawn_sql_inspect(stage, mut run)? }
+    }
+    let was_old_writer = run.txns[index].schema_crossed && run.txns[index].writes.child
+    if action is .Commit && was_old_writer {
+        if committed { run.sql.problems.push("old catalog writer committed on server $server") }
+        if code == "40001" && observed.conflicts.any({ span => consim_in_key_space(span.begin, 'v') }) {
+            run.schema_conflict = true
+        }
+    }
+    if code == "40001" && !observed.marker_unknown && !run.txns[index].client.met.contains(.SnapshotExpired) {
+        run.txns[index].refused = true
+    }
+    if observed.marker.is_some() {
+        run.txns[index].store_writes = observed.writes.clone()
+        run.txns[index].conflicts = observed.conflicts.clone()
+    }
+    let closes = code == "08007" || action is .Commit | .Rollback
+        || prior.is_none() && !(action is .Begin && achieved)
+    if closes {
+        run.txns[index].client.ended = ended
+        run.txns[index].client.told =
+            if code == "08007" { .Unknown }
+            else if code == "40001" && observed.marker_unknown { .NotCommitted }
+            else if code == "40001" { .Conflict }
+            else if code == "58030" || code == "57014" { .Failed }
+            else if code == "" && answer.tag != "ROLLBACK" { .Committed }
+            else { .RolledBack }
+        run.sessions[who] = ConSession { server }
+        if code == "08007" { run.sql.clients[who] = select_client(oids.database)? }
+    } else if !code.is_empty() {
+        run.sessions[who].failed = true
+    }
+}
+
+priv fn drawn_sql_witness(
+    run: DrawnSqlRun, loser: u64, landed: Vec<storage.SimLanding>, owners: Map<u64, u64>,
+) -> Option<(u64, str)> {
+    let .Some(since) = run.txns[loser].client.version else { return .None }
+    let until = run.txns[loser].client.ended
+    for one in landed {
+        if one.commit.version <= since || one.at_ns > until { continue }
+        let .Some(winner) = owners.get_cloned(one.transaction) else { continue }
+        if winner == loser { continue }
+        for read in run.txns[loser].conflicts {
+            for write in run.txns[winner].store_writes {
+                if !(std.bytes.cmp(read.begin, write.end) is .Less)
+                    || !(std.bytes.cmp(write.begin, read.end) is .Less) { continue }
+                let key = if std.bytes.cmp(read.begin, write.begin) is .Less {
+                    std.enc.hex_str(write.begin)
+                } else {
+                    std.enc.hex_str(read.begin)
+                }
+                return .Some((winner, key))
+            }
+        }
+    }
+    .None
+}
+
+priv fn drawn_sql_history(stage: ConStage, mut run: DrawnSqlRun) {
+    let sql_ids: Map<u64, u64> = Map.new()
+    let attempts = stage.log.with_mutex { mut held => held.sent.clone() }
+    for attempt in attempts {
+        run.txns[attempt.block].client.sent.push(attempt.transaction)
+        sql_ids.insert(attempt.transaction, attempt.block)
+    }
+    let landings: Vec<history.Landing> = []
+    let upkeep: Vec<u64> = []
+    let store_landings = consim_landings(stage)
+    for one in store_landings {
+        if !sql_ids.contains(one.transaction) { upkeep.push(one.transaction) }
+        landings.push(history.Landing { transaction: one.transaction, stamp: one.commit.stamp, at: one.at_ns })
+    }
+    let txns: Vec<history.Transaction> = []
+    for attempt in run.txns {
+        if attempt.client.told is .Committed && attempt.writes.any && attempt.client.sent.is_empty() {
+            run.sql.problems.push("client ${attempt.client.session} was told its write committed without a store send")
+        }
+        txns.push(attempt.client.clone())
+    }
+    for loser in 0..run.txns.len() {
+        if !run.txns[loser].refused { continue }
+        let .Some((winner, key)) = drawn_sql_witness(run, loser, store_landings, sql_ids) else {
+            run.sql.problems.push("40001 without an intervening overlapping commit for transaction $loser")
+            continue
+        }
+        txns[loser].steps.push(.Read { key: key.clone(), value: .None })
+        txns[winner].steps.push(.Write { key, value: .None })
+    }
+    let record = history.History { transactions: txns, landings, upkeep, data: [] }
+    let problems = history.check(record)
+    if !problems.is_empty() { run.sql.problems.push(history.text_of(problems)) }
+}
+
+priv fn drawn_sql_reach(mut reached: verify.ReachTracker, run: DrawnSqlRun) {
+    for action in DRAWN_SQL_ACTIONS { let _ = reached.sometimes("$action", run.reached.contains(action)) }
+    let _ = reached.sometimes(DRAWN_SQL_SCHEMA, run.schema_conflict)
+    let _ = reached.sometimes(DRAWN_SQL_DUEL, run.unique_duel)
+    let _ = reached.sometimes(DRAWN_SQL_DUE, run.deferred_refused)
+    let _ = reached.sometimes(DRAWN_SQL_REPAIRED, run.deferred_repaired)
+    let _ = reached.sometimes(DRAWN_SQL_CUT, run.cut_hit)
+    let _ = reached.sometimes(DRAWN_SQL_DONE, run.faults.contains(.Done))
+    let _ = reached.sometimes(DRAWN_SQL_LOST, run.faults.contains(.Lost))
+}
+
+priv fn drawn_sql_prepare(prepared: PreparedDatabase) -> SqlFaultOids
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    let oids = sqlfault_prepare(prepared)?
+    provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(5_611) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()) } {
+            let client = select_client(oids.database)?
+            expect_talk(mut client, [
+                ("INSERT INTO sf_c (slot, id, code, pid) VALUES (30, -30, 30, 3), (31, -31, 31, 3)", "INSERT 0 2 | idle"),
+            ])
+        }
+    }
+    oids
+}
+
+priv fn drawn_sql_run(mut tape: std.Tape, prepared: PreparedDatabase, oids: SqlFaultOids) -> DrawnSqlRun
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, types.Zones }
+    fails { catalog.Error, txn.Error, wire.Report }
+{
+    std.tasks.fiber_seed(tape.draw<u64>())
+    let started = std.sys.Clock.now()
+    let cut_server = tape.pick(DRAWN_SQL_NODES)
+    let cut_step = 5 + tape.pick(27)
+    let cut_from = (250 + tape.pick(151)) * MILLISECOND
+    let cut_until = cut_from + (65 + tape.pick(36)) * MILLISECOND
+    let plan = storage.SimPlan { faults: [
+        .Cut { server: cut_server, direction: .Answers, from_ns: cut_from, for_ns: cut_until - cut_from },
+    ] }
+    let con = ConOids { database: oids.database, kid: oids.child, ward: 0, node: 0, chk: 0, keys: .NotDeferrable }
+    let stage = consim_stage(prepared, con, .NoMistake, plan, DRAWN_SQL_NODES)?
+    defer consim_release(move stage)
+    let base = consim_start(stage, DRAWN_SQL_NODES * 2, false)?
+    let ConRun { clients, sessions, .. } = move base
+    let run = DrawnSqlRun { sql: SqlFaultRun { clients: move clients }, sessions: move sessions, started }
+    let observed = std.sync.Shared.new_mutex<DrawnSqlStoreSeen>(DrawnSqlStoreSeen {})
+    defer std.sync.Shared.release_mutex(move observed)
+    provide { ClusterRandom(5_612) } {
+        let steps = 43 + tape.pick(6)
+        for step in 0..steps {
+            if step == cut_step {
+                let elapsed = std.sys.Clock.now() - started
+                if elapsed < cut_from { std.sys.Clock.sleep(std.time.Duration { ns: (cut_from - elapsed).to_i64() }) }
+                run.sql.trace.push("cut answers on server $cut_server at step $step")
+            }
+            let chosen = drawn_sql_pick(mut tape, run)
+            drawn_sql_step(mut tape, stage, oids, mut run, chosen, observed)?
+        }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed < cut_until { std.sys.Clock.sleep(std.time.Duration { ns: (cut_until - elapsed).to_i64() }) }
+        for who in 0..run.sessions.len() {
+            if run.sessions[who].block.is_none() { continue }
+            let rollback = DrawnSqlMove { who, action: .Rollback, weight: 0 }
+            drawn_sql_step(mut tape, stage, oids, mut run, rollback, observed, false)?
+        }
+        for who in 0..stage.servers {
+            let survivor = DrawnSqlMove { who, action: .Survivor, weight: 0 }
+            drawn_sql_step(mut tape, stage, oids, mut run, survivor, observed, false)?
+        }
+    }
+    let counts = stage.world.with_mutex { mut world => world.counts() }
+    if counts.cut_messages > 0 { run.cut_hit = true }
+    if counts.unknown_but_done > 0 && !run.faults.contains(.Done) { run.faults.push(.Done) }
+    if counts.unknown_and_lost > 0 && !run.faults.contains(.Lost) { run.faults.push(.Lost) }
+    let open = stage.holder.with_mutex { mut set =>
+        let count: u64 = 0
+        for transactions in set.transactions { count += transactions.count() }
+        count
+    }
+    if open != 0 { run.sql.problems.push("$open transactions remained open after recovery") }
+    drawn_sql_history(stage, mut run)
+    drawn_sql_inspect(stage, mut run)?
+    let sequence = sqlfault_number_problems(run.sql.sequence, "sequence")
+    let identities = sqlfault_number_problems(run.sql.identities, "identity")
+    run.sql.problems.append_move(move sequence)
+    run.sql.problems.append_move(move identities)
+    run
+}
+
+priv fn drawn_sql_campaign()
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, types.Zones, std.test.Asserts }
+    fails { catalog.Error, types.Damaged, wire.Report }
+{
+    let reached = verify.ReachTracker.new()
+    for action in DRAWN_SQL_ACTIONS { reached.expect(.Sometimes, "$action") }
+    for goal in [DRAWN_SQL_SCHEMA, DRAWN_SQL_DUEL, DRAWN_SQL_DUE, DRAWN_SQL_REPAIRED, DRAWN_SQL_CUT, DRAWN_SQL_DONE, DRAWN_SQL_LOST] {
+        reached.expect(.Sometimes, goal)
+    }
+    let prepared = prepared_database(writing_boot())?
+    defer release_prepared(move prepared)
+    let oids = drawn_sql_prepare(prepared)?
+    verify.property(seed: DRAWN_SQL_SEED, trials: DRAWN_SQL_TRIALS) { mut tape =>
+        let ran: Option<DrawnSqlRun> = try drawn_sql_run(mut tape, prepared, oids)
+        let .Some(run) = ran else {
+            tape.show("setup failure", "the drawn SQL schedule could not run")
+            return false
+        }
+        drawn_sql_reach(mut reached, run)
+        if run.sql.problems.is_empty() { return true }
+        tape.show("problems", run.sql.problems)
+        tape.show("calls", run.sql.trace)
+        false
+    }
+    reached.assert_all()
+}
+
+@tag("simulation")
+test "drawn SQL schedules reach transaction and schema actions" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        drawn_sql_campaign()?
+    }
+}
