@@ -870,7 +870,8 @@ unless both agree at every exchange before it runs Tenax. Two servers number the
 so these numbers get names in the order in which they appear in the types of messages and in the rows of columns of type
 `oid`. Each number has one name and each name one number. A recording also writes the name only where a later statement reads
 nothing but tables of `pg_catalog`, has no `WITH` and no subquery or function in `FROM`, and compares one of their `oid` columns with the number by `=`, `<>` or
-`IN`; everywhere else the number stays as the application sent it. A failed statement can therefore make a later one fail too,
+`IN`; everywhere else the number stays as the application sent it, so a statement that looks for an object in another way, for
+example with `'16387'::regclass`, in a `WITH` or beside a table of the application, can fail for that reason alone. A failed statement can therefore make a later one fail too,
 but a number that already stands for another object never passes. If the replayed server has not sent the object yet, the
 statement counts as failed. Only these names and the order of consecutive `DataRow`s are ignored, and the order only for a
 statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`, or `INSERT`, `UPDATE`, `DELETE` or
