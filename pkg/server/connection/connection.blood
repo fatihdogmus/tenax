@@ -18,6 +18,7 @@ pub struct ConnectionStart {
     pub settings: Vec<(str, str)>
     pub sizes: Sizes
     pub client: u64 = 0
+    pub measures_phases: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -106,6 +107,7 @@ struct Served {
     lock_wait: LockWaiting
     lock_waits: u64
     timed_wait: u64
+    phase: PhaseExchange
 }
 
 pub struct Connection {
@@ -130,10 +132,11 @@ pub struct Connection {
     priv has_temporary: bool
     priv client: u64
     priv left_locks: Vec<txn.LeftLock>
+    priv phase_delivery: PhaseDelivery
 }
 
 pub fn Connection.new(move start: ConnectionStart) -> Connection {
-    let ConnectionStart { login, process, secret, server_version, settings: own_settings, sizes, client } = move start
+    let ConnectionStart { login, process, secret, server_version, settings: own_settings, sizes, client, measures_phases } = move start
     Connection {
         process,
         secret,
@@ -156,6 +159,7 @@ pub fn Connection.new(move start: ConnectionStart) -> Connection {
         has_temporary: false,
         client,
         left_locks: [],
+        phase_delivery: new_phase_delivery(measures_phases),
     }
 }
 
@@ -176,6 +180,83 @@ pub fn Connection.has_temporary(c: Connection) -> bool { c.has_temporary }
 
 pub fn Connection.push(mut c: Connection, bytes: [u8]) {
     if !c.is_closed { c.reader.push(bytes) }
+}
+
+fn Connection.measures_phases(c: Connection) -> bool { c.phase_delivery.enabled }
+
+fn Connection.phase_read(mut c: Connection, at: u64, clocks: u64) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    read_exchange(mut served.phase, at, clocks)
+    c.served = .Some(served)
+}
+
+fn Connection.phase_time(mut c: Connection, now: u64) {
+    if !c.measures_phases() { return }
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    served.phase.now = std.num.max(served.phase.now, now)
+    c.served = .Some(served)
+}
+
+fn Connection.phase_park(mut c: Connection, wait: PhaseWait, now: u64) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    park_exchange(mut served.phase, wait, now)
+    c.served = .Some(served)
+}
+
+fn Connection.phase_resume(mut c: Connection, now: u64) {
+    let .Some(served) = std.mem.take(mut c.served) else { return }
+    let at = std.num.max(served.phase.now, now)
+    served.phase.now = at
+    resume_exchange(mut served.phase, at)
+    c.served = .Some(served)
+}
+
+fn Connection.phase_output(c: Connection) -> u64 { c.phase_delivery.offset }
+
+fn Connection.phase_is_retrying(c: Connection) -> bool {
+    c.measures_phases() && c.served is .Some(served) && served.retry_wait is .Waiting
+}
+
+fn Connection.phase_written(mut c: Connection, through: u64) needs { AnswerSocket } {
+    let fallback = if c.served is .Some(served) { served.phase.now } else { 0 }
+    note_worker_write(mut c.phase_delivery, through, fallback)
+}
+
+fn Connection.phase_transfer(mut c: Connection, mut to: PhaseDelivery, mut totals: PhaseTotals, lost: bool) {
+    transfer_phase_tickets(mut c.phase_delivery, mut to, mut totals, lost)
+}
+
+fn Connection.next_watched(mut c: Connection) -> Step needs { Databases, Directory, types.Zones, Sockets } {
+    if !c.measures_phases() || c.served.is_none() || !c.outbox.ready().is_empty() || c.reader.unread() == 0 { return c.next() }
+    let .Some(began) = Sockets.phase_now() else { return c.next() }
+    c.phase_time(began)
+    let tickets = c.phase_delivery.tickets.len()
+    let step = c.next()
+    let ended = Sockets.phase_now() ?? began
+    if c.phase_delivery.tickets.len() > tickets {
+        let accounted_from = std.num.max(began, c.phase_delivery.tickets[tickets].began)
+        c.phase_delivery.tickets[tickets].ready_at = ended
+        c.phase_delivery.tickets[tickets].sample.compute += std.u64.saturating_sub(ended, accounted_from)
+        c.phase_delivery.tickets[tickets].sample.clocks += 2
+    } else {
+        let .Some(served) = std.mem.take(mut c.served) else { return step }
+        let known = std.mem.take(mut served.phase.exchange)
+        match move known {
+            .Some(active) => {
+                active.sample.clocks += 2
+                let is_waiting = served.phase.waiting is .Some((.Client, since)) && since < began
+                if !is_waiting {
+                    active.sample.compute += std.u64.saturating_sub(ended, std.num.max(began, active.began))
+                    if served.phase.waiting is .Some((.Client, _)) { served.phase.waiting = .Some((.Client, ended)) }
+                }
+                served.phase.exchange = .Some(move active)
+            },
+            .None => { served.phase.read_clocks += 2 },
+        }
+        served.phase.now = std.num.max(served.phase.now, ended)
+        c.served = .Some(served)
+    }
+    step
 }
 
 pub fn Connection.next(mut c: Connection) -> Step needs { Databases, Directory, types.Zones } {
@@ -199,7 +280,18 @@ pub fn Connection.run(mut c: Connection)
 {
     let .Some(served) = std.mem.take(mut c.served) else { return }
     served.backend.give_room(std.u64.saturating_sub(c.room, c.outbox.unsent()))
-    served.run(mut c.outbox)
+    if served.phase.exchange.is_some() {
+        let began = std.num.max(served.phase.now, Interruption.phase_now())
+        let before = served.backend.phase_work
+        let store_before = Interruption.phase_work()
+        served.run(mut c.outbox)
+        let ended = std.num.max(began, Interruption.phase_now())
+        let after = served.backend.phase_work
+        let store_after = Interruption.phase_work()
+        charge_exchange_work(mut served.phase, began, ended, before, after, store_before, store_after)
+    } else {
+        served.run(mut c.outbox)
+    }
     c.keep(served)
 }
 
@@ -289,6 +381,7 @@ pub fn Connection.end_lock_wait(mut c: Connection, move end: txn.LockWaitEnd) ne
 
 pub fn Connection.tell_time(mut c: Connection, now: u64) needs { Databases } {
     let .Some(served) = std.mem.take(mut c.served) else { return }
+    if served.phase.enabled { served.phase.now = std.num.max(served.phase.now, now) }
     served.tell_time(now, mut c.outbox)
     c.keep(served)
 }
@@ -339,6 +432,18 @@ priv fn Connection.has_left_locks(c: Connection) -> bool {
 priv fn Connection.take_ready(mut c: Connection) -> Vec<u8> {
     let bytes: Vec<u8> = c.outbox.ready().to_vec()
     c.outbox.sent(bytes.len())
+    if c.measures_phases() {
+        c.phase_delivery.offset += bytes.len()
+        let .Some(served) = std.mem.take(mut c.served) else { return bytes }
+        served.phase.output_taken = c.phase_delivery.offset
+        if served.phase.exchange is .Some(active) && active.ready is .Some(offset) && offset <= c.phase_delivery.offset {
+            let ended = std.mem.take(mut served.phase.exchange)
+            if move ended is .Some(active) {
+                mark_phase_ticket(mut c.phase_delivery, seal_phase_ticket(move active, offset))
+            }
+        }
+        c.served = .Some(served)
+    }
     bytes
 }
 
@@ -349,6 +454,17 @@ priv fn Connection.keep(mut c: Connection, move served: Served) needs { Database
     c.left_locks.append_move(served.backend.take_owed_locks())
     if served.is_closed {
         if !served.backend.has_left_locks() {
+            if c.measures_phases() {
+                c.phase_delivery.fatal += served.phase.fatal
+                let exchange = std.mem.take(mut served.phase.exchange)
+                if move exchange is .Some(active) {
+                    if !c.is_lost && active.ready is .Some(offset) {
+                        mark_phase_ticket(mut c.phase_delivery, seal_phase_ticket(move active, offset))
+                    } else {
+                        c.phase_delivery.lost += 1
+                    }
+                }
+            }
             served.backend.end_memory()
             c.is_closed = true
             return
@@ -528,7 +644,9 @@ priv fn Connection.finish_open(
         lock_wait: .Nothing,
         lock_waits: 0,
         timed_wait: 0,
+        phase: PhaseExchange { enabled: c.measures_phases(), output_taken: c.phase_output() },
     }
+    served.backend.measures_phases = c.measures_phases()
     served.begin_cycle()
     served.await_message()
     c.served = .Some(served)
@@ -594,7 +712,15 @@ priv fn Served.advance(
             .Message(message)
         },
         .Err(error) => .BadMessage(error),
-        .Ok(.None) => return .Some(.Receive),
+        .Ok(.None) => {
+            let now = s.phase.now
+            park_exchange(mut s.phase, .Client, now)
+            return .Some(.Receive)
+        },
+    }
+    if s.phase.enabled {
+        let opens = !(event is .Message(.Terminate) | .Message(.CopyData(_)) | .Message(.CopyDone) | .Message(.CopyFail(_)))
+        receive_exchange(mut s.phase, opens)
     }
     s.has_read_message = true
     s.clocks.idle = .Stopped
@@ -647,8 +773,17 @@ priv fn Served.run(mut s: Served, mut outbox: wire.Outbox)
     if work is .Commit { .. } && s.tries == 1 && s.backend.retries_once() && s.repeats(outbox) {
         return s.repeat(mut outbox)
     }
+    if s.phase.first_piece && work is .Commit { .. } && !s.phase.awaiting_statement && !s.phase.implicit_commit {
+        count_exchange_statement(mut s.phase, .Commit)
+        s.phase.awaiting_statement = true
+    }
     let assignments = s.backend.transaction_timeout_assignments()
     let answer = s.backend.run(work, s.session.status() is .InTransaction)
+    if s.phase.first_piece && (work is .RunParsed { .. } | .RunPortal { .. } | .CallFunction { .. }) {
+        count_exchange_statement(mut s.phase, if work is .CallFunction { .. } { .Utility } else { s.backend.phase_kind })
+        s.phase.awaiting_statement = true
+    }
+    s.phase.first_piece = false
     if Interruption.is_abandoned() {
         s.work = .Some(work)
         return
@@ -719,6 +854,9 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
     let has_statement = s.session.has_statement()
     let is_message = event is .Message(_)
     let has_committed = event is .Committed
+    if s.phase.enabled && is_message {
+        s.phase.implicit_commit = event is .Message(.Sync) | .Message(.FunctionCall { .. })
+    }
     let ended_answer = false
     if event is .ConnectionLost && has_statement {
         if s.work is .Some(work) { s.backend.watch_for(work) }
@@ -758,7 +896,9 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
                     has_statement = has_statement && !is_end
                 }
                 if stops_the_clock(message) { s.clocks.statement = .Stopped }
-                if !say(mut outbox, message) { is_said = false }
+                let said = say(mut outbox, message)
+                if !said { is_said = false }
+                if said && s.phase.enabled { s.phase_answer(message, outbox) }
                 if outbox.may_repeat() && outbox.unsent() - outbox.ready().len() > s.cycle.held_back {
                     outbox.flush()
                 }
@@ -772,9 +912,18 @@ priv fn Served.feed(mut s: Served, move event: wire.Event, mut outbox: wire.Outb
                 s.backend.roll_back(chain)
                 if chain { s.time_transaction() }
             },
-            .Savepoint => s.backend.savepoint(),
-            .RollbackTo { savepoint } => s.backend.roll_back_to(savepoint),
-            .Release { savepoint } => s.backend.release(savepoint),
+            .Savepoint => {
+                s.backend.savepoint()
+                s.phase_control()
+            },
+            .RollbackTo { savepoint } => {
+                s.backend.roll_back_to(savepoint)
+                s.phase_control()
+            },
+            .Release { savepoint } => {
+                s.backend.release(savepoint)
+                s.phase_control()
+            },
             .ForgetStatement(number) => s.backend.forget_statement(number),
             .ForgetPortal(number) => s.backend.forget_portal(number),
             .Close => { s.is_closed = true },
@@ -793,6 +942,38 @@ priv fn Served.count(mut s: Served, message: wire.ServerMessage) -> bool {
     }
     s.end_statement(sqlstate)
     true
+}
+
+priv fn Served.phase_answer(mut s: Served, message: wire.ServerMessage, outbox: wire.Outbox) {
+    match message {
+        .ReadyForQuery(_) => {
+            let offset = s.phase.output_taken + outbox.unsent()
+            ready_exchange(mut s.phase, offset)
+        },
+        .ErrorResponse(report) => {
+            fail_exchange(mut s.phase, report)
+            s.phase.awaiting_statement = false
+        },
+        .CommandComplete(tag) => {
+            if !s.phase.awaiting_statement {
+                match tag {
+                    "COMMIT" => count_exchange_statement(mut s.phase, .Commit),
+                    "ROLLBACK" => count_exchange_statement(mut s.phase, .Rollback),
+                    "SAVEPOINT" | "RELEASE" => count_exchange_statement(mut s.phase, .Utility),
+                    _ => (),
+                }
+            }
+            s.phase.awaiting_statement = false
+        },
+        .PortalSuspended | .FunctionCallResponse(_) | .EmptyQueryResponse => { s.phase.awaiting_statement = false },
+        _ => (),
+    }
+}
+
+priv fn Served.phase_control(mut s: Served) {
+    if !s.phase.enabled { return }
+    count_exchange_statement(mut s.phase, .Utility)
+    s.phase.awaiting_statement = true
 }
 
 priv fn Served.end_statement(mut s: Served, sqlstate: str) {
@@ -815,6 +996,7 @@ priv fn Served.start(mut s: Served, move work: wire.Work) {
     } else if !s.backend.is_in_transaction() {
         s.time_transaction()
     }
+    if s.phase.enabled { s.phase.first_piece = true }
     s.work = .Some(work)
 }
 
