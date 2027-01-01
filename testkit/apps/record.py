@@ -396,6 +396,19 @@ def _verify_gitea(base_url, request, *, owner, password, repo, branch, path, cre
             raise RuntimeError(f"{what} did not survive Gitea restart")
 
 
+def _save_recording(out_path, wire_path, work_dir):
+    wire = Path(wire_path).read_bytes()
+    for value in (socket.gethostname(), str(Path.home())):
+        encoded = value.encode("utf-8")
+        if value and (encoded in wire or encoded.hex().encode("utf-8") in wire):
+            raise RuntimeError(
+                "Recording contains the host name or home directory of this computer"
+            )
+    target = Path(work_dir) / "output.wire.gz"
+    target.write_bytes(gzip.compress(wire, mtime=0))
+    os.replace(target, out_path)
+
+
 def record_gitea(out_path, *, request=None, exercise=None):
     request = request or http_request
     exercise = exercise or exercise_gitea
@@ -429,10 +442,7 @@ def record_gitea(out_path, *, request=None, exercise=None):
                         path=FILE_PATH,
                         created=created,
                     )
-            wire = wire_path.read_bytes()
-        target = work_dir / "output.wire.gz"
-        target.write_bytes(gzip.compress(wire, mtime=0))
-        os.replace(target, out_path)
+        _save_recording(out_path, wire_path, work_dir)
 
 
 def main(argv=None):
@@ -440,6 +450,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("gitea").add_argument("--out", required=True)
     commands.add_parser("keycloak").add_argument("--out", required=True)
+    commands.add_parser("temporal").add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "gitea":
@@ -448,6 +459,10 @@ def main(argv=None):
             import keycloak
 
             keycloak.record_keycloak(args.out)
+        elif args.command == "temporal":
+            import temporal
+
+            temporal.record_temporal(args.out)
         return 0
     except Exception as error:
         sys.stderr.write(f"{error}\n")
