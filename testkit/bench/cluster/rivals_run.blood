@@ -100,12 +100,32 @@ priv fn rivals_psql_query(load_container: str, db: RivalsDatabase, sql: str, sec
     needs { std.sys.Process }
     fails { BadSuite }
 {
-    let args: Vec<str> = [
-        "exec", load_container.clone(), "psql", "--host", "address", "--port", "5432",
+    let envs: Vec<str> = []
+    rivals_psql_query_env(load_container, db, envs, sql, seconds)?
+}
+
+priv fn rivals_psql_query_env(
+    load_container: str,
+    db: RivalsDatabase,
+    envs: Vec<str>,
+    sql: str,
+    seconds: u64,
+) -> str
+    needs { std.sys.Process }
+    fails { BadSuite }
+{
+    let args: Vec<str> = ["exec"]
+    for env in envs {
+        args.push("--env")
+        args.push(env.clone())
+    }
+    args.push(load_container.clone())
+    args.append_cloned([
+        "psql", "--host", "address", "--port", "5432",
         "--username", rivals_db_user(db), "--dbname", rivals_db_database(db),
         "--no-align", "--tuples-only", "--field-separator", "|", "--set", "ON_ERROR_STOP=1",
         "--command", sql.clone(),
-    ]
+    ])
     rivals_run_docker(rivals_docker_with_timeout(args, seconds))?
 }
 
@@ -121,7 +141,12 @@ priv fn rivals_psql_file(load_container: str, db: RivalsDatabase, remote_path: s
     let _ = rivals_run_docker(rivals_docker_with_timeout(args, seconds))?
 }
 
-priv fn rivals_retry_until(label: str, seconds: u64, arguments: Vec<str>)
+priv fn rivals_until_clean(
+    label: str,
+    seconds: u64,
+    arguments: Vec<str>,
+    clean: |str| -> Option<str>,
+)
     needs { std.sys.Clock, std.sys.Process }
     fails { BadSuite }
 {
@@ -129,13 +154,42 @@ priv fn rivals_retry_until(label: str, seconds: u64, arguments: Vec<str>)
     let last_problem = "did not run"
     while true {
         let answer = run_docker(docker_command(arguments))
-        if answer.problem is .None { return }
-        if answer.problem is .Some(problem) { last_problem = problem.clone() }
+        if answer.problem is .Some(problem) {
+            last_problem = problem.clone()
+        } else if clean(answer.out) is .Some(problem) {
+            last_problem = problem.clone()
+        } else {
+            return
+        }
         if std.sys.Clock.now() >= deadline {
             fail BadSuite { reason: "$label did not succeed within $seconds s: $last_problem" }
         }
         std.sys.Clock.sleep(std.time.millis(RIVALS_POLL_MS))
     }
+}
+
+priv fn rivals_retry_until(label: str, seconds: u64, arguments: Vec<str>)
+    needs { std.sys.Clock, std.sys.Process }
+    fails { BadSuite }
+{
+    rivals_until_clean(label, seconds, arguments, { _ => .None })?
+}
+
+priv fn rivals_wait_storage(project: str, db: RivalsDatabase, only: RivalsOnly)
+    needs { std.sys.Clock, std.sys.Process }
+    fails { BadSuite }
+{
+    let wanted = rivals_db_nodes(db, only)
+    let arguments: Vec<str> = [
+        "exec", rivals_container(project, "fdb-1"), "fdbcli", "-C", "/var/fdb/fdb.cluster",
+        "--timeout", "20", "--no-status", "--exec", "status json",
+    ]
+    rivals_until_clean(
+        "FoundationDB storage on $wanted machines",
+        RIVALS_INIT_SECONDS,
+        arguments,
+        { output => rivals_storage_trouble(output, wanted) },
+    )?
 }
 
 priv fn rivals_wait_ready(project: str, db: RivalsDatabase, only: RivalsOnly)
@@ -193,6 +247,8 @@ priv fn rivals_init_cluster(project: str, db: RivalsDatabase, only: RivalsOnly, 
                 "exec", rivals_container(project, "fdb-1"), "fdbcli", "-C", "/var/fdb/fdb.cluster",
                 "--exec", "configure new triple $engine",
             ])?
+            rivals_wait_storage(project, db, only)?
+            result.checks.push("FoundationDB's status confirmed triple redundancy and storage on ${rivals_db_nodes(db, only)} machines")
         },
         .Cockroach => {
             say("  Initialising CockroachDB cluster")?
@@ -498,6 +554,62 @@ priv fn rivals_run_tpcb(project: str, db: RivalsDatabase, plan: RivalsPlan, mut 
     result.checks.push("TPC-B-like: $check_count checks held after loading and after every round, with $confirmed confirmed transactions, and each check noticed a planted mistake")
 }
 
+priv fn rivals_run_scan(project: str, db: RivalsDatabase, plan: RivalsPlan, mut result: RivalsDatabaseResult)
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadSuite }
+{
+    let load = rivals_container(project, "load")
+    result.isolation = rivals_scan_isolation_text(db)
+    for level in rivals_scan_isolation_levels(db) {
+        let isolation = if level.is_empty() { rivals_db_isolation(db) } else { rivals_scan_level_label(level) }
+        let suffix = if level.is_empty() { "" } else { " at $isolation" }
+        if rivals_scan_level_env(level) is .Some(options) {
+            let shown = rivals_psql_query_env(load, db, [options], "SHOW transaction_isolation", DOCKER_SECONDS)?.trim().clone()
+            if shown != level {
+                fail BadSuite { reason: "PostgreSQL reports transaction_isolation $shown for $level, expected $level" }
+            }
+        }
+        say("  Scan and write$suffix: loading ${plan.rows} rows into ${rivals_db_label(db)}")?
+        let load_cmd = rivals_docker_with_timeout([
+            "exec",
+            "--env", "PGHOST=address",
+            "--env", "PGUSER=${rivals_db_user(db)}",
+            "--env", "PGDATABASE=${rivals_db_database(db)}",
+            load.clone(), "bash", "/bench/load_scan.sh", "${plan.rows}",
+        ], RIVALS_LOAD_SECONDS)
+        let _ = rivals_run_docker(load_cmd)?
+        if db is .Postgres {
+            let _ = rivals_psql_query(load, db, "VACUUM ANALYZE", RIVALS_LOAD_SECONDS)?
+        }
+
+        let scans_confirmed: u64 = 0
+        let updates_confirmed: u64 = 0
+        rivals_run_checks(load, db, rivals_scan_checks(plan.rows, scans_confirmed, updates_confirmed))?
+        let item = RivalsScanLevel { isolation: isolation.clone() }
+        for round in 0..plan.rounds {
+            say("  Scan and write$suffix, round ${round + 1} of ${plan.rounds}")?
+            let label = "Scan and write"
+            let before = rivals_open_window(project, db, plan.only)
+            let args = rivals_scan_pgbench_exec_args(load, db, plan.rows, plan.clients, plan.seconds, level)
+            let pgbench_out = rivals_run_docker(rivals_docker_with_timeout(args, plan.seconds + 600))?
+            rivals_close_window(project, db, plan.only, label, move before, mut result)
+            let log_out = rivals_run_docker(rivals_docker_with_timeout(["exec", load.clone(), "bash", "/bench/read_log.sh", "/tmp/scan"], 600))?
+            let scan_round = rivals_build_scan_round(pgbench_out, log_out, plan.seconds)?
+            scans_confirmed += scan_round.scans.confirmed
+            updates_confirmed += scan_round.updates.confirmed
+            say(
+                "    scans: ${scan_round.scans.confirmed} confirmed, ${scan_round.scans.given_up} given up; updates: ${scan_round.updates.confirmed} confirmed, ${scan_round.updates.given_up} given up",
+            )?
+            item.rounds.push(scan_round)
+            rivals_run_checks(load, db, rivals_scan_checks(plan.rows, scans_confirmed, updates_confirmed))?
+        }
+        let checked = rivals_scan_checks(plan.rows, scans_confirmed, updates_confirmed)
+        let check_count = checked.len()
+        result.checks.push("Scan and write$suffix: $check_count checks held after loading and after every round, with $scans_confirmed confirmed scans and $updates_confirmed confirmed updates, and each check noticed a planted mistake")
+        result.scan.push(item)
+    }
+}
+
 priv fn rivals_collect_tool_versions(
     project: str,
     with_ycsb: bool,
@@ -566,6 +678,9 @@ priv fn rivals_measure_database(
         if rivals_wants_tpcb(plan.only) {
             rivals_run_tpcb(project, db, plan, mut result)?
         }
+        if rivals_wants_scan(plan.only) {
+            rivals_run_scan(project, db, plan, mut result)?
+        }
         .None
     } catch {
         BadSuite { reason } => .Some(reason),
@@ -592,7 +707,9 @@ priv fn rivals_facts_node4(cpus: RivalsCpuSets) -> str {
 }
 
 priv fn rivals_workload_sizes(plan: RivalsPlan) -> str {
-    if plan.only is .Tpcb {
+    if plan.only is .Scan {
+        "scan and write rows=${plan.rows}, rounds=${plan.rounds}, seconds=${plan.seconds}, clients=${plan.clients}"
+    } else if plan.only is .Tpcb {
         "TPC-B-like scale=$RIVALS_TPCB_SCALE, rounds=${plan.rounds}, seconds=${plan.seconds}, clients=${plan.clients}"
     } else {
         "KV/YCSB rows=${plan.rows}, statement rows=${plan.statement_rows}, rounds=${plan.rounds}, seconds=${plan.seconds}, clients=${plan.clients}"
