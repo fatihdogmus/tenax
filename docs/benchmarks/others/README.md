@@ -21,7 +21,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 | Option | What it does |
 |---|---|
 | `--database NAME` | Only this database: `tenax-rocksdb`, `tenax-redwood`, `cockroach`, `yugabyte`, `yugabyte-range` or `postgres`. Can be given several times |
-| `--only kv` | Only this work: `kv`, `ycsb`, `statements`, `tpcb` (only Tenax, four nodes), `scan` (Tenax and PostgreSQL, four Tenax nodes) or `sysbench` (four Tenax nodes by default; `--database` also takes the others) |
+| `--only kv` | Only this work: `kv`, `ycsb`, `statements`, `tpcb` (only Tenax, four nodes), `scan` (Tenax and PostgreSQL, four Tenax nodes), `sysbench` (four Tenax nodes by default; `--database` also takes the others) or `tpcc` (four Tenax nodes by default; `--database` also takes the others) |
 | `--small` | Little data and short rounds on a machine of any size, to see that everything works. Saves nothing |
 | `--draft` | Also with uncommitted changes, on a busy machine or with other sizes (`--rows`, `--rounds`, `--seconds`, `--clients`). Saves nothing |
 
@@ -81,6 +81,37 @@ The command checks the data after loading and after every workload. It also plan
 * For `oltp_delete`, sysbench's `write` counter counts the deletes that found a row and `other` those that found none. `write + other = transactions`, and the two tables together lose exactly `write` rows.
 
 In each run sysbench uses the default isolation level of each database: Tenax is strictly serializable (`TRANSACTION_SERIALIZABLE`), CockroachDB is serializable (`TRANSACTION_SERIALIZABLE`), and YugabyteDB and PostgreSQL run at `READ COMMITTED` (`TRANSACTION_READ_COMMITTED`). `raw_output` keeps what sysbench printed for each round.
+
+## TPC-C derived
+
+`--only tpcc` runs BenchBase's workload derived from TPC-C, unmodified: derived from TPC-C, unaudited, without keying and thinking times: a contention test, not comparable with published TPC results. It creates BenchBase's own TPC-C tables with all ten foreign keys and loads them; the short form has 1 warehouse, and the full form 10, with the terminals equal to `--clients`, the seconds of `--seconds`, and the plan's rounds, all on one load.
+
+```sh
+testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only tpcc
+```
+
+With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
+
+For every database BenchBase uses the type `POSTGRES` with its own tables, and every database runs at `TRANSACTION_SERIALIZABLE`. BenchBase rolls back 1% of NewOrder transactions on purpose.
+
+The command checks the twelve consistency conditions of TPC-C, in SQL, after loading and after every round:
+
+1. Every warehouse's `w_ytd` equals the sum of its districts' `d_ytd`.
+2. Every district's `d_next_o_id - 1` equals its greatest `o_id` and, when it has new orders, its greatest `no_o_id`.
+3. Every district's `new_order` has no gap in `no_o_id`.
+4. In every district, the sum of `o_ol_cnt` equals the number of `order_line` rows.
+5. An order has `o_carrier_id` null exactly when `new_order` has a row for it.
+6. Every order's `o_ol_cnt` equals the number of its `order_line` rows.
+7. An order's `ol_delivery_d` is null exactly when its `o_carrier_id` is null.
+8. Every warehouse's `w_ytd` equals the sum of its `history.h_amount`.
+9. Every district's `d_ytd` equals the sum of its `history.h_amount`.
+10. Every customer's `c_balance` equals the delivered `order_line.ol_amount` of its orders minus its `history.h_amount`.
+11. In every district, orders minus new orders minus 2100 equals the sum of `c_delivery_cnt`, which still holds after a run: a delivery removes one row from `new_order` and raises one customer's `c_delivery_cnt` by one, and a new order adds one row to both tables.
+12. Every customer's `c_balance + c_ytd_payment` equals the delivered `order_line.ol_amount` of its orders; `c_ytd_payment` is `float`, so it is rounded to two decimals as `numeric`.
+
+After loading and after every round, every check runs without a planted mistake. After the last round, the command plants the mistake that each check looks for inside a transaction, expects the check to find it, and rolls it back. The checks also compare the loaded row counts and the confirmed transactions: for W warehouses, warehouse has W rows, item 100,000, stock 100,000 W, district 10 W, customer 30,000 W, `oorder` 30,000 W + completed NewOrder, `history` 30,000 W + completed Payment, and the database has ten foreign keys. The loader does not retry and hides failed batches, so the checks after loading catch a partial load.
+
+A round is refused if any transaction kind has an unexpected error, or if NewOrder or Payment completed none; the command also refuses a non-zero BenchBase exit status and a missing result file. `raw_summary` and `raw_histograms` keep BenchBase's files for each round.
 
 ## Reading the `.json` file
 
