@@ -69,7 +69,10 @@ There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions
 testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only sysbench
 ```
 
-With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
+With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others. Two of them need help with the load:
+
+* **CockroachDB** gives `SERIAL` columns large numbers, but sysbench looks for the ids from 1 to N. The command sets `sql.defaults.serial_normalization = 'sql_sequence_cached'`, so that they come from a sequence, of which each session takes 256 at a time.
+* **YugabyteDB** gets its tables from one thread. When two sessions create a table at the same time, it can repeat one `CREATE TABLE` by itself and then refuse it, because the table already exists. The table is missing afterwards, and sysbench still reports success.
 
 sysbench is under GPL-2.0-or-later and runs only as a separate, unmodified program from Debian's packages. None of its code or Lua scripts is in this repository; our tests only hold made-up numbers in the format of its output.
 
