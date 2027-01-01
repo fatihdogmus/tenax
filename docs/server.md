@@ -243,7 +243,7 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
 | `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
-| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. `COPY TO STDOUT` pauses too. A single row or the rows of `RETURNING` that are larger fail with `53200`. |
+| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. `COPY TO STDOUT` pauses too. A single row or the rows of `RETURNING` that are larger fail with `53200`. What an operator keeps counts against `tenax.statement_memory`. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |
@@ -256,7 +256,7 @@ Messages have limits that are not settings:
 
 * A message of more than 64 MiB is thrown away like one that finds no memory, and its statement fails with `53200`.
 * The server reads at most 8 KiB from a client in one turn. Only a message that has its memory is read faster, 64 KiB at a time.
-* The watching task reads messages, so a large one must not hold up the other clients: each pass over 64 MiB takes 8 to 13 ms. The text of a `Query` or `Parse` is therefore checked and put together while it arrives, and a value that fills more than half of the read buffer takes the buffer over instead of being copied. Freeing a lot of memory in one piece stops every thread that needs memory, about 0.1 ms per MiB, also when a statement task does it.
+* The watching task reads messages, so a large one must not hold up the other clients: each pass over 64 MiB takes 8 to 13 ms. The text of a `Query` or `Parse` is therefore checked and put together while it arrives, and a value that fills more than half of the read buffer takes the buffer over instead of being copied. Freeing a lot of memory in one piece stops every thread that needs memory, about 0.1 ms per MiB, also when a statement task does it. What large operators do to other clients is under [the memory of statements](#the-memory-of-statements).
 * A client that has begun a message larger than 16 KiB must send something every 60 seconds. If it does not, it is disconnected without a word, because the memory for the message is kept for it.
 
 A refusal happens only after the start-up packet is read, because only then does the server know whether it is a cancel request. So the server also holds the sockets of clients that it will refuse, at most `tenax.max_unfinished_logins` of them. When one more arrives, it closes the one that came first, without a word. This way clients that connect and stay silent cannot keep a cancel request out.
@@ -302,10 +302,14 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | A statement that sleeps in `pg_sleep` | All it had reserved |
 
 * **Memory is reserved in portions of 64 KiB,** and each session is rounded down. So small statements never ask, and an idle session can hold up to 64 KiB that nobody counts.
-* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts or a subquery keeps rows while it runs.
+* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts. A subquery inside an expression runs to its end within one step, so it asks while it runs.
 * **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
 * **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the values of settings, also those that a savepoint can bring back, and the catalog.
+* **A large operator makes other clients wait.** The longest waits of another client's `SELECT 1`, measured on a busy machine with 32 threads:
+  * a sort that holds about 1 GB: 36 to 48 ms at its end. It frees its rows in pieces of 1 MiB, each when its last row is handed on.
+  * a hash join whose inner side has 1,500,000 rows of 200 bytes: up to 72 ms at its start and 56 to 74 ms at its end, where it frees its table in one piece.
+  * a `GROUP BY` with a million groups: up to 44 ms while it runs, and 15 ms at its end.
 * `work_mem` and PostgreSQL's other settings for memory can be set and shown, but limit nothing.
 
 ## Cancel requests

@@ -4,7 +4,7 @@
 
 * Run the PostgreSQL backend test suites of Django and SQLAlchemy; triage every failure into `missing-tier-b-feature`, `optimistic-retry-app-assumption`, or `bug`.
 * Deploy **Gitea** (Go) and **Keycloak** (Java), unmodified, and run end-to-end smoke suites, also of what the audit [did not exercise](../audit/application-sql.md#how-it-was-done).
-* Install Keycloak's tables with its own SQL export (`migration-strategy=manual`), because its normal first start keeps a transaction open for about 11 seconds ([audit](../audit/application-sql.md#3-the-first-start-of-keycloak)). Try the export **first**: it is untested, and if it fails, the owner must choose another way. Keycloak also needs `tenax.skip_locked` in its connection URL.
+* Let Keycloak create its tables in its [normal first start](../choices.md#the-first-start-of-keycloak). Keycloak also needs `tenax.skip_locked` in its connection URL.
 * Restore a plain-format `pg_dump` of a Tier A schema from vanilla PostgreSQL 18 into Tenax (with chunked `COPY` enabled) and compare the contents.
 
 ## Exit criteria
