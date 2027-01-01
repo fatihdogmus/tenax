@@ -13,6 +13,7 @@
 <p align="center">
   <a href="#the-idea">The idea</a> ·
   <a href="#how-it-works">How it works</a> ·
+  <a href="#features">Features</a> ·
   <a href="#built-to-be-broken">Testing</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#known-limits">Known limits</a> ·
@@ -26,7 +27,7 @@
 The name is Latin for *holding fast*.
 
 > [!WARNING]
-> **There is nothing to install yet.** So far there are a throwaway prototype, the [tool that measures Tenax](testkit/README.md) against PostgreSQL, and a [server](docs/server.md) that logs clients in and answers statements without tables, such as `SELECT 1`. This page describes what it is being built to do, and the [plan](docs/plan/README.md) says which milestones are done. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
+> **For trying out only, not for data you care about.** The [server](docs/server.md) runs real SQL on a FoundationDB cluster, but there is no release yet, so you have to build it yourself. It has no TLS and no permissions: everybody who can log in may read and change everything, so keep it in a closed network. Even after v1.0 it stays "not for production" until [Blood](https://github.com/anomalyco/blood), the pre-alpha language it is written in, is ready for production too.
 
 ## The idea
 
@@ -76,6 +77,48 @@ Tenax nodes are identical and keep no data of their own; any of them can reach a
 2. Tenax resolves names and types, plans the query and runs it, reading rows from FoundationDB as sorted keys and values.
 3. Writes wait in memory until `COMMIT`, then reach FoundationDB as a single atomic transaction: all of it or none of it.
 
+## Features
+
+Tenax follows PostgreSQL 18. What it does not support should fail with a clear error, usually `0A000` (feature not supported). Small differences that are on purpose are listed in [PostgreSQL compatibility](docs/postgres-compatibility.md#the-session).
+
+### Works today
+
+| Area | What you can use |
+|---|---|
+| **Connecting** | PostgreSQL's wire protocol with SCRAM passwords, prepared statements and cancel requests. Tested with `psql`, `libpq`, JDBC, psycopg and tokio-postgres, and with PgBouncer |
+| **Types** | Booleans, integers, floats, `numeric`, text, `bytea`, dates, times, intervals and `uuid`. `json` and `jsonb` can be stored and read back. Arrays work inside queries, but not as columns |
+| **Tables** | `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, `SERIAL` and `IDENTITY`; foreign keys with every action, also deferred; `ALTER TABLE`, temporary tables, inheritance, schemas, sequences and several databases |
+| **Indexes** | B-tree: on several columns, unique, partial, on expressions, and with `INCLUDE` |
+| **Queries** | All joins with `LATERAL`, grouping and aggregates, subqueries, `WITH RECURSIVE`, `UNION`, `INTERSECT`, `EXCEPT`, `DISTINCT ON`, regular expressions and `row_number()` |
+| **Writes** | `INSERT ... ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING` with `old` and `new`, writes inside `WITH`, `TRUNCATE`, and `COPY` as text, CSV or binary |
+| **Transactions** | Strictly serializable, with savepoints, cursors, `FOR UPDATE`, `LOCK TABLE` and advisory locks. A single statement that meets a conflict is repeated for you |
+| **Views and catalog** | Views for reading, `PREPARE`, `COMMENT`, `pg_catalog`, parts of `information_schema`, and `\d` in `psql` |
+| **Running it** | Several identical servers behind HAProxy. Servers and storage machines can be added and removed while clients work |
+
+### Planned
+
+| When | What |
+|---|---|
+| **Phase 1** | Real applications without changes, such as [Gitea and Keycloak](docs/plan/milestone-7.1.md), and a [Helm chart and Docker Compose](docs/plan/milestone-7.4.md) to install Tenax |
+| **Phase 2** | [Indexes and constraints on large tables](docs/plan/milestone-8.md) without downtime, and [spreading out write hotspots](docs/plan/milestone-9.md) |
+| **Phase 3: types** | [Array columns, enums, domains, composite types, ranges, `inet`](docs/plan/milestone-11.1.md); [JSON operators and functions](docs/plan/milestone-11.2.md); [full-text search and GIN indexes](docs/plan/milestone-11.3.md); [ICU collations](docs/plan/milestone-11.4.md); [`bit`, `money`, `xml`, geometric types](docs/plan/milestone-13.2.md) |
+| **Phase 3: SQL** | [Calling your own functions, procedures, `PL/pgSQL`](docs/plan/milestone-12.1.md); [triggers, rules, materialized views, writing through views, generated columns, `MERGE`](docs/plan/milestone-12.2.md); [all window functions, `GROUPING SETS`](docs/plan/milestone-12.3.md); [partitioning](docs/plan/milestone-12.4.md) |
+| **Phase 3: security** | [Roles, `GRANT`, row-level security](docs/plan/milestone-13.1.md) and [TLS](docs/plan/milestone-14.1.md) |
+| **Phase 3: operations** | [`ANALYZE` and planning by cost](docs/plan/milestone-13.3.md), [metrics and tracing](docs/plan/milestone-14.2.md), [backup, restore and upgrades](docs/plan/milestone-14.3.md) |
+| **After v1.0** | [Long and large transactions](docs/future/long-transactions.md), locks that wait, `NOWAIT` and a real `SKIP LOCKED`; `LISTEN/NOTIFY`; logical replication; GiST, SP-GiST and BRIN indexes; [20 popular extensions, built in](docs/future/extensions.md), among them `pgcrypto`, `pg_trgm` and `pgvector` |
+
+### Not planned
+
+| What | Good to know |
+|---|---|
+| **Loading C extensions** | Popular extensions are planned as built-in versions instead |
+| **PostGIS, TimescaleDB, Citus** | Too large for a built-in version |
+| **`ctid`, tablespaces, replica identity** | They belong to PostgreSQL's files. In Tenax, FoundationDB stores and replicates the data |
+| **Page counts and visibility maps of `VACUUM`** | The command is accepted, and there is nothing for it to clean up |
+| **Two-phase commit** (`PREPARE TRANSACTION`) | Transaction managers that need it, such as XA, will not work. One ordinary transaction covers the whole cluster |
+| **Hash indexes** | Use a B-tree index, which also finds equal values |
+| **PostgreSQL's text of `EXPLAIN` plans** | Tenax plans queries in its own way. `EXPLAIN` itself is refused today |
+
 ## Built to be broken
 
 A database earns trust by surviving bad days, so Tenax is designed around causing them on purpose.
@@ -104,8 +147,9 @@ Each phase has concrete [pass or fail gates](docs/plan/phase-gates.md).
 
 Better to hear these now than in production. For v1.0:
 
-- **Transactions are short and small:** about 5 seconds and 10 MB of writes, both inherited from FoundationDB. Large `COPY` loads and index builds will run in batches.
+- **Transactions are small and should be short.** One can read and write about 9 MB. It may last longer than 5 seconds only while nobody else changes what it has read. Both limits come from FoundationDB. Large `COPY` loads can run in batches with `tenax.copy_chunked`, and index builds will too.
 - **Conflicts fail instead of waiting.** When two transactions change the same row, one gets error `40001` and must retry. `NOWAIT` is not supported. `SKIP LOCKED` is an error unless you turn on a setting, and even then it does not really skip: workers asking for a job at the same moment get the same one, and all but one must retry.
+- **Text is sorted byte by byte,** as with PostgreSQL's collation `C`, until ICU collations arrive in Phase 3. Until then, `upper`, `lower` and `ILIKE` change only the letters A to Z.
 - **Not an analytics engine.** Scans over whole large tables travel across the network.
 - **No C extensions.** Popular ones are planned as built-in versions instead.
 

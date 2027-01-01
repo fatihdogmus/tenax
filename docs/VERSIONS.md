@@ -7,9 +7,9 @@ the same change.
 
 | What | Version | Pinned by | Where |
 |---|---|---|---|
-| Blood | 0.0.28 | release archive for x86-64, SHA-256 `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b` | `workspace.blood`, `.github/actions/tools/action.yaml`, `AGENTS.md` (skill) |
-| Blood for arm64 | 0.0.28 | release archive, SHA-256 `657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce` | `.github/actions/tools/action.yaml` |
-| Blood packages `pg` (with `crypto` and `tls`), `syntax`, `toml`, `verify` | tag `v0.0.28` | commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `package.lock` |
+| Blood | 0.0.30 | release archive for x86-64, SHA-256 `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab` | `workspace.blood`, `.github/actions/tools/action.yaml`, `AGENTS.md` (skill) |
+| Blood for arm64 | 0.0.30 | release archive, SHA-256 `db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387` | `.github/actions/tools/action.yaml` |
+| Blood packages `pg` (with `crypto` and `tls`), `syntax`, `toml`, `verify` | tag `v0.0.30` | commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309` | `package.lock` |
 | PostgreSQL server and `psql` | 18.6 | image `postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile`, `testkit/bench/sysbench.Dockerfile`, `testkit/regression/psql.blood`, `compose.bench.yaml` |
 | PostgreSQL source | 18.6 | `postgresql-18.6.tar.bz2`, SHA-256 `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f` | `testkit/oracle/Dockerfile`, `testkit/drivers/Dockerfile` |
 | PostgreSQL regression suite | 18.6 | one SHA-256 for each file | `third_party/postgres-regress.sha256` |
