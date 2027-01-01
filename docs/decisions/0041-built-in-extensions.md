@@ -47,5 +47,7 @@ Each built-in version is checked against the real extension in a PostgreSQL cont
 
 Written down after the fact, in December 2026. The decision first appears in commit `f6ac45d`.
 
+`btree_gin` comes before v1.0: [why](../choices.md#btree_gin-before-the-other-extensions).
+
 Related: [ADR-0005](0005-written-in-blood.md) on Blood, and [ADR-0040](0040-long-transactions-later.md). `pgmq`, a message queue on the
 list, needs `SKIP LOCKED`, so it needs the work of that record or its own way to hand out messages.

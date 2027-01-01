@@ -105,7 +105,7 @@ Tenax follows PostgreSQL 18. What it does not support should fail with a clear e
 | **Phase 3: SQL** | [Calling your own functions, procedures, `PL/pgSQL`](docs/plan/milestone-12.1.md); [triggers, rules, materialized views, writing through views, generated columns, `MERGE`](docs/plan/milestone-12.2.md); [all window functions, `GROUPING SETS`](docs/plan/milestone-12.3.md); [partitioning](docs/plan/milestone-12.4.md) |
 | **Phase 3: security** | [Roles, `GRANT`, row-level security](docs/plan/milestone-13.1.md) and [TLS](docs/plan/milestone-14.1.md) |
 | **Phase 3: operations** | [`ANALYZE` and planning by cost](docs/plan/milestone-13.3.md), [metrics and tracing](docs/plan/milestone-14.2.md), [backup, restore and upgrades](docs/plan/milestone-14.3.md) |
-| **After v1.0** | [Long and large transactions](docs/future/long-transactions.md), locks that wait, `NOWAIT` and a real `SKIP LOCKED`; `LISTEN/NOTIFY`; logical replication; GiST, SP-GiST and BRIN indexes; [20 popular extensions, built in](docs/future/extensions.md), among them `pgcrypto`, `pg_trgm` and `pgvector` |
+| **After v1.0** | [Long and large transactions](docs/future/long-transactions.md), locks that wait, `NOWAIT` and a real `SKIP LOCKED`; `LISTEN/NOTIFY`; logical replication; GiST, SP-GiST and BRIN indexes; [19 popular extensions, built in](docs/future/extensions.md), among them `pgcrypto`, `pg_trgm` and `pgvector` |
 
 ### Not planned
 
@@ -139,7 +139,7 @@ A database earns trust by surviving bad days, so Tenax is designed around causin
 | **1. Core database** | Tables, indexes, joins, transactions and `COPY`; survives failures; runs real applications; a first Helm chart and pre-release | In progress |
 | **2. Scale** | Schema changes without downtime, spreading out write hotspots, a FoundationDB client in pure Blood | Planned |
 | **3. v1.0** | `PL/pgSQL`, triggers, JSONB, window functions, partitioning, TLS, permissions, backups, Kubernetes for production | Planned |
-| **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 20 popular extensions | Designed |
+| **After v1.0** | Long transactions, `LISTEN/NOTIFY`, built-in versions of 19 popular extensions | Designed |
 
 Each phase has concrete [pass or fail gates](docs/plan/phase-gates.md).
 
