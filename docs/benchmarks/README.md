@@ -76,6 +76,11 @@ docker compose build oracle
 
 **The reference of PostgreSQL** is set by the first run and then stays, so that all runs are compared with the same values. Each run still measures PostgreSQL. If "PostgreSQL in this run" is far from the reference, the machine was slower or faster that day, and Tenax's times changed for the same reason. Set a new reference with `--new-reference` only after moving to another machine, another PostgreSQL version, or other statements, and say so in the commit. Times from two tools cannot be compared, so the trend shows only the runs that were measured by the same tool as the reference.
 
+**How to read the page of a run:**
+
+* **Statement phases** shows, for each kind of statement, how long one exchange spends in each phase of the server on average, and the p50, p95 and p99 of the total.
+* **Load** shows how many processors were busy on average while Tenax was measured: the whole machine, the Tenax server, the FoundationDB process and everything else, mostly `pgbench`, with the disk and network rates. Tenax close to the number of processors means the machine is full. FoundationDB close to 1 means the store is the bottleneck, because one `fdbserver` process uses one processor at most. Short statements are measured for a fraction of a second, while Linux counts processor time in steps of 10 ms, so small values are rough.
+
 **What these numbers do not show:** All programs share one machine, so there is no network between them, and FoundationDB keeps one copy. A real cluster is slower for a single statement and can serve more clients.
 
 Records: [published benchmarks](../choices.md#published-benchmarks) on which benchmarks, [one development machine](../choices.md#one-development-machine) on where they run.
