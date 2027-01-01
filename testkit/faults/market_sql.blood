@@ -1,0 +1,200 @@
+namespace testkit
+
+priv const MARKET_REPLY_MS: u64 = 3_000
+priv const MARKET_TURNS: u64 = 1_024
+priv const MARKET_SETUP_TRIES: u64 = 4
+priv const MARKET_FINAL_TRIES: u64 = 4
+priv const MARKET_READ_BEGIN: str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+
+priv struct MarketTables {
+    warehouse: str
+    district: str
+    customer: str
+    item: str
+    stock: str
+    orders: str
+    line: str
+    pending: str
+    payment: str
+    sequence: str
+}
+
+priv fn market_tables(schedule: u64) -> MarketTables {
+    MarketTables {
+        warehouse: "market_warehouse_$schedule", district: "market_district_$schedule",
+        customer: "market_customer_$schedule", item: "market_item_$schedule", stock: "market_stock_$schedule",
+        orders: "market_orders_$schedule", line: "market_line_$schedule", pending: "market_pending_$schedule",
+        payment: "market_payment_$schedule", sequence: "market_order_number_$schedule",
+    }
+}
+
+priv fn market_dial() -> Option<ReplayClient> needs { WireNet, std.sys.Clock } {
+    try { .Some(market_connect()?) } catch { BadSuite { .. } => .None }
+}
+
+priv fn market_connect() -> ReplayClient needs { WireNet, std.sys.Clock } fails { BadSuite } {
+    replay_connect(SQL_USER, SQL_USER, MARKET_REPLY_MS)?
+}
+
+priv fn market_ok(reply: ReplayReply, tag: str) -> bool {
+    reply.lost is .None && reply.answer.code.is_empty() && reply.answer.tag == tag
+}
+
+priv fn market_plain(reply: ReplayReply, tag: str) -> bool { market_ok(reply, tag) && reply.answer.rows.is_empty() }
+
+priv fn market_transient(code: str) -> bool {
+    code == "40001" || code == "58030" || code == "57P01" || code == "57014" ||
+        code == "53000" || code == "53200" || code == "53300"
+}
+
+priv fn market_setup_sql(t: MarketTables) -> Vec<(str, str)> {
+    [
+        ("CREATE SEQUENCE ${t.sequence}", "CREATE SEQUENCE"),
+        ("CREATE TABLE ${t.warehouse} (id bigint PRIMARY KEY, paid bigint NOT NULL, fence bigint NOT NULL)", "CREATE TABLE"),
+        ("CREATE TABLE ${t.district} (id bigint PRIMARY KEY, warehouse bigint NOT NULL REFERENCES ${t.warehouse} (id), paid bigint NOT NULL)", "CREATE TABLE"),
+        ("CREATE TABLE ${t.customer} (id bigint PRIMARY KEY, district bigint NOT NULL REFERENCES ${t.district} (id), paid bigint NOT NULL, delivered bigint NOT NULL)", "CREATE TABLE"),
+        ("CREATE TABLE ${t.item} (id bigint PRIMARY KEY, cents bigint NOT NULL)", "CREATE TABLE"),
+        ("CREATE TABLE ${t.stock} (warehouse bigint REFERENCES ${t.warehouse} (id), item bigint REFERENCES ${t.item} (id), quantity bigint NOT NULL, PRIMARY KEY (warehouse, item))", "CREATE TABLE"),
+        ("CREATE TABLE ${t.orders} (id bigint PRIMARY KEY, ticket bigint NOT NULL, customer bigint NOT NULL REFERENCES ${t.customer} (id), cents bigint NOT NULL, delivered boolean NOT NULL)", "CREATE TABLE"),
+        ("CREATE TABLE ${t.line} (order_id bigint REFERENCES ${t.orders} (id), item bigint REFERENCES ${t.item} (id), quantity bigint NOT NULL, cents bigint NOT NULL, PRIMARY KEY (order_id, item))", "CREATE TABLE"),
+        ("CREATE TABLE ${t.pending} (order_id bigint PRIMARY KEY REFERENCES ${t.orders} (id))", "CREATE TABLE"),
+        ("CREATE TABLE ${t.payment} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ticket bigint NOT NULL, customer bigint NOT NULL REFERENCES ${t.customer} (id), cents bigint NOT NULL)", "CREATE TABLE"),
+        ("CREATE INDEX ${t.orders}_customer ON ${t.orders} (customer, id)", "CREATE INDEX"),
+        ("CREATE INDEX ${t.payment}_customer ON ${t.payment} (customer, id)", "CREATE INDEX"),
+        ("INSERT INTO ${t.warehouse} VALUES (1, 0, 0), (2, 0, 0)", "INSERT 0 2"),
+        ("INSERT INTO ${t.district} VALUES (1, 1, 0), (2, 2, 0)", "INSERT 0 2"),
+        ("INSERT INTO ${t.customer} VALUES (1, 1, 0, 0), (2, 2, 0, 0)", "INSERT 0 2"),
+        ("INSERT INTO ${t.item} VALUES (1, ${market_price(1)}), (2, ${market_price(2)})", "INSERT 0 2"),
+        ("INSERT INTO ${t.stock} VALUES (1, 1, $MARKET_OPEN_STOCK), (1, 2, $MARKET_OPEN_STOCK), (2, 1, $MARKET_OPEN_STOCK), (2, 2, $MARKET_OPEN_STOCK)", "INSERT 0 4"),
+    ]
+}
+
+priv struct MarketSetupFailure {
+    message: str
+    retry: bool
+    maybe_committed: bool = false
+    duplicate: bool = false
+}
+
+priv fn market_setup_step(mut client: ReplayClient, sql: str, tag: str) -> Option<MarketSetupFailure>
+    needs { WireNet, std.sys.Clock }
+{
+    let reply = sql_ask(mut client, sql)
+    if market_plain(reply, tag) || (tag == "COMMIT" && market_terminal(reply, tag)) { return .None }
+    let code = reply.answer.code.clone()
+    let lost = reply.lost.clone() ?? ""
+    let cut = code.is_empty() && reply.lost is .Some(_)
+    let maybe_committed = tag == "COMMIT" && (code == "08007" || cut)
+    .Some(MarketSetupFailure {
+        message: "$sql: expected \"$tag\", got tag \"${reply.answer.tag}\", SQLSTATE \"$code\", ${reply.answer.rows.len()} rows; ${reply.answer.message} $lost",
+        retry: market_transient(code) || cut || maybe_committed,
+        maybe_committed,
+        duplicate: code == "42P07" || code == "42710",
+    })
+}
+
+priv fn market_setup_once(tables: MarketTables) -> Option<MarketSetupFailure> needs { WireNet, std.sys.Clock } {
+    try {
+        let client = market_connect()?
+        defer replay_close(client)
+        if market_setup_step(mut client, "BEGIN", "BEGIN") is .Some(problem) { return .Some(problem.clone()) }
+        for (statement, tag) in market_setup_sql(tables) {
+            if market_setup_step(mut client, statement, tag) is .Some(problem) { return .Some(problem.clone()) }
+        }
+        market_setup_step(mut client, "COMMIT", "COMMIT")
+    } catch { BadSuite { reason } => .Some(MarketSetupFailure { message: "connect: $reason", retry: true }) }
+}
+
+priv fn market_setup_landed(schedule: u64) -> bool needs { WireNet, std.sys.Clock } {
+    let sample = MarketSpan { began: 0, ended: 0 }
+    if market_read(schedule, mut sample) is .Complete(snapshot) {
+        return snapshot.orders.is_empty() && snapshot.payments.is_empty() && market_conditions(snapshot).is_empty()
+    }
+    false
+}
+
+pub fn market_setup(schedule: u64) -> bool needs { WireNet, std.sys.Clock, std.sys.Stdio } {
+    let tables = market_tables(schedule)
+    let uncertain = false
+    let failures: Vec<str> = []
+    for attempt in 0..MARKET_SETUP_TRIES {
+        if attempt != 0 { sql_pause() }
+        let .Some(problem) = market_setup_once(tables) else { return true }
+        failures.push(problem.message.clone())
+        uncertain = uncertain || problem.maybe_committed
+        if uncertain && (problem.maybe_committed || problem.duplicate) && market_setup_landed(schedule) { return true }
+        if !problem.retry && !(uncertain && problem.duplicate) { break }
+    }
+    std.sys.Stdio.eprintln("fault SQL clients: market setup failed: ${std.text.join(failures, "; ")}")
+    false
+}
+
+priv fn market_reads(t: MarketTables) -> Vec<(str, u64)> {
+    [
+        ("SELECT id, paid FROM ${t.warehouse}", 2),
+        ("SELECT id, warehouse, paid FROM ${t.district}", 3),
+        ("SELECT id, district, paid, delivered FROM ${t.customer}", 4),
+        ("SELECT id, cents FROM ${t.item}", 2),
+        ("SELECT warehouse, item, quantity FROM ${t.stock}", 3),
+        ("SELECT id, ticket, customer, cents, delivered FROM ${t.orders}", 5),
+        ("SELECT order_id, item, quantity, cents FROM ${t.line}", 4),
+        ("SELECT order_id FROM ${t.pending}", 1),
+        ("SELECT id, ticket, customer, cents FROM ${t.payment}", 4),
+    ]
+}
+
+priv fn market_read_row(mut snapshot: MarketSnapshot, table: u64, row: Vec<Option<str>>, columns: u64) -> bool {
+    if row.len() != columns { return false }
+    let numbers: Vec<u64> = []
+    for at in 0..columns {
+        if table == 5 && at == 4 {
+            if row[at] == .Some("t") { numbers.push(1) } else if row[at] == .Some("f") { numbers.push(0) } else { return false }
+        } else {
+            let .Some(number) = sql_count(row, at) else { return false }
+            numbers.push(number)
+        }
+    }
+    let first = numbers[0]
+    match table {
+        0 => snapshot.warehouses.push(MarketWarehouse { id: first, paid: numbers[1] }),
+        1 => snapshot.districts.push(MarketDistrict { id: first, warehouse: numbers[1], paid: numbers[2] }),
+        2 => snapshot.customers.push(MarketCustomer { id: first, district: numbers[1], paid: numbers[2], delivered: numbers[3] }),
+        3 => snapshot.items.push(MarketItem { id: first, cents: numbers[1] }),
+        4 => snapshot.stock.push(MarketStock { warehouse: first, item: numbers[1], quantity: numbers[2] }),
+        5 => snapshot.orders.push(MarketOrder { id: first, ticket: numbers[1], customer: numbers[2], cents: numbers[3], delivered: numbers[4] == 1 }),
+        6 => snapshot.lines.push(MarketLine { order: first, item: numbers[1], quantity: numbers[2], cents: numbers[3] }),
+        7 => snapshot.pending.push(first),
+        _ => snapshot.payments.push(MarketPayment { id: first, ticket: numbers[1], customer: numbers[2], cents: numbers[3] }),
+    }
+    true
+}
+
+priv fn market_read_error(statement: str, reply: ReplayReply) -> MarketRead {
+    let code = reply.answer.code.clone()
+    if market_transient(code) || (code.is_empty() && reply.lost is .Some(_)) { return .Unavailable }
+    .Invalid("${sql_complaint(statement, reply)} $code")
+}
+
+priv fn market_read(schedule: u64, mut sample: MarketSpan) -> MarketRead needs { WireNet, std.sys.Clock } {
+    let .Some(client) = market_dial() else { return .Unavailable }
+    defer replay_close(client)
+    let begin = sql_ask(mut client, MARKET_READ_BEGIN)
+    if !market_plain(begin, "BEGIN") { return market_read_error(MARKET_READ_BEGIN, begin) }
+    let snapshot = MarketSnapshot {}
+    let reads = market_reads(market_tables(schedule))
+    sample.began = std.sys.Clock.now()
+    for table in 0..reads.len() {
+        let (statement, columns) = reads[table]
+        let reply = sql_ask(mut client, statement)
+        let count = reply.answer.rows.len()
+        if !market_ok(reply, "SELECT $count") { return market_read_error(statement, reply) }
+        if count > MARKET_TURNS * 2 + 16 { return .Invalid("$statement returned too many rows") }
+        for row in reply.answer.rows {
+            if !market_read_row(mut snapshot, table, row, columns) { return .Invalid("$statement returned a malformed row") }
+        }
+    }
+    sample.ended = std.sys.Clock.now()
+    let end = sql_ask(mut client, "COMMIT")
+    if !market_plain(end, "COMMIT") { return market_read_error("COMMIT", end) }
+    .Complete(snapshot)
+}

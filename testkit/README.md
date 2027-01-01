@@ -1072,6 +1072,8 @@ The writers use `tenax-txn` directly, and the SQL clients write through HAProxy.
 [simulation of whole servers](../docs/testing.md#the-simulation-of-whole-servers) does: they move money between accounts, append to lists and claim slots that
 only one can have. Now and then an SQL client leaves right after it sent `COMMIT`, so it never learns how its transaction ended. Meanwhile one SQL client adds and drops a column, a unique index and a table. More SQL clients, the visitors, only ask for values.
 
+Beside them, the SQL clients also run a market workload derived from TPC-C with five kinds of transaction: order, payment, delivery, order status and stock level. One client checks the consistency of orders, payments and stock from one read-only transaction, during the faults and after recovery. Two connections to different servers run a family of foreign-key and DDL operations: child before parent, a deferred check, `ON DELETE CASCADE`, and adding and dropping a constraint and an index.
+
 | What is checked | What must hold |
 |---|---|
 | Each fault | It took effect, in the chosen direction only, and was over afterwards. A fault without effect fails the run |
@@ -1084,6 +1086,11 @@ only one can have. Now and then an SQL client leaves right after it sent `COMMIT
 | A minority | Its writer commits nothing while it is cut off, and the others go on |
 | The visitors | Nobody gets a wrong answer, and nobody is troubled while there is no fault |
 | FoundationDB | Its own `consistencycheck` comes to its end after each schedule and finds nothing |
+| Tenax's data check | After each schedule and after the flood, beside FoundationDB's check, it finds no damage and comes to its end; an incomplete check fails too |
+| The market | Orders, payments and stock agree in every market snapshot, during the faults and after recovery |
+| The market's receipts | Every order and payment matches its client's attempt and values: one after an acknowledged commit, at most one after an unknown end, and none after a refusal or a rollback |
+| Sequence and identity | No `nextval` or identity number is returned twice, also after a rollback |
+| The family | Child before parent commits, the broken row fails with `23503` at `COMMIT`, a cascade delete leaves no child, the constraint and index come and go, and DDL on one server never lets an open writer of the other commit stale |
 
 At the end, a table shows how long nobody could commit after each kill. It fails if the usual pause is longer than the time for which a transaction is repeated,
 if any pause is longer than the default of `tenax.queue_timeout`, or if too few commits of the whole run were left in doubt.
@@ -1106,13 +1113,15 @@ afterwards.
 
 ### Mistakes on purpose
 
-`--mistake` builds in a mistake, and the run succeeds only if a judge that must find it does:
+`--mistake` builds in a mistake, and the run succeeds only if at least one mandatory judge finds it. For a server mistake, other SQL findings are allowed unless they show too little work or a failure the mistake cannot cause. The other writers and the fault checks must still pass.
 
 | Mistake | What it does |
 |---|---|
 | `lost`, `twice` | A writer drops one acknowledged write, or applies one transaction a second time |
 | `server-lost`, `server-twice` | The three servers run [`testkit serve`](#a-server-for-tests) with `lost-write` or `done-twice` |
 | `idle` | Every fault is left out, also the freeze of the flood |
+
+An incomplete data check, a failed FoundationDB check and stopping early always fail. Only `server-lost` can account for physical missing parents and extra index entries, since it omits one row write, not the whole transaction.
 
 ## Moving data between storage servers
 
