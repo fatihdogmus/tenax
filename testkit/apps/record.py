@@ -58,7 +58,7 @@ def _container_running(name):
         timeout=10,
         check=False,
     )
-    if result.returncode != 0 and "No such" not in result.stderr:
+    if result.returncode != 0 and "no such" not in result.stderr.lower():
         raise RuntimeError(f"docker inspect failed with status {result.returncode}")
     return result.returncode == 0 and result.stdout.strip() == "true"
 
@@ -290,17 +290,17 @@ def http_request(method, url, *, body=None, headers=None, username=None, passwor
         raw = response.read()
         status = response.status
     except (http.client.HTTPException, OSError):
-        raise RuntimeError(f"Gitea API failed: {method} {url}") from None
+        raise RuntimeError(f"HTTP request failed: {method} {url}") from None
     finally:
         connection.close()
     if not 200 <= status < 300:
-        raise RuntimeError(f"Gitea API failed: {method} {url} -> HTTP {status}")
+        raise RuntimeError(f"HTTP request failed: {method} {url} -> HTTP {status}")
     if not raw:
         return {}
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("Gitea API returned invalid JSON") from None
+        raise RuntimeError("HTTP request returned invalid JSON") from None
 
 
 def exercise_gitea(base_url, request, *, owner, other, password, repo=REPO, branch=BRANCH, path=FILE_PATH):
@@ -439,10 +439,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="record.py")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("gitea").add_argument("--out", required=True)
+    commands.add_parser("keycloak").add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "gitea":
             record_gitea(args.out)
+        elif args.command == "keycloak":
+            import keycloak
+
+            keycloak.record_keycloak(args.out)
         return 0
     except Exception as error:
         sys.stderr.write(f"{error}\n")

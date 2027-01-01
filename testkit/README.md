@@ -4,7 +4,7 @@ Measures how close a server is to PostgreSQL 18.6, by running PostgreSQL's own r
 against it. It also runs tests of overlapping transactions: PostgreSQL's isolation tests and the
 [Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message,
 [real drivers](#real-drivers) test it as applications use it, and [recorded applications](#recorded-applications)
-replay the traffic of Gitea.
+replay the traffic of Gitea and Keycloak.
 
 ## Set up
 
@@ -98,7 +98,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
-| `testkit/out/testkit replay-app gitea` | Replays the [recorded traffic of a real application](#recorded-applications) on Tenax and PostgreSQL 18.6 |
+| `testkit/out/testkit replay-app APP` | Replays the [recorded traffic of a real application](#recorded-applications), such as Gitea or Keycloak, on Tenax and PostgreSQL 18.6 |
 | `testkit/out/testkit serve` | Serves clients as `tenax serve` does, [names the cause of every conflict](#a-server-for-tests) and can make mistakes on purpose |
 | `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
@@ -802,38 +802,58 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 ## Recorded applications
 
-`replay-app` replays protocol messages and SQL from a real application, such as Gitea 28.5.0, against Tenax and
-PostgreSQL 18.6. `testkit/apps/record.py` records Gitea on Linux with Docker host networking: it runs the pinned
-Gitea 28.5.0 image and the local `tenax-oracle:18.6` image built in [Set up](#set-up), with `testkit capture-app`
-between them, uses the API, restarts Gitea and checks its data. Only recording uses the Gitea image. The recording
-keeps whole transactions in completion order; `# overlaps=N` counts overlapping pairs, and a replay makes no claim
-about concurrency or waiting. After building `testkit` and `tenax` as in [Set up](#set-up) and
+`replay-app` replays protocol messages and SQL from a real application, such as Gitea 28.5.0 or Keycloak 26.8.2,
+against Tenax and PostgreSQL 18.6. `testkit/apps/record.py` records an application on Linux with Docker host
+networking: it runs the pinned image and the local `tenax-oracle:18.6` image built in [Set up](#set-up), with
+`testkit capture-app` between them. The Gitea workload uses the API, restarts Gitea and checks its data. The Keycloak
+workload keeps the default schema migration setting, so its first start updates its schema, uses the admin and OIDC
+APIs, restarts Keycloak and checks its data. Only recording uses the application images; replay needs neither. The
+recording keeps whole transactions in completion order; `# overlaps=N` counts overlapping pairs, and a replay makes no claim about
+concurrency or waiting. After building `testkit` and `tenax` as in [Set up](#set-up) and
 [the regression tests against Tenax](#the-regression-tests-against-tenax):
 
 ```
 python3 -B testkit/apps/record.py gitea --out testkit/out/gitea.wire.gz
+python3 -B testkit/apps/record.py keycloak --out testkit/out/keycloak.wire.gz
 testkit/out/testkit replay-app gitea
+testkit/out/testkit replay-app keycloak
 ```
 
-`testkit/apps/recordings/gitea.wire.gz` is the checked-in recording; `--recording FILE` replays another, such as one
-just recorded. `--first N` and `--last M` score executions N to M (both inclusive, from 1), while the prerequisite
-prefix through M runs. A passed list begins with `# recording=<sha256 of the uncompressed wire text> distinct=<passed>/<all>`,
-followed by one line for each passed execution identity. `--check` requires complete Git history and cannot go with
-`--first` or `--last`; it rejects a working list whose recording digest is stale or whose list is malformed, empty or
-missing a header. Every older headed list must keep at least its distinct share, and an earlier list with the same
-recording digest must also keep all of its execution identities. Lists without a header are protected through the
-first headed list and later versions with its recording. CI runs `--check` and compares the new `passed.txt` byte for
-byte with that file, so a newly passing execution or changed header fails until it is recorded.
+On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the startup option
+([ADR-0046](../docs/decisions/0046-skip-locked-opt-in.md)).
 
-Each execution is one SQL statement with its setup exchanges and non-null parameter bytes. The command starts its own
+`capture-app` finds non-boolean bound parameters in `INSERT`s: values for columns named `secret`, `secret_data`,
+`registration_token`, `privatekey` or `private_key`, and for config rows whose `name` is `secret` or `privatekey`. A
+whole bound parameter or reply value that equals one of them becomes `x` of the same length; it cannot discover a
+secret that occurs only in a literal or `UPDATE`. It replaces email addresses outside `localhost`, `example.com`,
+`example.org` or `example.net`, the subdomains of those three example domains, or domains ending in `.example`, `.test`
+or `.invalid`, with digits of the same width. A recording with an
+unmasked address is refused, and the `# masked=` and `# addresses=` headers count the masked values and replaced
+addresses. Inspect the unpacked recording for other secrets before you commit it.
+
+`testkit/apps/recordings/gitea.wire.gz` and `testkit/apps/recordings/keycloak.wire.gz` are the checked-in recordings;
+`--recording FILE` replays another, such as one just recorded. `--first N` and `--last M` score executions N to M (both
+inclusive, from 1), while the prerequisite prefix through M runs. A passed list begins with
+`# recording=<sha256 of the uncompressed wire text> distinct=<passed>/<all>`, followed by one line for each passed
+execution identity. `--check` requires complete Git history and cannot go with `--first` or `--last`; it rejects a
+working list whose recording digest is stale or whose list is malformed, empty or missing a header. Every older headed
+list must keep at least its distinct share, and an earlier list with the same recording digest must also keep all of
+its execution identities. Lists without a header are protected through the first headed list and later versions with
+its recording. CI runs `--check` and compares the new `passed.txt` byte for byte with that file, so a newly passing
+execution or changed header fails until it is recorded.
+
+Each execution is one SQL statement with its own replies, setup exchanges and non-null parameter bytes; each `Execute`
+in a batch and each repeat with a row limit is an execution of its own. The command starts its own
 PostgreSQL and [Tenax cluster](#a-cluster-for-tenax), replays the script twice on fresh PostgreSQL databases, and fails
 unless both agree at every exchange before it runs Tenax. Only typed OID aliases and the order of consecutive `DataRow`s
 are ignored, and only for a statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`,
 or `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
-A capture difference from the fresh replay is classified as serial order, not proven caused by it. Those executions
-and their consumers (through setup or a returned parameter value) are unscored; the run fails above 1% of distinct
-SQL. An execution passes when all replies match; a distinct SQL passes only if all its scored occurrences pass. It
-writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out` (default `testkit/out/replay-app`).
+Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
+execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
+it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
+above 1% of distinct SQL. An execution passes when all replies match; a distinct SQL passes only if all its scored
+occurrences pass. It writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out` (default
+`testkit/out/replay-app`).
 
 ## Load test
 
@@ -1491,7 +1511,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `hermitage/`: the Hermitage scenarios. `isolation/`: the isolation tests of PostgreSQL and YugabyteDB, adapted for Tenax.
 - `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
-- `apps/`: the [recorded applications](#recorded-applications), with the recordings in `recordings/`, the passed identities in `passed/`, and `record.py`, which records Gitea.
+- `apps/`: the [recorded applications](#recorded-applications), with the recordings in `recordings/`, the passed identities in `passed/`, and `record.py`, which records Gitea and Keycloak.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.
 - `conflicts.toml` and `conflicts.blood`: the `40001` conflicts that the replay, the orders and the adapted isolation tests may see, and what to do when a count changes.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.
