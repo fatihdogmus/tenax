@@ -175,6 +175,14 @@ so whole files say little. [Single statements](decisions/0043-core-statements.md
 B-tree indexes come in Phase 1, because they map directly onto FoundationDB's sorted keys. GIN indexes come in Phase 3, with `jsonb`, arrays and full-text search, which they are for. GiST, SP-GiST and
 BRIN come after v1.0, with no reason given. (0024)
 
+### `btree_gin` before the other extensions
+
+The built-in extensions come after v1.0 ([ADR-0041](decisions/0041-built-in-extensions.md)). `btree_gin` is the one exception, and comes with the GIN indexes in
+[11.3](plan/milestone-11.3.md): the indexes of Temporal's search database begin with a plain column, which needs it, and [12.4](plan/milestone-12.4.md) ends with that database working. It should be
+small once GIN indexes exist.
+
+*Turned down:* leaving Temporal's search database on PostgreSQL until after v1.0.
+
 ### Real clusters early
 
 Network splits, killed processes and moving data are tested on a real cluster in Milestone 4, before joins and indexes, so that the behaviour under failures is right while the engine is still small. The

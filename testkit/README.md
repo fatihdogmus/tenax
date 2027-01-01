@@ -802,14 +802,16 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 ## Recorded applications
 
-`replay-app` replays protocol messages and SQL from a real application, such as Gitea 28.5.0 or Keycloak 26.8.2,
-against Tenax and PostgreSQL 18.6. `testkit/apps/record.py` records an application on Linux with Docker host
-networking: it runs the pinned image and the local `tenax-oracle:18.6` image built in [Set up](#set-up), with
+`replay-app` replays protocol messages and SQL from a real application, such as Gitea 28.5.0, Keycloak 26.8.2 or
+Temporal 1.33.0, against Tenax and PostgreSQL 18.6. `testkit/apps/record.py` records an application on Linux with
+Docker host networking: it runs the pinned image and the local `tenax-oracle:18.6` image built in [Set up](#set-up), with
 `testkit capture-app` between them. The Gitea workload uses the API, restarts Gitea and checks its data. The Keycloak
 workload keeps the default schema migration setting, so its first start updates its schema, uses the admin and OIDC
-APIs, restarts Keycloak and checks its data. Only recording uses the application images; replay needs neither. The
-recording keeps whole transactions in completion order; `# overlaps=N` counts overlapping pairs, and a replay makes no claim about
-concurrency or waiting. After building `testkit` and `tenax` as in [Set up](#set-up) and
+APIs, restarts Keycloak and checks its data. The Temporal workload runs its schema tool, registers namespace `record`,
+exercises five workflows and reads the first workflow's history, and restarts the server once. Only recording uses the
+application images or the Temporal Python SDK; replay needs neither. The recording keeps whole transactions in
+completion order; `# overlaps=N` counts overlapping pairs, and a replay makes no claim about concurrency or waiting.
+After building `testkit` and `tenax` as in [Set up](#set-up) and
 [the regression tests against Tenax](#the-regression-tests-against-tenax):
 
 ```
@@ -817,6 +819,20 @@ python3 -B testkit/apps/record.py gitea --out testkit/out/gitea.wire.gz
 python3 -B testkit/apps/record.py keycloak --out testkit/out/keycloak.wire.gz
 testkit/out/testkit replay-app gitea
 testkit/out/testkit replay-app keycloak
+testkit/out/testkit replay-app temporal
+```
+
+Temporal recording needs the Python SDK in a virtual environment of its own:
+
+```
+python3 -m venv testkit/out/temporal-venv
+testkit/out/temporal-venv/bin/python -m pip install --require-hashes --only-binary :all: --requirement testkit/apps/temporal-requirements.txt
+```
+
+Start `record.py temporal` with that environment's Python:
+
+```
+testkit/out/temporal-venv/bin/python -B testkit/apps/record.py temporal --out testkit/out/temporal.wire.gz
 ```
 
 On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the startup option
@@ -827,12 +843,13 @@ On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the start
 whole bound parameter or reply value that equals one of them becomes `x` of the same length; it cannot discover a
 secret that occurs only in a literal or `UPDATE`. It replaces email addresses outside `localhost`, `example.com`,
 `example.org` or `example.net`, the subdomains of those three example domains, or domains ending in `.example`, `.test`
-or `.invalid`, with digits of the same width. A recording with an
-unmasked address is refused, and the `# masked=` and `# addresses=` headers count the masked values and replaced
-addresses. Inspect the unpacked recording for other secrets before you commit it.
+or `.invalid`, with digits of the same width. `bytea` parameters in hexadecimal are looked into as well, but SQL
+literals inside a `Query` text are not. A recording with an unmasked address is refused, and the `# masked=` and
+`# addresses=` headers count the masked values and replaced addresses. A recording that contains the host name or the
+home directory of this computer is refused. Inspect the unpacked recording for other secrets before you commit it.
 
-`testkit/apps/recordings/gitea.wire.gz` and `testkit/apps/recordings/keycloak.wire.gz` are the checked-in recordings;
-`--recording FILE` replays another, such as one just recorded. `--first N` and `--last M` score executions N to M (both
+`testkit/apps/recordings/gitea.wire.gz`, `testkit/apps/recordings/keycloak.wire.gz` and
+`testkit/apps/recordings/temporal.wire.gz` are the checked-in recordings; `--recording FILE` replays another, such as one just recorded. `--first N` and `--last M` score executions N to M (both
 inclusive, from 1), while the prerequisite prefix through M runs. A passed list begins with
 `# recording=<sha256 of the uncompressed wire text> distinct=<passed>/<all>`, followed by one line for each passed
 execution identity. `--check` requires complete Git history and cannot go with `--first` or `--last`; it rejects a
@@ -851,9 +868,10 @@ or `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (an `INSERT` only if
 Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
 execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
 it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
-above 1% of distinct SQL. An execution passes when all replies match; a distinct SQL passes only if all its scored
-occurrences pass. It writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out` (default
-`testkit/out/replay-app`).
+above 1% of distinct SQL. If a new recording is refused for that reason, because overlapping transactions saw each
+other in another order than they finished, record again. An execution passes when all replies match; a distinct SQL
+passes only if all its scored occurrences pass. It writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out`
+(default `testkit/out/replay-app`).
 
 ## Load test
 

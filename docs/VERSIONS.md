@@ -57,6 +57,13 @@ Only `testkit/apps/record.py` makes recordings from them; [`testkit replay-app`]
 |---|---|---|---|---|
 | Gitea, for [recorded applications](../testkit/README.md#recorded-applications) | 28.5.0, source commit `e8593fc0200c32cf9a6511de73fe87d93f8fceb2` | image `gitea/gitea@sha256:619803f3608fee9d3689e7747343f09ca341230a0c32122740802609b097fa3d` | `testkit/apps/record.py`, `docs/audit/application-sql.md` | MIT |
 | Keycloak, for [recorded applications](../testkit/README.md#recorded-applications) | 26.8.2, source commit `e514445f9dcdabc5bdcf67cab56c1e49655de067` | image `quay.io/keycloak/keycloak@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406` | `testkit/apps/keycloak.py`, `testkit/apps/test_keycloak.py`, `docs/audit/application-sql.md` | Apache 2.0 |
+| Temporal, for [recorded applications](../testkit/README.md#recorded-applications) | 1.33.0, source commit `27a8c6b8ba594e23f2664f08d59dc4c5255c8c5b` | image `temporalio/server@sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518` | `testkit/apps/temporal.py`, `testkit/apps/test_temporal.py` | MIT |
+| Temporal admin tools, for [recorded applications](../testkit/README.md#recorded-applications) | 1.33.0, source commit `27a8c6b8ba594e23f2664f08d59dc4c5255c8c5b` | image `temporalio/admin-tools@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f` | `testkit/apps/temporal.py`, `testkit/apps/test_temporal.py` | MIT |
+| Temporal Python SDK, for recording | 1.38.0 | wheel, SHA-256 `699b5037cb0d75c87af0069f5a7ec562dd75ddde2554d8826145bdcef3d625e8` | `testkit/apps/temporal-requirements.txt`, `testkit/apps/temporal_workflows.py` | MIT |
+| `nexus-rpc`, with the Temporal SDK | 1.6.0 | wheel, SHA-256 `a8220f62bd7cccdb9ab60a01bc2c095d1a9cc6a0ec65075efbad557554e339f6` | `testkit/apps/temporal-requirements.txt` | MIT |
+| `protobuf`, with the Temporal SDK | 7.37.1 | wheel, SHA-256 `bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417` | `testkit/apps/temporal-requirements.txt` | BSD 3-Clause |
+| `types-protobuf`, with the Temporal SDK | 7.37.0.20261227 | wheel, SHA-256 `1ee0f0ff11c320ee7427c581fd06fed15f88068518e6ec247f74524e47f36fb6` | `testkit/apps/temporal-requirements.txt` | Apache 2.0 |
+| `typing-extensions`, with the Temporal SDK | 4.16.0 | wheel, SHA-256 `481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8` | `testkit/apps/temporal-requirements.txt` | PSF 2.0 |
 
 ## Benchmarks
 

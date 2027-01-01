@@ -11,7 +11,7 @@ import record
 
 
 @contextmanager
-def patched_services():
+def patched_services(wire_bytes=b"wire-bytes\n"):
     exits = []
     work_dirs = []
 
@@ -29,7 +29,7 @@ def patched_services():
         finally:
             exits.append("capture")
             work_dirs.append(Path(wire_path).parent)
-            Path(wire_path).write_bytes(b"wire-bytes\n")
+            Path(wire_path).write_bytes(wire_bytes)
 
     with mock.patch.object(
         record,
@@ -161,6 +161,47 @@ class RecordingLifecycleTests(unittest.TestCase):
             self.assertEqual(set(exits), {"gitea", "capture", "postgres"})
             self.assertTrue(all(not path.exists() for path in work_dirs))
             exercise.assert_called_once()
+
+    def test_refused_host_name_leaves_no_output(self):
+        host = "leaky-host-name"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.wire.gz"
+            for forbidden in (host, host.encode("utf-8").hex()):
+                wire = f"before {forbidden} after\n".encode("utf-8")
+                with patched_services(wire) as (exits, work_dirs):
+                    with mock.patch.object(record.socket, "gethostname", return_value=host):
+                        with self.assertRaises(RuntimeError) as caught:
+                            record.record_gitea(
+                                out,
+                                request=mock.Mock(),
+                                exercise=mock.Mock(),
+                            )
+                self.assertFalse(out.exists())
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                self.assertEqual(set(exits), {"gitea", "capture", "postgres"})
+                self.assertTrue(all(not path.exists() for path in work_dirs))
+                self.assertNotIn(forbidden, str(caught.exception))
+
+    def test_refused_home_directory_keeps_existing_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = str(Path(tmp) / "private-home")
+            out = Path(tmp) / "out.wire.gz"
+            for forbidden in (home, home.encode("utf-8").hex()):
+                wire = f"before {forbidden} after\n".encode("utf-8")
+                out.write_bytes(b"existing")
+                with patched_services(wire) as (exits, work_dirs), \
+                        mock.patch.object(record.Path, "home", return_value=Path(home)):
+                    with self.assertRaises(RuntimeError) as caught:
+                        record.record_gitea(
+                            out,
+                            request=mock.Mock(),
+                            exercise=mock.Mock(),
+                        )
+                self.assertEqual(out.read_bytes(), b"existing")
+                self.assertEqual([path.name for path in Path(tmp).iterdir()], ["out.wire.gz"])
+                self.assertEqual(set(exits), {"gitea", "capture", "postgres"})
+                self.assertTrue(all(not path.exists() for path in work_dirs))
+                self.assertNotIn(forbidden, str(caught.exception))
 
 
 if __name__ == "__main__":
