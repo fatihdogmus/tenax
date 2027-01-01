@@ -47,8 +47,8 @@ the [server number](../server.md#the-server-number) with its rules for dead serv
   `lock_timeout` (`55P03`) and a lost client end the wait.
 * **Two sessions that wait for each other.** After `deadlock_timeout`, a waiting session reads who waits for whom. If it finds a circle, it leaves the
   line in the same transaction and fails with `40P01`, as in PostgreSQL. So only one of them fails.
-* **The view of the data.** Taking a lock does not begin the transaction's view. If the transaction has read something before, its snapshot is
-  renewed after it got the lock, and it fails with `40001` if somebody has changed what it read.
+* **The view of the data.** Taking a lock does not itself begin the transaction's view, but the query that calls the function does. If the
+  transaction has a view when it gets the lock, its snapshot is renewed, and it fails with `40001` if somebody has changed what it read.
 * **The end.** A lock of a transaction ends in the same commit as the transaction, or right after a rollback. A lock of a session ends with
   `pg_advisory_unlock`, `DISCARD ALL` or the session.
 
@@ -98,6 +98,8 @@ The rules are in [transactions.md](../transactions.md#advisory-locks), with thos
 * **Corrected by the owner on 2026-12-31.** The fence first said that a commit only *declares* the owner's key as read. The model showed that this is too
   weak: a server that slept through the loss of its lock and then begins a new transaction finds no change since that beginning, and commits. So the
   commit really reads the key.
+* **Corrected by the owner on 2027-01-01.** The record first said only that taking a lock does not begin the view. For a client, the query that calls
+  the function begins it. The renewal keeps the promise that whoever gets the lock sees what the one before has committed.
 * Why a time limit alone is not enough: Martin Kleppmann, ["How to do distributed locking"](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html).
 * Who uses such locks: [twelve applications](../audit/applications.md).
 * Row locks that wait stay a matter of [ADR-0040](0040-long-transactions-later.md). The line of waiting sessions could serve them too.
