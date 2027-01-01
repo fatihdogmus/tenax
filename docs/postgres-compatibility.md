@@ -118,8 +118,8 @@ Not supported yet, and refused with `0A000`:
 
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
-* `VALUES` in `FROM`, and `pg_sleep` in a `VALUES` with more than one row.
-* In a `SELECT` from a table: more than one table, views, system columns, whole rows, and columns of the types `aclitem[]`, `pg_node_tree`, `anyarray` and `timestamp with time zone`.
+* `pg_sleep` in a `VALUES` with more than one row.
+* In a `SELECT` from a table: system columns, whole rows, and columns of the types `aclitem[]`, `pg_node_tree` and `anyarray`.
 * The row type of a table, or its array, as `regtype`.
 * A user-defined function or type as a value, such as `'mood'::regtype`, in a `DEFAULT` or a `CHECK`.
 * Calls of user-defined functions, except of a function in C whose symbol and types belong to one that Tenax has itself. Even such a function cannot be called in a `DEFAULT`, a `CHECK` or `ALTER COLUMN ... TYPE ... USING`.
