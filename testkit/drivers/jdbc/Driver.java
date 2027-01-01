@@ -105,6 +105,8 @@ public final class Driver {
         queryTimeout();
         section("reconnect");
         reconnect();
+        section("metadata");
+        metadata();
         section("end");
     }
 
@@ -823,6 +825,12 @@ public final class Driver {
         use(connection);
     }
 
+    private void metadata() throws SQLException {
+        try (Connection connection = openAsPostgres()) {
+            new DriverMetadata(this).run(connection);
+        }
+    }
+
     private void health(Connection connection) throws SQLException {
         line("isValid " + connection.isValid(5));
         line("isClosed " + connection.isClosed());
@@ -972,7 +980,7 @@ public final class Driver {
         line("transaction " + known.getTransactionState().name().toLowerCase(Locale.ROOT));
     }
 
-    private void serverError(SQLException failure) throws SQLException {
+    void serverError(SQLException failure) throws SQLException {
         if (failure instanceof PSQLException refusal && refusal.getServerErrorMessage() != null) {
             serverMessage("error", refusal.getServerErrorMessage());
         } else {
@@ -1033,7 +1041,7 @@ public final class Driver {
         return escaped(text == null ? null : text.replace(port, "PORT"));
     }
 
-    private static String escaped(String text) {
+    static String escaped(String text) {
         if (text == null) {
             return "<null>";
         }
@@ -1044,7 +1052,7 @@ public final class Driver {
         line("== " + name);
     }
 
-    private void line(String text) {
+    void line(String text) {
         out.print(text + "\n");
     }
 }
