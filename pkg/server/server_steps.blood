@@ -63,6 +63,7 @@ priv fn Server.await_lock(mut s: Server, mut c: ServedClient, wait: LockWait)
     s.leave_place(mut c)
     c.answers = c.answers_now()
     c.phase = .AwaitingLock(wait.number)
+    c.phase_park(.Advisory, s.now)
     if c.watched_lock == .Some(wait.number) { return }
     s.end_lock_watch(mut c)
     c.watched_lock = .Some(wait.number)
@@ -138,7 +139,10 @@ priv fn Server.cancel_enter(mut s: Server, client: u64) needs { Databases } {
 pub fn Server.go_on(mut s: Server, mut c: ServedClient) needs { Sockets, StatementTasks, Log, Databases, Directory, types.Zones } {
     s.note_progress(mut c)
     while s.has_room(mut c) {
-        if c.phase is .Sending { c.phase = .Receiving }
+        if c.phase is .Sending {
+            c.phase_resume(s.now)
+            c.phase = .Receiving
+        }
         if s.is_stopping() && c.answers_now() != c.answers { s.tell(mut c, .ShutDown) }
         let step = c.next_step()
         s.note_progress(mut c)
@@ -161,6 +165,7 @@ pub fn Server.lose(mut s: Server, mut c: ServedClient) needs { Sockets, Statemen
     if c.is_lost { return }
     c.is_lost = true
     s.cancel_enter(c.key)
+    if c.phase_delivery.enabled { discard_phase_tickets(mut c.phase_delivery, mut s.phases) }
     s.unsent_bytes -= c.unsent.len()
     c.unsent = Unsent.new()
     if c.phase is .Away { StatementTasks.interrupt(c.key, .Abandonment, s.now) } else { s.interrupt(mut c, .Lose) }
@@ -169,7 +174,11 @@ pub fn Server.lose(mut s: Server, mut c: ServedClient) needs { Sockets, Statemen
 pub fn Server.send(mut s: Server, mut c: ServedClient) needs { Sockets, StatementTasks, Log, Databases, Directory, types.Zones } {
     let before = c.unsent.len()
     if before == 0 { return }
-    let is_alive = c.unsent.send(c.socket, s.now)
+    let is_alive = if c.phase_delivery.enabled {
+        c.unsent.send_phases(c.socket, s.now, mut c.phase_delivery, mut s.phases)
+    } else {
+        c.unsent.send(c.socket, s.now)
+    }
     s.unsent_bytes -= before - c.unsent.len()
     if !is_alive { s.lose(mut c) }
 }
@@ -179,14 +188,16 @@ pub fn Server.refuse_waiting(mut s: Server, waiter: Waiter, refusal: Refusal)
 {
     let .Some(c) = s.take_client(waiter.key) else { return }
     c.waited += s.now - waiter.since
+    c.phase_resume(s.now)
     s.refuse_work(mut c, refusal)
     s.go_on(mut c)
     s.put_back(c)
 }
 
 pub fn Server.take_back(mut s: Server, move job: Job) needs { Sockets, StatementTasks, Log, Databases, Directory, types.Zones } {
-    let Job { key, connection, output, ends, .. } = move job
+    let Job { key, connection, output, ends, phase_sent, .. } = move job
     let .Some(c) = s.take_client(key) else { return }
+    c.phase_delivery.offset += phase_sent
     for timed in move ends {
         let TimedEnd { end, at } = move timed
         c.record_end(end, at)
@@ -230,6 +241,7 @@ priv fn Server.has_room(mut s: Server, mut c: ServedClient) -> bool
     if c.unsent.len() <= most { return true }
     s.leave_place(mut c)
     c.phase = .Sending
+    c.phase_park(.Send, s.now)
     false
 }
 
@@ -257,6 +269,7 @@ priv fn Server.follow(mut s: Server, mut c: ServedClient, move step: Step) -> bo
         .Pause(time) => {
             c.answers = c.answers_now()
             c.phase = .Sleeping { until: s.later(time) }
+            if c.connection is .Some(connection) && connection.phase_is_retrying() { c.phase_park(.Backoff, s.now) }
             return false
         },
         .AwaitLock(wait) => {
@@ -315,9 +328,13 @@ priv fn Server.let_run(mut s: Server, mut c: ServedClient, need: Need) -> bool
             c.has_place = true
             s.start_job(mut c)
         },
-        .Waits => { c.phase = .Waiting(need) },
+        .Waits => {
+            c.phase = .Waiting(need)
+            c.phase_park(.Queue, s.now)
+        },
         .WaitsInsteadOf(waiter) => {
             c.phase = .Waiting(need)
+            c.phase_park(.Queue, s.now)
             s.refuse_waiting(waiter, .QueueFull)
         },
         .Refused => {
@@ -354,13 +371,17 @@ priv fn Server.leave_place(mut s: Server, mut c: ServedClient)
     let .Some(next) = s.take_client(waiter.key) else { return }
     next.has_place = true
     next.waited += s.now - waiter.since
+    next.phase_resume(s.now)
     s.start_job(mut next)
     s.put_back(next)
 }
 
 pub fn Server.leave_queue(mut s: Server, mut c: ServedClient) {
     if !(c.phase is .Waiting(_)) { return }
-    if s.queue.leave(c.key) is .Some(since) { c.waited += s.now - since }
+    if s.queue.leave(c.key) is .Some(since) {
+        c.waited += s.now - since
+        c.phase_resume(s.now)
+    }
 }
 
 priv fn Server.refuse_work(mut s: Server, mut c: ServedClient, refusal: Refusal) needs { Log, Databases } {
@@ -434,6 +455,7 @@ priv fn Server.keep_unsent(mut s: Server, mut c: ServedClient, bytes: [u8]) {
 }
 
 priv fn Server.tell(mut s: Server, mut c: ServedClient, move order: ClientOrder) needs { Log, Databases } {
+    if order is .EndLockWait(_) | .Resume | .Lose | .Cancel | .ShutDown | .EndWithLocks { c.phase_resume(s.now) }
     c.tell(order)
     s.note_progress(mut c)
 }
@@ -441,6 +463,7 @@ priv fn Server.tell(mut s: Server, mut c: ServedClient, move order: ClientOrder)
 priv fn Server.note_progress(mut s: Server, mut c: ServedClient) needs { Log, Databases } {
     let .Some(connection) = std.mem.take(mut c.connection) else { return }
     connection.tell_time(s.now)
+    if c.phase_delivery.enabled { connection.phase_transfer(mut c.phase_delivery, mut s.phases, c.is_lost) }
     let ends = connection.take_ends()
     let reserved = connection.reserved()
     s.left_locks.append_move(connection.take_left_locks())
