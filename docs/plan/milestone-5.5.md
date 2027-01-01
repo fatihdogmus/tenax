@@ -21,9 +21,9 @@ Drivers, ORMs and `psql` read the catalog with queries of their own before an ap
 
 ## Exit criteria
 
-* [ ] The JDBC driver's metadata calls (`getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`, `getExportedKeys`, `getMaxIndexKeys`) and `\d <table>` return the same as on PostgreSQL 18.
-* [ ] Generated arrays of all Phase 1 types give the same text, binary form, result or error as PostgreSQL 18. `= ANY` reads as few keys as `IN` does in [5.1](milestone-5.1.md).
-* [ ] Generated JSON texts, valid and invalid, give the same output or error as PostgreSQL 18 for `json` and `jsonb`, in text and binary form. Everything that computes with them is `0A000`.
+* [x] The JDBC driver's metadata calls (`getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`, `getExportedKeys`, `getMaxIndexKeys`) and `\d <table>` return the same as on PostgreSQL 18.
+* [x] Generated arrays of all Phase 1 types give the same text, binary form, result or error as PostgreSQL 18. `= ANY` reads as few keys as `IN` does in [5.1](milestone-5.1.md).
+* [x] Generated JSON texts, valid and invalid, give the same output or error as PostgreSQL 18 for `json` and `jsonb`, in text and binary form. Everything that computes with them is `0A000`.
 * [x] A simulated cluster under faults never has two sessions that both hold the same advisory lock and both commit, and no lock outlives its session for good. A session that waits for a lock holds no thread.
-* [ ] `rollback()` in psycopg, and `\d` and `\gdesc` in `psql`, pass in the [driver programs](../../testkit/README.md#real-drivers).
-* [ ] `pg_settings` gives the same rows as on PostgreSQL 18, except for the differences that the comparison names.
+* [x] `rollback()` in psycopg, and `\d` and `\gdesc` in `psql`, pass in the [driver programs](../../testkit/README.md#real-drivers).
+* [x] `pg_settings` gives the same rows as on PostgreSQL 18, except for the differences that the comparison names.
