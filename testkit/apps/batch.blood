@@ -1,0 +1,211 @@
+namespace testkit
+
+@derive(Copy, Eq, Show)
+pub enum AppReplyKind {
+    Parse
+    Bind
+    Statement
+    Portal
+    Execute
+    Close
+    Silent
+    Sync
+}
+
+@derive(Eq, Show)
+pub struct AppBatch {
+    pub step: u64
+    pub kinds: Vec<AppReplyKind>
+}
+
+priv fn app_batch_kinds(messages: Vec<WireMessage>) -> Vec<AppReplyKind> fails { BadSuite } {
+    if messages.is_empty() || messages[0].name == "Query" { return [] }
+    let kinds: Vec<AppReplyKind> = []
+    for message in messages {
+        if !kinds.is_empty() && kinds[kinds.len() - 1] == .Sync { fail BadSuite { reason: "request after Sync in application exchange" } }
+        kinds.push(match message.name {
+            "Parse" => .Parse,
+            "Bind" => .Bind,
+            "Describe" => if app_text(message, "kind", "")? == "S" { .Statement } else { .Portal },
+            "Execute" => .Execute,
+            "Close" => .Close,
+            "Flush" | "Terminate" => .Silent,
+            "Sync" => .Sync,
+            _ => fail BadSuite { reason: "unexpected ${message.name} in application exchange" },
+        })
+    }
+    if kinds[kinds.len() - 1] == .Sync { return kinds }
+    fail BadSuite { reason: "application exchange does not end with Sync" }
+}
+
+priv struct AppReplyRefs {
+    at: u64
+    setup: Vec<u64>
+}
+
+priv struct AppReplyLayout {
+    batches: Vec<Vec<AppReplyKind>>
+    steps: Vec<u64>
+    refs: Vec<AppReplyRefs>
+    owners: Vec<Option<u64>>
+    setup_owners: Vec<Option<u64>>
+}
+
+priv fn app_reply_slot(starts: Vec<u64>, batches: Vec<Vec<AppReplyKind>>, at: AppReplyAt) -> u64 fails { BadSuite } {
+    if at.step >= starts.len() { fail BadSuite { reason: "reply step ${at.step} is outside ${starts.len()} exchanges" } }
+    if at.slot is .Some(slot) {
+        if slot >= batches[at.step].len() { fail BadSuite { reason: "no reply slot $slot at exchange ${at.step + 1}" } }
+        return starts[at.step] + slot
+    }
+    starts[at.step]
+}
+
+priv fn app_reply_layout(executions: Vec<AppExecution>, length: u64) -> AppReplyLayout fails { BadSuite } {
+    let batches: Vec<Vec<AppReplyKind>> = Vec.filled(length, [])
+    for execution in executions {
+        for batch in execution.batches {
+            if batch.step >= length { fail BadSuite { reason: "batch step ${batch.step} is outside $length exchanges" } }
+            batches[batch.step] = batch.kinds.clone()
+        }
+    }
+    let steps: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for step in 0..length {
+        starts.push(steps.len())
+        for _ in 0..std.num.max(1, batches[step].len()) { steps.push(step) }
+    }
+    let refs: Vec<AppReplyRefs> = []
+    let owners: Vec<Option<u64>> = Vec.filled(steps.len(), .None)
+    let setup_owners: Vec<Option<u64>> = Vec.filled(steps.len(), .None)
+    let last: Vec<Option<u64>> = Vec.filled(length, .None)
+    for index in 0..executions.len() {
+        let execution = executions[index]
+        app_judge_check_steps(execution.step, execution.setup, length)?
+        let at = app_reply_slot(starts, batches, AppReplyAt { step: execution.step, slot: execution.slot })?
+        owners[at] = .Some(index)
+        last[execution.step] = .Some(index)
+        let setup: Vec<u64> = []
+        for step in execution.setup { setup.push(starts[step]) }
+        for reference in execution.setup_slots {
+            let unit = app_reply_slot(starts, batches, reference)?
+            setup.push(unit)
+            if setup_owners[unit].is_none() { setup_owners[unit] = .Some(index) }
+            if last[reference.step].is_none() {
+                setup.push(starts[reference.step] + batches[reference.step].len() - 1)
+            }
+        }
+        for unit in setup {
+            if owners[unit].is_none() { owners[unit] = .Some(index) }
+        }
+        refs.push(AppReplyRefs { at, setup })
+    }
+    for step in 0..length {
+        let nearest = last[step]
+        let slots = batches[step].len()
+        for back in 0..slots {
+            let slot = slots - 1 - back
+            let unit = starts[step] + slot
+            if batches[step][slot] == .Execute { nearest = owners[unit] }
+            if owners[unit].is_none() && nearest is .Some(index) {
+                refs[index].setup.push(unit)
+                owners[unit] = .Some(index)
+            }
+        }
+    }
+    AppReplyLayout { batches, steps, refs, owners, setup_owners }
+}
+
+priv struct AppReplies {
+    parts: Vec<Vec<str>> = []
+    skipped: Vec<Option<u64>> = []
+    offsets: Vec<u64> = []
+}
+
+@derive(Copy)
+priv enum AppReplyEnd {
+    Complete
+    Errored
+    More
+    Unexpected
+}
+
+priv fn app_reply_end(kind: AppReplyKind, reply: str, mut parameters: bool) -> AppReplyEnd {
+    let name = app_judge_message_kind(reply)
+    if name == "ErrorResponse" { return .Errored }
+    if name == "NoticeResponse" || name == "ParameterStatus" || name == "NotificationResponse" { return .More }
+    if kind == .Statement && name == "ParameterDescription" && !parameters {
+        parameters = true
+        return .More
+    }
+    if kind == .Execute && name == "DataRow" { return .More }
+    let complete = match kind {
+        .Parse => name == "ParseComplete",
+        .Bind => name == "BindComplete",
+        .Statement => parameters && (name == "RowDescription" || name == "NoData"),
+        .Portal => name == "RowDescription" || name == "NoData",
+        .Execute => name == "CommandComplete" || name == "EmptyQueryResponse" || name == "PortalSuspended",
+        .Close => name == "CloseComplete",
+        .Silent | .Sync => false,
+    }
+    if complete { .Complete } else { .Unexpected }
+}
+
+priv fn app_slice_batch(mut out: AppReplies, kinds: Vec<AppReplyKind>, replies: Vec<str>, step: u64) -> Option<u64> fails { BadSuite } {
+    let from: u64 = 0
+    let error: Option<u64> = .None
+    let failed_request: Option<u64> = .None
+    for slot in 0..kinds.len() {
+        let kind = kinds[slot]
+        out.offsets.push(from)
+        if kind == .Sync {
+            if from >= replies.len() || !replies[replies.len() - 1].starts_with("ReadyForQuery ") {
+                fail BadSuite { reason: "no ReadyForQuery at exchange ${step + 1}" }
+            }
+            out.parts.push(replies.slice(from, replies.len()))
+            out.skipped.push(.None)
+            return failed_request
+        }
+        out.skipped.push(error)
+        if error.is_some() || kind == .Silent {
+            out.parts.push([])
+            continue
+        }
+        let end = from
+        let parameters = false
+        while true {
+            if end >= replies.len() { fail BadSuite { reason: "incomplete $kind reply at exchange ${step + 1}" } }
+            let result = app_reply_end(kind, replies[end], mut parameters)
+            end += 1
+            match result {
+                .Complete => break,
+                .Errored => {
+                    error = .Some(out.parts.len())
+                    failed_request = .Some(slot)
+                    break
+                },
+                .More => {},
+                .Unexpected => {
+                    let name = app_judge_message_kind(replies[end - 1])
+                    fail BadSuite { reason: "unexpected $name in $kind reply at exchange ${step + 1}, response $end" }
+                },
+            }
+        }
+        out.parts.push(replies.slice(from, end))
+        from = end
+    }
+    fail BadSuite { reason: "no Sync at exchange ${step + 1}" }
+}
+
+priv fn app_reply_parts(layout: AppReplyLayout, raw: Vec<Vec<str>>) -> AppReplies fails { BadSuite } {
+    let out = AppReplies {}
+    for step in 0..raw.len() {
+        if layout.batches[step].is_empty() {
+            out.parts.push(raw[step].clone())
+            out.skipped.push(.None)
+            out.offsets.push(0)
+        } else {
+            let _ = app_slice_batch(mut out, layout.batches[step], raw[step], step)?
+        }
+    }
+    out
+}

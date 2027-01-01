@@ -347,7 +347,7 @@ The watching task itself answers, so the check also fails when that task hangs. 
 
 ### `GET /phases`
 
-`tenax.statement_phases` is off by default and fixed at server start. Only exact `GET /phases` with HTTP/1.0 or HTTP/1.1 is special; another method, path or version gets the answer of the table above. With the setting off, `GET /phases` answers `404` with one line naming `tenax.statement_phases`. With it on, it answers `200`, `application/json`, and a body whose `Content-Length` is its exact length.
+`tenax.statement_phases` is on by default and fixed at server start; `-c tenax.statement_phases=off` turns it off. Only exact `GET /phases` with HTTP/1.0 or HTTP/1.1 is special; another method, path or version gets the answer of the table above. With the setting off, `GET /phases` answers `404` with one line naming `tenax.statement_phases`. With it on, it answers `200`, `application/json`, and a body whose `Content-Length` is its exact length.
 
 An exchange begins when the complete frontend frame of a request has arrived and ends at the last byte of its `ReadyForQuery`, whichever writer sends it. A failed or canceled exchange also ends at `ReadyForQuery`. A simple-query batch shares one exchange and counts each statement it executed; `Prepare` counts no statement. `Flush` and a suspended portal do not end an exchange, while `Sync` does. Retries stay in one exchange; a lost client or a fatal error adds no delivered exchange.
 
