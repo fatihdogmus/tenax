@@ -976,6 +976,7 @@ HAProxy's logs, without the servers' lines about single statements.
 
 `faults` starts the containers of `compose.faults.yaml`: a FoundationDB of 14 processes that keeps two copies of everything, three servers behind
 HAProxy, three writers and a container of SQL clients. It then disturbs them while all of these work, and judges the records afterwards.
+The database gets two commit proxies, so that one of the three stateless processes is [to spare](../docs/foundationdb.md#limits).
 
 ```
 blood build testkit.main -o testkit/out/testkit
