@@ -243,7 +243,7 @@ All statements between `BEGIN` and `COMMIT`, of one simple query, or before one 
 | `transaction_timeout` | 0 (none) | The session ends with `25P04`, and its transaction is rolled back. |
 | `idle_in_transaction_session_timeout` | 0 (none) | The same with `25P03`. |
 | `idle_session_timeout` | 0 (none) | The session ends with `57P05`. |
-| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. `COPY TO STDOUT` pauses too. A single row or the rows of `RETURNING` that are larger fail with `53200`. |
+| `tenax.result_buffer` | 16 MiB | The statement [pauses](foundationdb.md#slow-clients) until the client has taken enough of its answer. `COPY TO STDOUT` pauses too. A single row or the rows of `RETURNING` that are larger fail with `53200`. What an operator keeps counts against `tenax.statement_memory`. |
 | `tenax.client_write_timeout` | 30 s | A client that takes no byte for this long is disconnected. |
 | `tenax.receive_memory` | 256 MiB | A message larger than 16 KiB that does not fit any more is thrown away while it arrives, and its statement fails with `53200`. |
 | `tenax.send_memory` | 1 GiB | The client that has gone longest without taking a byte is disconnected. |
@@ -302,7 +302,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 | A statement that sleeps in `pg_sleep` | All it had reserved |
 
 * **Memory is reserved in portions of 64 KiB,** and each session is rounded down. So small statements never ask, and an idle session can hold up to 64 KiB that nobody counts.
-* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts or a subquery keeps rows while it runs.
+* **A statement asks after each batch of rows,** so it can be ahead of its reservation by one batch: about 1 MiB, or up to `tenax.result_buffer` if a function makes long texts. A subquery inside an expression runs to its end within one step, so it asks while it runs.
 * **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
 * **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the values of settings, also those that a savepoint can bring back, and the catalog.

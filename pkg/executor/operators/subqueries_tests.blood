@@ -774,6 +774,189 @@ test "a hashed IN matches plain IN across key types, NULLs, duplicates and tight
     }
 }
 
+priv const SQ_KEPT_PORTION: u64 = 65_536
+
+priv struct SqKeptBudget {
+    asked: Vec<(u64, u64)> = []
+    allowed: u64
+}
+
+priv layer SqKeptMemory(budget: std.sync.Shared<std.sync.Mutex<SqKeptBudget>>): types.StopSign {
+    fn obey() fails { types.TypeError } {}
+    fn may_keep(held: u64, more: u64) -> bool {
+        budget.with_mutex { mut known =>
+            known.asked.push((held, more))
+            let count = known.asked.len()
+            count <= known.allowed
+        }
+    }
+}
+
+priv struct SqKeptSeen {
+    rows: Vec<str>
+    trouble: Option<str>
+    detail: Option<str>
+    held: u64
+    asked: Vec<(u64, u64)>
+    reserved: u64
+    claimed: u64
+    within: bool
+}
+
+priv fn sq_kept_run(
+    operator: plan.Operator,
+    sizes: Sizes,
+    memory_limit: u64,
+    kept_limit: u64,
+    allowed_asks: u64,
+    splits: Vec<u64>,
+) -> SqKeptSeen
+    needs { types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error, wire.Report }
+{
+    let budget = std.sync.Shared.new_mutex<SqKeptBudget>(SqKeptBudget { allowed: allowed_asks })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { SqKeptMemory(budget) } {
+        let renewals = txn.Renewals.new()
+        defer txn.Renewals.release(move renewals)
+        let context = fresh_context_with(memory_limit)?
+        context.kept_limit = kept_limit
+        let t = txn.ActiveTxn.begin(renewals, txn.Settings {})
+        errdefer txn.ActiveTxn.roll_back(move t)
+        let execution = Execution.open(operator, plan.ValueList.new(), sizes, mut t, mut context)?
+        let rows: Vec<str> = []
+        let trouble: Option<str> = .None
+        let detail: Option<str> = .None
+        let within = true
+        let calls: u64 = 0
+        loop {
+            let most = splits[calls % splits.len()]
+            calls += 1
+            if calls > 2_000 {
+                trouble = .Some("the rows never end")
+                break
+            }
+            let given = execution.next(mut t, mut context, most)?
+            if execution.held_bytes() > context.reserved + SQ_KEPT_PORTION { within = false }
+            let .Some(batch) = given else { break }
+            for row in 0..batch.count() {
+                if row_cell_trouble(batch, row) is .Some(report) {
+                    trouble = .Some(sq_complaint(report))
+                    detail = report.detail.clone()
+                    break
+                }
+                let cells: Vec<str> = [sq_shown(batch.value(row, column)) for column in 0..batch.width()]
+                rows.push(std.text.join(cells, ","))
+            }
+            if trouble is .Some(_) { break }
+            if batch.take_trouble() is .Some(report) {
+                trouble = .Some(sq_complaint(report))
+                detail = report.detail.clone()
+                break
+            }
+        }
+        execution.close(mut t)
+        let held = execution.held_bytes()
+        txn.ActiveTxn.roll_back(move t)
+        let asked = budget.with_mutex { mut known => known.asked.clone() }
+        SqKeptSeen {
+            rows,
+            trouble,
+            detail,
+            held,
+            asked,
+            reserved: context.reserved,
+            claimed: context.claimed,
+            within,
+        }
+    }
+}
+
+priv fn sq_sort_rows(count: u64) -> plan.Operator {
+    let rows: Vec<Vec<plan.Expression>> = []
+    for at in 0..count { rows.push([number_of(at.to_i32())]) }
+    plan.Operator.Sort(plan.Sort {
+        below: plan.Operator.Rows(plan.Rows { numbers: [10], rows }),
+        keys: [plan.OrderKey { number: 10 }],
+        most: .None,
+    })
+}
+
+priv fn sq_single_plan(kind: plan.SubqueryKind, move query: plan.Operator, type: plan.ColumnType) -> plan.Operator {
+    plan.Operator.Project(plan.Project {
+        below: plan.Operator.Subqueries(plan.Subqueries {
+            below: sq_opt_int_rows([.Some(1)], 1),
+            items: [plan.SubqueryItem {
+                number: 2,
+                kind,
+                query,
+                comparison: .None,
+                outer: [],
+            }],
+        }),
+        columns: [plan.Computed { number: 3, value: plan.Expression.Subquery { number: 2, type, at: .None } }],
+    })
+}
+
+test "a scalar subquery, EXISTS and hashed IN claim portions while they keep rows" {
+    let scalar = sq_single_plan(.Scalar, limited(sq_sort_rows(4_000), 1), INT4_TYPE)
+    let exists = sq_single_plan(.Exists, sq_sort_rows(4_000), BOOL_TYPE)
+    let inner = sq_opt_int_rows([.Some(at) for at in 0i32..10_000], 10)
+    let hashed = sq_in_plan(
+        sq_opt_int_rows([.Some(1), .Some(2)], 1),
+        inner,
+        column_of(1),
+        EQUALS,
+        10,
+        INT4_TYPE,
+        [1],
+        true,
+    )
+    let sizes = Sizes { batch_rows: 8, batch_bytes: 1_000 }
+    let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, ExecutorRandom, types.Zones.Drawn, storage.SimKvStore(world, 0) } {
+        let scalar_seen = sq_kept_run(scalar, sizes, 1_048_576, 1_048_576, 100_000, [8])?
+        std.test.assert_eq("scalar trouble", scalar_seen.trouble, .None)
+        std.test.assert_eq("scalar rows", scalar_seen.rows, ["0"])
+        let exists_seen = sq_kept_run(exists, sizes, 1_048_576, 1_048_576, 100_000, [8])?
+        std.test.assert_eq("EXISTS trouble", exists_seen.trouble, .None)
+        std.test.assert_eq("EXISTS rows", exists_seen.rows, ["t"])
+        let hashed_seen = sq_kept_run(hashed, sizes, 1_048_576, 1_048_576, 100_000, [8])?
+        std.test.assert_eq("hashed IN trouble", hashed_seen.trouble, .None)
+        std.test.assert_eq("hashed IN rows", hashed_seen.rows, ["t", "t"])
+        for (label, seen) in [("scalar", scalar_seen), ("EXISTS", exists_seen), ("hashed IN", hashed_seen)] {
+            assert seen.asked.len() > 1
+            assert seen.within
+            assert seen.held == 0
+            let before: u64 = 0
+            for at in 0..seen.asked.len() {
+                let (held, more) = seen.asked[at]
+                assert held == before
+                assert more > 0 && more % SQ_KEPT_PORTION == 0
+                before += more
+            }
+            std.test.assert_eq("$label reserved", seen.reserved, before)
+            std.test.assert_eq("$label claimed", seen.claimed, before)
+        }
+
+        let refused_scalar = sq_kept_run(scalar, sizes, 1_048_576, 1_048_576, 1, [8])?
+        std.test.assert_eq("scalar refused trouble", refused_scalar.trouble, .Some("53200 out of memory"))
+        assert refused_scalar.held == 0
+        if refused_scalar.detail is .Some(detail) {
+            assert detail.starts_with("The statement needs ")
+            assert detail.ends_with(" more bytes, but tenax.statement_memory has no room for them.")
+        } else {
+            std.test.fail_msg("scalar refusal has no detail")
+        }
+        let refused_hashed = sq_kept_run(hashed, sizes, 1_048_576, 1_048_576, 1, [8])?
+        std.test.assert_eq("hashed fallback trouble", refused_hashed.trouble, .None)
+        std.test.assert_eq("hashed fallback rows", refused_hashed.rows, ["t", "t"])
+        assert refused_hashed.within
+        assert refused_hashed.held == 0
+    }
+}
+
 test "a copied query shares the answer of an uncorrelated volatile subquery" {
     let world = storage.sim_world(storage.SimLimits {}, storage.SimPlan { faults: [] })
     defer std.sync.Shared.release_mutex(move world)
