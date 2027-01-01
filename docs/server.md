@@ -332,7 +332,7 @@ A second signal ends the program at once, also while the server is leaving.
 
 ## Health check
 
-With `--health-listen`, the server answers every HTTP request on a second port. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user.
+With `--health-listen`, the server answers every HTTP request on a second port. Load balancers such as HAProxy, and Kubernetes, understand this without a PostgreSQL user. The port needs no login and belongs on a private network, because it can show the server's statement kinds and counts.
 
 | Answer | Meaning |
 |---|---|
@@ -344,6 +344,16 @@ With `--health-listen`, the server answers every HTTP request on a second port. 
 A shutdown answers `404` too, because HAProxy takes `503` for gone and cuts all sessions of the server at once, also those whose statement still has `tenax.shutdown_timeout`.
 
 The watching task itself answers, so the check also fails when that task hangs. Once the server has started, the check looks only at the server itself, never at FoundationDB ([foundationdb.md](foundationdb.md)).
+
+### `GET /phases`
+
+`tenax.statement_phases` is off by default and fixed at server start. Only exact `GET /phases` with HTTP/1.0 or HTTP/1.1 is special; another method, path or version gets the answer of the table above. With the setting off, `GET /phases` answers `404` with one line naming `tenax.statement_phases`. With it on, it answers `200`, `application/json`, and a body whose `Content-Length` is its exact length.
+
+An exchange begins when the complete frontend frame of a request has arrived and ends at the last byte of its `ReadyForQuery`, whichever writer sends it. A failed or canceled exchange also ends at `ReadyForQuery`. A simple-query batch shares one exchange and counts each statement it executed; `Prepare` counts no statement. `Flush` and a suspended portal do not end an exchange, while `Sync` does. Retries stay in one exchange; a lost client or a fatal error adds no delivered exchange.
+
+The JSON reports `started_ns` as an identifier for the server start. It lists statement kinds with their counts: `select`, `insert`, `update`, `delete`, `copy`, `ddl`, `begin`, `commit`, `rollback`, `utility`, `several` (a batch of several kinds) and `prepare` (parse without execute). For each kind it gives counts of statements, requests, read and written bytes, conflicts, retries and clocks, and the time in queue, parse, bind, plan, version (including the catalog metadata version gate), reads, compute, commit, send, client, pipeline, advisory lock, retry backoff, other and total. The wait phases `queue`, `client`, `pipeline`, `advisory` and `backoff` include only blocked time. `version` and `reads` charge only time blocked in the client; `version` may wait for early reads too.
+
+Every phase has a total, buckets and approximate `p50`, `p95` and `p99` percentiles; bucket upper limits are at most 6.25% above the value. When adding several servers or periods, only totals and bucket counts can be added, not percentiles. Empty kinds and buckets are omitted. The counters `lost`, `fatal`, `overflow` and `invalid` show coverage missing from the totals. The JSON holds no SQL text, parameters, query strings or secrets.
 
 ## Log
 
