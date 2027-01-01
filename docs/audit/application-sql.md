@@ -8,7 +8,7 @@ Milestone 7 runs both applications unmodified ([Gitea and Keycloak](../choices.m
 |---|---|---|
 | [Arrays](#1-a-small-part-of-arrays) were planned for Phase 3 | Keycloak, Gitea, the JDBC driver, `psql` | Decided: a small part of arrays moves into Milestone 5 |
 | [`SKIP LOCKED`](#2-skip-locked) is an error | Keycloak | Decided: it stays an error by default, and a setting allows it |
-| [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Decided: install the tables with Keycloak's own SQL export |
+| [A transaction of 11 seconds](#3-the-first-start-of-keycloak) at the first start | Keycloak | Decided: a normal first start |
 
 ## How it was done
 
@@ -86,8 +86,8 @@ already [works the same way](../transactions.md#limits-and-copy): safe by defaul
 
 Keycloak protects the creation of its tables with a lock: one connection runs
 `SELECT ID FROM databasechangeloglock WHERE ID=1 FOR UPDATE` and keeps that transaction open while another connection
-creates the tables. **On vanilla PostgreSQL this took 10.9 seconds.** Tenax ends a transaction after about 5 seconds, so
-the first start would fail. A second transaction of this kind took 3.1 seconds.
+creates the tables. **On vanilla PostgreSQL this took 10.9 seconds.** When this was measured, Tenax ended a transaction after about 5 seconds, so
+the first start would have failed. A second transaction of this kind took 3.1 seconds.
 
 These were the only long ones:
 
@@ -98,10 +98,8 @@ These were the only long ones:
 
 The numbers are from one user on an idle machine. Milestone 7 measures them properly.
 
-**Decided** ([Keycloak's first start](../choices.md#the-first-start-of-keycloak)). Keycloak documents a mode for this: `--spi-connections-jpa--quarkus--migration-strategy=manual` writes the SQL
-into a file, which `psql` then runs. Milestone 7 installs Keycloak that way, and the known limits say so. This is
-not tested yet, and the 3.1-second transaction leaves little room on a slower system. If it is not
-enough, the choice is between long transactions, which the plan has after v1.0, and another application.
+**Decided** ([Keycloak's first start](../choices.md#the-first-start-of-keycloak)): Keycloak starts normally. A transaction may now last
+longer than five seconds while nobody changes what it has read ([ADR-0061](../decisions/0061-renew-the-snapshot.md)).
 
 ## Other things to know
 
