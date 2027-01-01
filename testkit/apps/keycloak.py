@@ -1,7 +1,5 @@
-import gzip
 import http.client
 import json
-import os
 import secrets
 import tempfile
 import time
@@ -276,7 +274,4 @@ def record_keycloak(out_path, *, request=None, exercise=None):
                     restart()
                     _verify_keycloak(base_url, request, admin_password=admin_password,
                                      password=user_password)
-            wire = wire_path.read_bytes()
-        target = work_dir / "output.wire.gz"
-        target.write_bytes(gzip.compress(wire, mtime=0))
-        os.replace(target, out_path)
+        record._save_recording(out_path, wire_path, work_dir)
