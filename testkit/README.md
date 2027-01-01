@@ -1093,7 +1093,7 @@ afterwards.
 
 ### Mistakes on purpose
 
-`--mistake` builds in a mistake, and the run succeeds only if at least one mandatory judge finds it. Every other finding must also follow from that mistake.
+`--mistake` builds in a mistake, and the run succeeds only if at least one mandatory judge finds it. For a server mistake, other SQL findings are allowed unless they show too little work or a failure the mistake cannot cause. The other writers and the fault checks must still pass.
 
 | Mistake | What it does |
 |---|---|
