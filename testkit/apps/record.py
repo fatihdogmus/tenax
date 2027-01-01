@@ -29,8 +29,9 @@ COMMAND_TIMEOUT = 60
 START_TIMEOUT = 120
 
 
-def _command(args, timeout=COMMAND_TIMEOUT):
+def _command(args, timeout=COMMAND_TIMEOUT, env=None):
     label = " ".join(args[:2]) if args[0] == "docker" else Path(args[0]).name
+    environment = None if env is None else {**os.environ, **env}
     try:
         result = subprocess.run(
             args,
@@ -39,6 +40,7 @@ def _command(args, timeout=COMMAND_TIMEOUT):
             text=True,
             timeout=timeout,
             check=False,
+            env=environment,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{label} timed out") from None
@@ -451,6 +453,7 @@ def main(argv=None):
     commands.add_parser("gitea").add_argument("--out", required=True)
     commands.add_parser("keycloak").add_argument("--out", required=True)
     commands.add_parser("temporal").add_argument("--out", required=True)
+    commands.add_parser("redmine").add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "gitea":
@@ -463,6 +466,10 @@ def main(argv=None):
             import temporal
 
             temporal.record_temporal(args.out)
+        elif args.command == "redmine":
+            import redmine
+
+            redmine.record_redmine(args.out)
         return 0
     except Exception as error:
         sys.stderr.write(f"{error}\n")

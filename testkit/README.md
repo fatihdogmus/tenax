@@ -835,6 +835,9 @@ Start `record.py temporal` with that environment's Python:
 testkit/out/temporal-venv/bin/python -B testkit/apps/record.py temporal --out testkit/out/temporal.wire.gz
 ```
 
+Redmine 7.0.4 is recorded with `record.py redmine` and replayed with `--recording FILE`. Its recording stays on your computer
+because of its licence (see [Recordings count as code](../docs/choices.md#recordings-count-as-code)).
+
 On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the startup option
 ([ADR-0046](../docs/decisions/0046-skip-locked-opt-in.md)).
 
