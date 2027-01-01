@@ -1,0 +1,413 @@
+namespace testkit
+
+@derive(Copy)
+priv enum MarketEnd { Commit, Rollback, Leave }
+
+priv struct MarketRunPart {
+    attempts: Vec<MarketAttempt> = []
+    samples: Vec<MarketSpan> = []
+    findings: SqlWorkloadFindings = SqlWorkloadFindings {}
+    unavailable: u64 = 0
+}
+
+priv fn market_failed(mut attempt: MarketAttempt, mut problems: Vec<str>, statement: str, reply: ReplayReply, at_commit: bool) {
+    let code = reply.answer.code.clone()
+    if code == "40001" {
+        attempt.told = .Conflict
+        attempt.conflicted_at_commit = at_commit
+    } else if at_commit && (code == "08007" || (code.is_empty() && reply.lost is .Some(_))) {
+        attempt.told = .Unknown
+    } else if !market_transient(code) && !(code.is_empty() && reply.lost is .Some(_)) {
+        problems.push("market attempt ${attempt.ticket}: ${sql_complaint(statement, reply)} $code")
+    }
+}
+
+priv fn market_step(mut client: ReplayClient, mut attempt: MarketAttempt, mut problems: Vec<str>, sql: str, tag: str) -> bool
+    needs { WireNet, std.sys.Clock }
+{
+    let reply = sql_ask(mut client, sql)
+    if market_plain(reply, tag) { return true }
+    market_failed(mut attempt, mut problems, sql, reply, false)
+    false
+}
+
+priv fn market_select(mut client: ReplayClient, mut attempt: MarketAttempt, mut problems: Vec<str>, sql: str)
+    -> Option<Vec<Vec<Option<str>>>> needs { WireNet, std.sys.Clock }
+{
+    let reply = sql_ask(mut client, sql)
+    if market_ok(reply, "SELECT ${reply.answer.rows.len()}") { return .Some(reply.answer.rows.clone()) }
+    market_failed(mut attempt, mut problems, sql, reply, false)
+    .None
+}
+
+priv fn market_one_number(rows: Vec<Vec<Option<str>>>) -> Option<u64> {
+    if rows.len() != 1 || rows[0].len() != 1 { return .None }
+    sql_count(rows[0], 0)
+}
+
+priv fn market_allocate(mut client: ReplayClient, mut attempt: MarketAttempt, mut problems: Vec<str>, sql: str, identity: bool) -> Option<u64>
+    needs { WireNet, std.sys.Clock }
+{
+    let reply = sql_ask(mut client, sql)
+    let number = market_one_number(reply.answer.rows)
+    if identity { attempt.identity = number } else { attempt.nextval = number }
+    if !reply.answer.rows.is_empty() && (number is .None || number == .Some(0)) {
+        problems.push("market attempt ${attempt.ticket}: $sql returned an invalid number")
+        return .None
+    }
+    let tag = if identity { "INSERT 0 1" } else { "SELECT 1" }
+    if !market_ok(reply, tag) {
+        market_failed(mut attempt, mut problems, sql, reply, false)
+        return .None
+    }
+    if number is .None { problems.push("market attempt ${attempt.ticket}: $sql returned no number") }
+    number
+}
+
+priv fn market_order(mut client: ReplayClient, t: MarketTables, mut attempt: MarketAttempt, mut problems: Vec<str>,
+    customer: u64, first: u64, second: u64) -> bool needs { WireNet, std.sys.Clock }
+{
+    let .Some(id) = market_allocate(mut client, mut attempt, mut problems, "SELECT nextval('${t.sequence}')", false) else { return false }
+    let cents = market_total(first, second)
+    let insert = "INSERT INTO ${t.orders} VALUES ($id, ${attempt.ticket}, $customer, $cents, false)"
+    if !market_step(mut client, mut attempt, mut problems, insert, "INSERT 0 1") { return false }
+    if !market_step(mut client, mut attempt, mut problems,
+        "INSERT INTO ${t.line} VALUES ($id, 1, $first, ${first * market_price(1)}), ($id, 2, $second, ${second * market_price(2)})", "INSERT 0 2")
+    {
+        return false
+    }
+    for (item, quantity) in [(1u64, first), (2u64, second)] {
+        if !market_step(mut client, mut attempt, mut problems,
+            "UPDATE ${t.stock} SET quantity = quantity - $quantity WHERE warehouse = $customer AND item = $item", "UPDATE 1")
+        {
+            return false
+        }
+    }
+    market_step(mut client, mut attempt, mut problems, "INSERT INTO ${t.pending} VALUES ($id)", "INSERT 0 1")
+}
+
+priv fn market_payment(mut client: ReplayClient, t: MarketTables, mut attempt: MarketAttempt, mut problems: Vec<str>,
+    customer: u64, cents: u64) -> bool needs { WireNet, std.sys.Clock }
+{
+    let insert = "INSERT INTO ${t.payment} (ticket, customer, cents) VALUES (${attempt.ticket}, $customer, $cents) RETURNING id"
+    if market_allocate(mut client, mut attempt, mut problems, insert, true) is .None { return false }
+    for table in [t.customer.clone(), t.district.clone(), t.warehouse.clone()] {
+        if !market_step(mut client, mut attempt, mut problems, "UPDATE $table SET paid = paid + $cents WHERE id = $customer", "UPDATE 1") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn market_delivery(mut client: ReplayClient, t: MarketTables, mut attempt: MarketAttempt, mut problems: Vec<str>, customer: u64)
+    -> bool needs { WireNet, std.sys.Clock }
+{
+    let sql = "SELECT p.order_id, o.cents FROM ${t.pending} p JOIN ${t.orders} o ON p.order_id = o.id WHERE o.customer = $customer ORDER BY p.order_id LIMIT 1"
+    let .Some(rows) = market_select(mut client, mut attempt, mut problems, sql) else { return false }
+    if rows.is_empty() { return true }
+    if rows.len() == 1 && rows[0].len() == 2 {
+        if sql_count(rows[0], 0) is .Some(id) && sql_count(rows[0], 1) is .Some(cents) && id > 0 && cents > 0 &&
+            cents <= market_total(10, 10)
+        {
+            attempt.delivered = .Some(id)
+            return market_step(mut client, mut attempt, mut problems, "DELETE FROM ${t.pending} WHERE order_id = $id", "DELETE 1") &&
+                market_step(mut client, mut attempt, mut problems, "UPDATE ${t.orders} SET delivered = true WHERE id = $id AND NOT delivered", "UPDATE 1") &&
+                market_step(mut client, mut attempt, mut problems, "UPDATE ${t.customer} SET delivered = delivered + $cents WHERE id = $customer", "UPDATE 1")
+        }
+    }
+    problems.push("market delivery ${attempt.ticket} read an invalid pending order")
+    false
+}
+
+priv fn market_order_status(mut client: ReplayClient, t: MarketTables, mut attempt: MarketAttempt, mut problems: Vec<str>, customer: u64)
+    -> bool needs { WireNet, std.sys.Clock }
+{
+    let sql = "SELECT id, cents, delivered FROM ${t.orders} WHERE customer = $customer ORDER BY id DESC LIMIT 1"
+    let .Some(rows) = market_select(mut client, mut attempt, mut problems, sql) else { return false }
+    if rows.is_empty() { return true }
+    if rows.len() == 1 && rows[0].len() == 3 {
+        if sql_count(rows[0], 0) is .Some(id) && sql_count(rows[0], 1) is .Some(cents) && id > 0 &&
+            (rows[0][2] == .Some("t") || rows[0][2] == .Some("f"))
+        {
+            let lines = "SELECT item, quantity, cents FROM ${t.line} WHERE order_id = $id ORDER BY item"
+            let .Some(found) = market_select(mut client, mut attempt, mut problems, lines) else { return false }
+            if found.len() == 2 && found[0].len() == 3 && found[1].len() == 3 &&
+                sql_count(found[0], 0) == .Some(1) && sql_count(found[1], 0) == .Some(2)
+            {
+                if sql_count(found[0], 1) is .Some(first) && sql_count(found[1], 1) is .Some(second) &&
+                    first > 0 && first <= 10 && second > 0 && second <= 10 &&
+                    sql_count(found[0], 2) == .Some(first * market_price(1)) &&
+                    sql_count(found[1], 2) == .Some(second * market_price(2)) && cents == market_total(first, second)
+                {
+                    attempt.saw_order = true
+                    return true
+                }
+            }
+        }
+    }
+    problems.push("market order status ${attempt.ticket} read an invalid order")
+    false
+}
+
+priv fn market_stock_level(mut client: ReplayClient, t: MarketTables, mut attempt: MarketAttempt, mut problems: Vec<str>, customer: u64)
+    -> bool needs { WireNet, std.sys.Clock }
+{
+    let sql = "SELECT item, quantity FROM ${t.stock} WHERE warehouse = $customer ORDER BY item"
+    let .Some(rows) = market_select(mut client, mut attempt, mut problems, sql) else { return false }
+    if rows.len() == 2 && rows[0].len() == 2 && rows[1].len() == 2 &&
+        sql_count(rows[0], 0) == .Some(1) && sql_count(rows[1], 0) == .Some(2)
+    {
+        if sql_count(rows[0], 1) is .Some(first) && sql_count(rows[1], 1) is .Some(second) &&
+            first <= MARKET_OPEN_STOCK && second <= MARKET_OPEN_STOCK
+        {
+            return true
+        }
+    }
+    problems.push("market stock level ${attempt.ticket} read invalid inventory")
+    false
+}
+
+priv fn market_transaction(mut client: ReplayClient, t: MarketTables, customer: u64, end: MarketEnd,
+    mut attempt: MarketAttempt, mut problems: Vec<str>) -> bool needs { WireNet, std.sys.Clock }
+{
+    let writing = market_kind(attempt.work) <= 2
+    let begin = if writing { "BEGIN" } else { MARKET_READ_BEGIN }
+    if !market_step(mut client, mut attempt, mut problems, begin, "BEGIN") { return false }
+    if writing {
+        let .Some(rows) = market_select(mut client, mut attempt, mut problems, "SELECT fence FROM ${t.warehouse} WHERE id = $customer") else { return false }
+        if market_one_number(rows) is .None {
+            problems.push("market attempt ${attempt.ticket} could not read its warehouse fence")
+            return false
+        }
+        attempt.began = std.sys.Clock.now()
+    }
+    let done = match attempt.work {
+        .Order { first, second, .. } => market_order(mut client, t, mut attempt, mut problems, customer, first, second),
+        .Payment { cents, .. } => market_payment(mut client, t, mut attempt, mut problems, customer, cents),
+        .Delivery => market_delivery(mut client, t, mut attempt, mut problems, customer),
+        .OrderStatus => market_order_status(mut client, t, mut attempt, mut problems, customer),
+        .StockLevel => market_stock_level(mut client, t, mut attempt, mut problems, customer),
+    }
+    if !done { return false }
+    if writing { std.sys.Clock.sleep(std.time.millis(250)) }
+    match end {
+        .Leave => {
+            let sent: bool = try { replay_send(client, "COMMIT")? is .None } catch { BadSuite { .. } => false }
+            attempt.told = .Unknown
+            attempt.left_at_commit = sent
+            false
+        },
+        .Rollback => {
+            let reply = sql_ask(mut client, "ROLLBACK")
+            if !market_terminal(reply, "ROLLBACK") {
+                market_failed(mut attempt, mut problems, "ROLLBACK", reply, false)
+                return false
+            }
+            attempt.told = .RolledBack
+            attempt.rolled_back = true
+            reply.lost is .None
+        },
+        .Commit => {
+            let reply = sql_ask(mut client, "COMMIT")
+            if !market_terminal(reply, "COMMIT") {
+                market_failed(mut attempt, mut problems, "COMMIT", reply, true)
+                return false
+            }
+            attempt.told = .Committed
+            reply.lost is .None
+        },
+    }
+}
+
+priv fn market_terminal(reply: ReplayReply, tag: str) -> bool {
+    reply.answer.code.is_empty() && reply.answer.tag == tag && reply.answer.rows.is_empty()
+}
+
+priv fn market_turn(mut link: Option<ReplayClient>, mut part: MarketRunPart, t: MarketTables, customer: u64,
+    ticket: u64, work: MarketWork, end: MarketEnd) -> history.Told needs { WireNet, std.sys.Clock }
+{
+    let attempt = MarketAttempt { ticket, work, told: .Failed }
+    let held = std.mem.replace(mut link, .None)
+    let connected = if held is .None { market_dial() } else { held }
+    let .Some(client) = connected else {
+        part.attempts.push(attempt)
+        return .Failed
+    }
+    let usable = market_transaction(mut client, t, customer, end, mut attempt, mut part.findings.problems)
+    attempt.ended = std.sys.Clock.now()
+    if usable { link = .Some(move client) } else { replay_close(client) }
+    let told = attempt.told
+    part.attempts.push(attempt)
+    told
+}
+
+priv fn market_actor(schedule: u64, seed: u64, customer: u64) -> MarketRunPart
+    needs { WireNet, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
+{
+    let calm = sql_calm_path(schedule)
+    let t = market_tables(schedule)
+    let link: Option<ReplayClient> = .None
+    let part = MarketRunPart {}
+    let tape = std.tape.fresh(order_seed(seed, customer))
+    let turn: u64 = 0
+    defer sql_hang_up(mut link)
+    while !std.sys.Fs.exists(calm)? {
+        if turn < MARKET_TURNS {
+            let kind = (turn + (customer - 1) * 2) % 5
+            let work: MarketWork = match kind {
+                0 => .Order { customer, first: 1 + tape.pick(4), second: 1 + tape.pick(4) },
+                1 => .Payment { customer, cents: 1 + tape.pick(100) },
+                2 => .Delivery,
+                3 => .OrderStatus,
+                _ => .StockLevel,
+            }
+            let cycle = (turn / 5) % 8
+            let end: MarketEnd = if kind < 2 && cycle == 1 { .Rollback } else if kind < 2 && cycle == 2 { .Leave } else { .Commit }
+            let _ = market_turn(mut link, mut part, t, customer, (customer - 1) * MARKET_TURNS + turn + 1, work, end)
+            turn += 1
+            if turn % 7 == 0 { sql_hang_up(mut link) }
+        }
+        let pause = tape.uint_span(590, 690).to_i64()
+        std.sys.Clock.sleep(std.time.millis(pause))
+    }
+    part
+}
+
+priv fn market_monitor(schedule: u64) -> MarketRunPart
+    needs { WireNet, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
+{
+    let part = MarketRunPart {}
+    let calm = sql_calm_path(schedule)
+    while !std.sys.Fs.exists(calm)? {
+        let sample = MarketSpan { began: 0, ended: 0 }
+        match move market_read(schedule, mut sample) {
+            .Complete(snapshot) => {
+                if !std.sys.Fs.exists(calm)? { part.samples.push(sample) }
+                part.findings.append(market_conditions(snapshot))
+            },
+            .Invalid(reason) => part.findings.problems.push(reason.clone()),
+            .Unavailable => { part.unavailable += 1 },
+        }
+        std.sys.Clock.sleep(std.time.millis(175))
+    }
+    part
+}
+
+priv fn market_after_calm(mut part: MarketRunPart, t: MarketTables) needs { WireNet, std.sys.Clock } {
+    let link: Option<ReplayClient> = .None
+    defer sql_hang_up(mut link)
+    let ticket = 2 * MARKET_TURNS + 1
+    for work in [MarketWork.Order { customer: 1, first: 1, second: 2 }, MarketWork.Payment { customer: 1, cents: 7 }] {
+        let has_committed = for _ in 0..MARKET_FINAL_TRIES {
+            let used = ticket
+            ticket += 1
+            if market_turn(mut link, mut part, t, 1, used, work, .Commit) is .Committed { break true }
+            sql_pause()
+        } else { false }
+        if !has_committed { part.findings.problems.push("market ${market_kind(work)} did not commit after calm") }
+    }
+}
+
+priv fn market_settle(t: MarketTables, mut problems: Vec<str>) -> bool needs { WireNet, std.sys.Clock } {
+    let sql = "UPDATE ${t.warehouse} SET fence = fence + 1"
+    for _ in 0..MARKET_FINAL_TRIES {
+        if market_dial() is .Some(client) {
+            let reply = sql_ask(mut client, sql)
+            replay_close(client)
+            if market_plain(reply, "UPDATE 2") { return true }
+            if !market_transient(reply.answer.code) && reply.answer.code != "08007" &&
+                !(reply.answer.code.is_empty() && reply.lost is .Some(_))
+            {
+                problems.push("market settlement: ${sql_complaint(sql, reply)} ${reply.answer.code}")
+                return false
+            }
+        }
+        sql_pause()
+    }
+    problems.push("market could not confirm its warehouse fences")
+    false
+}
+
+priv fn market_final(schedule: u64, mut part: MarketRunPart) -> bool needs { WireNet, std.sys.Clock } {
+    for _ in 0..MARKET_FINAL_TRIES {
+        let sample = MarketSpan { began: 0, ended: 0 }
+        match move market_read(schedule, mut sample) {
+            .Complete(snapshot) => {
+                part.findings.append(market_conditions(snapshot))
+                let writes = market_writes(part.attempts, snapshot)
+                part.findings.append(move writes)
+                return true
+            },
+            .Invalid(reason) => {
+                part.findings.problems.push(reason.clone())
+                return false
+            },
+            .Unavailable => sql_pause(),
+        }
+    }
+    false
+}
+
+priv fn market_active_reads(samples: Vec<MarketSpan>, attempts: Vec<MarketAttempt>) -> Vec<MarketSpan> {
+    let active: Vec<MarketSpan> = []
+    for sample in samples {
+        for attempt in attempts {
+            if attempt.began == 0 || !(attempt.nextval is .Some(_) || attempt.identity is .Some(_) || attempt.delivered is .Some(_)) {
+                continue
+            }
+            let began = std.num.max(sample.began, attempt.began)
+            let ended = std.num.min(sample.ended, attempt.ended)
+            if began < ended { active.push(MarketSpan { began, ended }) }
+        }
+    }
+    active
+}
+
+pub fn market_run(schedule: u64, seed: u64) -> MarketReport
+    needs { WireNet, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let actors = std.tasks.for_n_bounded(3, 3, |actor: u64| -> Result<MarketRunPart, std.sys.IoError> {
+        if actor == 0 { try market_monitor(schedule) } else { try market_actor(schedule, seed, actor) }
+    })
+    let part = MarketRunPart {}
+    for result in move actors {
+        match move result {
+            .Ok(played) => {
+                part.samples.append_cloned(played.samples)
+                part.attempts.append_cloned(played.attempts)
+                part.findings.append(played.findings.clone())
+                part.unavailable += played.unavailable
+            },
+            .Err(error) => fail error,
+        }
+    }
+    let active_reads = market_active_reads(part.samples, part.attempts)
+    let live = part.attempts.len()
+    if !part.attempts.any({ attempt => attempt.told is .Committed && attempt.saw_order }) {
+        part.findings.problems.push("no live order status read a complete placed order")
+    }
+    let t = market_tables(schedule)
+    market_after_calm(mut part, t)
+    let after_calm = market_settle(t, mut part.findings.problems) && market_final(schedule, mut part)
+    let coverage = market_coverage(part.attempts.slice(0, live), part.samples.len(), after_calm)
+    part.findings.problems.append_move(coverage)
+    for (kind, name) in [(0u64, "order"), (1u64, "payment")] {
+        if !part.attempts.any({ attempt => market_kind(attempt.work) == kind && attempt.rolled_back }) {
+            part.findings.problems.push("no $name was rolled back after returning its number")
+        }
+        if !part.attempts.any({ attempt => market_kind(attempt.work) == kind && attempt.left_at_commit }) {
+            part.findings.problems.push("no $name was left in doubt after returning its number")
+        }
+    }
+    let (nextvals, identities) = market_seen_numbers(part.attempts, mut part.findings.problems)
+    let counts: Vec<str> = []
+    for told in [history.Told.Committed, .RolledBack, .Conflict, .NotCommitted, .Unknown, .Failed] {
+        let count = part.attempts.count({ attempt => attempt.told == told })
+        counts.push("${std.text.show(told).replace("Told.", "")}=$count")
+    }
+    let final: u64 = if after_calm { 1 } else { 0 }
+    let rolled = part.attempts.count({ attempt => attempt.rolled_back })
+    let left = part.attempts.count({ attempt => attempt.left_at_commit })
+    let summary = "${part.samples.len()} live snapshots (${part.unavailable} unavailable), $final final; ${part.attempts.len()} attempts: ${std.text.join(counts, ", ")}; $rolled forced rollbacks, $left abandoned COMMIT replies; $nextvals distinct nextval, $identities distinct identity"
+    MarketReport { workload: SqlWorkload { summary, findings: part.findings.clone() }, active_reads }
+}
