@@ -1,0 +1,305 @@
+namespace testkit
+
+pub const APP_RECORDING_DIR: str = "testkit/apps/recordings"
+pub const APP_PASSED_DIR: str = "testkit/apps/passed"
+pub const APP_RECORDING_MAX_COMPRESSED: u64 = 16_777_216
+pub const APP_RECORDING_MAX_EXPANDED: u64 = 134_217_728
+const APP_ANSWER_SECONDS: u64 = 30
+
+@derive(cli.Command)
+pub struct ReplayAppOptions {
+    @cli.Command(positional: true, help: "The application recording to replay")
+    pub app: str,
+    @cli.Command(help: "The first execution to replay, counting from 1")
+    pub first: u64 = 1,
+    @cli.Command(help: "The last execution to replay, or 0 for the last one")
+    pub last: u64 = 0,
+    @cli.Command(help: "The directory for the scoreboard and the differences")
+    pub out: str = "testkit/out/replay-app",
+    @cli.Command(help: "The tenax program to start")
+    pub tenax: str = "testkit/out/tenax",
+    @cli.Command(help: "The gzip recording to replay instead of the application's own")
+    pub recording: str = "",
+    @cli.Command(help: "Fail if any previously passed execution is missing; cannot go with --first or --last")
+    pub check: bool = false,
+}
+
+pub struct AppRecording {
+    pub script: WireScript
+    pub overlaps: u64
+}
+
+pub struct AppReplayPlan {
+    pub first: u64
+    pub last: u64
+    pub prefix_end: u64
+    pub prefix: WireScript
+    pub all_executions: Vec<AppExecution>
+    pub executions: Vec<AppExecution>
+}
+
+pub fn replay_app_valid_id(app: str) -> bool {
+    if app.is_empty() { return false }
+    let at: u64 = 0
+    while at < app.len() {
+        let byte = app.byte(at)
+        let ok = if at == 0 {
+            byte >= 'a' && byte <= 'z'
+        } else {
+            std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'z')
+        }
+        if !ok { return false }
+        at += 1
+    }
+    true
+}
+
+pub fn replay_app_recording_path(app: str, recording: str) -> str {
+    if !recording.is_empty() { return recording.clone() }
+    "$APP_RECORDING_DIR/$app.wire.gz"
+}
+
+pub fn replay_app_check(options: ReplayAppOptions) fails { BadSuite } {
+    if !replay_app_valid_id(options.app) {
+        fail BadSuite { reason: "application id must be lowercase letters and digits, not \"${options.app}\"" }
+    }
+    if options.first == 0 { fail BadSuite { reason: "--first starts at 1, not 0" } }
+    if options.last != 0 && options.last < options.first {
+        fail BadSuite { reason: "--last ${options.last} must be at least --first ${options.first}" }
+    }
+    if options.check && (options.first != 1 || options.last != 0) {
+        fail BadSuite { reason: "--check cannot go with --first or --last" }
+    }
+}
+
+pub fn replay_app_load_limited(path: str, max_compressed: u64, max_expanded: u64) -> AppRecording
+    needs { std.sys.Fs }
+    fails { BadSuite }
+{
+    let compressed = try { std.sys.Fs.read_regular_bounded(path, max_compressed)? } catch {
+        std.sys.IoError { kind, .. } => fail BadSuite {
+            reason: "$path cannot be read within $max_compressed compressed bytes: $kind",
+        },
+    }
+    let expanded = try { std.compress.gzip.decompress(compressed, max_expanded)? } catch {
+        error => fail BadSuite {
+            reason: "$path is not valid gzip or expands beyond $max_expanded bytes: $error",
+        },
+    }
+    let text = std.text.from_utf8_slice(expanded) ?? fail BadSuite { reason: "$path is not UTF-8" }
+    let lines = text.split("\n")
+    if lines.len() == 0 || !lines[0].starts_with("# overlaps=") {
+        fail BadSuite { reason: "$path: first line must be # overlaps=N" }
+    }
+    let overlap_text = lines[0].strip_prefix("# overlaps=") ?? fail BadSuite { reason: "$path: first line must be # overlaps=N" }
+    let overlaps = std.num.parse_u64(overlap_text) ?? fail BadSuite {
+        reason: "$path: first line must be # overlaps=N, not ${lines[0]}",
+    }
+    let wire_path = path.strip_suffix(".gz") ?? path
+    let script = parse_script(wire_path, text)?
+    AppRecording { script: script, overlaps: overlaps }
+}
+
+pub fn replay_app_load(path: str) -> AppRecording needs { std.sys.Fs } fails { BadSuite } {
+    replay_app_load_limited(path, APP_RECORDING_MAX_COMPRESSED, APP_RECORDING_MAX_EXPANDED)?
+}
+
+priv fn replay_app_exchange_count(script: WireScript) -> u64 {
+    let count: u64 = 0
+    for action in script.actions {
+        if action is .Exchange(_) { count += 1 }
+    }
+    count
+}
+
+priv fn replay_app_prefix(script: WireScript, end_step: u64) -> WireScript fails { BadSuite } {
+    let actions: Vec<WireAction> = []
+    let exchange: u64 = 0
+    let last_line: u64 = 0
+    let done = false
+    for action in script.actions {
+        if done { break }
+        match action {
+            .Exchange(step) => {
+                last_line = step.last_line()
+                actions.push(.Exchange(step.clone()))
+                if exchange == end_step { done = true } else { exchange += 1 }
+            },
+            .Login { line, name } => actions.push(.Login { line: line, name: name.clone() }),
+            .Connect { line, name } => actions.push(.Connect { line: line, name: name.clone() }),
+        }
+    }
+    if !done { fail BadSuite { reason: "replay prefix ends at exchange $end_step, but the script has ${exchange} exchanges" } }
+    WireScript {
+        name: script.name.clone(),
+        path: script.path.clone(),
+        lines: script.lines.slice(0, last_line),
+        actions: actions,
+    }
+}
+
+pub fn replay_app_plan(script: WireScript, first: u64, last: u64) -> AppReplayPlan
+    needs { parser_ffi.Libpg }
+    fails { BadSuite }
+{
+    let all_executions = app_executions(script)?
+    let count = all_executions.len()
+    if count == 0 { fail BadSuite { reason: "the recording has no executions" } }
+    if first == 0 { fail BadSuite { reason: "--first starts at 1, not 0" } }
+    if first > count { fail BadSuite { reason: "--first $first is beyond $count executions" } }
+    if last != 0 && last < first {
+        fail BadSuite { reason: "--last $last must be at least --first $first" }
+    }
+    let resolved_last = if last == 0 { count } else { last }
+    if resolved_last > count { fail BadSuite { reason: "--last $resolved_last is beyond $count executions" } }
+    let exchanges = replay_app_exchange_count(script)
+    if exchanges == 0 { fail BadSuite { reason: "the recording has no exchanges" } }
+    let prefix_end = if last == 0 { exchanges - 1 } else { all_executions[resolved_last - 1].step }
+    let prefix = if last == 0 { script.clone() } else { replay_app_prefix(script, prefix_end)? }
+    let executions: Vec<AppExecution> = []
+    for at in 0..all_executions.len() {
+        if all_executions[at].step <= prefix_end { executions.push(all_executions[at].clone()) }
+    }
+    AppReplayPlan {
+        first: first,
+        last: last,
+        prefix_end: prefix_end,
+        prefix: prefix,
+        all_executions: all_executions,
+        executions: executions,
+    }
+}
+
+priv fn replay_app_captured(script: WireScript) -> Vec<Vec<str>> {
+    let replies: Vec<Vec<str>> = []
+    for action in script.actions {
+        if action is .Exchange(step) { replies.push(step.replies.clone()) }
+    }
+    replies
+}
+
+priv fn replay_app_passed_versions(app: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { BadSuite, Unchecked }
+{
+    let path = "$APP_PASSED_DIR/$app.txt"
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, .. } => fail BadSuite { reason: "cannot read $path: $kind" },
+    }
+    if !exists { fail BadSuite { reason: "$path is missing; --check compares with the passed executions of an earlier run" } }
+    file_versions(path)?
+}
+
+priv fn replay_app_pg(label: str, script: WireScript, settings: WireSettings) -> Vec<Vec<str>>
+    needs { WireNet, std.sys.Clock, crypto.Crypto }
+    fails { NotReady }
+{
+    try {
+        fresh_database(settings)?
+        play_app(script, settings)?
+    } catch { NotReady { reason } => fail NotReady { reason: "$label: $reason" } }
+}
+
+priv fn replay_app_tenax(script: WireScript, move target: WireTarget) -> Result<Vec<Vec<str>>, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, crypto.Crypto }
+{
+    let settings = WireSettings { timeout: target.timeout, can_drop_databases: false }
+    provide { WireNet.Tcp(move target) } {
+        try { .Ok(play_app(script, settings)?) } catch { NotReady { reason } => .Err(reason) }
+    }
+}
+
+priv fn replay_app_run(
+    options: ReplayAppOptions,
+    postgres: Oracle,
+    overlaps: u64,
+    script: WireScript,
+    plan: AppReplayPlan,
+    versions: Vec<str>,
+) -> u8
+    needs {
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+        std.sys.Random, std.tasks.Tasks, parser_ffi.Libpg, crypto.Crypto,
+    }
+    fails { std.sys.IoError, BadSuite, NotReady }
+{
+    let captured = replay_app_captured(script)
+    let prefix_steps = replay_app_exchange_count(plan.prefix)
+    let settings = WireSettings { timeout: APP_ANSWER_SECONDS }
+    let pg_target = WireTarget { port: postgres.port, timeout: APP_ANSWER_SECONDS }
+    let (pg1, pg2) = provide { WireNet.Tcp(move pg_target) } {
+        let first = replay_app_pg("PostgreSQL replay 1", script, settings)?
+        let second = replay_app_pg("PostgreSQL replay 2", script, settings)?
+        (first, second)
+    }
+    let wanted = pg1.slice(0, prefix_steps)
+    let oracle = app_oracle(plan.all_executions, captured, pg1, pg2)?
+    let unordered = oracle.unordered
+    let mapped = oracle.mapped
+    let prefix_oracle = AppOracle {
+        excluded: oracle.excluded.slice(0, plan.executions.len()),
+        unordered: unordered,
+        mapped: mapped,
+    }
+    let (played, end): (Result<Vec<Vec<str>>, str>, TenaxEnd) = with_fdb<(Result<Vec<Vec<str>>, str>, TenaxEnd)>("", { cluster =>
+        let spec = wire_tenax_spec(options.tenax, cluster)?
+        with_tenax<Result<Vec<Vec<str>>, str>>(spec, { server =>
+            replay_app_tenax(plan.prefix, WireTarget { port: server.port, timeout: APP_ANSWER_SECONDS })
+        })?
+    })?
+    say("tenax ended: ${end.how}, after ${end.log.lines} log lines")?
+    let got = match move played {
+        .Ok(replies) => replies,
+        .Err(reason) => fail BadSuite { reason: "Tenax replay: $reason" },
+    }
+    let last_execution = plan.executions.len()
+    let score = score_app(plan.prefix, plan.executions, prefix_oracle, wanted, got, plan.first, plan.last)?
+    std.sys.Fs.make_dir_all(options.out)?
+    std.sys.write_text("${options.out}/details.txt", score.details)?
+    std.sys.write_text("${options.out}/passed.txt", score.progress)?
+    let summary_lines: Vec<str> = [
+        "# Application ${options.app}",
+        "- overlaps: $overlaps",
+        "- executions: first ${plan.first}, last $last_execution",
+        "- full PostgreSQL replay unordered: $unordered",
+        "- full PostgreSQL replay mapped: $mapped",
+        "- distinct passed/all: ${score.distinct_passed}/${score.distinct}",
+        "- executed passed/all: ${score.passed}/${score.executed}",
+        "- not replayed (serial order): ${score.not_replayed}",
+        "- ranked causes:",
+    ]
+    if score.causes.is_empty() {
+        summary_lines.push("- none")
+    } else {
+        for cause in score.causes.lines() { summary_lines.push("- $cause") }
+    }
+    let summary = std.text.join(summary_lines, "\n")
+    std.sys.write_text("${options.out}/scoreboard.md", "$summary\n")?
+    say(summary)?
+    if options.check {
+        check_app_history(versions)?
+        check_app_progress(versions[versions.len() - 1], score.progress)?
+    }
+    if end.is_clean && score.executed + score.not_replayed > 0 { 0 } else { 1 }
+}
+
+pub fn run_replay_app(options: ReplayAppOptions) -> u8
+    needs {
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+        std.sys.Random, std.tasks.Tasks, parser_ffi.Libpg, crypto.Crypto,
+    }
+    fails { std.sys.IoError, BadSuite, NotReady, Unchecked }
+{
+    replay_app_check(options)?
+    let recording = replay_app_load(replay_app_recording_path(options.app, options.recording))?
+    let AppRecording { script, overlaps } = recording
+    let plan = replay_app_plan(script, options.first, options.last)?
+    let versions = if options.check { replay_app_passed_versions(options.app)? } else { [] }
+    with_oracle({ oracle => replay_app_run(options, oracle, overlaps, script, plan, versions)? })?
+}
+
+pub fn check_app_history(versions: Vec<str>) fails { BadSuite } {
+    if versions.len() < 2 { return }
+    let last = versions.len() - 1
+    for at in 0..last { check_app_progress(versions[at], versions[last])? }
+}

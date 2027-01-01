@@ -2,8 +2,9 @@
 
 Measures how close a server is to PostgreSQL 18.6, by running PostgreSQL's own regression tests
 against it. It also runs tests of overlapping transactions: PostgreSQL's isolation tests and the
-[Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message, and
-[real drivers](#real-drivers) test it as applications use it.
+[Hermitage](hermitage/README.md) scenarios. [Wire scripts](#wire-scripts) test the protocol, message by message,
+[real drivers](#real-drivers) test it as applications use it, and [recorded applications](#recorded-applications)
+replay the traffic of Gitea.
 
 ## Set up
 
@@ -54,7 +55,7 @@ The script stores a fixed verifier, so that salt and keys are the same in every 
 ## A cluster for Tenax
 
 The program `tenax` needs a running FoundationDB cluster. The commands that start it (`run --tenax`, `wire --tenax`, `passwords --tenax`, `drivers --tenax`,
-`timeouts --tenax`, `queries`, `replay`, `load`, `cluster` and `locks`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
+`timeouts --tenax`, `queries`, `replay`, `replay-app`, `load`, `cluster` and `locks`) bring their own: each run starts one `fdbserver` from step 3 on a free port of `127.0.0.1`, with an empty database, and stops it
 at the end.
 So you start nothing first, and several runs can go at the same time. At the end a run prints how long the start took and how much memory `fdbserver` used.
 
@@ -97,6 +98,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
+| `testkit/out/testkit replay-app gitea` | Replays the [recorded traffic of a real application](#recorded-applications) on Tenax and PostgreSQL 18.6 |
 | `testkit/out/testkit serve` | Serves clients as `tenax serve` does, [names the cause of every conflict](#a-server-for-tests) and can make mistakes on purpose |
 | `testkit/out/testkit timeouts --tenax PROGRAM` | Checks that [timeouts](#timeouts) end statements and sessions when PostgreSQL 18.6 does |
 | `testkit/out/testkit catalog-data` | Writes the rows of PostgreSQL 18.6's [catalog](#catalog-data) into `pkg/catalog/data/boot_rows.blood` |
@@ -798,6 +800,37 @@ The programs use only what Tenax has. When a milestone adds something that drive
 | JDBC: the remarks of built-in functions in `getFunctions` | A query on `pg_description`, which has no rows for PostgreSQL's own objects | No milestone yet |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
 
+## Recorded applications
+
+`replay-app` replays protocol messages and SQL from a real application, such as Gitea 28.5.0, against Tenax and
+PostgreSQL 18.6. `testkit/apps/record.py` records Gitea on Linux with Docker host networking: it runs the pinned
+Gitea 28.5.0 image and the local `tenax-oracle:18.6` image built in [Set up](#set-up), with `testkit capture-app`
+between them, uses the API, restarts Gitea and checks its data. Only recording uses the Gitea image. The recording
+keeps whole transactions in completion order; `# overlaps=N` counts overlapping pairs, and a replay makes no claim
+about concurrency or waiting. After building `testkit` and `tenax` as in [Set up](#set-up) and
+[the regression tests against Tenax](#the-regression-tests-against-tenax):
+
+```
+python3 -B testkit/apps/record.py gitea --out testkit/out/gitea.wire.gz
+testkit/out/testkit replay-app gitea
+```
+
+`testkit/apps/recordings/gitea.wire.gz` is the checked-in recording; `--recording FILE` replays another, such as one
+just recorded. `--first N` and `--last M` score executions N to M (both inclusive, from 1), while the prerequisite
+prefix through M runs. `--check` fails if any identity in `testkit/apps/passed/gitea.txt` is missing; it requires
+complete Git history and cannot go with `--first` or `--last`. CI runs `--check` and compares the new `passed.txt`
+byte for byte with that file, so a newly passing execution fails until its line is recorded.
+
+Each execution is one SQL statement with its setup exchanges and non-null parameter bytes. The command starts its own
+PostgreSQL and [Tenax cluster](#a-cluster-for-tenax), replays the script twice on fresh PostgreSQL databases, and fails
+unless both agree at every exchange before it runs Tenax. Only typed OID aliases and the order of consecutive `DataRow`s
+are ignored, and only for a statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`,
+or `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
+A capture difference from the fresh replay is classified as serial order, not proven caused by it. Those executions
+and their consumers (through setup or a returned parameter value) are unscored; the run fails above 1% of distinct
+SQL. An execution passes when all replies match; a distinct SQL passes only if all its scored occurrences pass. It
+writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out` (default `testkit/out/replay-app`).
+
 ## Load test
 
 The load test shows how `tenax` behaves with far too many clients, and with clients that misbehave.
@@ -1444,7 +1477,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 ## Files to know
 
 - Code is sorted by topic: `regression/` runs and compares PostgreSQL's tests, `wire_runner/` runs wire scripts, and `load/`, `store/`, `models/`, `order/`,
-  `passwords/`, `queries/`, `replay/`, `serve/`, `cluster/`, `locks/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
+  `passwords/`, `queries/`, `replay/`, `apps/`, `serve/`, `cluster/`, `locks/`, `one_address/`, `faults/` and `tables/` belong to the commands above. `store/` also has the code of `testkit txn`.
 - `tiers.toml`: which tier each test is in, which files are the core files and how many core statements they have. Only the owner may change it.
 - `features.toml`: which PostgreSQL feature belongs to which tier. `audit` reads it.
 - `passed/` and `given_up.toml`: the statements that [may not go backwards](#no-statement-goes-backwards), and those that the owner allowed to.
@@ -1454,6 +1487,7 @@ then prints the entry that `work.toml` must get. Assert that the statement succe
 - `hermitage/`: the Hermitage scenarios. `isolation/`: the isolation tests of PostgreSQL and YugabyteDB, adapted for Tenax.
 - `tenax_isolation.toml`: which of PostgreSQL's own isolation tests run on Tenax, and what the others wait for.
 - `wire/`: our own wire scripts.
+- `apps/`: the [recorded applications](#recorded-applications), with the recordings in `recordings/`, the passed identities in `passed/`, and `record.py`, which records Gitea.
 - `work/`: the [counted work](#counted-work) of fixed statements, and `work/work.toml` with the numbers.
 - `conflicts.toml` and `conflicts.blood`: the `40001` conflicts that the replay, the orders and the adapted isolation tests may see, and what to do when a count changes.
 - `tenax_wire.toml`: the wire scripts that Tenax does not pass completely yet, why, and the milestone after which they can pass.

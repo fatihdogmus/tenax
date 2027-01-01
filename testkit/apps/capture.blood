@@ -1,0 +1,238 @@
+namespace testkit
+
+const APP_CAPTURE_MAX_FRAME: u64 = 16_777_216
+
+pub struct AppCycle {
+    pub connection: u64
+    pub sent: u64
+    pub finished: u64
+    pub requests: Vec<WireMessage>
+    pub replies: Vec<WireMessage>
+}
+
+priv struct AppCapturePending {
+    sent: u64 = 0
+    requests: Vec<WireMessage> = []
+    replies: Vec<WireMessage> = []
+}
+
+priv struct AppCaptureConnection {
+    id: u64
+    client_in: Vec<u8> = []
+    server_in: Vec<u8> = []
+    startup_seen: bool = false
+    login_done: bool = false
+    terminated: bool = false
+    ended: bool = false
+    batch_open: bool = false
+    transaction: u8 = 'I'
+    pending: Vec<AppCapturePending> = []
+}
+
+pub struct AppCapture {
+    clock: u64 = 0
+    connections: Vec<AppCaptureConnection> = []
+    completed: Vec<AppCycle> = []
+}
+
+priv fn app_capture_u32_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+}
+
+priv fn app_capture_valid_startup(frame: [u8]) -> bool {
+    if frame.len() < 8 { return false }
+    if frame[4] != 0 || frame[5] != 3 || frame[6] != 0 || frame[7] != 0 { return false }
+    for layout in wire_layouts() {
+        if layout.name == "StartupMessage" && layout.frame is .Untyped {
+            return decode_as(layout, frame).is_some()
+        }
+    }
+    false
+}
+
+priv fn app_capture_login_type_allowed(type_byte: u8) -> bool {
+    return type_byte == 'R' || type_byte == 'K' || type_byte == 'S' || type_byte == 'v' || type_byte == 'E' || type_byte == 'N' || type_byte == 'Z'
+}
+
+priv fn app_capture_decode_message(client: bool, type_byte: u8, frame: [u8]) -> Option<WireMessage> {
+    for layout in wire_layouts() {
+        let direction: bool = if client { layout.client } else { layout.server }
+        if !direction || layout.name == "Raw" { continue }
+        if layout.frame is .Typed(kind) {
+            if kind != type_byte { continue }
+            if decode_as(layout, frame) is .Some(message) { return .Some(message) }
+        }
+    }
+    .None
+}
+
+priv fn app_capture_index(mut capture: AppCapture, connection: u64) -> u64 {
+    for i in 0..capture.connections.len() {
+        if capture.connections[i].id == connection { return i }
+    }
+    capture.connections.push(AppCaptureConnection { id: connection })
+    capture.connections.len() - 1
+}
+
+priv fn app_capture_queue(mut capture: AppCapture, index: u64, move message: WireMessage, ordinal: u64) fails { BadSuite } {
+    let requests: Vec<WireMessage> = []
+    requests.push(message)
+    let pending = AppCapturePending { sent: ordinal, requests: std.mem.take(mut requests) }
+    capture.connections[index].pending.insert(0, pending) ?? fail BadSuite { reason: "unfinished exchange" }
+}
+
+priv fn app_capture_client(mut capture: AppCapture, index: u64, move message: WireMessage, ordinal: u64) fails { BadSuite } {
+    if capture.connections[index].terminated { fail BadSuite { reason: "connection already terminated" } }
+    if message.name == "Terminate" {
+        if capture.connections[index].pending.len() > 0 { fail BadSuite { reason: "Terminate while exchange unfinished" } }
+        if capture.connections[index].transaction != 'I' { fail BadSuite { reason: "Terminate inside transaction" } }
+        capture.connections[index].terminated = true
+        return
+    }
+    if message.name == "Query" {
+        if capture.connections[index].batch_open { fail BadSuite { reason: "Query inside extended batch" } }
+        app_capture_queue(mut capture, index, move message, ordinal)?
+        return
+    }
+    if message.name == "Sync" {
+        if capture.connections[index].batch_open {
+            if capture.connections[index].pending.len() == 0 { fail BadSuite { reason: "unfinished exchange" } }
+            capture.connections[index].pending[0].requests.push(message)
+            capture.connections[index].batch_open = false
+        } else {
+            app_capture_queue(mut capture, index, move message, ordinal)?
+        }
+        return
+    }
+    if capture.connections[index].batch_open {
+        if capture.connections[index].pending.len() == 0 { fail BadSuite { reason: "unfinished exchange" } }
+        capture.connections[index].pending[0].requests.push(message)
+    } else {
+        app_capture_queue(mut capture, index, move message, ordinal)?
+        capture.connections[index].batch_open = true
+    }
+}
+
+priv fn app_capture_server(mut capture: AppCapture, index: u64, move message: WireMessage, ordinal: u64, status: u8) fails { BadSuite } {
+    if capture.connections[index].pending.len() == 0 { fail BadSuite { reason: "unexpected server message" } }
+    let ready = message.name == "ReadyForQuery"
+    if !ready {
+        let oldest = capture.connections[index].pending.len() - 1
+        capture.connections[index].pending[oldest].replies.push(message)
+        return
+    }
+    if capture.connections[index].batch_open && capture.connections[index].pending.len() == 1 { fail BadSuite { reason: "unexpected ReadyForQuery" } }
+    if status != 'I' && status != 'T' && status != 'E' { fail BadSuite { reason: "malformed ReadyForQuery" } }
+    let done = capture.connections[index].pending.pop() ?? fail BadSuite { reason: "unfinished exchange" }
+    done.replies.push(message)
+    capture.connections[index].transaction = status
+    let completed = AppCycle {
+        connection: capture.connections[index].id,
+        sent: done.sent,
+        finished: ordinal,
+        requests: std.mem.take(mut done.requests),
+        replies: std.mem.take(mut done.replies),
+    }
+    capture.completed.push(completed)
+}
+
+priv fn app_capture_parse_buffer(mut capture: AppCapture, index: u64, client: bool, move buffer: Vec<u8>) -> Vec<u8> fails { BadSuite } {
+    let at: u64 = 0
+    while at < buffer.len() {
+        if capture.connections[index].ended || capture.connections[index].terminated { fail BadSuite { reason: "connection already ended" } }
+        if !capture.connections[index].login_done && !capture.connections[index].startup_seen && !client { fail BadSuite { reason: "server before startup" } }
+        if !capture.connections[index].login_done && !capture.connections[index].startup_seen {
+            if buffer.len() - at < 4 { break }
+            let length = app_capture_u32_be(buffer, at)
+            if length < 8 || length > APP_CAPTURE_MAX_FRAME { fail BadSuite { reason: "malformed startup" } }
+            if buffer.len() - at < length { break }
+            let frame = buffer.slice(at, at + length)
+            if !app_capture_valid_startup(frame) { fail BadSuite { reason: "unsupported startup" } }
+            capture.connections[index].startup_seen = true
+            at += length
+            continue
+        }
+        if buffer.len() - at < 5 { break }
+        let type_byte = buffer[at]
+        let length = app_capture_u32_be(buffer, at + 1)
+        if length < 4 || length > APP_CAPTURE_MAX_FRAME { fail BadSuite { reason: "malformed frame" } }
+        let total = length + 1
+        if buffer.len() - at < total { break }
+        let frame = buffer.slice(at, at + total)
+        if capture.connections[index].login_done {
+            if client && type_byte == 'p' { fail BadSuite { reason: "sensitive message after login" } }
+            if !client && (type_byte == 'K' || type_byte == 'R') { fail BadSuite { reason: "sensitive message after login" } }
+            let decoded = app_capture_decode_message(client, type_byte, frame)
+            let .Some(message) = decoded else { fail BadSuite { reason: "unsupported message" } }
+            if message.name.starts_with("Copy") { fail BadSuite { reason: "unsupported message" } }
+            capture.clock += 1
+            let ordinal = capture.clock
+            if client {
+                app_capture_client(mut capture, index, move message, ordinal)?
+            } else {
+                let status: u8 = if type_byte == 'Z' { frame[5] } else { 0 }
+                app_capture_server(mut capture, index, move message, ordinal, status)?
+            }
+            at += total
+            continue
+        }
+        if client {
+            if type_byte != 'p' { fail BadSuite { reason: "unsupported login message" } }
+        } else {
+            if !app_capture_login_type_allowed(type_byte) { fail BadSuite { reason: "unsupported login message" } }
+            if type_byte == 'Z' {
+                if length != 5 { fail BadSuite { reason: "malformed ReadyForQuery" } }
+                let status: u8 = frame[5]
+                if status != 'I' && status != 'T' && status != 'E' { fail BadSuite { reason: "malformed ReadyForQuery" } }
+                capture.connections[index].login_done = true
+                capture.connections[index].transaction = status
+            }
+        }
+        at += total
+    }
+    if at > 0 { return buffer.slice(at, buffer.len()) }
+    buffer
+}
+
+priv fn app_capture_consume(mut capture: AppCapture, index: u64, client: bool, incoming: [u8]) fails { BadSuite } {
+    if client {
+        let buffer = std.mem.take(mut capture.connections[index].client_in)
+        buffer.append_copy(incoming.to_vec())
+        let rest = app_capture_parse_buffer(mut capture, index, true, move buffer)?
+        capture.connections[index].client_in = rest
+    } else {
+        let buffer = std.mem.take(mut capture.connections[index].server_in)
+        buffer.append_copy(incoming.to_vec())
+        let rest = app_capture_parse_buffer(mut capture, index, false, move buffer)?
+        capture.connections[index].server_in = rest
+    }
+}
+
+pub fn capture_bytes(mut capture: AppCapture, connection: u64, client: bool, bytes: [u8]) fails { BadSuite } {
+    if connection == 0 { fail BadSuite { reason: "connection id must be positive" } }
+    if bytes.len() == 0 { return }
+    if bytes.len() > APP_CAPTURE_MAX_FRAME { fail BadSuite { reason: "chunk too large" } }
+    let index = app_capture_index(mut capture, connection)
+    if capture.connections[index].ended || capture.connections[index].terminated { fail BadSuite { reason: "connection already ended" } }
+    app_capture_consume(mut capture, index, client, bytes)?
+}
+
+pub fn capture_end(mut capture: AppCapture, connection: u64) fails { BadSuite } {
+    if connection == 0 { fail BadSuite { reason: "connection id must be positive" } }
+    for i in 0..capture.connections.len() {
+        if capture.connections[i].id == connection {
+            if capture.connections[i].ended { fail BadSuite { reason: "connection already ended" } }
+            if !capture.connections[i].login_done { fail BadSuite { reason: "login incomplete" } }
+            if capture.connections[i].client_in.len() > 0 || capture.connections[i].server_in.len() > 0 { fail BadSuite { reason: "incomplete frame" } }
+            if capture.connections[i].pending.len() > 0 { fail BadSuite { reason: "unfinished exchange" } }
+            if capture.connections[i].transaction != 'I' { fail BadSuite { reason: "transaction not idle" } }
+            capture.connections[i].ended = true
+            return
+        }
+    }
+    fail BadSuite { reason: "unknown connection" }
+}
+
+pub fn captured_cycles(mut capture: AppCapture) -> Vec<AppCycle> {
+    std.mem.take(mut capture.completed)
+}
