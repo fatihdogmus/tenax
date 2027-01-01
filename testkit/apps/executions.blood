@@ -1,0 +1,235 @@
+namespace testkit
+
+@derive(Eq, Show)
+pub struct AppExecution {
+    pub sql: str
+    pub step: u64
+    pub setup: Vec<u64> = []
+    pub parameters: Vec<Vec<u8>> = []
+}
+
+priv struct AppStatement {
+    sql: str
+    parse_step: u64
+    describes: Vec<u64> = []
+}
+
+priv struct AppPortal {
+    statement: str
+    sql: str
+    parse_step: u64
+    bind_step: u64
+    describes: Vec<u64> = []
+    parameters: Vec<Vec<u8>> = []
+}
+
+priv struct AppSession {
+    statements: Map<str, AppStatement> = Map.new()
+    portals: Map<str, AppPortal> = Map.new()
+    executed_since_sync: bool = false
+}
+
+priv fn app_text(message: WireMessage, name: str, default: str) -> str fails { BadSuite } {
+    for field in message.fields {
+        if field.name != name { continue }
+        if field.value is .Bytes(bytes) {
+            let text = std.text.from_utf8_slice(bytes) ?? fail BadSuite { reason: "$name is not UTF-8" }
+            return text
+        }
+        fail BadSuite { reason: "$name must be bytes" }
+    }
+    default.clone()
+}
+
+priv fn app_number(message: WireMessage, name: str, default: i64) -> i64 fails { BadSuite } {
+    for field in message.fields {
+        if field.name != name { continue }
+        if field.value is .Number(number) { return number }
+        fail BadSuite { reason: "$name must be a number" }
+    }
+    default
+}
+
+priv fn app_parameters(message: WireMessage) -> Vec<Vec<u8>> fails { BadSuite } {
+    for field in message.fields {
+        if field.name != "parameters" { continue }
+        if field.value is .List(items) {
+            let kept: Vec<Vec<u8>> = []
+            for item in items {
+                if item is .Null { continue }
+                if item is .Bytes(bytes) {
+                    kept.push(bytes.clone())
+                } else {
+                    fail BadSuite { reason: "Bind parameter is not bytes or null" }
+                }
+            }
+            return kept
+        }
+        fail BadSuite { reason: "Bind parameters must be a list" }
+    }
+    []
+}
+
+priv fn app_statement_count(sql: str, kind: str) -> u64 needs { parser_ffi.Libpg } fails { BadSuite } {
+    match try parser_ffi.parse(sql) {
+        .Ok(tree) => tree.fingerprints.len(),
+        .Err(error) => fail BadSuite { reason: "cannot parse $kind: ${error.message}" },
+    }
+}
+
+priv fn app_require_one(sql: str, kind: str) needs { parser_ffi.Libpg } fails { BadSuite } {
+    let count = app_statement_count(sql, kind)?
+    if count == 0 { fail BadSuite { reason: "$kind has no statement" } }
+    if count != 1 { fail BadSuite { reason: "$kind has $count statements" } }
+}
+
+priv fn app_add_setup(mut setup: Vec<u64>, at: u64, current: u64) {
+    if at < current && !setup.contains(at) { setup.push(at) }
+}
+
+priv fn app_idle_after(replies: Vec<str>) -> bool {
+    for reply in replies {
+        if reply.starts_with("ReadyForQuery ") && reply.contains("status=\"I\"") { return true }
+    }
+    false
+}
+
+priv fn app_process(mut session: AppSession, message: WireMessage, step: u64, mut out: Vec<AppExecution>)
+    needs { parser_ffi.Libpg }
+    fails { BadSuite }
+{
+    if message.name == "Query" {
+        let sql = app_text(message, "query", "")?
+        let count = app_statement_count(sql, "Query")?
+        if count > 1 { fail BadSuite { reason: "Query has $count statements" } }
+        let _ = session.statements.remove("")
+        if count == 1 { out.push(AppExecution { sql: sql, step: step }) }
+        return
+    }
+    if message.name == "Parse" {
+        let name = app_text(message, "name", "")?
+        let sql = app_text(message, "query", "")?
+        app_require_one(sql, "Parse")?
+        if !name.is_empty() && session.statements.contains(name) {
+            fail BadSuite { reason: "Parse names existing statement $name" }
+        }
+        session.statements.insert(name, AppStatement { sql: sql, parse_step: step })
+        return
+    }
+    if message.name == "Bind" {
+        let portal_name = app_text(message, "portal", "")?
+        let statement_name = app_text(message, "statement", "")?
+        let parameters = app_parameters(message)?
+        let portal = match session.statements.get_view(statement_name) {
+            .Some(statement) => AppPortal {
+                statement: statement_name,
+                sql: statement.sql.clone(),
+                parse_step: statement.parse_step,
+                bind_step: step,
+                describes: statement.describes.clone(),
+                parameters: parameters,
+            },
+            .None => fail BadSuite { reason: "Bind names unknown statement $statement_name" },
+        }
+        session.portals.insert(portal_name, portal)
+        return
+    }
+    if message.name == "Describe" {
+        let kind = app_text(message, "kind", "")?
+        let name = app_text(message, "name", "")?
+        if kind == "S" {
+            match session.statements.remove(name.clone()) {
+                .Some(statement) => {
+                    statement.describes.push(step)
+                    session.statements.insert(name, statement)
+                },
+                .None => fail BadSuite { reason: "Describe names unknown statement $name" },
+            }
+            return
+        }
+        if kind == "P" {
+            match session.portals.remove(name.clone()) {
+                .Some(portal) => {
+                    portal.describes.push(step)
+                    session.portals.insert(name, portal)
+                },
+                .None => fail BadSuite { reason: "Describe names unknown portal $name" },
+            }
+            return
+        }
+        fail BadSuite { reason: "Describe kind must be S or P" }
+    }
+    if message.name == "Execute" {
+        let portal_name = app_text(message, "portal", "")?
+        if app_number(message, "max_rows", 0)? != 0 {
+            fail BadSuite { reason: "Execute with max_rows is not supported" }
+        }
+        if session.executed_since_sync { fail BadSuite { reason: "more than one Execute before Sync" } }
+        let execution = match session.portals.get_view(portal_name) {
+            .Some(portal) => {
+                let setup: Vec<u64> = []
+                app_add_setup(mut setup, portal.parse_step, step)
+                for at in portal.describes { app_add_setup(mut setup, at, step) }
+                if session.statements.get_view(portal.statement) is .Some(statement) {
+                    if statement.parse_step == portal.parse_step {
+                        for at in statement.describes { app_add_setup(mut setup, at, step) }
+                    }
+                }
+                app_add_setup(mut setup, portal.bind_step, step)
+                setup.sort()
+                AppExecution {
+                    sql: portal.sql.clone(),
+                    step: step,
+                    setup: setup,
+                    parameters: portal.parameters.clone(),
+                }
+            },
+            .None => fail BadSuite { reason: "Execute names unknown portal $portal_name" },
+        }
+        out.push(execution)
+        session.executed_since_sync = true
+        return
+    }
+    if message.name == "Close" {
+        let kind = app_text(message, "kind", "")?
+        let name = app_text(message, "name", "")?
+        if kind == "S" {
+            let _ = session.statements.remove(name)
+            return
+        }
+        if kind == "P" {
+            let _ = session.portals.remove(name)
+            return
+        }
+        fail BadSuite { reason: "Close kind must be S or P" }
+    }
+    if message.name == "Sync" {
+        session.executed_since_sync = false
+        return
+    }
+    if message.name == "Flush" || message.name == "Terminate" { return }
+    fail BadSuite { reason: "unhandled message ${message.name}" }
+}
+
+pub fn app_executions(script: WireScript) -> Vec<AppExecution> needs { parser_ffi.Libpg } fails { BadSuite } {
+    let sessions: Map<str, AppSession> = Map.new()
+    let out: Vec<AppExecution> = []
+    let step: u64 = 0
+    for action in script.actions {
+        if action is .Exchange(exchange) {
+            let connection = exchange.connection.clone()
+            let session = sessions.remove(connection.clone()) ?? AppSession {}
+            for message in exchange.messages {
+                app_process(mut session, message, step, mut out)?
+            }
+            if app_idle_after(exchange.replies) {
+                let portals: Map<str, AppPortal> = Map.new()
+                session.portals = portals
+                session.executed_since_sync = false
+            }
+            sessions.insert(connection, session)
+            step += 1
+        }
+    }
+    out
+}

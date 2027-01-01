@@ -49,6 +49,14 @@ those of the Rust crates.
 | Rust | 1.100.1 | image `rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e` | Only builds |
 | Java (Eclipse Temurin) | 25.0.5.1+2 | image `eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1` | GPL 2 with Classpath Exception |
 
+## Recorded applications
+
+Only `testkit/apps/record.py` makes recordings from it; [`testkit replay-app`](../testkit/README.md#recorded-applications) replays the saved file and needs no Gitea image.
+
+| What | Version | Pinned by | Where | Licence |
+|---|---|---|---|---|
+| Gitea, for [recorded applications](../testkit/README.md#recorded-applications) | 28.5.0, source commit `e8593fc0200c32cf9a6511de73fe87d93f8fceb2` | image `gitea/gitea@sha256:619803f3608fee9d3689e7747343f09ca341230a0c32122740802609b097fa3d` | `testkit/apps/record.py`, `docs/audit/application-sql.md` | MIT |
+
 ## Benchmarks
 
 Only [`testkit bench-cluster`](benchmarks/others/README.md) uses them. Java is the one of the drivers above. The build of BenchBase's image fails if a checksum differs.
@@ -80,5 +88,4 @@ The other Java libraries, which BenchBase's own build downloads, have exact vers
 
 ## Used once
 
-Gitea 28.5.0 and Keycloak 26.8.2 were used for [audit/application-sql.md](audit/application-sql.md), which has their digests. Milestone 7 pins
-its own.
+Keycloak 26.8.2 was used for [audit/application-sql.md](audit/application-sql.md), which has its digest. Milestone 7 pins its own.
