@@ -1,0 +1,405 @@
+namespace executor
+
+priv const SIGN_BIT: u64 = 0x8000000000000000
+priv const SORT_PIECE_BYTES: u64 = 1_048_576
+priv const SORTED_ROW_WORK: u64 = 1_024
+
+@derive(Copy)
+priv struct SortPlace {
+    place: u64
+    is_descending: bool = false
+    puts_nulls_first: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct SortedPlace {
+    piece: u64
+    row: u64
+}
+
+@derive(Copy)
+priv struct SortRow {
+    shortcut: u64
+    row: u32
+}
+
+@derive(Copy)
+priv struct SortedHead {
+    shortcut: u64
+    piece: u32
+    row: u32
+}
+
+priv struct SortedPiece {
+    rows: plan.Batch
+    shortcuts: Vec<u64> = []
+    order: Vec<u32> = []
+    passed: u64 = 0
+    is_closed: bool = false
+}
+
+priv struct SortedRows {
+    keys: Vec<SortPlace>
+    width: u64
+    piece_bytes: u64
+    pieces: Vec<SortedPiece> = []
+    heap: Vec<SortedHead> = []
+    closed_bytes: u64 = 0
+    added_rows: u64 = 0
+    is_finished: bool = false
+}
+
+priv fn new_sorted_rows(move keys: Vec<SortPlace>, width: u64, piece_bytes: u64) -> SortedRows {
+    SortedRows { keys, width, piece_bytes }
+}
+
+priv fn look_while_sorting(mut effort: types.Effort) needs { types.StopSign } fails { wire.Report } {
+    try { effort.spend(SORTED_ROW_WORK)? } catch {
+        error => fail builtins.type_report(error, .None),
+    }
+}
+
+priv fn empty_sorted_piece(width: u64) -> SortedPiece {
+    SortedPiece { rows: plan.Batch.new(width), is_closed: true }
+}
+
+priv fn piece_held(piece: SortedPiece) -> u64 {
+    if piece.is_closed && piece.rows.count() == 0 { return 0 }
+    std.mem.size_of<SortedPiece>()
+        + piece.rows.held_bytes()
+        + piece.shortcuts.len() * std.mem.size_of<u64>()
+        + piece.order.len() * std.mem.size_of<u32>()
+}
+
+priv fn sorted_rows_held(rows: SortedRows) -> u64 {
+    if rows.is_finished { return rows.closed_bytes }
+    if rows.pieces.is_empty() { return rows.closed_bytes }
+    let last = rows.pieces.len() - 1
+    if rows.pieces[last].is_closed { return rows.closed_bytes }
+    rows.closed_bytes + piece_held(rows.pieces[last])
+}
+
+priv fn sorted_rows_count(rows: SortedRows) -> u64 { rows.added_rows }
+
+priv fn has_sorted_rows(rows: SortedRows) -> bool { !rows.heap.is_empty() }
+
+priv fn clear_sorted_rows(mut rows: SortedRows) {
+    rows.pieces = []
+    rows.heap = []
+    rows.closed_bytes = 0
+    rows.added_rows = 0
+    rows.is_finished = false
+}
+
+priv fn open_sorted_piece(mut rows: SortedRows) {
+    if !rows.pieces.is_empty() && !rows.pieces[rows.pieces.len() - 1].is_closed { return }
+    rows.pieces.push(SortedPiece { rows: plan.Batch.new(rows.width) })
+}
+
+priv fn add_sorted_values(mut rows: SortedRows, given: plan.ValueList) -> SortedPlace {
+    open_sorted_piece(mut rows)
+    let piece_at = rows.pieces.len() - 1
+    let row_at = rows.pieces[piece_at].rows.count()
+    let keys_len = rows.keys.len()
+    for at in 0..keys_len {
+        let key = rows.keys[at]
+        rows.pieces[piece_at].shortcuts.push(shortcut_of(given.at(key.place), key))
+    }
+    let width = rows.width
+    for column in 0..width {
+        rows.pieces[piece_at].rows.values.push_from(given, column)
+    }
+    rows.pieces[piece_at].rows.end_row()
+    rows.added_rows += 1
+    if piece_held(rows.pieces[piece_at]) >= rows.piece_bytes {
+        close_sorted_piece(mut rows, piece_at)
+    }
+    SortedPlace { piece: piece_at, row: row_at }
+}
+
+priv fn add_sorted_row(mut rows: SortedRows, source: plan.Batch, row: u64) -> SortedPlace {
+    open_sorted_piece(mut rows)
+    let piece_at = rows.pieces.len() - 1
+    let row_at = rows.pieces[piece_at].rows.count()
+    let keys_len = rows.keys.len()
+    for at in 0..keys_len {
+        let key = rows.keys[at]
+        rows.pieces[piece_at].shortcuts.push(shortcut_of(source.value(row, key.place), key))
+    }
+    append_row(mut rows.pieces[piece_at].rows, source, row)
+    rows.added_rows += 1
+    if piece_held(rows.pieces[piece_at]) >= rows.piece_bytes {
+        close_sorted_piece(mut rows, piece_at)
+    }
+    SortedPlace { piece: piece_at, row: row_at }
+}
+
+priv fn move_sorted_row(
+    mut dest: SortedRows,
+    mut source: SortedRows,
+    place: SortedPlace,
+) -> SortedPlace {
+    open_sorted_piece(mut dest)
+    let source_piece_at = place.piece
+    let source_row = place.row
+    let piece_at = dest.pieces.len() - 1
+    let row_at = dest.pieces[piece_at].rows.count()
+    let keys_len = dest.keys.len()
+    let source_shortcuts = source_row * keys_len
+    for at in 0..keys_len {
+        dest.pieces[piece_at].shortcuts.push(
+            source.pieces[source_piece_at].shortcuts[source_shortcuts + at]
+        )
+    }
+    append_row(mut dest.pieces[piece_at].rows, source.pieces[source_piece_at].rows, source_row)
+    dest.added_rows += 1
+    let placed = SortedPlace { piece: piece_at, row: row_at }
+    if piece_held(dest.pieces[piece_at]) >= dest.piece_bytes {
+        close_sorted_piece(mut dest, piece_at)
+    }
+    free_if_spent(mut source, source_piece_at)
+    placed
+}
+
+priv fn copy_sorted_values(mut rows: SortedRows, place: SortedPlace, mut out: plan.ValueList) {
+    out.clear()
+    let piece_at = place.piece
+    let row = place.row
+    let width = rows.width
+    let from = rows.pieces[piece_at].rows.row_place(row) * width
+    for column in 0..width {
+        out.push_from(rows.pieces[piece_at].rows.values, from + column)
+    }
+    free_if_spent(mut rows, piece_at)
+}
+
+priv fn append_sorted_row(mut rows: SortedRows, place: SortedPlace, mut out: plan.Batch) {
+    let piece_at = place.piece
+    let row = place.row
+    append_row(mut out, rows.pieces[piece_at].rows, row)
+    free_if_spent(mut rows, piece_at)
+}
+
+priv fn free_if_spent(mut rows: SortedRows, piece_at: u64) {
+    if rows.pieces[piece_at].passed >= rows.pieces[piece_at].order.len() {
+        let held = piece_held(rows.pieces[piece_at])
+        let width = rows.width
+        rows.pieces[piece_at] = empty_sorted_piece(width)
+        rows.closed_bytes -= held
+    }
+}
+
+priv fn compare_with_sorted(
+    rows: SortedRows,
+    input: plan.Batch,
+    row: u64,
+    place: SortedPlace,
+) -> Ordering {
+    let piece_at = place.piece
+    let right_row = place.row
+    let keys_len = rows.keys.len()
+    let right_shortcuts = right_row * keys_len
+    for at in 0..keys_len {
+        let key = rows.keys[at]
+        let left_value = input.value(row, key.place)
+        let left_shortcut = shortcut_of(left_value, key)
+        let right_shortcut = rows.pieces[piece_at].shortcuts[right_shortcuts + at]
+        if left_shortcut != right_shortcut { return Ord.cmp(left_shortcut, right_shortcut) }
+        let right_value = rows.pieces[piece_at].rows.value(right_row, key.place)
+        let order = key_order(left_value, right_value, key)
+        if !(order is .Equal) { return order }
+    }
+    .Equal
+}
+
+priv fn sorted_head(rows: SortedRows, piece_at: u64) -> SortedHead {
+    let passed = rows.pieces[piece_at].passed
+    let row = rows.pieces[piece_at].order[passed].to_u64()
+    SortedHead {
+        shortcut: rows.pieces[piece_at].shortcuts[row * rows.keys.len()],
+        piece: piece_at.to_u32(),
+        row: row.to_u32(),
+    }
+}
+
+priv fn finish_sorted_rows(mut rows: SortedRows) {
+    if rows.is_finished { return }
+    if !rows.pieces.is_empty() {
+        let last = rows.pieces.len() - 1
+        if !rows.pieces[last].is_closed { close_sorted_piece(mut rows, last) }
+    }
+    let heap: Vec<SortedHead> = std.mem.replace(mut rows.heap, [])
+    for at in 0..rows.pieces.len() {
+        if rows.pieces[at].is_closed && rows.pieces[at].order.len() > 0 {
+            heap_push(mut heap, rows, sorted_head(rows, at))
+        }
+    }
+    rows.heap = heap
+    rows.is_finished = true
+}
+
+priv fn next_sorted_row(mut rows: SortedRows) -> Option<SortedPlace> {
+    let heap: Vec<SortedHead> = std.mem.replace(mut rows.heap, [])
+    if heap.is_empty() {
+        rows.heap = heap
+        return .None
+    }
+    let head = heap[0]
+    let piece_at = head.piece.to_u64()
+    let passed = rows.pieces[piece_at].passed
+    rows.pieces[piece_at].passed = passed + 1
+    if passed + 1 < rows.pieces[piece_at].order.len() {
+        heap[0] = sorted_head(rows, piece_at)
+        heap_sift_down(mut heap, rows, 0)
+    } else {
+        let last = heap.len() - 1
+        let moved = heap[last]
+        heap.truncate(last)
+        if last > 0 {
+            heap[0] = moved
+            heap_sift_down(mut heap, rows, 0)
+        }
+    }
+    rows.heap = heap
+    Option.Some(SortedPlace { piece: piece_at, row: head.row.to_u64() })
+}
+
+priv fn close_sorted_piece(mut rows: SortedRows, piece_at: u64) {
+    let order = sorted_piece_order(rows.keys, rows.pieces[piece_at])
+    rows.pieces[piece_at].order = order
+    rows.pieces[piece_at].is_closed = true
+    rows.closed_bytes += piece_held(rows.pieces[piece_at])
+}
+
+priv fn sorted_piece_order(keys: Vec<SortPlace>, piece: SortedPiece) -> Vec<u32> {
+    let keys_len = keys.len()
+    let rows: Vec<SortRow> = [
+        SortRow { shortcut: piece.shortcuts[row * keys_len], row: row.to_u32() }
+        for row in 0..piece.rows.count()
+    ]
+    rows.sort_by({ one, other =>
+        if one.shortcut != other.shortcut {
+            Ord.cmp(one.shortcut, other.shortcut)
+        } else {
+            piece_row_order(keys, piece, one.row.to_u64(), other.row.to_u64())
+        }
+    })
+    [sorted.row for sorted in rows]
+}
+
+priv fn piece_row_order(keys: Vec<SortPlace>, piece: SortedPiece, one: u64, other: u64) -> Ordering {
+    let keys_len = keys.len()
+    let left_from = one * keys_len
+    let right_from = other * keys_len
+    let left_shortcuts = piece.shortcuts[left_from..left_from + keys_len]
+    let right_shortcuts = piece.shortcuts[right_from..right_from + keys_len]
+    let order = keys_order(keys, piece.rows, one, left_shortcuts, piece.rows, other, right_shortcuts)
+    if order is .Equal { Ord.cmp(one, other) } else { order }
+}
+
+priv fn heap_push(mut heap: Vec<SortedHead>, rows: SortedRows, head: SortedHead) {
+    heap.push(head)
+    let at = heap.len() - 1
+    while at > 0 {
+        let parent = (at - 1) / 2
+        let child = heap[at]
+        let parent_head = heap[parent]
+        if !heap_less(rows, child, parent_head) { break }
+        heap[at] = parent_head
+        heap[parent] = child
+        at = parent
+    }
+}
+
+priv fn heap_sift_down(mut heap: Vec<SortedHead>, rows: SortedRows, start: u64) {
+    let moving = heap[start]
+    let at = start
+    loop {
+        let left = at * 2 + 1
+        if left >= heap.len() { break }
+        let right = left + 1
+        let best = left
+        if right < heap.len() && heap_less(rows, heap[right], heap[left]) { best = right }
+        if !heap_less(rows, heap[best], moving) { break }
+        heap[at] = heap[best]
+        at = best
+    }
+    heap[at] = moving
+}
+
+priv fn heap_less(rows: SortedRows, left: SortedHead, right: SortedHead) -> bool {
+    if left.shortcut != right.shortcut { return left.shortcut < right.shortcut }
+    let left_piece = left.piece.to_u64()
+    let right_piece = right.piece.to_u64()
+    let left_row = left.row.to_u64()
+    let right_row = right.row.to_u64()
+    let keys_len = rows.keys.len()
+    let left_from = left_row * keys_len
+    let right_from = right_row * keys_len
+    let left_shortcuts = rows.pieces[left_piece].shortcuts[left_from..left_from + keys_len]
+    let right_shortcuts = rows.pieces[right_piece].shortcuts[right_from..right_from + keys_len]
+    let order = keys_order(
+        rows.keys,
+        rows.pieces[left_piece].rows,
+        left_row,
+        left_shortcuts,
+        rows.pieces[right_piece].rows,
+        right_row,
+        right_shortcuts,
+    )
+    if order is .Equal {
+        if left_piece == right_piece { left_row < right_row } else { left_piece < right_piece }
+    } else {
+        order is .Less
+    }
+}
+
+priv fn shortcut_of(value: types.Value, key: SortPlace) -> u64 {
+    if value is .Null { return if key.puts_nulls_first { 0 } else { std.u64.MAX } }
+    let shortcut = match value {
+        .Int2(number) => number.to_i64().to_u64() ^ SIGN_BIT,
+        .Int4(number) | .Date(number) => number.to_i64().to_u64() ^ SIGN_BIT,
+        .Int8(number) | .Time(number) | .Timestamp(number) => number.to_u64() ^ SIGN_BIT,
+        .Oid(number) => number.to_u64(),
+        .Text(text) => first_bytes(text),
+        .Char(text) => first_bytes(types.without_padding(text)),
+        _ => 0,
+    }
+    if key.is_descending { shortcut ^ std.u64.MAX } else { shortcut }
+}
+
+priv fn first_bytes(text: [u8]) -> u64 {
+    let number: u64 = 0
+    for at in 0..8u64 { number = (number << 8) | (if at < text.len() { text[at].to_u64() } else { 0 }) }
+    number
+}
+
+priv fn keys_order(
+    keys: Vec<SortPlace>,
+    left: plan.Batch,
+    left_row: u64,
+    left_shortcuts: [u64],
+    right: plan.Batch,
+    right_row: u64,
+    right_shortcuts: [u64],
+) -> Ordering {
+    for at in 0..keys.len() {
+        if left_shortcuts[at] != right_shortcuts[at] { return Ord.cmp(left_shortcuts[at], right_shortcuts[at]) }
+        let place = keys[at].place
+        let order = key_order(left.value(left_row, place), right.value(right_row, place), keys[at])
+        if !(order is .Equal) { return order }
+    }
+    .Equal
+}
+
+priv fn key_order(left: types.Value, right: types.Value, key: SortPlace) -> Ordering {
+    let left_is_null = left is .Null
+    let right_is_null = right is .Null
+    if left_is_null || right_is_null {
+        if left_is_null && right_is_null { return .Equal }
+        if left_is_null { return if key.puts_nulls_first { .Less } else { .Greater } }
+        return if key.puts_nulls_first { .Greater } else { .Less }
+    }
+    let order = types.Value.compare(left, right)
+    if key.is_descending { order.reverse() } else { order }
+}

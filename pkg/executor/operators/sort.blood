@@ -1,35 +1,19 @@
 namespace executor
 
-priv const SIGN_BIT: u64 = 0x8000000000000000
 priv const LEAST_SPARE_ROWS: u64 = 16
 
 priv struct OpenedSort {
     below: Opened
-    keys: Vec<SortPlace>
     width: u64
     most: Option<u64>
     state: u64
 }
 
-@derive(Copy)
-priv struct SortPlace {
-    place: u64
-    is_descending: bool
-    puts_nulls_first: bool
-}
-
-@derive(Copy)
-priv struct SortRow {
-    shortcut: u64
-    row: u64
-}
-
 priv struct SortState {
-    kept: plan.Batch
-    shortcuts: Vec<u64> = []
-    worst: Option<u64> = .None
-    order: Vec<u64> = []
-    passed: u64 = 0
+    rows: SortedRows
+    worst: Option<SortedPlace> = .None
+    left: Option<u64> = .None
+    effort: types.Effort
     is_sorted: bool = false
 }
 
@@ -46,8 +30,12 @@ priv fn open_sort(sort: plan.Sort, mut run: Run, mut context: builtins.Context) 
         keys.push(SortPlace { place, is_descending: key.is_descending, puts_nulls_first: key.puts_nulls_first })
     }
     let width = input.len()
-    run.sorts.push(SortState { kept: plan.Batch.new(width) })
-    OpenedSort { below, keys, width, most: sort.most, state: run.sorts.len() - 1 }
+    run.sorts.push(SortState {
+        rows: new_sorted_rows(move keys, width, SORT_PIECE_BYTES),
+        left: sort.most,
+        effort: types.Effort.new(),
+    })
+    OpenedSort { below, width, most: sort.most, state: run.sorts.len() - 1 }
 }
 
 priv fn step_sort(
@@ -79,30 +67,39 @@ priv fn accept_batch(
     mut state: SortState,
     mut input: plan.Batch,
     mut context: builtins.Context,
-) -> plan.Batch {
+) -> plan.Batch needs { types.StopSign } {
     let trouble = input.take_trouble()
     if move trouble is .Some(report) {
         return refuse(opened, mut state, move report)
     }
-    for row in 0..input.count() { accept_row(opened, mut state, input, row) }
-    context.expect_room(kept_by_sort(state)) catch {
+    for row in 0..input.count() {
+        let failed = accept_row(opened, mut state, input, row, mut context)
+        if move failed is .Some(report) {
+            return refuse(opened, mut state, move report)
+        }
+    }
+    context.expect_kept(kept_by_sort(state)) catch {
         report => return refuse(opened, mut state, move report),
     }
     plan.Batch.new(opened.width)
 }
 
-priv fn accept_row(opened: OpenedSort, mut state: SortState, input: plan.Batch, row: u64) {
-    let from = state.shortcuts.len()
-    for key in opened.keys { state.shortcuts.push(shortcut_of(input.value(row, key.place), key)) }
+priv fn accept_row(
+    opened: OpenedSort,
+    mut state: SortState,
+    input: plan.Batch,
+    row: u64,
+    mut context: builtins.Context,
+) -> Option<wire.Report> needs { types.StopSign } {
     if state.worst is .Some(worst) {
-        let order = keys_order(opened.keys, input, row, state.shortcuts[from..], state.kept, worst, shortcuts_at(opened, state, worst))
-        if !(order is .Less) {
-            state.shortcuts.truncate(from)
-            return
-        }
+        let order = compare_with_sorted(state.rows, input, row, worst)
+        if !(order is .Less) { return .None }
     }
-    append_row(mut state.kept, input, row)
-    if opened.most is .Some(count) && should_compact(state.kept.count(), count) { compact(opened, count, mut state) }
+    let _ = add_sorted_row(mut state.rows, input, row)
+    if opened.most is .Some(count) && should_compact(sorted_rows_count(state.rows), count) {
+        return compact(count, mut state, mut context)
+    }
+    Option.None
 }
 
 priv fn finish_sort(
@@ -112,12 +109,9 @@ priv fn finish_sort(
     sizes: Sizes,
     most: u64,
 ) -> Option<plan.Batch> {
-    state.order = sorted_order(opened, state)
-    if opened.most is .Some(count) && state.order.len() > count {
-        state.order.truncate(count)
-    }
+    finish_sorted_rows(mut state.rows)
     state.is_sorted = true
-    context.expect_room(kept_by_sort(state)) catch {
+    context.expect_kept(kept_by_sort(state)) catch {
         report => return .Some(refuse(opened, mut state, move report)),
     }
     hand_out(opened, mut state, sizes, most)
@@ -125,29 +119,49 @@ priv fn finish_sort(
 
 priv fn hand_out(opened: OpenedSort, mut state: SortState, sizes: Sizes, most: u64) -> Option<plan.Batch> {
     let batch = plan.Batch.new(opened.width)
-    while state.passed < state.order.len() && takes_more(batch, most, sizes) {
-        append_row(mut batch, state.kept, state.order[state.passed])
-        state.passed += 1
+    while takes_more(batch, most, sizes) {
+        if state.left is .Some(0) { break }
+        let .Some(place) = next_sorted_row(mut state.rows) else { break }
+        append_sorted_row(mut state.rows, place, mut batch)
+        if state.left is .Some(count) { state.left = .Some(count - 1) }
     }
-    if state.passed == state.order.len() {
-        let has_rows = batch.count() > 0
-        drop_kept(opened, mut state)
-        if !has_rows { return .None }
-    }
+    let top_done = state.left is .Some(0)
+    if top_done { clear_sorted_rows(mut state.rows) }
+    let is_done = top_done || !has_sorted_rows(state.rows)
+    if is_done && batch.count() == 0 { return .None }
     .Some(batch)
 }
 
-priv fn compact(opened: OpenedSort, count: u64, mut state: SortState) {
-    let order = sorted_order(opened, state)
-    let kept = plan.Batch.new(opened.width)
-    let shortcuts: Vec<u64> = []
-    for at in 0..std.num.min(count, order.len()) {
-        append_row(mut kept, state.kept, order[at])
-        for shortcut in shortcuts_at(opened, state, order[at]) { shortcuts.push(shortcut) }
+priv fn compact(
+    count: u64,
+    mut state: SortState,
+    mut context: builtins.Context,
+) -> Option<wire.Report> needs { types.StopSign } {
+    let held = kept_by_sort(state)
+    let rows = sorted_rows_count(state.rows)
+    let needed = held + held * count / rows
+    context.expect_kept(needed) catch {
+        report => return .Some(report),
     }
-    state.worst = if count > 0 && kept.count() == count { .Some(count - 1) } else { .None }
-    state.kept = kept
-    state.shortcuts = shortcuts
+    finish_sorted_rows(mut state.rows)
+    let keys = state.rows.keys.clone()
+    let width = state.rows.width
+    let piece_bytes = state.rows.piece_bytes
+    let fresh = new_sorted_rows(move keys, width, piece_bytes)
+    let taken: u64 = 0
+    let worst: Option<SortedPlace> = .None
+    while taken < count {
+        look_while_sorting(mut state.effort) catch {
+            report => return .Some(report),
+        }
+        let .Some(place) = next_sorted_row(mut state.rows) else { break }
+        let placed = move_sorted_row(mut fresh, mut state.rows, place)
+        worst = .Some(placed)
+        taken += 1
+    }
+    state.worst = worst
+    state.rows = fresh
+    Option.None
 }
 
 priv fn should_compact(rows: u64, count: u64) -> bool {
@@ -157,21 +171,16 @@ priv fn should_compact(rows: u64, count: u64) -> bool {
 priv fn refuse(opened: OpenedSort, mut state: SortState, move report: wire.Report) -> plan.Batch {
     let batch = plan.Batch.new(opened.width)
     batch.stop(report)
-    drop_kept(opened, mut state)
+    drop_kept(mut state)
     batch
 }
 
-priv fn drop_kept(opened: OpenedSort, mut state: SortState) {
-    state.kept = plan.Batch.new(opened.width)
-    state.shortcuts = []
+priv fn drop_kept(mut state: SortState) {
+    clear_sorted_rows(mut state.rows)
     state.worst = .None
-    state.order = []
-    state.passed = 0
 }
 
-priv fn kept_by_sort(state: SortState) -> u64 {
-    state.kept.held_bytes() + (state.shortcuts.len() + state.order.len()) * 8
-}
+priv fn kept_by_sort(state: SortState) -> u64 { sorted_rows_held(state.rows) }
 
 priv fn append_row(mut out: plan.Batch, source: plan.Batch, row: u64) {
     let first = source.row_place(row) * source.width()
@@ -179,80 +188,4 @@ priv fn append_row(mut out: plan.Batch, source: plan.Batch, row: u64) {
     out.end_row()
     let written_row = out.count() - 1
     plan.Batch.copy_troubles_from(mut out, source, row, written_row)
-}
-
-priv fn shortcuts_at(opened: OpenedSort, state: SortState, row: u64) -> [u64] from state {
-    state.shortcuts[row * opened.keys.len()..(row + 1) * opened.keys.len()]
-}
-
-priv fn shortcut_of(value: types.Value, key: SortPlace) -> u64 {
-    if value is .Null { return if key.puts_nulls_first { 0 } else { std.u64.MAX } }
-    let shortcut = match value {
-        .Int2(number) => number.to_i64().to_u64() ^ SIGN_BIT,
-        .Int4(number) | .Date(number) => number.to_i64().to_u64() ^ SIGN_BIT,
-        .Int8(number) | .Time(number) | .Timestamp(number) => number.to_u64() ^ SIGN_BIT,
-        .Oid(number) => number.to_u64(),
-        .Text(text) => first_bytes(text),
-        .Char(text) => first_bytes(types.without_padding(text)),
-        _ => 0,
-    }
-    if key.is_descending { shortcut ^ std.u64.MAX } else { shortcut }
-}
-
-priv fn first_bytes(text: [u8]) -> u64 {
-    let number: u64 = 0
-    for at in 0..8u64 { number = (number << 8) | (if at < text.len() { text[at].to_u64() } else { 0 }) }
-    number
-}
-
-priv fn sorted_order(opened: OpenedSort, state: SortState) -> Vec<u64> {
-    let rows: Vec<SortRow> = [
-        SortRow { shortcut: state.shortcuts[row * opened.keys.len()], row }
-        for row in 0..state.kept.count()
-    ]
-    rows.sort_by({ one, other =>
-        if one.shortcut != other.shortcut {
-            Ord.cmp(one.shortcut, other.shortcut)
-        } else {
-            row_order(opened, state, one.row, other.row)
-        }
-    })
-    [sorted.row for sorted in rows]
-}
-
-priv fn row_order(opened: OpenedSort, state: SortState, one: u64, other: u64) -> Ordering {
-    let left = shortcuts_at(opened, state, one)
-    let right = shortcuts_at(opened, state, other)
-    let order = keys_order(opened.keys, state.kept, one, left, state.kept, other, right)
-    if order is .Equal { Ord.cmp(one, other) } else { order }
-}
-
-priv fn keys_order(
-    keys: Vec<SortPlace>,
-    left: plan.Batch,
-    left_row: u64,
-    left_shortcuts: [u64],
-    right: plan.Batch,
-    right_row: u64,
-    right_shortcuts: [u64],
-) -> Ordering {
-    for at in 0..keys.len() {
-        if left_shortcuts[at] != right_shortcuts[at] { return Ord.cmp(left_shortcuts[at], right_shortcuts[at]) }
-        let place = keys[at].place
-        let order = key_order(left.value(left_row, place), right.value(right_row, place), keys[at])
-        if !(order is .Equal) { return order }
-    }
-    .Equal
-}
-
-priv fn key_order(left: types.Value, right: types.Value, key: SortPlace) -> Ordering {
-    let left_is_null = left is .Null
-    let right_is_null = right is .Null
-    if left_is_null || right_is_null {
-        if left_is_null && right_is_null { return .Equal }
-        if left_is_null { return if key.puts_nulls_first { .Less } else { .Greater } }
-        return if key.puts_nulls_first { .Greater } else { .Less }
-    }
-    let order = types.Value.compare(left, right)
-    if key.is_descending { order.reverse() } else { order }
 }
