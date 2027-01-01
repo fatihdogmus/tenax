@@ -835,6 +835,9 @@ Start `record.py temporal` with that environment's Python:
 testkit/out/temporal-venv/bin/python -B testkit/apps/record.py temporal --out testkit/out/temporal.wire.gz
 ```
 
+Redmine 7.0.4 is recorded with `record.py redmine` and replayed with `--recording FILE`. Its recording stays on your computer
+because of its licence (see [Recordings count as code](../docs/choices.md#recordings-count-as-code)).
+
 On Tenax, Keycloak's replay sends `-c tenax.skip_locked=for_update` as the startup option
 ([ADR-0046](../docs/decisions/0046-skip-locked-opt-in.md)).
 
@@ -862,9 +865,12 @@ execution or changed header fails until it is recorded.
 Each execution is one SQL statement with its own replies, setup exchanges and non-null parameter bytes; each `Execute`
 in a batch and each repeat with a row limit is an execution of its own. The command starts its own
 PostgreSQL and [Tenax cluster](#a-cluster-for-tenax), replays the script twice on fresh PostgreSQL databases, and fails
-unless both agree at every exchange before it runs Tenax. Only typed OID aliases and the order of consecutive `DataRow`s
-are ignored, and only for a statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`,
-or `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
+unless both agree at every exchange before it runs Tenax. Two servers number the application's own objects differently,
+so these numbers get names in the order in which they appear: in the types of messages and in the rows of columns of type
+`oid`. Each number has one name and each name one number. A failed statement can therefore make a later one fail too, but
+a number that already stands for another object never passes. Only these names and the order of consecutive `DataRow`s are ignored, and the order only for a
+statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`, or `INSERT`, `UPDATE`, `DELETE` or
+`MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
 Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
 execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
 it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
