@@ -1,4 +1,3 @@
-import base64
 import http.client
 import json
 import re
@@ -142,39 +141,6 @@ def _wait_redmine(port, name):
     raise RuntimeError("Redmine did not become ready")
 
 
-def _listens_on_loopback_only(port, tcp, tcp6):
-    addresses = []
-    for text in (tcp, tcp6):
-        for line in text.splitlines():
-            parts = line.split()
-            if len(parts) < 4 or parts[3] != "0A":
-                continue
-            address, _, port_hex = parts[1].partition(":")
-            if not port_hex:
-                continue
-            try:
-                if int(port_hex, 16) == port:
-                    addresses.append(address)
-            except ValueError:
-                continue
-    return (
-        "0100007F" in addresses
-        and all(address == "0100007F" for address in addresses)
-    )
-
-
-def _require_loopback(port):
-    try:
-        tcp = Path("/proc/net/tcp").read_text()
-        tcp6 = Path("/proc/net/tcp6").read_text()
-    except OSError:
-        raise RuntimeError("Redmine listening addresses could not be read") from None
-    _need(
-        _listens_on_loopback_only(port, tcp, tcp6),
-        "Redmine is not listening only on 127.0.0.1",
-    )
-
-
 @contextmanager
 def redmine_server(proxy_port, database_password, secret_key_base):
     name = f"tenax-apps-redmine-{uuid.uuid4().hex[:12]}"
@@ -188,7 +154,7 @@ def redmine_server(proxy_port, database_password, secret_key_base):
         )
         started = True
         _wait_redmine(port, name)
-        _require_loopback(port)
+        record._require_loopback("Redmine", port)
 
         def restart():
             record._command(
@@ -196,7 +162,7 @@ def redmine_server(proxy_port, database_password, secret_key_base):
                 timeout=record.START_TIMEOUT,
             )
             _wait_redmine(port, name)
-            _require_loopback(port)
+            record._require_loopback("Redmine", port)
 
         yield f"http://127.0.0.1:{port}", name, restart
     finally:
@@ -257,38 +223,6 @@ def _find_id(items, field, value, what):
     return found
 
 
-def _raw_request(method, url, *, body=None, headers=None,
-                 username=None, password=None):
-    parts = urllib.parse.urlsplit(url)
-    request_headers = {"Accept": "text/html,application/json"}
-    if headers:
-        request_headers.update(headers)
-    if username is not None:
-        token = base64.b64encode(
-            f"{username}:{password}".encode("utf-8")
-        ).decode("ascii")
-        request_headers["Authorization"] = f"Basic {token}"
-    connection = http.client.HTTPConnection(
-        parts.hostname, parts.port or 80, timeout=30
-    )
-    target = parts.path or "/"
-    if parts.query:
-        target += "?" + parts.query
-    try:
-        connection.request(method, target, body=body, headers=request_headers)
-        response = connection.getresponse()
-        raw = response.read()
-        status = response.status
-        response_headers = response.getheaders()
-    except (http.client.HTTPException, OSError):
-        raise RuntimeError(
-            f"HTTP request failed: {method} {parts.path}"
-        ) from None
-    finally:
-        connection.close()
-    return status, response_headers, raw
-
-
 def _remember_cookies(headers, jar):
     for name, value in headers:
         if name.lower() != "set-cookie":
@@ -316,7 +250,7 @@ def _authenticity_token(body):
 
 
 def _html_session(base, login, password):
-    status, headers, body = _raw_request("GET", base + "/login")
+    status, headers, body = record._raw_request("GET", base + "/login")
     _need(status == 200, "Redmine login page failed")
     jar = {}
     _remember_cookies(headers, jar)
@@ -328,7 +262,7 @@ def _html_session(base, login, password):
     request_headers = {"Content-Type": "application/x-www-form-urlencoded"}
     if jar:
         request_headers["Cookie"] = _cookie_header(jar)
-    status, headers, _ = _raw_request(
+    status, headers, _ = record._raw_request(
         "POST", base + "/login", body=form, headers=request_headers
     )
     _remember_cookies(headers, jar)
@@ -338,7 +272,7 @@ def _html_session(base, login, password):
 
 def _html_page(base, path, jar):
     headers = {"Cookie": _cookie_header(jar)} if jar else {}
-    status, _, _ = _raw_request("GET", base + path, headers=headers)
+    status, _, _ = record._raw_request("GET", base + path, headers=headers)
     _need(status == 200, f"Redmine page failed: {path}")
 
 
@@ -653,7 +587,7 @@ def _check_redmine_issue_lists(api, created, status_id):
 
 
 def _check_redmine_pages(base, created, password):
-    status, _, body = _raw_request(
+    status, _, body = record._raw_request(
         "GET",
         f"{base}/projects/{PROJECT_IDENTIFIER}/issues"
         "?set_filter=1&group_by=status",
@@ -841,7 +775,7 @@ def _verify_redmine(base_url, request, *, admin_password, created):
         and wiki.get("wiki_page", {}).get("text") == WIKI_SECOND,
         "Redmine wiki page did not survive restart",
     )
-    status, _, _ = _raw_request(
+    status, _, _ = record._raw_request(
         "GET",
         f"{base}/issues/{created['deleted_issue']}.json",
         username=ADMIN_LOGIN,

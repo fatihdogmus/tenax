@@ -407,29 +407,10 @@ class RedmineCommandTests(unittest.TestCase):
         })
 
 
-class LoopbackTests(unittest.TestCase):
-    def test_listens_only_on_ipv4_loopback(self):
-        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
-
-        def entry(address):
-            return f"   0: {address} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0"
-
-        port = f"{18080:04X}"
-        loopback = header + "\n" + entry(f"0100007F:{port}") + "\n"
-        wildcard = header + "\n" + entry(f"00000000:{port}") + "\n"
-        ipv6_wildcard = header + "\n" + entry(f"{'0' * 32}:{port}") + "\n"
-        both = header + "\n" + entry(f"0100007F:{port}") + "\n" + entry(f"00000000:{port}") + "\n"
-        self.assertTrue(redmine._listens_on_loopback_only(18080, loopback, ""))
-        self.assertFalse(redmine._listens_on_loopback_only(18080, wildcard, ""))
-        self.assertFalse(redmine._listens_on_loopback_only(18080, header + "\n", ipv6_wildcard))
-        self.assertFalse(redmine._listens_on_loopback_only(18080, header + "\n", ""))
-        self.assertFalse(redmine._listens_on_loopback_only(18080, both, ""))
-
-
 class RedmineExerciseTests(unittest.TestCase):
     def exercised(self):
         fake = FakeRedmine()
-        with mock.patch.object(redmine, "_raw_request", side_effect=fake.raw):
+        with mock.patch.object(record, "_raw_request", side_effect=fake.raw):
             created = redmine.exercise_redmine(
                 BASE, fake, admin_password=ADMIN_PASSWORD, password=USER_PASSWORD,
             )
@@ -473,7 +454,7 @@ class RedmineExerciseTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 fake, created = self.exercised()
                 fake.lose(kind)
-                with mock.patch.object(redmine, "_raw_request", side_effect=fake.raw):
+                with mock.patch.object(record, "_raw_request", side_effect=fake.raw):
                     with self.assertRaises(RuntimeError):
                         redmine._verify_redmine(
                             BASE, fake, admin_password=ADMIN_PASSWORD, created=created,
