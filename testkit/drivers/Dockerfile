@@ -26,9 +26,9 @@ FROM eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699
 WORKDIR /build
 ADD --checksum=sha256:9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881 \
     https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar postgresql.jar
-COPY jdbc/Driver.java Driver.java
+COPY jdbc/Driver.java jdbc/DriverMetadata.java ./
 # --strip-java-debug-attributes, because --strip-debug also strips native code and needs objcopy.
-RUN javac -Xlint:all -Werror -classpath postgresql.jar -d classes Driver.java \
+RUN javac -Xlint:all -Werror -classpath postgresql.jar -d classes Driver.java DriverMetadata.java \
     && jlink --add-modules java.base,java.sql,java.naming,java.management,java.security.jgss,java.security.sasl \
         --strip-java-debug-attributes --no-header-files --no-man-pages --compress=zip-6 --output runtime
 
