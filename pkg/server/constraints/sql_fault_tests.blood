@@ -1,0 +1,597 @@
+namespace server
+
+@tag("simulation")
+test "the SQL fault simulation finds a missing unique index read conflict" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Unique, { run => sqlfault_found(run, "index sf_code", "duplicate key") })?
+    }
+}
+
+@tag("simulation")
+test "the SQL fault simulation finds a writer that committed on an old catalog" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Catalog, { run =>
+            sqlfault_found(run, "constraint sf_added", "has no parent")
+                && sqlfault_found(run, "index sf_live", "missing entry")
+        })?
+    }
+}
+
+@tag("simulation")
+test "the SQL fault simulation finds a cascade that left one of two children" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Cascade, { run => sqlfault_found(run, "constraint sf_cascade", "has no parent") })?
+    }
+}
+
+@tag("simulation")
+test "the SQL fault simulation finds a live server using an outdated sequence block" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Epoch, { run => sqlfault_found(run, SEQSIM_FOLLOWS, "is below") })?
+    }
+}
+
+@tag("simulation")
+test "the SQL fault simulation finds an identity reused after a server dies" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Identity, { run => sqlfault_found(run, "identity:", SEQSIM_DUPLICATE) })?
+    }
+}
+
+@tag("simulation")
+test "the SQL fault simulation finds a write repeated after its unknown commit landed" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        sqlfault_expect_mutant(.Marker, { run =>
+            run.retry_told is .Committed && run.counter == [2] && run.retry_landings == 2
+                && run.retry_problems.any({ problem => problem.rule is .ExactlyOnce && problem.transaction == .Some(0) })
+        })?
+    }
+}
+
+@tag("simulation")
+test "SQL constraints, schema changes and issued numbers hold across a split and server death" {
+    provide {
+        std.sys.Clock.Test, std.tasks.Tasks.Deterministic, NeverInterrupted, Directory.Listed,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, types.Zones.Drawn
+    } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let oids = sqlfault_prepare(prepared)?
+        verify.property(seed: 5_600, trials: 9) { mut tape =>
+            std.tasks.fiber_seed(tape.draw<u64>())
+            let drawn = SqlFaultOrder {
+                writer: tape.pick(2),
+                flip_unique: tape.bool(),
+                flip_unknown: tape.bool(),
+                lost: 2 + tape.pick(2),
+                extra_client: tape.bool(),
+                other_key: 40 + tape.pick(4).to_i32(),
+                split_ms: 225 + tape.pick(76),
+            }
+            tape.show("order", drawn)
+            let ran: Option<SqlFaultRun> = try sqlfault_run(prepared, oids, drawn, .Honest)
+            let .Some(run) = ran else {
+                tape.show("setup failure", "the SQL fault schedule could not run")
+                return false
+            }
+            if run.problems.is_empty() { return true }
+            tape.show("problems", run.problems)
+            tape.show("calls", run.trace)
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SqlFaultMistake {
+    Honest
+    Unique
+    Catalog
+    Cascade
+    Epoch
+    Identity
+    Marker
+}
+
+@derive(Copy, Show)
+priv struct SqlFaultOrder {
+    writer: u64 = 0
+    flip_unique: bool = false
+    flip_unknown: bool = false
+    lost: u64 = 3
+    extra_client: bool = false
+    other_key: i32 = 40
+    split_ms: u64 = 250
+}
+
+@derive(Copy)
+priv struct SqlFaultOids {
+    database: u32
+    child: u32
+    unique: u32
+    identity: u32
+}
+
+priv struct SqlFaultRun {
+    clients: Vec<Client>
+    trace: Vec<str> = []
+    problems: Vec<str> = []
+    sequence: SeqSimHistory = SeqSimHistory {}
+    identities: SeqSimHistory = SeqSimHistory {}
+    counter: Vec<i64> = []
+    retry_landings: u64 = 0
+    retry_told: history.Told = .Failed
+    retry_problems: Vec<history.Problem> = []
+}
+
+priv const SQLFAULT_NODES: u64 = 5
+priv const SQLFAULT_SPLIT_MS: u64 = 1_000
+priv const SQLFAULT_RETRY_BLOCK: u64 = 100
+priv const SQLFAULT_NEXT: str = "SELECT nextval('sf_s')"
+priv const SQLFAULT_UPDATE: str = "UPDATE sf_p SET note = note + 1 WHERE id = 3"
+
+priv fn sqlfault_prepare(prepared: PreparedDatabase) -> SqlFaultOids
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    provide { storage.SimKvStore(prepared.started, 0), ClusterRandom(5_601) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()) } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE SEQUENCE sf_s CACHE 8", "CREATE SEQUENCE | idle"),
+                ("CREATE TABLE sf_p (id int4 PRIMARY KEY, note int4 CHECK (note BETWEEN 0 AND 10))", "CREATE TABLE | idle"),
+                ("CREATE TABLE sf_c (slot int4 PRIMARY KEY, id int8 GENERATED BY DEFAULT AS IDENTITY (CACHE 8), code int4, pid int4 CONSTRAINT sf_cascade REFERENCES sf_p ON DELETE CASCADE, due int4 CONSTRAINT sf_due REFERENCES sf_p DEFERRABLE INITIALLY DEFERRED, later int4)", "CREATE TABLE | idle"),
+                ("CREATE UNIQUE INDEX sf_code ON sf_c (code)", "CREATE INDEX | idle"),
+                ("INSERT INTO sf_p VALUES (1, 0), (2, 0), (3, 0)", "INSERT 0 3 | idle"),
+                ("INSERT INTO sf_c (slot, id, code, pid) VALUES (10, -10, 10, 1), (11, -11, 11, 1), (20, -20, 20, 2), (21, -21, 21, 2)", "INSERT 0 4 | idle"),
+            ])
+        }
+        SqlFaultOids {
+            database: cache.database,
+            child: consim_oid(cache, "sf_c"),
+            unique: consim_oid(cache, "sf_code"),
+            identity: consim_oid(cache, "sf_c_id_seq"),
+        }
+    }
+}
+
+priv fn sqlfault_found(run: SqlFaultRun, first: str, second: str) -> bool {
+    run.problems.any({ issue => issue.contains(first) && issue.contains(second) })
+}
+
+priv fn sqlfault_expect_mutant(mistake: SqlFaultMistake, found: (SqlFaultRun) -> bool)
+    needs { std.test.Asserts, parser_ffi.SqlParser, std.sys.Clock, Directory, Interruption, types.Zones }
+    fails { catalog.Error, txn.Error, types.Damaged, wire.Report, storage.KvError }
+{
+    let prepared = prepared_database(writing_boot())?
+    defer release_prepared(move prepared)
+    let oids = sqlfault_prepare(prepared)?
+    let honest = sqlfault_run(prepared, oids, SqlFaultOrder {}, .Honest)?
+    std.test.assert_msg(
+        honest.problems.is_empty() && honest.counter == [1],
+        "honest: ${honest.problems}, counter ${honest.counter}, retry landings ${honest.retry_landings}",
+    )
+    let mutant = sqlfault_run(prepared, oids, SqlFaultOrder {}, mistake)?
+    std.test.assert_msg(
+        found(mutant),
+        "targeted anomaly not found: ${mutant.problems}, counter ${mutant.counter}, retry landings ${mutant.retry_landings}",
+    )
+}
+
+priv fn sqlfault_marker(key: [u8]) -> bool {
+    key.len() > 6 && std.bytes.eq(key[0..6], b"sys\0m\0")
+}
+
+priv fn sqlfault_starts(key: [u8], prefix: [u8]) -> bool {
+    key.len() >= prefix.len() && std.bytes.eq(key[0..prefix.len()], prefix)
+}
+
+priv layer SqlFaultStorage(mistake: SqlFaultMistake, oids: SqlFaultOids, key: Vec<u8>, cannot_settle: bool)
+    : storage.KvStore needs { storage.KvStore }
+{
+    fn add_conflict(tx: storage.Transaction, access: storage.Access, begin: [u8], end: [u8]) {
+        if access is .Read {
+            if mistake is .Unique && sqlfault_starts(begin, key) { return }
+            if mistake is .Catalog && consim_in_key_space(begin, 'v') { return }
+        }
+        storage.KvStore.add_conflict(tx, access, begin, end)
+    }
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        if mistake is .Identity && seqsim_sequence_oid(key, oids.database) == .Some(oids.identity) { return }
+        storage.KvStore.set(tx, key, value)
+    }
+    fn clear(tx: storage.Transaction, row: [u8]) {
+        if mistake is .Cascade && std.bytes.eq(row, key) { return }
+        storage.KvStore.clear(tx, row)
+    }
+    fn clear_range(tx: storage.Transaction, begin: [u8], end: [u8]) {
+        if mistake is .Cascade && std.bytes.eq(begin, key) {
+            let after = begin.to_vec()
+            after.push(0)
+            if std.bytes.eq(after, end) { return }
+        }
+        storage.KvStore.clear_range(tx, begin, end)
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        if cannot_settle && read is .Get { key: marker, .. } && sqlfault_marker(marker) { return }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    ..
+}
+
+priv layer SqlFaultRetry(omits_marker: bool, omitted: std.sync.Shared<std.sync.Mutex<bool>>)
+    : storage.KvStore needs { storage.KvStore }
+{
+    fn set(tx: storage.Transaction, key: [u8], value: [u8]) {
+        if omits_marker && sqlfault_marker(key) && std.bytes.eq(value, b"\x01") {
+            let first = omitted.with_mutex { mut sent => !std.mem.replace(mut sent, true) }
+            if first { return }
+        }
+        storage.KvStore.set(tx, key, value)
+    }
+    ..
+}
+
+priv fn sqlfault_plan(order: SqlFaultOrder) -> storage.SimPlan {
+    storage.SimPlan { faults: [
+        .Cut {
+            server: order.writer, direction: .Answers,
+            from_ns: SQLFAULT_SPLIT_MS * MILLISECOND, for_ns: order.split_ms * MILLISECOND,
+        },
+        .FailedCommit { server: order.lost, commit: 2, how: .UnknownAndLost },
+        .FailedCommit { server: 5 - order.lost, commit: 2, how: .UnknownButDone },
+        .FailedCommit { server: 4, commit: 0, how: .UnknownButDone },
+    ] }
+}
+
+priv fn sqlfault_ask(
+    stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, server: u64, who: u64, sql: str,
+    mistake: SqlFaultMistake = .Honest, key: Vec<u8> = [], at: Option<i64> = .None, cannot_settle: bool = false,
+) -> str
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    stage.log.with_mutex { mut held => held.current = who }
+    let said = provide { storage.SimKvStore(stage.world, server) } {
+        provide { ConSimAt(at) } {
+            provide { SqlFaultStorage(mistake, oids, key, cannot_settle) } {
+                provide { ConSimRecording(server, stage.log) } {
+                    provide { SeqSimDatabases(server, stage.facts.share(), stage.holder) } {
+                        provide { ConSimSizes(.NoMistake) } { run.clients[who].ask(sql) }
+                    }
+                }
+            }
+        }
+    }
+    run.trace.push("client $who on server $server: $sql -> $said")
+    said
+}
+
+priv fn sqlfault_said(mut run: SqlFaultRun, label: str, said: str, wanted: str) {
+    let answer = consim_answer(said)
+    let actual = if answer.code.is_empty() { answer.tag } else { answer.code }
+    if actual != wanted { run.problems.push("$label wanted $wanted, got $said") }
+}
+
+priv fn sqlfault_step(stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, who: u64, sql: str, wanted: str)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let said = sqlfault_ask(stage, oids, mut run, who, who, sql)
+    sqlfault_said(mut run, sql, said, wanted)
+}
+
+priv fn sqlfault_numbers(mut run: SqlFaultRun, said: str, identity: bool, epoch: u64, server: u64) {
+    let numbers = seqsim_numbers(said)
+    if numbers.len() != 1 {
+        run.problems.push("expected one issued number, got $said")
+        return
+    }
+    let given = SeqSimGiven { number: numbers[0], epoch, began_epoch: epoch, server, order: run.trace.len() }
+    if identity { run.identities.givens.push(given) }
+    else { run.sequence.givens.push(given) }
+}
+
+priv fn sqlfault_restart(stage: ConStage, mut run: SqlFaultRun, server: u64)
+    needs { std.sys.Clock }
+    fails { catalog.Error, wire.Report }
+{
+    let client = select_client(stage.oids.database)?
+    let cache = provide { storage.SimKvStore(stage.world, server) } {
+        consim_open_catalog(stage.oids.database)?
+    }
+    let transactions = OpenTransactions.new(consim_settings())
+    let source = catalog.OidSource.new()
+    stage.holder.with_mutex { mut set =>
+        std.mem.swap(mut set.caches[server], mut cache)
+        std.mem.swap(mut set.transactions[server], mut transactions)
+        std.mem.swap(mut set.oids[server], mut source)
+    }
+    if transactions.count() != 1 { run.problems.push("server $server did not die with one open SQL transaction") }
+    OpenTransactions.release(move transactions)
+    catalog.Cache.release(move cache)
+    catalog.OidSource.release(move source)
+    run.clients[server] = client
+    run.clients[SQLFAULT_NODES] = select_client(stage.oids.database)?
+}
+
+priv fn sqlfault_sequences(stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, order: SqlFaultOrder, mistake: SqlFaultMistake)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { storage.KvError }
+{
+    let warm = order.writer
+    let remote = 1 - warm
+    let said = sqlfault_ask(stage, oids, mut run, warm, warm, SQLFAULT_NEXT)
+    sqlfault_numbers(mut run, said, false, 1, warm)
+    sqlfault_step(stage, oids, mut run, remote, "BEGIN", "BEGIN")
+    let rolled_back = sqlfault_ask(stage, oids, mut run, remote, remote, SQLFAULT_NEXT)
+    sqlfault_numbers(mut run, rolled_back, false, 1, remote)
+    let identity = sqlfault_ask(stage, oids, mut run, remote, remote,
+        "INSERT INTO sf_c (slot, code, pid) VALUES (72, 72, 3) RETURNING id",
+    )
+    sqlfault_said(mut run, "identity before rollback", identity, "INSERT 0 1")
+    sqlfault_numbers(mut run, identity, true, 1, remote)
+    sqlfault_step(stage, oids, mut run, remote, "ROLLBACK", "ROLLBACK")
+    let prior = provide { storage.SimKvStore(stage.world, warm) } {
+        let read = storage.KvStore.begin(storage.Begin { timeout_ms: CONSIM_STORE_TIMEOUT_MS })?
+        let version = read.version
+        storage.KvStore.cancel(move read)
+        version
+    }
+    let reset = sqlfault_ask(stage, oids, mut run, remote, remote, "SELECT setval('sf_s', 10000, false)")
+    if seqsim_numbers(reset) != [10_000] { run.problems.push("setval did not return 10000: $reset") }
+    run.sequence.changes.push(seqsim_change_of(2, .Setval, 10_000, 1))
+    let who = if order.extra_client { SQLFAULT_NODES } else { warm }
+    let at: Option<i64> = if mistake is .Epoch { .Some(prior) } else { .None }
+    let after = sqlfault_ask(stage, oids, mut run, warm, who, SQLFAULT_NEXT, .Honest, [], at)
+    sqlfault_numbers(mut run, after, false, 2, warm)
+}
+
+priv fn sqlfault_unique(stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, order: SqlFaultOrder, mistake: SqlFaultMistake)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let loser: u64 = if order.flip_unique { 0 } else { 1 }
+    let winner = 1 - loser
+    let code = order.other_key
+    for who in 0..2 {
+        let slot = 30 + who
+        sqlfault_step(stage, oids, mut run, who, "BEGIN", "BEGIN")
+        sqlfault_step(stage, oids, mut run, who,
+            "INSERT INTO sf_c (slot, id, code, pid) VALUES ($slot, -$slot, $code, 3)", "INSERT 0 1",
+        )
+    }
+    sqlfault_step(stage, oids, mut run, winner, "COMMIT", "COMMIT")
+    let key: Vec<u8> = []
+    storage.push_index_prefix(mut key, storage.IndexPlace { database: oids.database, table: oids.child, index: oids.unique })
+    let skip: SqlFaultMistake = if mistake is .Unique { mistake } else { .Honest }
+    let said = sqlfault_ask(stage, oids, mut run, loser, loser, "COMMIT", skip, key)
+    sqlfault_said(mut run, "second commit of the same unique key", said, "40001")
+}
+
+priv fn sqlfault_schema(
+    stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, order: SqlFaultOrder,
+    mistake: SqlFaultMistake, started: u64,
+)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let ddl = 1 - order.writer
+    sqlfault_step(stage, oids, mut run, order.writer, "BEGIN", "BEGIN")
+    sqlfault_step(stage, oids, mut run, order.writer,
+        "INSERT INTO sf_c (slot, id, code, pid, later) VALUES (50, -50, 50, 3, 999)", "INSERT 0 1",
+    )
+    let due = started + SQLFAULT_SPLIT_MS * MILLISECOND
+    let now = std.sys.Clock.now()
+    if now < due { std.sys.Clock.sleep(std.time.Duration { ns: (due - now).to_i64() }) }
+    sqlfault_step(stage, oids, mut run, ddl, "CREATE INDEX sf_temporary ON sf_c (later)", "CREATE INDEX")
+    sqlfault_step(stage, oids, mut run, ddl, "BEGIN", "BEGIN")
+    sqlfault_step(stage, oids, mut run, ddl, "DROP INDEX sf_temporary", "DROP INDEX")
+    sqlfault_step(stage, oids, mut run, ddl,
+        "ALTER TABLE sf_c ADD CONSTRAINT sf_added FOREIGN KEY (later) REFERENCES sf_p", "ALTER TABLE",
+    )
+    sqlfault_step(stage, oids, mut run, ddl, "CREATE INDEX sf_live ON sf_c (id, code)", "CREATE INDEX")
+    sqlfault_step(stage, oids, mut run, ddl, "COMMIT", "COMMIT")
+    let omit: SqlFaultMistake = if mistake is .Catalog { mistake } else { .Honest }
+    let old = sqlfault_ask(stage, oids, mut run, order.writer, order.writer, "COMMIT", omit)
+    sqlfault_said(mut run, "old catalog writer", old, "40001")
+    sqlfault_step(stage, oids, mut run, order.writer, "BEGIN", "BEGIN")
+    sqlfault_step(stage, oids, mut run, order.writer,
+        "INSERT INTO sf_c (slot, id, code, due) VALUES (51, -51, 51, 999)", "INSERT 0 1",
+    )
+    let deferred = sqlfault_ask(stage, oids, mut run, order.writer, order.writer, "COMMIT")
+    if consim_answer(deferred).name != "sf_due" { run.problems.push("wanted deferred sf_due, got $deferred") }
+    sqlfault_said(mut run, "deferred foreign key at commit", deferred, "23503")
+}
+
+priv fn sqlfault_unknowns(
+    stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, order: SqlFaultOrder, mistake: SqlFaultMistake,
+)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    let done = 5 - order.lost
+    let nodes: Vec<u64> = if order.flip_unknown { [order.lost, done] } else { [done, order.lost] }
+    for who in nodes {
+        let slot = 60 + who
+        let parent = who - 1
+        sqlfault_step(stage, oids, mut run, who, "BEGIN", "BEGIN")
+        let id = sqlfault_ask(stage, oids, mut run, who, who,
+            "INSERT INTO sf_c (slot, code, pid, due, later) VALUES ($slot, $slot, 3, 3, 3) RETURNING id",
+        )
+        sqlfault_said(mut run, "identity before an unknown commit", id, "INSERT 0 1")
+        sqlfault_numbers(mut run, id, true, 1, who)
+        let number = sqlfault_ask(stage, oids, mut run, who, who, SQLFAULT_NEXT)
+        sqlfault_numbers(mut run, number, false, 2, who)
+        sqlfault_step(stage, oids, mut run, who, "DELETE FROM sf_p WHERE id = $parent", "DELETE 1")
+    }
+    for who in nodes {
+        let row = consim_row_prefix(oids.database, oids.child)
+        storage.push_key_column(mut row, .Int4((10 * (who - 1)).to_i32()), storage.KeyOrder {})
+        let mode: SqlFaultMistake = if who == done && mistake is .Cascade { .Cascade } else { .Honest }
+        let said = sqlfault_ask(stage, oids, mut run, who, who, "COMMIT", mode, row, .None, true)
+        sqlfault_said(mut run, "unresolved commit after cascade", said, "08007")
+        run.clients[who] = select_client(oids.database)?
+    }
+    let read = sqlfault_ask(stage, oids, mut run, done, done,
+        "SELECT slot FROM sf_c WHERE slot IN (10, 11, 20, 21, 62, 63) ORDER BY slot",
+    )
+    let lost_child = 10 * (order.lost - 1).to_i64()
+    let wanted: Vec<i64> = [lost_child, lost_child + 1, 60 + done.to_i64()]
+    if seqsim_numbers(read) != wanted { run.problems.push("cascade commit effects: wanted $wanted, got $read") }
+    let parent = sqlfault_ask(stage, oids, mut run, done, done, "SELECT id FROM sf_p ORDER BY id")
+    if seqsim_numbers(parent) != [order.lost.to_i64() - 1, 3] {
+        run.problems.push("unknown commit kept the wrong parents: $parent")
+    }
+}
+
+priv fn sqlfault_death(stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, who: u64, mistake: SqlFaultMistake)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    sqlfault_step(stage, oids, mut run, who, "BEGIN", "BEGIN")
+    let roll = sqlfault_ask(stage, oids, mut run, who, who, SQLFAULT_NEXT)
+    sqlfault_numbers(mut run, roll, false, 2, who)
+    let lose: SqlFaultMistake = if mistake is .Identity { mistake } else { .Honest }
+    let dying = sqlfault_ask(stage, oids, mut run, who, who,
+        "INSERT INTO sf_c (slot, code, pid, later) VALUES (70, 70, 3, 3) RETURNING id", lose,
+    )
+    sqlfault_said(mut run, "identity before death", dying, "INSERT 0 1")
+    sqlfault_numbers(mut run, dying, true, 1, who)
+    sqlfault_restart(stage, mut run, who)?
+    let next = sqlfault_ask(stage, oids, mut run, who, who, SQLFAULT_NEXT)
+    sqlfault_numbers(mut run, next, false, 2, who)
+    let new_id = sqlfault_ask(stage, oids, mut run, who, who,
+        "INSERT INTO sf_c (slot, code, pid, later) VALUES (71, 71, 3, 3) RETURNING id",
+    )
+    sqlfault_said(mut run, "identity after death", new_id, "INSERT 0 1")
+    sqlfault_numbers(mut run, new_id, true, 1, who)
+    let read = sqlfault_ask(stage, oids, mut run, who, who, "SELECT slot FROM sf_c WHERE slot IN (70, 71, 72) ORDER BY slot")
+    if seqsim_numbers(read) != [71] { run.problems.push("restart kept uncommitted work or lost the survivor write: $read") }
+}
+
+priv fn sqlfault_retry(stage: ConStage, oids: SqlFaultOids, mut run: SqlFaultRun, mistake: SqlFaultMistake, started: u64)
+    needs { parser_ffi.SqlParser, std.sys.Clock, std.sys.Random, Directory, Interruption }
+{
+    stage.log.with_mutex { mut held => held.current = SQLFAULT_RETRY_BLOCK }
+    let omitted = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move omitted)
+    let began = std.sys.Clock.now() - started
+    let said = provide { storage.SimKvStore(stage.world, 4) } {
+        provide { SqlFaultRetry(mistake is .Marker, omitted) } {
+            provide { ConSimRecording(4, stage.log) } {
+                provide { SeqSimDatabases(4, stage.facts.share(), stage.holder) } {
+                    let client = logged_in()
+                    client.say(query_bytes(SQLFAULT_UPDATE))
+                }
+            }
+        }
+    }
+    let ended = std.sys.Clock.now() - started
+    run.trace.push("server 4: $SQLFAULT_UPDATE -> $said")
+    if said == "UPDATE 1 | ready I" {
+        run.retry_told = .Committed
+    } else {
+        run.problems.push("acknowledged update: $said")
+    }
+    let sent = stage.log.with_mutex { mut held =>
+        let ids: Vec<u64> = []
+        for one in held.sent {
+            if one.block == SQLFAULT_RETRY_BLOCK && one.server == 4 { ids.push(one.transaction) }
+        }
+        ids
+    }
+    let landings: Vec<history.Landing> = []
+    for landed in consim_landings(stage) {
+        if sent.contains(landed.transaction) {
+            landings.push(history.Landing {
+                transaction: landed.transaction, stamp: landed.commit.stamp, at: landed.at_ns,
+            })
+        }
+    }
+    let read = sqlfault_ask(stage, oids, mut run, 0, 0, "SELECT note FROM sf_p WHERE id = 3")
+    run.counter = seqsim_numbers(read)
+    run.retry_landings = landings.len()
+    let key = "sf_p/3/note"
+    let data: Vec<history.Row> = [history.Row { key: key.clone(), value: "$number" } for number in run.counter]
+    run.retry_problems = history.check(history.History {
+        start: [history.Row { key: key.clone(), value: "0" }],
+        transactions: [history.Transaction {
+            session: 4, began, ended, sent, told: run.retry_told,
+            steps: [.Write { key, value: .Some("1") }],
+        }],
+        landings,
+        data,
+    })
+    if !run.retry_problems.is_empty() { run.problems.push(history.text_of(run.retry_problems)) }
+}
+
+priv fn sqlfault_number_problems(issued: SeqSimHistory, name: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    for problem in seqsim_problems(issued) { problems.push("$name: $problem") }
+    let seen: Set<i64> = Set.new()
+    for given in issued.givens {
+        if !seen.insert(given.number) { problems.push("$name: issued ${given.number} more than once") }
+    }
+    problems
+}
+
+priv fn sqlfault_run(prepared: PreparedDatabase, oids: SqlFaultOids, order: SqlFaultOrder, mistake: SqlFaultMistake) -> SqlFaultRun
+    needs { parser_ffi.SqlParser, std.sys.Clock, Directory, Interruption, types.Zones }
+    fails { catalog.Error, txn.Error, wire.Report, storage.KvError }
+{
+    let started = std.sys.Clock.now()
+    let con = ConOids { database: oids.database, kid: oids.child, ward: 0, node: 0, chk: 0, keys: .NotDeferrable }
+    let stage = consim_stage(prepared, con, .NoMistake, sqlfault_plan(order), SQLFAULT_NODES)?
+    defer consim_release(move stage)
+    let clients: Vec<Client> = []
+    for _ in 0..SQLFAULT_NODES + 1 { clients.push(select_client(oids.database)?) }
+    let run = SqlFaultRun { clients }
+    provide { ClusterRandom(5_602) } {
+        sqlfault_sequences(stage, oids, mut run, order, mistake)?
+        sqlfault_unique(stage, oids, mut run, order, mistake)
+        sqlfault_schema(stage, oids, mut run, order, mistake, started)
+        sqlfault_unknowns(stage, oids, mut run, order, mistake)?
+        sqlfault_death(stage, oids, mut run, order.writer, mistake)?
+        sqlfault_retry(stage, oids, mut run, mistake, started)
+        for who in 0..SQLFAULT_NODES - 1 {
+            let said = sqlfault_ask(stage, oids, mut run, who, who,
+                "UPDATE sf_c SET later = 3 WHERE slot = 71 RETURNING slot",
+            )
+            sqlfault_said(mut run, "survivor write", said, "UPDATE 1")
+            if seqsim_numbers(said) != [71] { run.problems.push("survivor read: $said") }
+        }
+    }
+    let counts = stage.world.with_mutex { mut world => world.counts() }
+    if counts.cut_messages == 0 || counts.unknown_but_done < 2 || counts.unknown_and_lost < 1 {
+        run.problems.push("missed storage faults: $counts")
+    }
+    let inspection = provide { storage.SimKvStore(stage.world, SQLFAULT_NODES) } {
+        check_database("postgres", { => () })?
+    }
+    if inspection.checked != 2 || inspection.incomplete is .Some(_) {
+        run.problems.push("incomplete data check: ${inspection.checked}, ${inspection.incomplete}")
+    }
+    for damage in inspection.damage { run.problems.push(damage.clone()) }
+    let sequence = sqlfault_number_problems(run.sequence, "sequence")
+    let identities = sqlfault_number_problems(run.identities, "identity")
+    run.problems.append_move(move sequence)
+    run.problems.append_move(move identities)
+    run
+}
