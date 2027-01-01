@@ -16,6 +16,11 @@ A finding counts only when it was checked against the code twice, independently 
 
 A weakness in security is not written into the public repository, an issue or a pull request before its repair is on `main`.
 
+Two gaps in the memory budget are already known, and this part closes them:
+
+* `ON DELETE` and `ON UPDATE` actions of foreign keys collect and sort the keys of all children before they change the first one; that memory must count towards the [budget of the statement](../server.md#the-memory-of-statements).
+* While such actions run, the foreign keys that are still to be checked and the rows that `RETURNING` has kept must count towards it as well.
+
 ## Exit criteria
 
 * [ ] Every file was read in full for each question that applies to it. What a reviewer did not read was given to another one.
