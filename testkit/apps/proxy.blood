@@ -1,0 +1,435 @@
+namespace testkit
+
+const APP_PROXY_BUFFER: u64 = 1_048_576
+const APP_PROXY_CHUNK: u64 = 65_536
+const APP_PROXY_POLL_NS: u64 = 100_000_000
+const APP_PROXY_DRAIN_NS: u64 = 2_000_000_000
+const APP_PROXY_CLIENT: u64 = 0
+const APP_PROXY_SERVER: u64 = 1
+const APP_PROXY_SIDES: u64 = 2
+
+@derive(cli.Command)
+pub struct AppProxyOptions {
+    @cli.Command(help: "The PostgreSQL port to forward to on 127.0.0.1")
+    pub upstream: u64,
+    @cli.Command(help: "Where to write the port that the proxy listens on, in decimal")
+    pub ready: str,
+    @cli.Command(help: "The file whose creation asks the proxy to stop")
+    pub stop: str,
+    @cli.Command(help: "Where to write the wire script of the captured connections")
+    pub out: str,
+}
+
+@derive(Copy)
+priv enum AppRecv {
+    Got
+    Blocked
+    Ended
+}
+
+priv struct AppSide {
+    socket: i32
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+    shut: bool = false
+    watched: bool = false
+}
+
+priv struct AppPair {
+    id: u64
+    sides: Vec<AppSide>
+    connecting: bool
+}
+
+priv struct AppProxyState {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    pairs: Vec<AppPair> = []
+    listener: Option<i32> = .None
+    next_id: u64 = 1
+    upstream: std.sys.SocketAddr
+    stop: str
+    out: str
+    drain_until: Option<u64> = .None
+}
+
+priv fn app_proxy_check(options: AppProxyOptions) fails { BadSuite } {
+    if options.upstream == 0 || options.upstream > 65535 {
+        fail BadSuite { reason: "--upstream must be a port from 1 to 65535, not ${options.upstream}" }
+    }
+    if options.ready == options.stop || options.ready == options.out || options.stop == options.out {
+        fail BadSuite { reason: "--ready, --stop and --out must be different files" }
+    }
+}
+
+priv fn app_proxy_prepare(options: AppProxyOptions, move listener: std.os.Fd) -> Result<i32, std.sys.IoError>
+    needs { std.sys.Net, std.sys.Fs }
+{
+    let prepared: Result<u64, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.write_text(options.ready, "${port}")?
+        .Ok(port.to_u64())
+    } catch { failure => .Err(failure) }
+    match prepared {
+        .Ok(_) => .Ok(std.os.into_raw(move listener)),
+        .Err(failure) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(failure)
+        },
+    }
+}
+
+priv fn app_proxy_close_socket(socket: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(socket))
+}
+
+priv fn app_proxy_shutdown_socket(socket: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let borrowed = std.os.from_raw(socket)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    std.sys.Net.shutdown_write(borrowed)?
+}
+
+priv fn app_proxy_drop_listener(mut proxy: AppProxyState) needs { std.sys.Net, std.sys.Poll } {
+    if proxy.listener is .Some(raw) {
+        proxy.listener = .None
+        std.sys.Poll.deregister(mut proxy.poller, raw) ?? ()
+        app_proxy_close_socket(raw)
+    }
+}
+
+priv fn app_proxy_cleanup(mut proxy: AppProxyState) needs { std.sys.Net, std.sys.Poll } {
+    app_proxy_drop_listener(mut proxy)
+    let pairs = std.mem.take(mut proxy.pairs)
+    for pair in pairs {
+        for side in 0..APP_PROXY_SIDES {
+            app_proxy_close_socket(pair.sides[side].socket)
+        }
+    }
+    std.sys.Poll.close(mut proxy.poller) ?? ()
+}
+
+priv fn app_proxy_find(proxy: AppProxyState, id: u64) -> Option<u64> {
+    for i in 0..proxy.pairs.len() {
+        if proxy.pairs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn app_proxy_interest(reading: bool, writing: bool) -> std.sys.Interest {
+    if reading && writing {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if reading {
+        std.sys.Interest.of(.Readable)
+    } else if writing {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.empty()
+    }
+}
+
+priv fn app_proxy_set_watch(
+    mut poller: std.sys.Poller, socket: i32, token: u64, reading: bool, writing: bool, watched: bool
+) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let interest = app_proxy_interest(reading, writing)
+    let mark = std.sys.Token { raw: token }
+    if interest.is_empty() {
+        if watched { std.sys.Poll.deregister(mut poller, socket) ?? () }
+        return false
+    }
+    if watched {
+        std.sys.Poll.modify(mut poller, socket, mark, interest)?
+    } else {
+        std.sys.Poll.register(mut poller, socket, mark, interest)?
+    }
+    true
+}
+
+priv fn app_proxy_watch(mut proxy: AppProxyState, idx: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let id = proxy.pairs[idx].id
+    let connecting = proxy.pairs[idx].connecting
+    for side in 0..APP_PROXY_SIDES {
+        let peer = APP_PROXY_SERVER - side
+        let socket = proxy.pairs[idx].sides[side].socket
+        let reading = !proxy.pairs[idx].sides[side].eof
+            && proxy.pairs[idx].sides[peer].pending.len() < APP_PROXY_BUFFER
+            && !(side == APP_PROXY_SERVER && connecting)
+        let writing = if side == APP_PROXY_SERVER && connecting {
+            true
+        } else {
+            proxy.pairs[idx].sides[side].pending.len() > 0
+        }
+        let was = proxy.pairs[idx].sides[side].watched
+        let now = app_proxy_set_watch(mut proxy.poller, socket, id * 2 + side, reading, writing, was)?
+        proxy.pairs[idx].sides[side].watched = now
+    }
+}
+
+priv fn app_proxy_flush(mut proxy: AppProxyState, idx: u64, side: u64)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    loop {
+        let socket = proxy.pairs[idx].sides[side].socket
+        if proxy.pairs[idx].sides[side].pending.len() == 0 { return }
+        let borrowed = std.os.from_raw(socket)
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(borrowed, proxy.pairs[idx].sides[side].pending, 0)?)
+        } catch { failure => .Err(failure) }
+        let _ = std.os.into_raw(move borrowed)
+        match sent {
+            .Ok(count) => {
+                if count == 0 { return }
+                proxy.pairs[idx].sides[side].pending.consume(count)
+            },
+            .Err(failure) => {
+                if failure.kind is .WouldBlock || failure.is_interrupted() { return }
+                fail failure
+            },
+        }
+    }
+}
+
+priv fn app_proxy_read(
+    mut proxy: AppProxyState, mut capture: AppCapture, idx: u64, side: u64, hangup: bool
+) needs { std.sys.Net } fails { std.sys.IoError, BadSuite } {
+    let peer = APP_PROXY_SERVER - side
+    let pending = proxy.pairs[idx].sides[peer].pending.len()
+    if pending >= APP_PROXY_BUFFER { return }
+    let socket = proxy.pairs[idx].sides[side].socket
+    let id = proxy.pairs[idx].id
+    let most = std.num.min(APP_PROXY_BUFFER - pending, APP_PROXY_CHUNK)
+    let chunk = std.bytes.Bytes.new()
+    let borrowed = std.os.from_raw(socket)
+    let received: Result<AppRecv, std.sys.IoError> = try {
+        let count = std.sys.Net.recv_upto(borrowed, mut chunk, most)?
+        let outcome: AppRecv = if count == 0 { .Ended } else { .Got }
+        .Ok(outcome)
+    } catch { failure => .Err(failure) }
+    let _ = std.os.into_raw(move borrowed)
+    let outcome: AppRecv = match received {
+        .Ok(value) => value,
+        .Err(failure) => {
+            if !(failure.kind is .WouldBlock || failure.is_interrupted()) { fail failure }
+            .Blocked
+        },
+    }
+    match outcome {
+        .Got => {
+            capture_bytes(mut capture, id, side == APP_PROXY_CLIENT, chunk.view_of())?
+            proxy.pairs[idx].sides[peer].pending.push_bytes(chunk.view_of())
+        },
+        .Ended => {
+            proxy.pairs[idx].sides[side].eof = true
+        },
+        .Blocked => {
+            if hangup { proxy.pairs[idx].sides[side].eof = true }
+        },
+    }
+}
+
+priv fn app_proxy_advance(mut proxy: AppProxyState, idx: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let connecting = proxy.pairs[idx].connecting
+    if !connecting {
+        app_proxy_flush(mut proxy, idx, APP_PROXY_SERVER)?
+        let empty = proxy.pairs[idx].sides[APP_PROXY_SERVER].pending.len() == 0
+        if proxy.pairs[idx].sides[APP_PROXY_CLIENT].eof && empty && !proxy.pairs[idx].sides[APP_PROXY_SERVER].shut {
+            app_proxy_shutdown_socket(proxy.pairs[idx].sides[APP_PROXY_SERVER].socket)?
+            proxy.pairs[idx].sides[APP_PROXY_SERVER].shut = true
+        }
+    }
+    app_proxy_flush(mut proxy, idx, APP_PROXY_CLIENT)?
+    let empty = proxy.pairs[idx].sides[APP_PROXY_CLIENT].pending.len() == 0
+    if proxy.pairs[idx].sides[APP_PROXY_SERVER].eof && empty && !proxy.pairs[idx].sides[APP_PROXY_CLIENT].shut {
+        app_proxy_shutdown_socket(proxy.pairs[idx].sides[APP_PROXY_CLIENT].socket)?
+        proxy.pairs[idx].sides[APP_PROXY_CLIENT].shut = true
+    }
+    let finished = !connecting && proxy.pairs[idx].sides[APP_PROXY_CLIENT].eof
+        && proxy.pairs[idx].sides[APP_PROXY_SERVER].eof
+        && proxy.pairs[idx].sides[APP_PROXY_CLIENT].pending.len() == 0
+        && proxy.pairs[idx].sides[APP_PROXY_SERVER].pending.len() == 0
+    if finished { return false }
+    app_proxy_watch(mut proxy, idx)?
+    true
+}
+
+priv fn app_proxy_close_pair(mut proxy: AppProxyState, mut capture: AppCapture, idx: u64)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { BadSuite }
+{
+    let pair = try {
+        proxy.pairs.swap_remove(idx)?
+    } catch {
+        NotFound { .. } => fail BadSuite { reason: "connection slot $idx does not exist" },
+    }
+    for side in 0..APP_PROXY_SIDES {
+        let socket = pair.sides[side].socket
+        std.sys.Poll.deregister(mut proxy.poller, socket) ?? ()
+        app_proxy_close_socket(socket)
+    }
+    capture_end(mut capture, pair.id)?
+}
+
+priv fn app_proxy_on_side(
+    mut proxy: AppProxyState, mut capture: AppCapture, idx: u64, side: u64,
+    readable: bool, writable: bool, hangup: bool, socket_error: bool
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, BadSuite } {
+    let id = proxy.pairs[idx].id
+    if socket_error {
+        fail BadSuite { reason: "connection $id reported an error at its socket" }
+    }
+    if side == APP_PROXY_SERVER && proxy.pairs[idx].connecting {
+        if !writable {
+            if hangup {
+                fail BadSuite { reason: "connection $id closed before its upstream connected" }
+            }
+            return
+        }
+        let socket = proxy.pairs[idx].sides[APP_PROXY_SERVER].socket
+        let borrowed = std.os.from_raw(socket)
+        let finished: Result<(), std.sys.IoError> = try {
+            std.sys.Net.connect_finish(borrowed)?
+            .Ok(())
+        } catch { failure => .Err(failure) }
+        let _ = std.os.into_raw(move borrowed)
+        match finished {
+            .Ok(_) => (),
+            .Err(failure) => fail failure,
+        }
+        proxy.pairs[idx].connecting = false
+    }
+    if writable { app_proxy_flush(mut proxy, idx, side)? }
+    if readable || hangup { app_proxy_read(mut proxy, mut capture, idx, side, hangup)? }
+    let open = app_proxy_advance(mut proxy, idx)?
+    if !open { app_proxy_close_pair(mut proxy, mut capture, idx)? }
+}
+
+priv fn app_proxy_add(mut proxy: AppProxyState, client: i32)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let started: Result<(i32, bool), std.sys.IoError> = try {
+        let dialed = std.sys.Net.connect_start(proxy.upstream)?
+        let connected = match move dialed {
+            .Connected { fd } => (std.os.into_raw(move fd), false),
+            .InProgress { fd } => (std.os.into_raw(move fd), true),
+        }
+        .Ok(connected)
+    } catch { failure => .Err(failure) }
+    let (server, connecting) = match started {
+        .Ok(value) => value,
+        .Err(failure) => {
+            app_proxy_close_socket(client)
+            fail failure
+        },
+    }
+    let sides: Vec<AppSide> = []
+    sides.push(AppSide { socket: client })
+    sides.push(AppSide { socket: server })
+    let id = proxy.next_id
+    proxy.next_id += 1
+    proxy.pairs.push(AppPair { id: id, sides: sides, connecting: connecting })
+    let idx = proxy.pairs.len() - 1
+    let _ = app_proxy_advance(mut proxy, idx)?
+}
+
+priv fn app_proxy_accept(mut proxy: AppProxyState)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let .Some(raw_listener) = proxy.listener else { return }
+    let listener = std.os.from_raw(raw_listener)
+    defer { let _ = std.os.into_raw(move listener) }
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => ?,
+        }
+        match accepted {
+            .None => break,
+            .Some(fd) => {
+                let client = std.os.into_raw(move fd)
+                app_proxy_add(mut proxy, client)?
+            },
+        }
+    }
+}
+
+priv fn app_proxy_serve(mut proxy: AppProxyState, mut capture: AppCapture)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    while true {
+        let now = std.sys.Clock.now()
+        if proxy.listener is .Some(_) && std.sys.Fs.exists(proxy.stop)? {
+            app_proxy_drop_listener(mut proxy)
+            proxy.drain_until = .Some(now + APP_PROXY_DRAIN_NS)
+        }
+        if proxy.drain_until is .Some(deadline) {
+            if proxy.pairs.is_empty() { break }
+            if now >= deadline {
+                fail BadSuite {
+                    reason: "the connections did not drain before the deadline: ${proxy.pairs.len()} still open",
+                }
+            }
+        }
+        let wait = if proxy.drain_until is .Some(deadline) {
+            std.num.min(deadline.saturating_sub(now), APP_PROXY_POLL_NS)
+        } else {
+            APP_PROXY_POLL_NS
+        }
+        let _ = std.sys.Poll.wait(mut proxy.poller, mut proxy.events, .Some(wait))?
+        let ready = proxy.events.clone()
+        for event in ready {
+            let token = event.token.raw
+            if token == 0 {
+                if proxy.listener is .Some(_) { app_proxy_accept(mut proxy)? }
+            } else {
+                let id = token / 2
+                let side = token % 2
+                let found = app_proxy_find(proxy, id)
+                if found is .Some(idx) {
+                    app_proxy_on_side(
+                        mut proxy, mut capture, idx, side, event.readable || event.hangup,
+                        event.writable, event.hangup, event.error
+                    )?
+                }
+            }
+        }
+    }
+}
+
+pub fn run_app_proxy(options: AppProxyOptions) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, BadSuite }
+{
+    app_proxy_check(options)?
+    let poller = std.sys.Poll.open()?
+    let proxy = AppProxyState {
+        poller: poller,
+        upstream: std.sys.SocketAddr.localhost(options.upstream.to_u16()),
+        stop: options.stop.clone(),
+        out: options.out.clone(),
+    }
+    defer app_proxy_cleanup(mut proxy)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    let raw_listener = match app_proxy_prepare(options, move listener) {
+        .Ok(raw) => raw,
+        .Err(failure) => fail failure,
+    }
+    proxy.listener = .Some(raw_listener)
+    std.sys.Poll.register(
+        mut proxy.poller, raw_listener, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)
+    )?
+    let capture = AppCapture {}
+    app_proxy_serve(mut proxy, mut capture)?
+    let cycles = captured_cycles(mut capture)
+    let script = render_capture(cycles)?
+    std.sys.write_text(proxy.out, script)?
+    0
+}
