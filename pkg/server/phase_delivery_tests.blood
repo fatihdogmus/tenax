@@ -1,0 +1,574 @@
+namespace server
+
+@derive(std.Json)
+priv struct DeliveryPhase {
+    name: str
+    total: u64
+    p50: u64
+    p95: u64
+    p99: u64
+    buckets: Vec<Vec<u64>>
+}
+
+@derive(std.Json)
+priv struct DeliveryClass {
+    kind: str
+    count: u64
+    statements: u64
+    failed: u64
+    canceled: u64
+    requests: u64
+    read_bytes: u64
+    write_bytes: u64
+    conflicts: u64
+    retries: u64
+    clocks: u64
+    phases: Vec<DeliveryPhase>
+}
+
+@derive(std.Json)
+priv struct DeliveryView {
+    enabled: bool
+    started_ns: u64
+    lost: u64
+    fatal: u64
+    overflow: u64
+    invalid: u64
+    classes: Vec<DeliveryClass>
+}
+
+priv fn delivery_view(server: Server) -> DeliveryView fails { std.json.Bad } {
+    std.json.decode<DeliveryView>(server.phase_json())?
+}
+
+priv fn delivery_class(view: DeliveryView, kind: str) -> Option<DeliveryClass> {
+    let .Some(index) = view.classes.find_index({ item => item.kind == kind }) else { return .None }
+    .Some(view.classes[index].clone())
+}
+
+priv fn delivery_count(view: DeliveryView) -> u64 {
+    let count: u64 = 0
+    for item in view.classes { count += item.count }
+    count
+}
+
+priv fn delivery_time(phases: Vec<DeliveryPhase>, name: str) -> Option<u64> {
+    let .Some(index) = phases.find_index({ phase => phase.name == name }) else { return .None }
+    .Some(phases[index].total)
+}
+
+priv fn delivery_timing(phases: Vec<DeliveryPhase>, elapsed: u64, waits: Vec<(str, u64)>) -> bool {
+    if phases.len() != 15 || delivery_time(phases, "total") != .Some(elapsed) { return false }
+    let sum: u64 = 0
+    for phase in phases {
+        if phase.name != "total" { sum += phase.total }
+    }
+    if sum != elapsed { return false }
+    for (name, time) in waits {
+        if delivery_time(phases, name) != .Some(time) { return false }
+    }
+    true
+}
+
+priv layer DeliveryAnswerSocket: AnswerSocket needs { Sockets, std.sys.Clock } {
+    fn phase_now() -> Option<u64> { .Some(std.sys.Clock.now()) }
+    fn write(socket: i32, bytes: std.bytes.Bytes, from: u64) -> Flow { Sockets.write(socket, bytes, from) }
+}
+
+priv fn ready_byte_story(split: u64, before_frame: u64, before_return: u64, before_last: u64, worker_finishes: bool) -> bool
+    needs {
+        Stage, Cluster, Sockets, StatementTasks, Log, Directory, parser_ffi.SqlParser, Databases, storage.KvStore,
+        std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random,
+    }
+    fails { std.json.Bad }
+{
+    let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+    let client = enter_stage(mut server)
+    if delivery_count(delivery_view(server)?) != 0 { return false }
+    let message = query_bytes("SELECT 1")
+    Stage.arrive(client.socket, message.view_range(0, split).to_vec())
+    let _ = turn_often(mut server)
+    if Stage.take_job().is_some() { return false }
+    std.sys.Clock.Test.advance(std.time.nanos(before_frame))
+    Stage.arrive(client.socket, message.view_range(split, message.len()).to_vec())
+    let .Some(job) = hold_job(mut server) else { return false }
+    run_alone(mut job)
+    let answer_size = job.output.len()
+    if answer_size < 2 { return false }
+    Stage.make_room(client.socket, if worker_finishes { answer_size } else { answer_size - 1 })
+    provide { DeliveryAnswerSocket } { job.send_answer() }
+    let heard = Stage.take_heard(client.socket)
+    if heard.len() != (if worker_finishes { answer_size } else { answer_size - 1 }) { return false }
+    std.sys.Clock.Test.advance(std.time.nanos(before_return))
+    Stage.finish(job)
+    let _ = turn_often(mut server)
+    if !worker_finishes {
+        if delivery_count(delivery_view(server)?) != 0 { return false }
+        std.sys.Clock.Test.advance(std.time.nanos(before_last))
+        Stage.make_room(client.socket, 1)
+        let _ = turn_often(mut server)
+        let last = Stage.take_heard(client.socket)
+        if last != b"I" { return false }
+        heard.push_bytes(last)
+    }
+    let view = delivery_view(server)?
+    let .Some(measured) = delivery_class(view, "select") else { return false }
+    let elapsed = if worker_finishes { 0 } else { before_return + before_last }
+    shown_bytes(heard, 0) == ONE_ROW && view.enabled && view.invalid == 0 && view.lost == 0 && view.overflow == 0
+        && delivery_count(view) == 1 && measured.statements == 1
+        && delivery_timing(measured.phases, elapsed, [("send", elapsed), ("client", 0), ("pipeline", 0)])
+}
+
+test "an exchange runs from the complete frontend frame to the last ReadyForQuery byte on either writer" {
+    let facts = wire_facts()?
+    defer release_facts(move facts)
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        verify.property(seed: 5691, trials: 12) { mut tape =>
+            let split = 1 + tape.pick(query_bytes("SELECT 1").len() - 1)
+            let before_frame = 1 + tape.pick(100)
+            let before_return = 1 + tape.pick(100)
+            let before_last = 1 + tape.pick(100)
+            for worker_finishes in [true, false] {
+                let correct = provide {
+                    Stage.Memory, Log.Staged, Directory.Listed,
+                    std.sys.Clock.Test, std.sys.Random.Fixed, WireDatabase(facts.share()), UnreadStore,
+                } {
+                    ready_byte_story(split, before_frame, before_return, before_last, worker_finishes) ?? false
+                }
+                if !correct { return false }
+            }
+            true
+        }
+    }
+}
+
+test "the independent delivery timeline rejects a missing or doubled wait even when totals balance" {
+    let phases: Vec<DeliveryPhase> = []
+    for name in ["queue", "parse", "bind", "plan", "version", "reads", "compute", "commit", "send", "other",
+        "client", "pipeline", "advisory", "backoff", "total"] {
+        phases.push(DeliveryPhase { name: name.clone(), total: 0, p50: 0, p95: 0, p99: 0, buckets: [] })
+    }
+    phases[8].total = 9
+    phases[10].total = 21
+    phases[14].total = 30
+    assert delivery_timing(phases, 30, [("send", 9), ("client", 21)])
+    phases[8].total = 0
+    phases[10].total = 30
+    assert !delivery_timing(phases, 30, [("send", 9), ("client", 21)])
+    phases[8].total = 18
+    phases[10].total = 12
+    assert !delivery_timing(phases, 30, [("send", 9), ("client", 21)])
+}
+
+test "coalesced simple queries keep separate timelines and a batch counts its executed statements" {
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, std.sys.Random.Fixed, WireDatabase(wire_facts()?), UnreadStore,
+    } {
+        let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+        let client = enter_stage(mut server)
+        let pipeline = query_bytes(wire.sleep_query("1"))
+        pipeline.push_bytes(query_bytes("SELECT 1; SELECT 2"))
+        pipeline.push_bytes(query_bytes("BEGIN; COMMIT"))
+        Stage.arrive(client.socket, pipeline)
+        let _ = play_on_stage(mut server)
+        let heard = Stage.take_heard(client.socket)
+        assert !frames_in(heard, 0).any({ frame => frame.kind == 'Z' })
+        std.sys.Clock.Test.advance(std.time.nanos(SECOND))
+        let _ = play_on_stage(mut server)
+        heard.push_bytes(Stage.take_heard(client.socket))
+        let frames = frames_in(heard, 0)
+        assert frames.filter({ frame => frame.kind == 'Z' }).len() == 3
+        assert frames.filter({ frame => frame.kind == 'C' }).len() == 5
+        let view = delivery_view(server)?
+        assert delivery_count(view) == 3 && view.invalid == 0
+        let .Some(selects) = delivery_class(view, "select") else { return std.test.assert_msg(false, "missing select exchanges") }
+        let .Some(mixed) = delivery_class(view, "several") else { return std.test.assert_msg(false, "missing mixed exchange") }
+        assert selects.count == 2 && selects.statements == 3 && mixed.count == 1 && mixed.statements == 2
+        assert delivery_timing(selects.phases, 2 * SECOND, [("pipeline", SECOND), ("client", 0)])
+        assert delivery_timing(mixed.phases, SECOND, [("pipeline", SECOND), ("client", 0)])
+    }
+}
+
+test "Flush and a suspended portal are not exchange ends; Sync is" {
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, std.sys.Random.Fixed, WireDatabase(wire_facts()?), UnreadStore,
+    } {
+        let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+        let client = enter_stage(mut server)
+        Stage.arrive(client.socket, piped([parse_as("saved", "VALUES (1), (2)", []), .Sync]))
+        let _ = play_on_stage(mut server)
+        std.test.assert_eq_str("prepare only", heard_by(client), "1 | ready I")
+        let before = delivery_view(server)?
+        let .Some(prepare) = delivery_class(before, "prepare") else { return std.test.assert_msg(false, "missing prepare exchange") }
+        assert delivery_count(before) == 1 && prepare.statements == 0
+        Stage.arrive(client.socket, piped([
+            bind_named("portion", "saved", []),
+            .Describe { target: .Portal, name: "portion" },
+            .Execute { portal: "portion", max_rows: 1 },
+        ]))
+        let _ = play_on_stage(mut server)
+        assert Stage.take_heard(client.socket).is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(11))
+        Stage.arrive(client.socket, command_bytes(.Flush))
+        let _ = play_on_stage(mut server)
+        assert frames_in(Stage.take_heard(client.socket), 0).map({ frame => frame.kind }) == ['2', 'T', 'D', 's']
+        assert delivery_count(delivery_view(server)?) == 1
+        std.sys.Clock.Test.advance(std.time.nanos(23))
+        Stage.arrive(client.socket, piped([.Execute { portal: "portion", max_rows: 0 }, .Sync]))
+        let _ = play_on_stage(mut server)
+        assert frames_in(Stage.take_heard(client.socket), 0).map({ frame => frame.kind }) == ['D', 'C', 'Z']
+        let after = delivery_view(server)?
+        let .Some(selects) = delivery_class(after, "select") else { return std.test.assert_msg(false, "missing portal exchange") }
+        assert delivery_count(after) == 2 && selects.count == 1 && after.invalid == 0
+        assert delivery_timing(selects.phases, 34, [("client", 34), ("pipeline", 0), ("send", 0)])
+    }
+}
+
+test "failed and canceled exchanges finish at ReadyForQuery, retry and loss are not extra delivered exchanges" {
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, std.sys.Random.Fixed, WireDatabase(wire_facts()?), UnreadStore,
+    } {
+        let server = staged_server(Limits { statement_phases: true, running_statements: 1, ..Limits {} }, Sizes {})
+        let client = enter_stage(mut server)
+        send_query(client, "SET tenax.retry_once = on")
+        let _ = play_on_stage(mut server)
+        std.test.assert_eq_str("retry setting", heard_by(client), "SET | ready I")
+        Stage.arrive(client.socket, piped([parse_as("", "SELECT 1", []), bind_values([], [], []), execute(0), .Sync]))
+        let _ = play_on_stage(mut server)
+        std.test.assert_eq_str("retried answer", heard_by(client), "1 | 2 | row | SELECT 1 | ready I")
+        let after_retry = delivery_view(server)?
+        let .Some(retried) = delivery_class(after_retry, "select") else { return std.test.assert_msg(false, "missing retried exchange") }
+        assert delivery_count(after_retry) == 2 && retried.count == 1 && retried.statements == 1 && retried.retries == 1
+        Stage.arrive(client.socket, piped([parse_as("", "SELECT 1 / 0", []), bind_values([], [], []), execute(0)]))
+        let _ = play_on_stage(mut server)
+        std.test.assert_eq_str("division error before Sync", heard_by(client), "1 | ERROR 22012 division by zero")
+        assert delivery_count(delivery_view(server)?) == 2
+        Stage.arrive(client.socket, command_bytes(.Sync))
+        let _ = play_on_stage(mut server)
+        std.test.assert_eq_str("failed exchange ready", heard_by(client), "ready I")
+        let blocker = enter_stage(mut server)
+        send_query(blocker, "SELECT 1")
+        let .Some(held) = hold_job(mut server) else { return std.test.assert_msg(false, "no blocking job") }
+        send_query(client, "SELECT 2")
+        let _ = turn_often(mut server)
+        assert server.counts().waiting == 1
+        std.sys.Clock.Test.advance(std.time.nanos(19))
+        let _ = send_cancel(client)
+        let _ = turn_often(mut server)
+        std.test.assert_eq_str("queued cancel", heard_by(client), "${CANCELED} | ready I")
+        let after_cancel = delivery_view(server)?
+        let failed: u64 = 0
+        let canceled: u64 = 0
+        let queued: u64 = 0
+        for item in after_cancel.classes {
+            failed += item.failed
+            canceled += item.canceled
+            queued += delivery_time(item.phases, "queue") ?? 0
+        }
+        assert delivery_count(after_cancel) == 4 && failed == 2 && canceled == 1 && queued == 19 && after_cancel.invalid == 0
+        Stage.make_room(blocker.socket, 0)
+        finish_job(held)
+        let _ = play_on_stage(mut server)
+        assert server.counts().unsent_bytes > 0
+        Stage.hang_up(blocker.socket)
+        let _ = play_on_stage(mut server)
+        let after_loss = delivery_view(server)?
+        assert Stage.is_closed(blocker.socket) && Stage.take_heard(blocker.socket).is_empty()
+        assert delivery_count(after_loss) == 4 && after_loss.lost == 1 && after_loss.fatal == 0
+    }
+}
+
+test "COPY chunks share their exchange and a fatal COPY has no delivered exchange" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, ClusterRandom(1), storage.SimKvStore(world, 0),
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide {
+            GivenCatalog(cache, wire_facts()?),
+            GivenSizes(StatementSizes { copy_rows_per_insert: 1, copy_chunk_bytes: 1, ..StatementSizes {} }),
+        } {
+            let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+            let client = enter_stage(mut server)
+            send_query(client, "CREATE TABLE phase_input (a int4)")
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("table", heard_by(client), "CREATE TABLE | ready I")
+            let before_copy = world.with_mutex { mut held => held.landings().len() }
+            send_query(client, "COPY phase_input FROM STDIN WITH (CHUNKED true)")
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("copy request", heard_by(client), "copy in")
+            let chunks: Vec<(u64, str)> = [(7, "1\n"), (13, "2\n")]
+            for (delay, row) in chunks {
+                std.sys.Clock.Test.advance(std.time.nanos(delay))
+                Stage.arrive(client.socket, command_bytes(.CopyData(std.bytes.of_str(row))))
+                let _ = play_on_stage(mut server)
+                assert Stage.take_heard(client.socket).is_empty()
+                assert delivery_count(delivery_view(server)?) == 1
+            }
+            assert world.with_mutex({ mut held => held.landings().len() }) >= before_copy + 2
+            std.sys.Clock.Test.advance(std.time.nanos(17))
+            Stage.arrive(client.socket, command_bytes(.CopyDone))
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("COPY complete", heard_by(client), "COPY 2 | ready I")
+            let view = delivery_view(server)?
+            let .Some(copied) = delivery_class(view, "copy") else { return std.test.assert_msg(false, "missing COPY exchange") }
+            assert delivery_count(view) == 2 && copied.count == 1 && copied.statements == 1 && view.invalid == 0
+            assert delivery_time(copied.phases, "client") == .Some(37)
+            send_query(client, "COPY phase_input FROM STDIN")
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("second copy request", heard_by(client), "copy in")
+            send_query(client, "SELECT 1")
+            let _ = play_on_stage(mut server)
+            let fatal = heard_by(client)
+            assert fatal.contains("FATAL 08P01") && !fatal.contains("ready")
+            assert Stage.is_closed(client.socket)
+            let after_fatal = delivery_view(server)?
+            assert delivery_count(after_fatal) == 2 && after_fatal.fatal == 1 && after_fatal.lost == 0
+        }
+    }
+}
+
+test "an advisory lock wait is not admission queue time or client silence" {
+    provide {
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, Directory.Listed, std.sys.Clock.Test,
+    } {
+        let prepared = prepared_database(writing_boot())?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()), Stage.Memory, Log.Staged } {
+                lockstage_record()?
+                let server = staged_server(Limits { statement_phases: true, running_statements: 1, ..Limits {} }, Sizes {})
+                let holder = enter_after(mut server, [LOCKWIRE_KEEP])
+                let waiter = enter_stage(mut server)
+                std.test.assert_eq_str("waiting output", lockstage_play(mut server, waiter, LOCKWIRE_KEEP), "")
+                let watches = Stage.take_lock_watches()
+                assert watches.len() == 1 && server.counts().waiting == 0
+                let watch = watches[0]
+                assert watch.since == std.sys.Clock.now()
+                std.sys.Clock.Test.advance(std.time.nanos(31))
+                std.test.assert_eq_str("unlock", lockstage_play(mut server, holder, LOCKSTAGE_UNLOCK), ONE_ROW)
+                let expected = std.sys.Clock.now() - watch.since
+                assert expected >= 31
+                std.test.assert_eq_str("grant", lockstage_told(mut server, watch, watch.client, watch.number), "over")
+                std.test.assert_eq_str("resumed", heard_by(waiter), ONE_ROW)
+                let view = delivery_view(server)?
+                let .Some(selects) = delivery_class(view, "select") else { return std.test.assert_msg(false, "missing lock exchanges") }
+                assert delivery_count(view) == 3 && selects.statements == 3 && view.invalid == 0
+                let advisory = delivery_time(selects.phases, "advisory")
+                let queue = delivery_time(selects.phases, "queue")
+                let client = delivery_time(selects.phases, "client")
+                std.test.assert_eq("advisory wait (queue: ${queue}, client: ${client})", advisory, .Some(expected))
+                std.test.assert_eq("admission queue time", queue, .Some(0))
+                std.test.assert_eq("client silence", client, .Some(0))
+            }
+        }
+    }
+}
+
+priv layer DeliveryCommitConflicts(left: std.sync.Shared<std.sync.Mutex<u64>>): storage.KvStore needs { storage.KvStore } {
+    fn commit(move tx: storage.Transaction) -> Option<storage.Commit> fails { storage.CommitError } {
+        let deny = left.with_mutex { mut remaining =>
+            if remaining == 0 { return false }
+            remaining -= 1
+            true
+        }
+        if !deny { return storage.KvStore.commit(move tx)? }
+        storage.KvStore.cancel(move tx)
+        fail storage.CommitError { error: storage.KvError { code: 1020 }, conflicts: [] }
+    }
+    ..
+}
+
+test "serialization retries retain one exchange and charge the actual retry backoff" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, ClusterRandom(1), storage.SimKvStore(world, 0),
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+            let client = enter_stage(mut server)
+            send_query(client, "CREATE TABLE phase_retry (a int4)")
+            let _ = play_on_stage(mut server)
+            std.test.assert_eq_str("table", heard_by(client), "CREATE TABLE | ready I")
+            let left = std.sync.Shared.new_mutex<u64>(2)
+            defer std.sync.Shared.release_mutex(move left)
+            provide { DeliveryCommitConflicts(left) } {
+                send_query(client, "INSERT INTO phase_retry VALUES (1)")
+                let _ = play_on_stage(mut server)
+                assert left.with_mutex({ mut remaining => remaining == 0 })
+                assert Stage.take_heard(client.socket).is_empty()
+                let now = std.sys.Clock.now()
+                let .Some(until) = Stage.wakes_at() else { return std.test.assert_msg(false, "no retry wake") }
+                assert until > now && until < now + 2 * MILLISECOND
+                let backoff = until - now
+                std.sys.Clock.Test.advance(std.time.nanos(backoff))
+                let _ = play_on_stage(mut server)
+                std.test.assert_eq_str("retried insert", heard_by(client), "INSERT 0 1 | ready I")
+                let view = delivery_view(server)?
+                let .Some(inserted) = delivery_class(view, "insert") else { return std.test.assert_msg(false, "missing insert exchange") }
+                assert delivery_count(view) == 2 && inserted.count == 1 && inserted.statements == 1 && inserted.retries == 2
+                assert view.invalid == 0 && delivery_time(inserted.phases, "backoff") == .Some(backoff)
+                assert delivery_time(inserted.phases, "client") == .Some(0)
+            }
+        }
+    }
+}
+
+test "blocked output bounds phase tickets without losing any ReadyForQuery bytes" {
+    provide {
+        Stage.Memory, Log.Staged, Directory.Listed, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+        std.sys.Clock.Test, std.sys.Random.Fixed, WireDatabase(wire_facts()?), UnreadStore,
+    } {
+        let server = staged_server(Limits { statement_phases: true, ..Limits {} }, Sizes {})
+        let client = enter_stage(mut server)
+        let count = PHASE_TICKETS + 3
+        let pipeline: Vec<u8> = []
+        for _ in 0..count { pipeline.push_bytes(command_bytes(.Sync)) }
+        Stage.make_room(client.socket, 0)
+        Stage.arrive(client.socket, pipeline)
+        let _ = play_on_stage(mut server)
+        let held = delivery_view(server)?
+        assert delivery_count(held) == 0 && held.overflow == 3 && held.lost == 0
+        Stage.make_room(client.socket, PLENTY_OF_ROOM)
+        let _ = play_on_stage(mut server)
+        let frames = frames_in(Stage.take_heard(client.socket), 0)
+        assert frames.len() == count && frames.all({ frame => frame.kind == 'Z' && frame.body == b"I" })
+        let sent = delivery_view(server)?
+        assert delivery_count(sent) + sent.overflow == count && sent.overflow == 3 && sent.invalid == 0
+    }
+}
+
+priv layer DeliveryFixedWrite(wrote_at: u64): AnswerSocket {
+    fn phase_now() -> Option<u64> { .Some(wrote_at) }
+    fn write(_socket: i32, _bytes: std.bytes.Bytes, _from: u64) -> Flow { .Failed }
+}
+
+priv fn delivery_wait(mut exchange: PhaseExchange, wait: PhaseWait, at: u64, duration: u64) -> u64 {
+    park_exchange(mut exchange, wait, at)
+    resume_exchange(mut exchange, at + duration)
+    at + duration
+}
+
+priv fn delivery_work(mut exchange: PhaseExchange, at: u64, baseline: u64, effort: PhaseSample) -> u64 {
+    let end = at + effort.parse + effort.bind + effort.plan + effort.commit + effort.version + effort.reads + effort.compute
+    let before = SqlPhaseWork { parse: baseline, bind: baseline, plan: baseline, commit: baseline, clocks: baseline }
+    let after = SqlPhaseWork {
+        parse: baseline + effort.parse, bind: baseline + effort.bind, plan: baseline + effort.plan,
+        commit: baseline + effort.commit, clocks: baseline + 3,
+    }
+    let store_before = storage.StatementWork {
+        version: baseline, reads: baseline, requests: baseline, read_bytes: baseline,
+        write_bytes: baseline, conflicts: baseline, clocks: baseline,
+    }
+    let store_after = storage.StatementWork {
+        version: baseline + effort.version, reads: baseline + effort.reads, requests: baseline + 7,
+        read_bytes: baseline + 11, write_bytes: baseline + 13, conflicts: baseline + 2, clocks: baseline + 5,
+    }
+    charge_exchange_work(mut exchange, at, end, before, after, store_before, store_after)
+    end
+}
+
+priv fn delivery_exercises(kind: StatementClass, status: str, retries: u64, began: u64, offset: u64, times: Vec<u64>) -> bool {
+    let exchange = PhaseExchange { enabled: true }
+    read_exchange(mut exchange, began, 1)
+    receive_exchange(mut exchange, true)
+    exchange.now = began + times[10]
+    ready_exchange(mut exchange, 1)
+    let _ = std.mem.take(mut exchange.exchange)
+    receive_exchange(mut exchange, true)
+    let edge = delivery_wait(mut exchange, .Queue, began + times[10], times[0])
+    park_exchange(mut exchange, .Client, edge)
+    edge += times[9]
+    read_exchange(mut exchange, edge, 1)
+    receive_exchange(mut exchange, false)
+    edge = delivery_wait(mut exchange, .Advisory, edge, times[11])
+    edge = delivery_wait(mut exchange, .Send, edge, times[8])
+    edge += times[13]
+    let effort = PhaseSample {
+        parse: times[1], bind: times[2], plan: times[3], version: times[4],
+        reads: times[5], compute: times[6], commit: times[7],
+    }
+    let statements: u64 = if kind is .Prepare { 0 } else if kind is .Several { 2 } else { 1 }
+    let attempts = retries + 1
+    for attempt in 0..attempts {
+        match kind {
+            .Prepare => (),
+            .Several => {
+                count_exchange_statement(mut exchange, .Select)
+                count_exchange_statement(mut exchange, .Insert)
+            },
+            one => count_exchange_statement(mut exchange, one),
+        }
+        edge = delivery_work(mut exchange, edge, offset + 1_000 * attempt, effort)
+        if attempt < retries {
+            retry_exchange(mut exchange)
+            edge = delivery_wait(mut exchange, .Backoff, edge, times[12])
+        }
+    }
+    if status != "00000" { fail_exchange(mut exchange, server_error(status.clone(), "timeline")) }
+    ready_exchange(mut exchange, offset)
+    let .Some(active) = std.mem.take(mut exchange.exchange) else { return false }
+    let .Some(watermark) = active.ready else { return false }
+    if watermark != offset || active.ready_at != edge { return false }
+    let delivery = new_phase_delivery(true)
+    mark_phase_ticket(mut delivery, seal_phase_ticket(move active, watermark))
+    let sent = edge + times[14]
+    provide { DeliveryFixedWrite(sent) } {
+        note_worker_write(mut delivery, offset - 1, edge)
+        if delivery.tickets[0].sent_at.is_some() { return false }
+        note_worker_write(mut delivery, offset, edge)
+    }
+    let .Some(ticket) = delivery.tickets.try_remove(0) else { return false }
+    let .Some(sent_at) = ticket.sent_at else { return false }
+    let expected = PhaseSample {
+        kind, statements, failed: status != "00000", canceled: status == "57014", retries,
+        queue: times[0], parse: times[1] * attempts, bind: times[2] * attempts, plan: times[3] * attempts,
+        version: times[4] * attempts, reads: times[5] * attempts, compute: times[6] * attempts, commit: times[7] * attempts,
+        send: times[8] + times[14], client: times[9], pipeline: times[10], advisory: times[11],
+        backoff: times[12] * retries, other: times[13], total: sent - began,
+        requests: 7 * attempts, read_bytes: 11 * attempts, write_bytes: 13 * attempts,
+        conflicts: 2 * attempts, clocks: 10 * attempts + 2,
+    }
+    sent_at == sent && finish_phase_ticket(move ticket, sent_at) == expected
+}
+
+test "each exchange kind attributes independently generated work and waits through the write watermark" {
+    verify.property(seed: 5693, trials: 32) { mut tape =>
+        let began = 1 + tape.pick(1_000)
+        let offset = 2 + tape.pick(1_000)
+        let times: Vec<u64> = []
+        for _ in 0..15 { times.push(1 + tape.pick(100)) }
+        let extra = tape.pick(2)
+        let cases: Vec<(str, u64)> = [("00000", 0), ("57014", 1 + extra), ("22012", extra)]
+        let kinds: [StatementClass; 13] = [
+            .Select, .Insert, .Update, .Delete, .Copy, .Ddl, .Begin, .Commit, .Rollback, .Utility, .Several,
+            .Prepare, .Unknown,
+        ]
+        for kind in kinds {
+            for (status, retries) in cases {
+                let attempts = if kind is .Select | .Insert | .Update | .Delete { retries } else { 0 }
+                if !delivery_exercises(kind, status, attempts, began, offset, times) {
+                    tape.show("kind", kind)
+                    tape.show("status", status)
+                    tape.show("retries", attempts)
+                    return false
+                }
+            }
+        }
+        true
+    }
+}

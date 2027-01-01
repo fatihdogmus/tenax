@@ -1,0 +1,250 @@
+namespace server
+
+priv const PHASE_TICKETS: u64 = 32
+
+@derive(Copy)
+priv enum PhaseWait {
+    Queue
+    Client
+    Advisory
+    Backoff
+    Send
+}
+
+priv struct ExchangePhase {
+    began: u64
+    ready: Option<u64> = .None
+    ready_at: u64 = 0
+    sample: PhaseSample = PhaseSample {}
+}
+
+priv struct PhaseExchange {
+    enabled: bool = false
+    now: u64 = 0
+    read_at: u64 = 0
+    read_clocks: u64 = 0
+    older_answer: bool = false
+    first_piece: bool = false
+    awaiting_statement: bool = false
+    implicit_commit: bool = false
+    output_taken: u64 = 0
+    waiting: Option<(PhaseWait, u64)> = .None
+    exchange: Option<ExchangePhase> = .None
+    fatal: u64 = 0
+}
+
+priv fn read_exchange(mut p: PhaseExchange, at: u64, clocks: u64) {
+    p.now = std.num.max(p.now, at)
+    p.read_at = at
+    p.read_clocks += clocks
+    p.older_answer = false
+}
+
+priv fn receive_exchange(mut p: PhaseExchange, opens: bool) {
+    if !p.enabled { return }
+    if p.exchange is .None && opens {
+        let pipeline = if p.older_answer { std.u64.saturating_sub(p.now, p.read_at) } else { 0 }
+        p.exchange = .Some(ExchangePhase {
+            began: p.read_at,
+            sample: PhaseSample { kind: .Prepare, pipeline, ..PhaseSample {} },
+        })
+    }
+    if p.exchange is .Some(_) {
+        let at = p.read_at
+        resume_exchange(mut p, at)
+        let .Some(active) = std.mem.take(mut p.exchange) else { return }
+        active.sample.clocks += p.read_clocks
+        p.exchange = .Some(move active)
+    }
+    p.read_clocks = 0
+}
+
+priv fn park_exchange(mut p: PhaseExchange, phase: PhaseWait, now: u64) {
+    if p.exchange is .Some(active) && active.ready.is_none() && p.waiting.is_none() {
+        p.waiting = .Some((phase, std.num.max(now, p.now)))
+    }
+}
+
+priv fn resume_exchange(mut p: PhaseExchange, now: u64) {
+    let .Some((phase, began)) = std.mem.take(mut p.waiting) else { return }
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    let elapsed = std.u64.saturating_sub(now, began)
+    match phase {
+        .Queue => { active.sample.queue += elapsed },
+        .Client => { active.sample.client += elapsed },
+        .Advisory => { active.sample.advisory += elapsed },
+        .Backoff => { active.sample.backoff += elapsed },
+        .Send => { active.sample.send += elapsed },
+    }
+    p.exchange = .Some(move active)
+}
+
+priv fn count_exchange_statement(mut p: PhaseExchange, kind: StatementClass) {
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    if active.sample.statements == 0 {
+        active.sample.kind = kind
+    } else if active.sample.kind != kind {
+        active.sample.kind = .Several
+    }
+    active.sample.statements += 1
+    p.exchange = .Some(move active)
+}
+
+priv fn retry_exchange(mut p: PhaseExchange) {
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    active.sample.kind = .Prepare
+    active.sample.statements = 0
+    active.sample.retries += 1
+    p.awaiting_statement = false
+    p.exchange = .Some(move active)
+}
+
+priv fn fail_exchange(mut p: PhaseExchange, report: wire.Report) {
+    if report.severity == "FATAL" || report.severity == "PANIC" {
+        if p.exchange is .Some(active) && active.ready.is_none() {
+            p.exchange = .None
+            p.fatal += 1
+        }
+        p.waiting = .None
+        return
+    }
+    let now = p.now
+    resume_exchange(mut p, now)
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    active.sample.failed = true
+    if report.sqlstate == "57014" { active.sample.canceled = true }
+    p.exchange = .Some(move active)
+}
+
+priv fn ready_exchange(mut p: PhaseExchange, offset: u64) {
+    let now = p.now
+    resume_exchange(mut p, now)
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    active.ready = .Some(offset)
+    active.ready_at = p.now
+    p.exchange = .Some(move active)
+    p.older_answer = true
+}
+
+priv fn charge_exchange_work(
+    mut p: PhaseExchange, began: u64, ended: u64, before: SqlPhaseWork, after: SqlPhaseWork,
+    store_before: storage.StatementWork, store_after: storage.StatementWork,
+) {
+    p.now = std.num.max(p.now, ended)
+    let .Some(active) = std.mem.take(mut p.exchange) else { return }
+    if active.ready.is_some() { active.ready_at = p.now }
+    let parse = after.parse - before.parse
+    let bind = after.bind - before.bind
+    let plan = after.plan - before.plan
+    let commit = after.commit - before.commit
+    let version = store_after.version - store_before.version
+    let reads = store_after.reads - store_before.reads
+    let known = parse + bind + plan + commit + version + reads
+    active.sample.compute += std.u64.saturating_sub(std.u64.saturating_sub(ended, began), known)
+    active.sample.parse += parse
+    active.sample.bind += bind
+    active.sample.plan += plan
+    active.sample.commit += commit
+    active.sample.version += version
+    active.sample.reads += reads
+    active.sample.requests += store_after.requests - store_before.requests
+    active.sample.read_bytes += store_after.read_bytes - store_before.read_bytes
+    active.sample.write_bytes += store_after.write_bytes - store_before.write_bytes
+    active.sample.conflicts += store_after.conflicts - store_before.conflicts
+    active.sample.clocks += after.clocks - before.clocks + store_after.clocks - store_before.clocks + 2
+    p.exchange = .Some(move active)
+}
+
+priv struct PhaseTicket {
+    offset: u64
+    began: u64
+    ready_at: u64
+    sample: PhaseSample
+    sent_at: Option<u64> = .None
+}
+
+priv fn seal_phase_ticket(move active: ExchangePhase, offset: u64) -> PhaseTicket {
+    let ExchangePhase { began, ready_at, sample, .. } = move active
+    PhaseTicket { offset, began, ready_at, sample: move sample }
+}
+
+priv fn finish_phase_ticket(move ticket: PhaseTicket, sent: u64) -> PhaseSample {
+    let PhaseTicket { began, ready_at, sample, .. } = move ticket
+    sample.total = std.u64.saturating_sub(sent, began)
+    sample.send += std.u64.saturating_sub(sent, ready_at)
+    let phases = sample.queue + sample.parse + sample.bind + sample.plan + sample.version + sample.reads
+        + sample.compute + sample.commit + sample.send + sample.client + sample.pipeline + sample.advisory + sample.backoff
+    sample.other = std.u64.saturating_sub(sample.total, phases)
+    sample
+}
+
+priv struct PhaseDelivery {
+    enabled: bool
+    tickets: Vec<PhaseTicket> = []
+    offset: u64 = 0
+    room: u64 = PHASE_TICKETS
+    lost: u64 = 0
+    overflow: u64 = 0
+    fatal: u64 = 0
+}
+
+priv fn new_phase_delivery(enabled: bool) -> PhaseDelivery {
+    PhaseDelivery { enabled, tickets: if enabled { Vec.with_capacity(PHASE_TICKETS) } else { [] } }
+}
+
+priv fn mark_phase_ticket(mut d: PhaseDelivery, move ticket: PhaseTicket) {
+    if d.tickets.len() >= d.room { d.overflow += 1 } else { d.tickets.push(move ticket) }
+}
+
+priv fn discard_phase_tickets(mut d: PhaseDelivery, mut totals: PhaseTotals) {
+    totals.lost(d.tickets.len())
+    d.tickets.clear()
+}
+
+priv fn transfer_phase_tickets(mut d: PhaseDelivery, mut to: PhaseDelivery, mut totals: PhaseTotals, lost: bool) {
+    let discarded: u64 = 0
+    for ticket in d.tickets {
+        if ticket.sent_at is .Some(sent) {
+            totals.record(finish_phase_ticket(ticket.clone(), sent))
+        } else if lost {
+            discarded += 1
+        } else {
+            mark_phase_ticket(mut to, ticket.clone())
+        }
+    }
+    d.tickets.clear()
+    d.room = PHASE_TICKETS - to.tickets.len()
+    if d.lost + discarded > 0 { totals.lost(d.lost + discarded) }
+    if d.fatal > 0 { totals.fatal(d.fatal) }
+    if d.overflow + to.overflow > 0 { totals.overflow(d.overflow + to.overflow) }
+    d.lost = 0
+    d.fatal = 0
+    d.overflow = 0
+    to.overflow = 0
+}
+
+priv fn note_worker_write(mut d: PhaseDelivery, through: u64, fallback: u64) needs { AnswerSocket } {
+    if !d.tickets.any({ ticket => ticket.offset <= through && ticket.sent_at.is_none() }) { return }
+    let now = AnswerSocket.phase_now()
+    let clocks: u64 = if now.is_some() { 1 } else { 0 }
+    for ticket in mut d.tickets {
+        if ticket.offset <= through && ticket.sent_at.is_none() {
+            ticket.sent_at = .Some(now ?? fallback)
+            ticket.sample.clocks += clocks
+            clocks = 0
+        }
+    }
+}
+
+priv fn note_watcher_write(mut d: PhaseDelivery, count: u64, fallback: u64, mut totals: PhaseTotals) needs { Sockets } {
+    d.offset += count
+    if d.tickets.is_empty() || d.tickets[0].offset > d.offset { return }
+    let now = Sockets.phase_now()
+    let clocks: u64 = if now.is_some() { 1 } else { 0 }
+    while !d.tickets.is_empty() && d.tickets[0].offset <= d.offset {
+        let .Some(ticket) = d.tickets.try_remove(0) else { break }
+        ticket.sample.clocks += clocks
+        clocks = 0
+        totals.record(finish_phase_ticket(move ticket, now ?? fallback))
+    }
+}
