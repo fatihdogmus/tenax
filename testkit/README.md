@@ -95,7 +95,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit bench --tenax PROGRAM` | Measures Tenax and PostgreSQL 18.6 with [the same statements](../docs/benchmarks/README.md#run-the-benchmarks), and saves each run |
-| `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), or TPC-B-like on four servers of Tenax, and saves each run |
+| `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), or TPC-B-like and scan and write on four servers of Tenax, and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
 | `testkit/out/testkit replay-app APP` | Replays the [recorded traffic of a real application](#recorded-applications), such as Gitea or Keycloak, on Tenax and PostgreSQL 18.6 |
@@ -1030,15 +1030,23 @@ HAProxy's logs, without the servers' lines about single statements.
 
 ## Well-known workloads on four servers
 
-`bench-cluster --only tpcb` runs `pgbench`'s built-in TPC-B-like workload on four Tenax nodes with three copies of the data. The short form shows that everything works:
+Both workloads run on four Tenax nodes with three copies of the data, each with one command.
+
+| Option | What runs | What is checked |
+|---|---|---|
+| `--only tpcb` | `pgbench`'s built-in TPC-B-like workload on four Tenax nodes | Every confirmed transaction has one row in the history, the tables hold the expected numbers of rows, and every account, teller and branch holds the sum of its history |
+| `--only scan` | One transaction in five reads a fifth of a table and writes one result, while the others change two rows of it, on four Tenax nodes and on PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE` | One result for each confirmed scan; every scan saw one whole fifth in one state; no row is missing; every confirmed update changed its two rows once; every fifth still sums to 0. The page shows the share of scans that commit |
+
+The short form shows that everything works:
 
 ```sh
 testkit/out/testkit bench-cluster --tenax testkit/out/tenax --small --only tpcb
+testkit/out/testkit bench-cluster --tenax testkit/out/tenax --small --only scan
 ```
 
 Without `--small` the command needs 32 processors and a quiet machine. The page also shows where the time of a statement went. Add `--draft` to print the page without saving it; otherwise the run saves its page.
 
-It starts the four nodes, lets `pgbench` create its tables, loads the rows that its initialization would load in pieces, and runs the rounds. It checks the data after loading and after every round. It checks that every confirmed transaction has one row in the history, that the tables hold the expected numbers of rows, and that every account, teller and branch holds the sum of its history. Every check also shows that it can fail: the command plants the mistake that the check looks for inside a transaction, expects the check to find it, and rolls it back. A run fails if a check misses its mistake, if a statement fails, or if wrong rows stay behind.
+Each workload starts its databases, creates and loads its tables, and runs its rounds. It checks the data after loading and after every round. Every check also shows that it can fail: the command plants the mistake that the check looks for inside a transaction, expects the check to find it, and rolls it back. A run fails if a check misses its mistake, if a statement fails, or if wrong rows stay behind.
 
 The exit status is 0 when every check passes, 1 when a check fails and nothing is saved, and 2 when the command cannot run, including a usage error.
 
