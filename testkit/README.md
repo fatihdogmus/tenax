@@ -784,7 +784,8 @@ Every program prints the same 25 sections: five about the login, then simple que
 that the driver prepares by itself, a row limit, a pipeline, errors, an error in a transaction, commit, a table in text and binary form, savepoints,
 a transaction that lost its snapshot, isolation levels, application name, time zone, cancel, query timeout and a second connection. The JDBC program
 prints one more section, `metadata`, for `DatabaseMetaData`: `getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`,
-`getExportedKeys`, `getMaxColumnsInIndex`, `getSchemas` and `getTypeInfo`. A program that
+`getExportedKeys`, `getCrossReference`, `getBestRowIdentifier`, `getVersionColumns`, `getMaxColumnsInIndex`, `getSQLKeywords`, `getTableTypes`,
+`getCatalogs`, `getSchemas`, `getTypeInfo` and `getFunctions`. A program that
 leaves one out, prints one twice or empty, ends early or writes to standard error counts as failed, also if it does so against both servers.
 
 To run one program alone, against any server on this computer: `docker compose run --rm drivers /drivers/psql 127.0.0.1 15418`.
@@ -793,7 +794,8 @@ The programs use only what Tenax has. When a milestone adds something that drive
 
 | Left out | Because the driver then sends | Comes in |
 |---|---|---|
-| JDBC: the type of `pg_sleep`'s `void` column in `cancel` and `query timeout` | A query on `pg_type` | Milestone 5 |
+| JDBC: `getTablePrivileges` and `getColumnPrivileges` | Queries on `relacl`, whose type `aclitem[]` Tenax does not have | Milestone 13.1 |
+| JDBC: the remarks of built-in functions in `getFunctions` | A query on `pg_description`, which has no rows for PostgreSQL's own objects | No milestone yet |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
 | psql: `\d` | Queries on the catalog | Milestone 5 |
 

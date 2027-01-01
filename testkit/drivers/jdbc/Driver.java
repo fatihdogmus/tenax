@@ -797,11 +797,8 @@ public final class Driver {
     }
 
     private void sleeping(Statement statement, String sql) throws SQLException {
-        try (ResultSet rows = statement.executeQuery(sql)) {
-            line("columns " + rows.getMetaData().getColumnLabel(1));
-            while (rows.next()) {
-                row(rows);
-            }
+        try {
+            resultSet(statement.executeQuery(sql));
         } catch (SQLException failure) {
             serverError(failure);
         }

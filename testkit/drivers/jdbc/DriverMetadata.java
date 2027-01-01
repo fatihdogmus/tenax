@@ -13,6 +13,8 @@ import org.postgresql.util.PSQLException;
 
 final class DriverMetadata {
     private static final String DROP_SCHEMA = "DROP SCHEMA IF EXISTS jdbc_meta CASCADE";
+    private static final String QUOTED_TABLE = "Mixed \"Q\" Table";
+    private static final Set<String> CATALOGS = Set.of("postgres", "template1");
 
     private static final List<String> SETUP = List.of(
             "CREATE SCHEMA jdbc_meta",
@@ -57,6 +59,30 @@ final class DriverMetadata {
                     + "PRIMARY KEY (third_col, first_col))",
             "CREATE TABLE jdbc_meta.base (id int4 PRIMARY KEY, label text)",
             "CREATE TABLE jdbc_meta.base_child () INHERITS (jdbc_meta.base)",
+            "CREATE TABLE jdbc_meta.fk_parent (a int4, b int4, PRIMARY KEY (b, a))",
+            "CREATE TABLE jdbc_meta.fk_child ("
+                    + "id int4 PRIMARY KEY, "
+                    + "x int4, y int4, p_b int4, p_a int4, "
+                    + "CONSTRAINT fk_child_reordered FOREIGN KEY (x, y) "
+                    + "REFERENCES jdbc_meta.fk_parent (a, b) "
+                    + "ON UPDATE NO ACTION ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED, "
+                    + "CONSTRAINT fk_child_second FOREIGN KEY (p_b, p_a) "
+                    + "REFERENCES jdbc_meta.fk_parent (b, a) "
+                    + "ON UPDATE SET NULL ON DELETE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE"
+                    + ")",
+            "CREATE TABLE jdbc_meta.self_ref ("
+                    + "id int4 PRIMARY KEY, "
+                    + "parent_id int4, "
+                    + "CONSTRAINT self_ref_parent_fkey FOREIGN KEY (parent_id) "
+                    + "REFERENCES jdbc_meta.self_ref (id) ON DELETE SET NULL"
+                    + ")",
+            "CREATE TABLE jdbc_meta.\"Mixed \"\"Q\"\" Table\" ("
+                    + "\"Id \"\"Key\"\"\" int4 PRIMARY KEY, "
+                    + "\"Second Col\" text, "
+                    + "\"Quoted\"\"Val\" int4"
+                    + ")",
+            "CREATE TABLE jdbc_meta.meta_x (v int4)",
+            "CREATE TABLE jdbc_meta.metaax (v int4)",
             "CREATE VIEW jdbc_meta.t_view AS SELECT id, code FROM jdbc_meta.meta_t",
             "CREATE SEQUENCE jdbc_meta.standalone",
             "CREATE INDEX meta_t_big_idx ON jdbc_meta.meta_t (c_big)",
@@ -66,15 +92,18 @@ final class DriverMetadata {
             "CREATE INDEX meta_t_desc_idx ON jdbc_meta.meta_t (c_timestamptz DESC NULLS LAST)",
             "CREATE INDEX meta_t_include_idx ON jdbc_meta.meta_t (c_small) INCLUDE (extra)",
             "CREATE UNIQUE INDEX meta_t_nulls_idx ON jdbc_meta.meta_t (code) NULLS NOT DISTINCT",
+            "CREATE INDEX \"Mixed \"\"Idx\"\" Name\" ON jdbc_meta.\"Mixed \"\"Q\"\" Table\" "
+                    + "(\"Second Col\", \"Quoted\"\"Val\")",
             "COMMENT ON TABLE jdbc_meta.meta_t IS 'table with many types'",
             "COMMENT ON COLUMN jdbc_meta.meta_t.code IS 'code column remark'"
     );
 
     private static final List<String> TABLES = List.of(
-            "parent", "meta_t", "composite_pk", "base", "base_child"
+            "parent", "meta_t", "composite_pk", "base", "base_child", QUOTED_TABLE
     );
 
     private static final Set<String> INDEX_STAT_COLUMNS = Set.of("CARDINALITY", "PAGES");
+    private static final Set<String> BUILT_IN_REMARKS = Set.of("REMARKS");
 
     private final Driver driver;
 
@@ -84,6 +113,10 @@ final class DriverMetadata {
 
     private interface MetadataQuery {
         ResultSet run() throws SQLException;
+    }
+
+    private interface RowFilter {
+        boolean include(ResultSet rows) throws SQLException;
     }
 
     void run(Connection connection) throws SQLException {
@@ -97,12 +130,20 @@ final class DriverMetadata {
                     () -> metadata.getTables(null, "jdbc_meta", "%", null));
             call("getTables(null, jdbc_meta, %, [TABLE, VIEW])",
                     () -> metadata.getTables(null, "jdbc_meta", "%", new String[] {"TABLE", "VIEW"}));
+            call("getTables(null, jdbc_meta, " + QUOTED_TABLE + ", null)",
+                    () -> metadata.getTables(null, "jdbc_meta", QUOTED_TABLE, null));
+            call("getTables(null, jdbc_meta, meta\\_x, null)",
+                    () -> metadata.getTables(null, "jdbc_meta", "meta\\_x", null));
+            call("getTables(null, jdbc_meta, meta_x, null)",
+                    () -> metadata.getTables(null, "jdbc_meta", "meta_x", null));
             call("getColumns(null, jdbc_meta, %, %)",
                     () -> metadata.getColumns(null, "jdbc_meta", "%", "%"));
             call("getColumns(null, jdbc_meta, meta_t, %)",
                     () -> metadata.getColumns(null, "jdbc_meta", "meta_t", "%"));
             call("getColumns(null, jdbc_meta, meta_t, c\\_d%)",
                     () -> metadata.getColumns(null, "jdbc_meta", "meta_t", "c\\_d%"));
+            call("getColumns(null, jdbc_meta, " + QUOTED_TABLE + ", %)",
+                    () -> metadata.getColumns(null, "jdbc_meta", QUOTED_TABLE, "%"));
             for (String table : TABLES) {
                 call("getPrimaryKeys(null, jdbc_meta, " + table + ")",
                         () -> metadata.getPrimaryKeys(null, "jdbc_meta", table));
@@ -113,14 +154,56 @@ final class DriverMetadata {
             call("getIndexInfo(null, jdbc_meta, meta_t, true, false)",
                     () -> metadata.getIndexInfo(null, "jdbc_meta", "meta_t", true, false),
                     INDEX_STAT_COLUMNS);
+            call("getIndexInfo(null, jdbc_meta, " + QUOTED_TABLE + ", false, false)",
+                    () -> metadata.getIndexInfo(null, "jdbc_meta", QUOTED_TABLE, false, false),
+                    INDEX_STAT_COLUMNS);
             call("getImportedKeys(null, jdbc_meta, meta_t)",
                     () -> metadata.getImportedKeys(null, "jdbc_meta", "meta_t"));
             call("getExportedKeys(null, jdbc_meta, parent)",
                     () -> metadata.getExportedKeys(null, "jdbc_meta", "parent"));
+            call("getImportedKeys(null, jdbc_meta, fk_child)",
+                    () -> metadata.getImportedKeys(null, "jdbc_meta", "fk_child"));
+            call("getExportedKeys(null, jdbc_meta, fk_parent)",
+                    () -> metadata.getExportedKeys(null, "jdbc_meta", "fk_parent"));
+            call("getImportedKeys(null, jdbc_meta, self_ref)",
+                    () -> metadata.getImportedKeys(null, "jdbc_meta", "self_ref"));
+            call("getExportedKeys(null, jdbc_meta, self_ref)",
+                    () -> metadata.getExportedKeys(null, "jdbc_meta", "self_ref"));
+            call("getCrossReference(null, jdbc_meta, parent, null, jdbc_meta, meta_t)",
+                    () -> metadata.getCrossReference(
+                            null, "jdbc_meta", "parent", null, "jdbc_meta", "meta_t"));
+            call("getCrossReference(null, jdbc_meta, fk_parent, null, jdbc_meta, fk_child)",
+                    () -> metadata.getCrossReference(
+                            null, "jdbc_meta", "fk_parent", null, "jdbc_meta", "fk_child"));
+            call("getCrossReference(null, jdbc_meta, self_ref, null, jdbc_meta, self_ref)",
+                    () -> metadata.getCrossReference(
+                            null, "jdbc_meta", "self_ref", null, "jdbc_meta", "self_ref"));
+            call("getBestRowIdentifier(null, jdbc_meta, composite_pk, bestRowSession, true)",
+                    () -> metadata.getBestRowIdentifier(
+                            null, "jdbc_meta", "composite_pk",
+                            DatabaseMetaData.bestRowSession, true));
+            call("getBestRowIdentifier(null, jdbc_meta, meta_x, bestRowSession, true)",
+                    () -> metadata.getBestRowIdentifier(
+                            null, "jdbc_meta", "meta_x",
+                            DatabaseMetaData.bestRowSession, true));
+            call("getVersionColumns(null, jdbc_meta, parent)",
+                    () -> metadata.getVersionColumns(null, "jdbc_meta", "parent"));
             driver.line("getMaxColumnsInIndex " + metadata.getMaxColumnsInIndex());
+            callSQLKeywords(metadata);
+            call("getTableTypes()", metadata::getTableTypes);
+            call("getCatalogs()", metadata::getCatalogs, Set.of(),
+                    rows -> isIncludedCatalog(rows.getString(1)), false);
             call("getSchemas(null, jdbc_meta)",
                     () -> metadata.getSchemas(null, "jdbc_meta"));
             callTypeInfo(connection, metadata);
+            call("getFunctions(null, pg_catalog, lower)",
+                    () -> metadata.getFunctions(null, "pg_catalog", "lower"),
+                    BUILT_IN_REMARKS);
+            call("getFunctions(null, pg_catalog, generate_series)",
+                    () -> metadata.getFunctions(null, "pg_catalog", "generate_series"),
+                    BUILT_IN_REMARKS);
+            call("getFunctions(null, jdbc_meta, %)",
+                    () -> metadata.getFunctions(null, "jdbc_meta", "%"));
             call("getTables(null, jdbc_meta_missing, %, null)",
                     () -> metadata.getTables(null, "jdbc_meta_missing", "%", null));
             call("getColumns(null, jdbc_meta_missing, %, %)",
@@ -139,27 +222,48 @@ final class DriverMetadata {
     }
 
     private void call(String label, MetadataQuery query) throws SQLException {
-        call(label, query, Set.of());
+        call(label, query, Set.of(), null, false);
     }
 
     private void call(String label, MetadataQuery query, Set<String> fixedColumns)
             throws SQLException {
+        call(label, query, fixedColumns, null, false);
+    }
+
+    private void call(
+            String label,
+            MetadataQuery query,
+            Set<String> fixedColumns,
+            RowFilter filter,
+            boolean sortRows) throws SQLException {
         driver.line("call " + label);
         try (ResultSet rows = query.run()) {
-            printResultSet(rows, false, null, fixedColumns, false);
+            printResultSet(rows, filter, fixedColumns, sortRows);
+        } catch (SQLException failure) {
+            driver.serverError(failure);
+        }
+    }
+
+    private void callSQLKeywords(DatabaseMetaData metadata) throws SQLException {
+        driver.line("call getSQLKeywords()");
+        try {
+            String keywords = metadata.getSQLKeywords();
+            if (keywords == null || keywords.isEmpty()) {
+                driver.line("keywords " + Driver.escaped(keywords));
+            } else {
+                List<String> words = new ArrayList<>(List.of(keywords.split(",", -1)));
+                Collections.sort(words);
+                driver.line("keywords " + Driver.escaped(String.join(",", words)));
+            }
         } catch (SQLException failure) {
             driver.serverError(failure);
         }
     }
 
     private void callTypeInfo(Connection connection, DatabaseMetaData metadata) throws SQLException {
-        driver.line("call getTypeInfo()");
         Set<String> pgCatalogTypes = loadPgCatalogTypes(connection);
-        try (ResultSet rows = metadata.getTypeInfo()) {
-            printResultSet(rows, true, pgCatalogTypes, Set.of(), true);
-        } catch (SQLException failure) {
-            driver.serverError(failure);
-        }
+        call("getTypeInfo()", metadata::getTypeInfo, Set.of(),
+                rows -> isPgCatalogType(rows.getString(1), pgCatalogTypes), true);
     }
 
     private Set<String> loadPgCatalogTypes(Connection connection) throws SQLException {
@@ -186,8 +290,7 @@ final class DriverMetadata {
 
     private void printResultSet(
             ResultSet rows,
-            boolean pgCatalogOnly,
-            Set<String> pgCatalogTypes,
+            RowFilter filter,
             Set<String> fixedColumns,
             boolean sortRows) throws SQLException {
         ResultSetMetaData columns = rows.getMetaData();
@@ -202,7 +305,7 @@ final class DriverMetadata {
         driver.line(header.toString());
         List<String> lines = sortRows ? new ArrayList<>() : null;
         while (rows.next()) {
-            if (pgCatalogOnly && !isPgCatalogType(rows.getString(1), pgCatalogTypes)) {
+            if (filter != null && !filter.include(rows)) {
                 continue;
             }
             StringBuilder row = new StringBuilder("row");
@@ -222,6 +325,10 @@ final class DriverMetadata {
                 driver.line(line);
             }
         }
+    }
+
+    private static boolean isIncludedCatalog(String catalog) {
+        return catalog != null && CATALOGS.contains(catalog);
     }
 
     private static boolean isPgCatalogType(String typeName, Set<String> pgCatalogTypes) {
