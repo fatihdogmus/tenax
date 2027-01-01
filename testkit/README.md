@@ -95,7 +95,7 @@ tenax:tenax@127.0.0.1:4550,127.0.0.1:4551,127.0.0.1:4552
 | `testkit/out/testkit copy` | Checks that Tenax [reads and writes COPY data](#copy) as PostgreSQL 18.6 does |
 | `testkit/out/testkit passwords` | Checks that Tenax hashes [passwords](#passwords) as PostgreSQL 18.6 does |
 | `testkit/out/testkit bench --tenax PROGRAM` | Measures Tenax and PostgreSQL 18.6 with [the same statements](../docs/benchmarks/README.md#run-the-benchmarks), and saves each run |
-| `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), or TPC-B-like and scan and write on four servers of Tenax, and saves each run |
+| `testkit/out/testkit bench-cluster --tenax PROGRAM` | Measures clusters of Tenax, CockroachDB, YugabyteDB and PostgreSQL on this machine with [KV, YCSB and single statements](../docs/benchmarks/others/README.md), or TPC-B-like, scan and write and sysbench on four servers of Tenax, and saves each run |
 | `testkit/out/testkit queries --tenax PROGRAM` | Runs [queries nobody has seen](#queries-nobody-has-seen) on Tenax and PostgreSQL 18.6, and compares the answers |
 | `testkit/out/testkit replay --tenax PROGRAM` | Runs [sessions that overlap](#sessions-that-overlap) on Tenax and replays their commits on PostgreSQL 18.6 |
 | `testkit/out/testkit replay-app APP` | Replays the [recorded traffic of a real application](#recorded-applications), such as Gitea or Keycloak, on Tenax and PostgreSQL 18.6 |
@@ -1030,18 +1030,20 @@ HAProxy's logs, without the servers' lines about single statements.
 
 ## Well-known workloads on four servers
 
-Both workloads run on four Tenax nodes with three copies of the data, each with one command.
+These workloads run on four Tenax nodes with three copies of the data, each with one command.
 
 | Option | What runs | What is checked |
 |---|---|---|
 | `--only tpcb` | `pgbench`'s built-in TPC-B-like workload on four Tenax nodes | Every confirmed transaction has one row in the history, the tables hold the expected numbers of rows, and every account, teller and branch holds the sum of its history |
 | `--only scan` | One transaction in five reads a fifth of a table and writes one result, while the others change two rows of it, on four Tenax nodes and on PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE` | One result for each confirmed scan; every scan saw one whole fifth in one state; no row is missing; every confirmed update changed its two rows once; every fifth still sums to 0. The page shows the share of scans that commit |
+| `--only sysbench` | sysbench's eight OLTP workloads on two `sbtest` tables on four Tenax nodes, or on the database named with `--database` | Every table holds the loaded rows and ids before `oltp_insert`; the sum of `k` grows by one for each update-index transaction and stays unchanged for point select, read-only and update-non-index; insert grows the rows by its transactions; delete removes exactly the rows its `write` counter counts; each check notices a planted mistake |
 
 The short form shows that everything works:
 
 ```sh
 testkit/out/testkit bench-cluster --tenax testkit/out/tenax --small --only tpcb
 testkit/out/testkit bench-cluster --tenax testkit/out/tenax --small --only scan
+testkit/out/testkit bench-cluster --tenax testkit/out/tenax --small --only sysbench
 ```
 
 Without `--small` the command needs 32 processors and a quiet machine. The page also shows where the time of a statement went. Add `--draft` to print the page without saving it; otherwise the run saves its page.
