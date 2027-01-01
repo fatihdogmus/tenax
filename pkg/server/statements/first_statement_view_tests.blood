@@ -1,0 +1,216 @@
+namespace server
+
+priv const FIRST_VIEW_OLD: str = "(n:21/2 with a table) | [10] | SELECT 1 | open"
+priv const FIRST_VIEW_NEW: str = "(n:21/2 with a table) | [99] | SELECT 1 | open"
+priv const FIRST_VIEW_READ: str = "SELECT n FROM t WHERE id = 1"
+priv const FIRST_VIEW_STRICT_LEVELS: [str; 2] = ["REPEATABLE READ", "SERIALIZABLE"]
+priv const FIRST_VIEW_LOOSE_LEVELS: [str; 2] = ["READ COMMITTED", "READ UNCOMMITTED"]
+priv const FIRST_VIEW_FIXING: [str; 16] = [
+    "SELECT 1",
+    "VALUES (1)",
+    "SELECT 1 / 0",
+    "SELECT nope",
+    "PREPARE fresh AS SELECT 1",
+    "EXECUTE ready",
+    "EXECUTE nope",
+    "DEALLOCATE ready",
+    "DEALLOCATE nope",
+    "DECLARE c CURSOR FOR SELECT 1",
+    "CLOSE ALL",
+    "CLOSE nope",
+    "COPY (SELECT 1) TO STDOUT",
+    "DISCARD PLANS",
+    "DISCARD SEQUENCES",
+    "DISCARD TEMP",
+]
+priv const FIRST_VIEW_LEAVING: [str; 7] = [
+    "SELEC 1",
+    "SHOW work_mem",
+    "SET LOCAL work_mem = '5MB'",
+    "RESET work_mem",
+    "SET CONSTRAINTS ALL DEFERRED",
+    "FETCH nope",
+    "RELEASE s",
+]
+priv const FIRST_VIEW_TOO_LATE: str = "ERROR 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query | failed"
+
+priv fn first_view_fails(sql: str) -> bool { sql.contains("nope") || sql.contains("/ 0") || sql.starts_with("SELEC ") }
+
+priv fn first_view_block(
+    world_of: PreparedDatabase,
+    begin: str,
+    first: Vec<wire.ClientMessage>,
+    fails_first: bool,
+) -> str
+    needs { std.sys.Clock, parser_ffi.SqlParser, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    let world = world_of.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+        let cache = world_of.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, world_of.shared_facts()) } {
+            let session = select_client(cache.database)?
+            let other = select_client(cache.database)?
+            std.test.assert_eq_str("PREPARE", session.ask("PREPARE ready AS SELECT 1"), "PREPARE | idle")
+            std.test.assert_eq_str(begin, session.ask(begin), "BEGIN | open")
+            std.test.assert_eq_str("SAVEPOINT", session.ask("SAVEPOINT s"), "SAVEPOINT | open")
+            let answer = session.talk(first)
+            std.test.assert_msg(answer.contains("ERROR") == fails_first, answer)
+            if fails_first { std.test.assert_eq_str("ROLLBACK TO", session.ask("ROLLBACK TO s"), "ROLLBACK | open") }
+            let change = other.ask("UPDATE t SET n = 99 WHERE id = 1")
+            std.test.assert_eq_str("the other session", change, "UPDATE 1 | idle")
+            let seen = session.ask(FIRST_VIEW_READ)
+            std.test.assert_eq_str("COMMIT", session.ask("COMMIT"), "COMMIT | idle")
+            let after = session.ask(FIRST_VIEW_READ)
+            std.test.assert_eq_str("the next transaction", after, "(n:21/2 with a table) | [99] | SELECT 1 | idle")
+            seen
+        }
+    }
+}
+
+test "under REPEATABLE READ and SERIALIZABLE the view begins at the first query, also at one that reads no table" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        for level in FIRST_VIEW_STRICT_LEVELS {
+            let begin = "BEGIN ISOLATION LEVEL $level"
+            for sql in FIRST_VIEW_FIXING {
+                let seen = first_view_block(prepared, begin, [.Query(sql.clone())], first_view_fails(sql))?
+                std.test.assert_eq_str("$level, $sql", seen, FIRST_VIEW_OLD)
+            }
+            for sql in FIRST_VIEW_LEAVING {
+                let seen = first_view_block(prepared, begin, [.Query(sql.clone())], first_view_fails(sql))?
+                std.test.assert_eq_str("$level, $sql", seen, FIRST_VIEW_NEW)
+            }
+            let parsed = first_view_block(prepared, begin, [parse_as("", "SELECT 1", []), .Sync], false)?
+            std.test.assert_eq_str("$level, only Parse", parsed, FIRST_VIEW_OLD)
+        }
+    }
+}
+
+test "under READ COMMITTED a query that reads no table does not begin the view" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        for level in FIRST_VIEW_LOOSE_LEVELS {
+            for sql in ["SELECT 1", "SELECT 1 / 0", "DEALLOCATE ready", "DISCARD PLANS"] {
+                let begin = "BEGIN ISOLATION LEVEL $level"
+                let seen = first_view_block(prepared, begin, [.Query(sql.clone())], first_view_fails(sql))?
+                std.test.assert_eq_str("$level, $sql", seen, FIRST_VIEW_NEW)
+            }
+        }
+    }
+}
+
+test "a transaction that takes an advisory lock after SELECT 1 sees what was committed before it got the lock" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        for call in ["pg_advisory_lock(7)", "pg_try_advisory_lock(7)", "pg_advisory_xact_lock_shared(7)"] {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                let cache = prepared.trial_catalog()?
+                defer catalog.Cache.release(move cache)
+                provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                    lockrun_numbered()?
+                    let session = lockrun_client(cache.database, LOCKRUN_ONE)?
+                    let other = lockrun_client(cache.database, LOCKRUN_TWO)?
+                    std.test.assert_eq_str(call, session.ask("BEGIN ISOLATION LEVEL REPEATABLE READ"), "BEGIN | open")
+                    std.test.assert_eq_str(call, session.ask("SELECT 1"), SNAPSHOT_LOST_ONE)
+                    std.test.assert_eq_str(call, other.ask("UPDATE t SET n = 99 WHERE id = 1"), "UPDATE 1 | idle")
+                    let taken = session.ask("SELECT $call")
+                    std.test.assert_msg(taken.ends_with("SELECT 1 | open"), taken)
+                    std.test.assert_eq_str(call, session.ask(FIRST_VIEW_READ), FIRST_VIEW_NEW)
+                    std.test.assert_eq_str(call, session.ask("COMMIT"), "COMMIT | idle")
+                }
+            }
+        }
+    }
+}
+
+test "a query that reads no table asks FoundationDB for a view once in a block or a message of several statements, and never alone" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let cases: Vec<(str, Vec<str>, u64)> = [
+            ("alone", ["SELECT 1"], 0),
+            ("alone each time", ["SELECT 1", "SELECT 2"], 0),
+            ("first of a message", ["SELECT 1; SHOW work_mem"], 1),
+            ("several in a message", ["SELECT 1; SELECT 2; SELECT 3"], 1),
+            ("in a block", ["BEGIN", "SELECT 1", "SELECT 2", "COMMIT"], 1),
+            ("failed without a savepoint", ["BEGIN", "SELECT 1 / 0", "ROLLBACK"], 0),
+            ("a block of its own each time", ["BEGIN", "SELECT 1", "COMMIT AND CHAIN", "SELECT 1", "ROLLBACK"], 2),
+        ]
+        for (name, messages, wanted) in cases {
+            let world = prepared.trial_world(storage.SimPlan {})
+            defer std.sync.Shared.release_mutex(move world)
+            let counts = std.sync.Shared.new_mutex<CopyBegins>(CopyBegins {})
+            defer std.sync.Shared.release_mutex(move counts)
+            provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+                provide { CopyCountedBegins(counts) } {
+                    let cache = prepared.trial_catalog()?
+                    defer catalog.Cache.release(move cache)
+                    provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                        let session = select_client(cache.database)?
+                        let set = session.ask("SET default_transaction_isolation = 'repeatable read'")
+                        std.test.assert_eq_str(name, set, "SET | idle")
+                        let (before, _) = copy_begins(counts)
+                        for message in messages { let _ = session.ask(message) }
+                        let (after, _) = copy_begins(counts)
+                        std.test.assert_eq(name, after - before, wanted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "if FoundationDB does not answer, a first query that reads no table fails under REPEATABLE READ and works under READ COMMITTED" {
+    provide { parser_ffi.SqlParser.Libpg, parser_ffi.Libpg, WireDatabase(wire_facts()?), NeverInterrupted, UnreadStore, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let client = new_client()?
+        expect_talk(mut client, [
+            ("BEGIN", "BEGIN | open"),
+            ("SELECT 1", "(?column?:23/4) | [1] | SELECT 1 | open"),
+            ("ROLLBACK", "ROLLBACK | idle"),
+            ("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN | open"),
+        ])
+        let refused = client.ask("SELECT 1")
+        std.test.assert_msg(refused.starts_with("ERROR 58") && refused.ends_with(" | failed"), refused)
+        expect_talk(mut client, [
+            ("ROLLBACK", "ROLLBACK | idle"),
+            ("SELECT 1", "(?column?:23/4) | [1] | SELECT 1 | idle"),
+        ])
+    }
+}
+
+test "SET TRANSACTION is too late after DEALLOCATE, CLOSE and DISCARD, but not after LOCK TABLE" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = snapshot_lost_database()?
+        defer release_prepared(move prepared)
+        let world = prepared.trial_world(storage.SimPlan {})
+        defer std.sync.Shared.release_mutex(move world)
+        provide { storage.SimKvStore(world, 1), ClusterRandom(1) } {
+            let cache = prepared.trial_catalog()?
+            defer catalog.Cache.release(move cache)
+            provide { GivenCatalog(cache, prepared.shared_facts()) } {
+                let session = select_client(cache.database)?
+                let change = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                for sql in ["DEALLOCATE ALL", "CLOSE ALL", "DISCARD PLANS", "DISCARD SEQUENCES", "DISCARD TEMP"] {
+                    std.test.assert_eq_str(sql, session.ask("BEGIN"), "BEGIN | open")
+                    let _ = session.ask(sql)
+                    std.test.assert_eq_str(sql, session.ask(change), FIRST_VIEW_TOO_LATE)
+                    std.test.assert_eq_str(sql, session.ask("ROLLBACK"), "ROLLBACK | idle")
+                }
+                expect_talk(mut session, [
+                    ("BEGIN", "BEGIN | open"),
+                    ("LOCK TABLE t IN ACCESS SHARE MODE", "LOCK TABLE | open"),
+                    (change.clone(), "SET | open"),
+                    ("ROLLBACK", "ROLLBACK | idle"),
+                ])
+            }
+        }
+    }
+}

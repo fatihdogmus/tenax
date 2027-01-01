@@ -193,7 +193,7 @@ Records: [ADR-0043](decisions/0043-core-statements.md), [a small part of arrays]
 
 Whole files say little about joins, constraints or sequences, because every such file also needs some Tier B feature. So Phase 1 has a second gate that counts single statements: the 8,965 statements in the [37 core files](audit/tier-a-dependencies.md#the-core-files) that need only Tier A.
 
-* The owner sets the share that must pass at the start of Milestone 6. From then on it may never fall.
+* 93% must pass at the end of [Milestone 6](plan/milestone-6.md), set by the owner. The share that was reached may never fall.
 * It cannot be 100%, because some of these statements read rows that a Tier B statement wrote.
 * A statement counts as passed in order-aware mode, as on the scoreboard.
 
