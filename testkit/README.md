@@ -797,7 +797,6 @@ The programs use only what Tenax has. When a milestone adds something that drive
 | JDBC: `getTablePrivileges` and `getColumnPrivileges` | Queries on `relacl`, whose type `aclitem[]` Tenax does not have | Milestone 13.1 |
 | JDBC: the remarks of built-in functions in `getFunctions` | A query on `pg_description`, which has no rows for PostgreSQL's own objects | No milestone yet |
 | tokio-postgres: a type that is not built into the driver | A query on `pg_type` | Milestone 11, with the types that need it |
-| psql: `\d` | Queries on the catalog | Milestone 5 |
 
 ## Load test
 
