@@ -201,8 +201,11 @@ Phase 1 is proven with both, unmodified: one in Go and one in Java, so two drive
 
 ### The first start of Keycloak
 
-Keycloak's first start keeps a transaction open for 10.9 seconds. So its tables are installed with its own SQL export (`migration-strategy=manual`), which Keycloak documents. This is **not tested
-yet**. If it is not enough, the choice is between long transactions and another application. (0071)
+Keycloak creates its tables in its normal first start, unmodified. That keeps one transaction open for much longer than five seconds, which works since
+[ADR-0061](decisions/0061-renew-the-snapshot.md), because nobody changes what it has read.
+
+*Turned down:* its own SQL export (`migration-strategy=manual`). In version 26.8.2 it creates four indexes a second time, so it fails on PostgreSQL too, and every user would have to
+repair it by hand. (0071)
 
 ### Seven more applications
 
