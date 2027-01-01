@@ -864,13 +864,13 @@ in a batch and each repeat with a row limit is an execution of its own. The comm
 PostgreSQL and [Tenax cluster](#a-cluster-for-tenax), replays the script twice on fresh PostgreSQL databases, and fails
 unless both agree at every exchange before it runs Tenax. Two servers number the application's own objects differently,
 so these numbers get names in the order in which they appear in the types of messages and in the rows of columns of type
-`oid`. Each number has one name and each name one number. A recording also writes the name where a later statement has such a
-number in its text, and the replay sends the number of its own server there. The number must stand alone in the text: between
-blanks, quotes, brackets, commas or operators, but not beside a letter, a digit, `_`, `.`, `$` or `-`. A failed statement can
-therefore make a later one fail too, but a number that already stands for another object never passes. Only these names and the
-order of consecutive `DataRow`s are ignored, and the order only for a statement that `order_of` puts without row order: `SELECT`
-without `ORDER BY` or `INTO`, or `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (an `INSERT` only if its query has no
-`ORDER BY`).
+`oid`. Each number has one name and each name one number. A recording also writes the name only where a later statement reads
+nothing but tables of `pg_catalog`, has no `WITH` and no subquery or function in `FROM`, and compares one of their `oid` columns with the number by `=`, `<>` or
+`IN`; everywhere else the number stays as the application sent it. A failed statement can therefore make a later one fail too,
+but a number that already stands for another object never passes. If the replayed server has not sent the object yet, the
+statement counts as failed. Only these names and the order of consecutive `DataRow`s are ignored, and the order only for a
+statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`, or `INSERT`, `UPDATE`, `DELETE` or
+`MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
 Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
 execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
 it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
