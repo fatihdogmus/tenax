@@ -21,7 +21,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 | Option | What it does |
 |---|---|
 | `--database NAME` | Only this database: `tenax-rocksdb`, `tenax-redwood`, `cockroach`, `yugabyte`, `yugabyte-range` or `postgres`. Can be given several times |
-| `--only kv` | Only this work: `kv`, `ycsb`, `statements`, `tpcb` (only Tenax, four nodes) or `scan` (Tenax and PostgreSQL, four Tenax nodes) |
+| `--only kv` | Only this work: `kv`, `ycsb`, `statements`, `tpcb` (only Tenax, four nodes), `scan` (Tenax and PostgreSQL, four Tenax nodes) or `sysbench` (four Tenax nodes by default; `--database` also takes the others) |
 | `--small` | Little data and short rounds on a machine of any size, to see that everything works. Saves nothing |
 | `--draft` | Also with uncommitted changes, on a busy machine or with other sizes (`--rows`, `--rounds`, `--seconds`, `--clients`). Saves nothing |
 
@@ -60,6 +60,27 @@ There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions
 * KV: every write adds 1 to a row. After every round, the sum over the table must be the number of writes that `pgbench` saw confirmed.
 * YCSB: after every workload, the table must hold the loaded rows and exactly the inserts that were confirmed, each with ten fields of full length.
 * Statements: every database must give the same answer to each statement, and must hold the same rows after the writes. A statement that a database refuses is shown with its error.
+
+## sysbench OLTP
+
+`--only sysbench` runs sysbench's eight OLTP workloads in this order: `oltp_point_select`, `oltp_read_only`, `oltp_update_non_index`, `oltp_update_index`, `oltp_write_only`, `oltp_read_write`, `oltp_insert` and `oltp_delete`. It loads two `sbtest` tables with sysbench's own `prepare`; the short form has 10,000 rows per table and 5 seconds per workload, and the threads equal `--clients`. `oltp_insert` and `oltp_delete` run only in the last round, so the row counts before them stay fixed.
+
+```sh
+testkit/out/testkit-bench bench-cluster --tenax testkit/out/tenax --small --only sysbench
+```
+
+With no `--database`, it runs on the four-node Tenax cluster; `--database` also takes the others.
+
+sysbench is under GPL-2.0-or-later and runs only as a separate, unmodified program from Debian's packages. None of its code, its Lua scripts or its text is in this repository.
+
+The command checks the data after loading and after every workload. It also plants the mistake that each check looks for inside a transaction, expects the check to find it, and rolls the mistake back:
+
+* Before `oltp_insert`, every `sbtest` table has the loaded number of rows, `min(id) = 1`, `max(id) = N` and `N` distinct ids, and the two tables together hold `2N` rows.
+* After `oltp_update_index`, the sum of `k` over both tables grew by exactly the number of transactions. `oltp_point_select`, `oltp_read_only` and `oltp_update_non_index` leave it unchanged.
+* After `oltp_insert`, the two tables together hold exactly the number of transactions more rows.
+* For `oltp_delete`, sysbench's `write` counter counts the deletes that found a row and `other` those that found none. `write + other = transactions`, and the two tables together lose exactly `write` rows.
+
+In each run sysbench uses the default isolation level of each database: Tenax is strictly serializable (`TRANSACTION_SERIALIZABLE`), CockroachDB is serializable (`TRANSACTION_SERIALIZABLE`), and YugabyteDB and PostgreSQL run at `READ COMMITTED` (`TRANSACTION_READ_COMMITTED`). `raw_output` keeps what sysbench printed for each round.
 
 ## Reading the `.json` file
 
