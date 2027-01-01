@@ -158,11 +158,13 @@ priv fn bind_outcome(
     parameters: binder.ParameterTypes,
     defaults: Vec<Option<parser.Expression>>,
 ) -> Result<plan.BoundStatement, wire.Report>
-    needs { parser_ffi.SqlParser, Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, Interruption }
 {
     let facts = Databases.built_ins()
     defer std.sync.Shared.release<catalog.BuiltIns>(move facts)
-    facts.with({ known => try binder.bind(body, tables, around, known, parameters, defaults) })
+    facts.with({ known =>
+        provide { StopWhenInterrupted } { try binder.bind(body, tables, around, known, parameters, defaults) }
+    })
 }
 
 priv fn bind_statement(
@@ -170,13 +172,13 @@ priv fn bind_statement(
     body: parser.StatementBody,
     parameters: binder.ParameterTypes,
 ) -> Option<plan.BoundStatement>
-    needs { parser_ffi.SqlParser, Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, Interruption }
     fails { wire.Report }
 {
     let asked = std.sync.Shared.new_mutex<bool>(false)
     defer std.sync.Shared.release_mutex(move asked)
     let outcome = provide { NamesNoted(asked) } {
-        bind_outcome(body.clone(), binder.Tables.none(), surroundings(b)?, parameters, [])
+        bind_outcome(body, binder.Tables.none(), surroundings(b)?, parameters, [])
     }
     if asked.with_mutex({ mut was_asked => was_asked }) { return .None }
     .Some(outcome?)
@@ -245,7 +247,7 @@ priv fn stored_defaults(tables: binder.Tables) -> Vec<Option<parser.Expression>>
 }
 
 priv fn declared_types(b: Backend, given: Vec<u32>) -> Vec<plan.ColumnType>
-    needs { parser_ffi.SqlParser, Databases, types.Zones }
+    needs { parser_ffi.SqlParser, Databases, types.Zones, Interruption }
     fails { wire.Report }
 {
     let nothing: parser.StatementBody = .Select { targets: [], filter: .None, ending: parser.Ending {} }
@@ -256,7 +258,7 @@ priv fn declared_types(b: Backend, given: Vec<u32>) -> Vec<plan.ColumnType>
 
 priv fn check_permission(superuser: bool, query: plan.Query) fails { wire.Report } {
     if superuser { return }
-    for recursive in query.recursive_union.clone() {
+    for recursive in query.recursive_union {
         check_recursive_source(superuser, recursive)?
     }
     for shared in query.shared {
@@ -264,7 +266,7 @@ priv fn check_permission(superuser: bool, query: plan.Query) fails { wire.Report
         check_permission(superuser, item)?
     }
     for subquery in query.subqueries { check_permission(superuser, subquery.query)? }
-    check_sources(superuser, query.sources)?
+    for source in query.sources { check_source(superuser, source)? }
 }
 
 priv fn check_recursive_source(superuser: bool, recursive: plan.RecursiveSource) fails { wire.Report } {
@@ -272,30 +274,31 @@ priv fn check_recursive_source(superuser: bool, recursive: plan.RecursiveSource)
     check_permission(superuser, recursive.recursive)?
 }
 
-priv fn check_sources(superuser: bool, sources: Vec<plan.Source>) fails { wire.Report } {
-    for source in sources {
-        match source {
-            .Join(join) => check_sources(superuser, [join.left.clone(), join.right.clone()])?,
-            .Table(read) => {
-                if read.table == catalog.PG_AUTHID { fail permission_denied("pg_authid") }
-                if read.table >= catalog.FIRST_USER_OID { fail only_for_superusers() }
-            },
-            .Query(inner) => {
-                if inner.view >= catalog.FIRST_USER_OID { fail only_for_superusers() }
-                let is_built_in_view = inner.view != 0
-                if !is_built_in_view { check_permission(superuser, inner.query)? }
-            },
-            .SetOperation(source) => {
-                check_permission(superuser, source.left)?
-                check_permission(superuser, source.right)?
-            },
-            .Sequence(source) => {
-                if !source.sequence.is_temporary {
-                    fail server_error("42501", "permission denied for sequence ${source.sequence.name}")
-                }
-            },
-            .Values(_) | .Function(_) => (),
-        }
+priv fn check_source(superuser: bool, source: plan.Source) fails { wire.Report } {
+    match source {
+        .Join(join) => {
+            check_source(superuser, join.left)?
+            check_source(superuser, join.right)?
+        },
+        .Table(read) => {
+            if read.table == catalog.PG_AUTHID { fail permission_denied("pg_authid") }
+            if read.table >= catalog.FIRST_USER_OID { fail only_for_superusers() }
+        },
+        .Query(inner) => {
+            if inner.view >= catalog.FIRST_USER_OID { fail only_for_superusers() }
+            let is_built_in_view = inner.view != 0
+            if !is_built_in_view { check_permission(superuser, inner.query)? }
+        },
+        .SetOperation(set) => {
+            check_permission(superuser, set.left)?
+            check_permission(superuser, set.right)?
+        },
+        .Sequence(read) => {
+            if !read.sequence.is_temporary {
+                fail server_error("42501", "permission denied for sequence ${read.sequence.name}")
+            }
+        },
+        .Values(_) | .Function(_) => (),
     }
 }
 
@@ -409,19 +412,29 @@ priv fn look_up_same_tables(
 
 priv fn settle_portals(mut b: Backend, mut lent: SessionTransaction)
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, Interruption }
+    fails { wire.Report }
 {
     for at in 0..b.portals.len() {
         let portal = std.mem.replace(mut b.portals[at], no_portal())
         if portal.table_binding is .Some(binding) && !binding.is_settled {
             let settled = TableBinding { is_settled: true, ..binding.clone() }
-            if (try plan_again(mut b, mut lent, portal)) is .Ok(.Some(newer)) {
-                portal.body = .Query(newer.operator.clone())
-                portal.statement = newer.statement.clone()
-                settled.table_use = newer.table_use.clone()
-                if !newer.operator.reads_tables() && portal.command is .Some(command) {
-                    lent.t.end_command(command)
-                    portal.command = .None
-                }
+            match try plan_again(mut b, mut lent, portal) {
+                .Ok(.Some(newer)) => {
+                    portal.body = .Query(newer.operator.clone())
+                    portal.statement = newer.statement.clone()
+                    settled.table_use = newer.table_use.clone()
+                    if !newer.operator.reads_tables() && portal.command is .Some(command) {
+                        lent.t.end_command(command)
+                        portal.command = .None
+                    }
+                },
+                .Err(_) => {
+                    if Interruption.cause() is .Some(_) {
+                        b.portals[at] = portal
+                        fail cancellation_report()
+                    }
+                },
+                _ => (),
             }
             portal.table_binding = .Some(settled)
         }

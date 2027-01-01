@@ -1,0 +1,590 @@
+namespace server
+
+priv const SP_CANCELED: str = "ERROR 57014 canceling statement due to user request"
+priv const SP_TIMED_OUT: str = "ERROR 57014 canceling statement due to statement timeout"
+priv const SP_FILTER: str =
+    "EXISTS (SELECT 1) AND EXISTS (SELECT 1) AND EXISTS (SELECT 1)"
+priv const SP_VIEW: str = "sp_drawn_view"
+priv const SP_PARENT: str = "DELETE FROM sp_fk.parent"
+
+@derive(Copy)
+priv struct SpLooks {
+    seen: u64 = 0
+    stops_from: u64 = 0
+    cause: InterruptCause = .Canceled
+}
+
+priv layer SpStopped(state: std.sync.Shared<std.sync.Mutex<SpLooks>>): Interruption {
+    fn cause() -> Option<InterruptCause> {
+        state.with_mutex { mut known =>
+            known.seen += 1
+            if known.stops_from != 0 && known.seen >= known.stops_from { .Some(known.cause) } else { .None }
+        }
+    }
+}
+
+priv fn sp_talk(
+    mut client: Client,
+    state: std.sync.Shared<std.sync.Mutex<SpLooks>>,
+    messages: Vec<wire.ClientMessage>,
+) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random }
+{
+    let said = provide { SpStopped(state) } { client.talk(messages) }
+    client.backend.settle_memory()
+    said
+}
+
+priv fn sp_error(cause: InterruptCause) -> str {
+    if cause is .TimedOut { SP_TIMED_OUT.clone() } else { SP_CANCELED.clone() }
+}
+
+priv fn sp_filter(count: u64) -> str {
+    let text = "EXISTS (SELECT 1)"
+    for _ in 1..count { text.push(" AND EXISTS (SELECT 1)") }
+    text
+}
+
+priv fn sp_query(kind: u64, filter: str) -> str {
+    if kind == 12 {
+        return "SELECT a FROM sp_v2 WHERE $filter"
+    }
+    "SELECT a FROM sp_t WHERE $filter"
+}
+
+priv fn sp_command(kind: u64, filter: str) -> str {
+    let query = sp_query(kind, filter)
+    match kind {
+        3 => "PREPARE sp_stmt AS $query",
+        4 => "EXECUTE sp_src",
+        5 => "DECLARE sp_cursor CURSOR FOR $query",
+        6 => "CREATE VIEW sp_new_view AS $query",
+        7 => "CREATE TABLE sp_new_table AS $query",
+        8 => "INSERT INTO sp_t (a, b) SELECT a, b + 100 FROM sp_t WHERE $filter",
+        9 => "UPDATE sp_t SET b = b + 1 WHERE $filter",
+        10 => "DELETE FROM sp_t WHERE $filter",
+        11 => "COPY (SELECT a FROM sp_t WHERE $filter AND a > 100) TO STDOUT",
+        _ => query,
+    }
+}
+
+priv fn sp_messages(kind: u64, filter: str) -> Vec<wire.ClientMessage> {
+    let sql = sp_command(kind, filter)
+    match kind {
+        1 => [parse_as("", sql, []), describe(.Statement), bind_values([], [], []), execute(0), .Sync],
+        2 => [parse_as("", sql, []), describe(.Statement), .Sync],
+        _ => [.Query(sql)],
+    }
+}
+
+priv fn sp_prepare_source(mut client: Client) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let query = "SELECT a FROM sp_t WHERE $SP_FILTER"
+    let said = client.ask("PREPARE sp_src AS $query")
+    said == "PREPARE | idle"
+}
+
+priv fn sp_count_after(
+    mut probe: Client,
+    setup: Option<str>,
+    messages: Vec<wire.ClientMessage>,
+    cause: InterruptCause,
+) -> (u64, bool)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if setup is .Some(sql) {
+        let made = probe.ask(sql)
+        if !made.ends_with(" | idle") { return (0, false) }
+    }
+    let state = std.sync.Shared.new_mutex<SpLooks>(SpLooks { cause })
+    defer std.sync.Shared.release_mutex<SpLooks>(move state)
+    let begun = probe.ask("BEGIN")
+    if !begun.ends_with(" | open") { return (0, false) }
+    let _ = sp_talk(mut probe, state, messages)
+    let rolled = probe.ask("ROLLBACK")
+    if !rolled.ends_with(" | idle") { return (0, false) }
+    (state.with_mutex { mut known => known.seen }, true)
+}
+
+priv fn sp_count_looks(
+    mut probe: Client,
+    kind: u64,
+    filter: str,
+    cause: InterruptCause,
+) -> (u64, bool)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if kind == 4 && !sp_prepare_source(mut probe) { return (0, false) }
+    let (total, counted) = sp_count_after(mut probe, .None, sp_messages(kind, filter), cause)
+    if !counted { return (total, false) }
+    if kind == 3 { let _ = probe.ask("DEALLOCATE sp_stmt") }
+    if kind == 4 { let _ = probe.ask("DEALLOCATE sp_src") }
+    (total, true)
+}
+
+priv fn sp_object_left(
+    mut client: Client,
+    kind: u64,
+    baseline_rows: str,
+) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    match kind {
+        3 => client.ask("EXECUTE sp_stmt").contains("ERROR 26000"),
+        5 => client.ask("FETCH 1 FROM sp_cursor").contains("ERROR 34000"),
+        6 => client.ask("SELECT 1 FROM sp_new_view").contains("ERROR 42P01"),
+        7 => client.ask("SELECT 1 FROM sp_new_table").contains("ERROR 42P01"),
+        8 | 9 | 10 => client.ask("SELECT a FROM sp_t ORDER BY a") == baseline_rows,
+        _ => true,
+    }
+}
+
+priv fn sp_cleanup(mut client: Client, kind: u64)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if kind == 3 { let _ = client.ask("DEALLOCATE sp_stmt") }
+    if kind == 4 { let _ = client.ask("DEALLOCATE sp_src") }
+}
+
+priv fn sp_normal_answer(
+    mut client: Client,
+    kind: u64,
+) -> (str, bool)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    if kind == 4 && !sp_prepare_source(mut client) { return ("", false) }
+    let begun = client.ask("BEGIN")
+    if !begun.ends_with(" | open") { return ("", false) }
+    let answer = client.talk(sp_messages(kind, SP_FILTER))
+    let rolled = client.ask("ROLLBACK")
+    if !rolled.ends_with(" | idle") { return ("", false) }
+    sp_cleanup(mut client, kind)
+    (answer, true)
+}
+
+priv fn sp_sent_answer(answer: str, tail: str) -> str {
+    if answer == tail { return "" }
+    let marked = " | $tail"
+    if answer.ends_with(marked) {
+        return answer[0..answer.len() - marked.len()].clone()
+    }
+    answer.clone()
+}
+
+priv fn sp_before_tag(kind: u64, normal: str) -> str {
+    let parts = normal.split(" | ")
+    let drop = if kind == 2 { 1 } else { 2 }
+    if parts.len() <= drop { return "" }
+    let kept = parts.len() - drop
+    let text = ""
+    for at in 0..kept {
+        if at > 0 { text.push(" | ") }
+        text.push(parts[at].clone())
+    }
+    text
+}
+
+priv fn sp_drawn_kind(choice: u64) -> u64 {
+    match choice {
+        0 => 2,
+        1 => 0,
+        2 => 3,
+        3 => 5,
+        4 => 6,
+        5 => 7,
+        6 => 8,
+        7 => 9,
+        8 => 10,
+        _ => 11,
+    }
+}
+
+priv fn sp_needed_growth(kind: u64, more: u64) -> u64 {
+    if kind == 7 { 2 * more } else { more }
+}
+
+priv fn sp_fk_context() -> str {
+    "SQL statement \"DELETE FROM ONLY \"sp_fk\".\"child\" WHERE $$1 OPERATOR(pg_catalog.=) \"a\"\""
+}
+
+test "a cancel or timeout stops binding, planning or describing any statement and leaves nothing" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let open = OpenDatabases.new(wire_facts()?, 16_000_000, StatementSizes {})
+    defer OpenDatabases.release(move open)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        let database = cache.database
+        open.keep("postgres", move cache)
+        provide { std.sys.Fs.Empty, Databases.Live(open) } {
+            let setup = select_client(database)?
+            let said = setup.ask(
+                "CREATE TABLE sp_t (a int4, b int4); INSERT INTO sp_t VALUES (1, 10), (2, 20), (3, 30); CREATE VIEW sp_v1 AS SELECT a FROM sp_t; CREATE VIEW sp_v2 AS SELECT a FROM sp_v1"
+            )
+            std.test.assert_msg(said.ends_with("CREATE VIEW | idle"), "setup: $said")
+            let baseline_rows = setup.ask("SELECT a FROM sp_t ORDER BY a")
+            verify.property(name: "stopped planning", seed: 9_301, trials: 80) { mut t =>
+                let kind = t.pick(13)
+                let cause = if t.bool() { InterruptCause.TimedOut } else { InterruptCause.Canceled }
+                let error = sp_error(cause)
+                let in_block = kind == 5 || t.bool()
+                let probe = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let (total, counted) = sp_count_looks(mut probe, kind, SP_FILTER, cause)
+                if !counted || total == 0 { return false }
+                let at = 1 + t.pick(total)
+                t.show("look", "$kind $cause $at of $total")
+                let one = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                if kind == 4 && !sp_prepare_source(mut one) { return false }
+                if in_block {
+                    let begun = one.ask("BEGIN")
+                    if !begun.ends_with(" | open") { return false }
+                }
+                one.backend.settle_memory()
+                let before = open.memory.taken()
+                let state = std.sync.Shared.new_mutex<SpLooks>(SpLooks {
+                    stops_from: at,
+                    cause,
+                })
+                defer std.sync.Shared.release_mutex<SpLooks>(move state)
+                let answer = sp_talk(mut one, state, sp_messages(kind, SP_FILTER))
+                if in_block {
+                    let rolled = one.ask("ROLLBACK")
+                    if !rolled.ends_with(" | idle") { return false }
+                }
+                one.backend.settle_memory()
+                let state_name = if in_block { "failed" } else { "idle" }
+                let memory_right = open.memory.taken() == before
+                let left_nothing = sp_object_left(mut one, kind, baseline_rows.clone())
+                let other = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let (normal, normal_ok) = sp_normal_answer(mut other, kind)
+                if !normal_ok { return false }
+                let tail = "$error | $state_name"
+                let ends_ok = answer.ends_with(tail)
+                let sent = sp_sent_answer(answer, tail)
+                let starts_ok = normal.starts_with(sent)
+                let before_tag = sp_before_tag(kind, normal)
+                let tag_ok = before_tag.starts_with(sent)
+                t.show("answer", answer)
+                t.show("normal", normal)
+                t.show("ends", "$ends_ok")
+                t.show("starts", "$starts_ok")
+                t.show("sent", "$sent before tag $before_tag")
+                t.show("tag", "$tag_ok")
+                let right_answer = ends_ok && starts_ok && tag_ok
+                let begun = one.ask("BEGIN")
+                if !begun.ends_with(" | open") { return false }
+                let again = one.talk(sp_messages(kind, SP_FILTER))
+                let rolled = one.ask("ROLLBACK")
+                if !rolled.ends_with(" | idle") { return false }
+                sp_cleanup(mut one, kind)
+                right_answer && memory_right && left_nothing && again == normal
+            }
+        }
+    }
+}
+
+test "every statement that binds a query looks for a stop more often when the query has more subqueries" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let open = OpenDatabases.new(wire_facts()?, 16_000_000, StatementSizes {})
+    defer OpenDatabases.release(move open)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        let database = cache.database
+        open.keep("postgres", move cache)
+        provide { std.sys.Fs.Empty, Databases.Live(open) } {
+            let setup = select_client(database)?
+            let said = setup.ask("CREATE TABLE sp_t (a int4, b int4); INSERT INTO sp_t VALUES (1, 10), (2, 20), (3, 30)")
+            std.test.assert_msg(said.ends_with("INSERT 0 3 | idle"), "setup: $said")
+            verify.property(name: "subquery stop looks", seed: 9_302, trials: 80) { mut t =>
+                let kind = sp_drawn_kind(t.pick(10))
+                let few = 1 + t.pick(3)
+                let more = 1 + t.pick(6)
+                let cause = if t.bool() { InterruptCause.TimedOut } else { InterruptCause.Canceled }
+                let few_filter = sp_filter(few)
+                let all_filter = sp_filter(few + more)
+                t.show("statement", "$kind $few and $more")
+                let few_probe = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let (few_looks, few_ok) = sp_count_looks(mut few_probe, kind, few_filter, cause)
+                if !few_ok { return false }
+                let all_probe = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let (all_looks, all_ok) = sp_count_looks(mut all_probe, kind, all_filter, cause)
+                if !all_ok { return false }
+                t.show("looks", "$kind $few_looks to $all_looks")
+                let needed = sp_needed_growth(kind, more)
+                all_looks >= few_looks + needed
+            }
+        }
+    }
+}
+
+test "a query that reads a view looks for a stop more often when the view has more subqueries" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    let open = OpenDatabases.new(wire_facts()?, 16_000_000, StatementSizes {})
+    defer OpenDatabases.release(move open)
+    provide {
+        Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        let database = cache.database
+        open.keep("postgres", move cache)
+        provide { std.sys.Fs.Empty, Databases.Live(open) } {
+            let setup = select_client(database)?
+            let said = setup.ask("CREATE TABLE sp_t (a int4, b int4); INSERT INTO sp_t VALUES (1, 10), (2, 20), (3, 30)")
+            std.test.assert_msg(said.ends_with("INSERT 0 3 | idle"), "setup: $said")
+            verify.property(name: "view subquery stop looks", seed: 9_303, trials: 60) { mut t =>
+                let few = 1 + t.pick(3)
+                let more = 1 + t.pick(6)
+                let cause = if t.bool() { InterruptCause.TimedOut } else { InterruptCause.Canceled }
+                let few_probe = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let maker = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let made = maker.ask("CREATE VIEW $SP_VIEW AS SELECT a FROM sp_t WHERE ${sp_filter(few)}")
+                if made != "CREATE VIEW | idle" { return false }
+                let (few_looks, few_ok) = sp_count_after(
+                    mut few_probe, .None, [.Query("SELECT a FROM $SP_VIEW")], cause,
+                )
+                let dropped = maker.ask("DROP VIEW $SP_VIEW")
+                if !few_ok || dropped != "DROP VIEW | idle" { return false }
+                let all_probe = match (try select_client(database)) {
+                    .Ok(found) => found,
+                    .Err(_) => return false,
+                }
+                let made_all = maker.ask(
+                    "CREATE VIEW $SP_VIEW AS SELECT a FROM sp_t WHERE ${sp_filter(few + more)}"
+                )
+                if made_all != "CREATE VIEW | idle" { return false }
+                let (all_looks, all_ok) = sp_count_after(
+                    mut all_probe, .None, [.Query("SELECT a FROM $SP_VIEW")], cause,
+                )
+                let dropped_all = maker.ask("DROP VIEW $SP_VIEW")
+                if !all_ok || dropped_all != "DROP VIEW | idle" { return false }
+                t.show("view looks", "$few $more $few_looks $all_looks")
+                all_looks >= few_looks + more
+            }
+        }
+    }
+}
+
+test "a foreign key action reports its context when stopped at any look after it begins" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let database = cache.database
+            let setup = select_client(database)?
+            std.test.assert_eq_str("schema", setup.ask("CREATE SCHEMA sp_fk"), "CREATE SCHEMA | idle")
+            std.test.assert_eq_str(
+                "parent", setup.ask("CREATE TABLE sp_fk.parent (a int4 PRIMARY KEY)"), "CREATE TABLE | idle"
+            )
+            std.test.assert_eq_str("parent row", setup.ask("INSERT INTO sp_fk.parent VALUES (1)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str(
+                "child",
+                setup.ask(
+                    "CREATE TABLE sp_fk.child (id int4 PRIMARY KEY, a int4 REFERENCES sp_fk.parent (a) ON DELETE CASCADE)"
+                ),
+                "CREATE TABLE | idle",
+            )
+            std.test.assert_eq_str("child row", setup.ask("INSERT INTO sp_fk.child VALUES (1, 1)"), "INSERT 0 1 | idle")
+            std.test.assert_eq_str(
+                "empty parent",
+                setup.ask("CREATE TABLE sp_fk.parent_empty (a int4 PRIMARY KEY)"),
+                "CREATE TABLE | idle",
+            )
+            std.test.assert_eq_str(
+                "empty parent row", setup.ask("INSERT INTO sp_fk.parent_empty VALUES (1)"), "INSERT 0 1 | idle"
+            )
+            std.test.assert_eq_str(
+                "empty child",
+                setup.ask(
+                    "CREATE TABLE sp_fk.child_empty (id int4 PRIMARY KEY, a int4 REFERENCES sp_fk.parent_empty (a) ON DELETE CASCADE)"
+                ),
+                "CREATE TABLE | idle",
+            )
+            let parent_rows = setup.ask("SELECT a FROM sp_fk.parent ORDER BY a")
+            let child_rows = setup.ask("SELECT id, a FROM sp_fk.child ORDER BY id")
+            let total_probe = select_client(database)?
+            let (total, total_ok) = sp_count_after(
+                mut total_probe, .None, [.Query(SP_PARENT.clone())], .Canceled,
+            )
+            std.test.assert_msg(total_ok, "counting the parent delete")
+            let before_probe = select_client(database)?
+            let (before_action, before_ok) = sp_count_after(
+                mut before_probe, .None, [.Query("DELETE FROM sp_fk.parent_empty")], .Canceled,
+            )
+            std.test.assert_msg(before_ok, "counting the parent delete with no child rows")
+            std.test.assert_msg(total > before_action, "no foreign key action looks: $before_action of $total")
+            for (cause, error) in [(InterruptCause.Canceled, SP_CANCELED), (.TimedOut, SP_TIMED_OUT)] {
+                let expected = "$error context ${sp_fk_context()} | idle"
+                let first = before_action + 1
+                let last = total + 1
+                for at in first..last {
+                    let one = select_client(database)?
+                    let state = std.sync.Shared.new_mutex<SpLooks>(SpLooks { stops_from: at, cause })
+                    let answer = sp_talk(mut one, state, [.Query(SP_PARENT.clone())])
+                    std.sync.Shared.release_mutex<SpLooks>(move state)
+                    std.test.assert_eq_str("action stop $at $cause", answer, expected)
+                    std.test.assert_eq_str(
+                        "parent after $at $cause",
+                        one.ask("SELECT a FROM sp_fk.parent ORDER BY a"),
+                        parent_rows,
+                    )
+                    std.test.assert_eq_str(
+                        "child after $at $cause",
+                        one.ask("SELECT id, a FROM sp_fk.child ORDER BY id"),
+                        child_rows,
+                    )
+                }
+            }
+        }
+    }
+}
+
+test "a schema change that re-plans an open cursor can be canceled, and a savepoint brings it back" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let one = select_client(cache.database)?
+            let other = select_client(cache.database)?
+            at_session(mut one, 1, 71)
+            at_session(mut other, 1, 72)
+            let cursor_query = "SELECT id FROM cur_t WHERE nextval('cur_seq') > 0 ORDER BY id"
+            std.test.assert_eq_str("made", one.ask("CREATE TABLE cur_t (id int4 PRIMARY KEY, a int4)"), "CREATE TABLE | idle")
+            std.test.assert_eq_str("filled", one.ask("INSERT INTO cur_t VALUES (1, 10), (2, 20), (3, 30)"), "INSERT 0 3 | idle")
+            std.test.assert_eq_str("sequence", one.ask("CREATE SEQUENCE cur_seq"), "CREATE SEQUENCE | idle")
+            std.test.assert_eq_str("temp", one.ask("CREATE TEMP TABLE tmp_t (x int4)"), "CREATE TABLE | idle")
+            std.test.assert_eq_str("begin", one.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str("declare", one.ask("DECLARE c CURSOR FOR $cursor_query"), "DECLARE CURSOR | open")
+            std.test.assert_eq_str("first", one.ask("FETCH 1 FROM c"), "(id:23/4 with a table) | [1] | FETCH 1 | open")
+            std.test.assert_eq_str("discard", one.ask("DISCARD TEMP"), "DISCARD TEMP | open")
+            std.test.assert_eq_str("savepoint", one.ask("SAVEPOINT s"), "SAVEPOINT | open")
+            let stopped = provide { InterruptedBy(.Canceled) } {
+                one.ask("ALTER TABLE cur_t ADD COLUMN c int4")
+            }
+            std.test.assert_eq_str("stopped", stopped, "$SP_CANCELED | failed")
+            std.test.assert_eq_str("back", one.ask("ROLLBACK TO s"), "ROLLBACK | open")
+            let rows = one.ask("FETCH ALL FROM c")
+            std.test.assert_eq_str("end", one.ask("ROLLBACK"), "ROLLBACK | idle")
+            std.test.assert_eq_str("begin other", other.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str(
+                "declare other",
+                other.ask("DECLARE c CURSOR FOR SELECT id FROM cur_t ORDER BY id"),
+                "DECLARE CURSOR | open",
+            )
+            std.test.assert_eq_str("first other", other.ask("FETCH 1 FROM c"), "(id:23/4 with a table) | [1] | FETCH 1 | open")
+            std.test.assert_eq_str("same rows", rows, other.ask("FETCH ALL FROM c"))
+            std.test.assert_eq_str("end other", other.ask("ROLLBACK"), "ROLLBACK | idle")
+            std.test.assert_eq_str("temp again", one.ask("CREATE TEMP TABLE tmp_u (x int4)"), "CREATE TABLE | idle")
+            std.test.assert_eq_str("begin again", one.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str("declare again", one.ask("DECLARE c CURSOR FOR $cursor_query"), "DECLARE CURSOR | open")
+            std.test.assert_eq_str("first again", one.ask("FETCH 1 FROM c"), "(id:23/4 with a table) | [1] | FETCH 1 | open")
+            std.test.assert_eq_str("discard again", one.ask("DISCARD TEMP"), "DISCARD TEMP | open")
+            let failed = provide { InterruptedBy(.TimedOut) } {
+                one.ask("ALTER TABLE cur_t ADD COLUMN e int4")
+            }
+            std.test.assert_eq_str("failed", failed, "$SP_TIMED_OUT | failed")
+            std.test.assert_eq_str("rollback", one.ask("ROLLBACK"), "ROLLBACK | idle")
+            std.test.assert_eq_str(
+                "cursor gone",
+                one.ask("FETCH 1 FROM c"),
+                "ERROR 34000 cursor \"c\" does not exist | idle",
+            )
+        }
+    }
+}
+
+test "a Describe after a schema change is stopped while binding again, and the session goes on" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let one = select_client(cache.database)?
+            let other = select_client(cache.database)?
+            std.test.assert_eq_str("made", one.ask("CREATE TABLE des_t (id int4 PRIMARY KEY, a int4)"), "CREATE TABLE | idle")
+            let query = "SELECT id, a FROM des_t WHERE EXISTS (SELECT 1)"
+            std.test.assert_eq_str("parsed", one.talk([parse_as("p", query, []), .Sync]), "parsed | idle")
+            let before = "takes  | (id:23/4 with a table,a:23/4 with a table) | idle"
+            std.test.assert_eq_str("described", one.talk([planned_describe_statement("p"), .Sync]), before)
+            std.test.assert_eq_str(
+                "other parsed",
+                other.talk([parse_as("p", query, []), .Sync]),
+                "parsed | idle",
+            )
+            std.test.assert_eq_str("begin other", other.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str(
+                "changed other", other.ask("ALTER TABLE des_t ADD COLUMN b int4"), "ALTER TABLE | open"
+            )
+            let looks_state = std.sync.Shared.new_mutex<SpLooks>(SpLooks { cause: .Canceled })
+            let while_changed = sp_talk(
+                mut other, looks_state, [planned_describe_statement("p"), .Sync],
+            )
+            let looks = looks_state.with_mutex { mut known => known.seen }
+            std.sync.Shared.release_mutex<SpLooks>(move looks_state)
+            std.test.assert_msg(looks > 0, "the Describe inside the changed block looked $looks times")
+            std.test.assert_eq_str(
+                "described inside the changed block",
+                while_changed,
+                "takes  | (id:23/4 with a table,a:23/4 with a table) | open",
+            )
+            std.test.assert_eq_str("rollback other", other.ask("ROLLBACK"), "ROLLBACK | idle")
+            std.test.assert_eq_str("begin", one.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str(
+                "changed", one.ask("ALTER TABLE des_t ADD COLUMN b int4"), "ALTER TABLE | open"
+            )
+            let stopped = provide { InterruptedBy(.Canceled) } {
+                one.talk([planned_describe_statement("p"), .Sync])
+            }
+            std.test.assert_eq_str("stopped", stopped, "takes  | $SP_CANCELED | failed")
+            std.test.assert_eq_str("rollback", one.ask("ROLLBACK"), "ROLLBACK | idle")
+            std.test.assert_eq_str("goes on", one.ask("SELECT 1"), "(?column?:23/4) | [1] | SELECT 1 | idle")
+            let again = one.talk([planned_describe_statement("p"), .Sync])
+            std.test.assert_eq_str("described again", again, before)
+            std.test.assert_eq_str("described again like other", again, other.talk([planned_describe_statement("p"), .Sync]))
+        }
+    }
+}

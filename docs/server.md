@@ -282,6 +282,8 @@ Those of the two idle limits:
 * They start when the client has taken its whole answer, and stop when its next message is complete. A pipeline without `Sync` is not idle.
 * A failed block counts as idle in a transaction.
 
+A cancel request and the time limits also end a statement while it is bound and planned. Only the parsing of its text runs to its end.
+
 `statement_timeout` and `idle_in_transaction_session_timeout` count only if they are shorter than `transaction_timeout` or if that is 0.
 
 A session that ends this way gives up its transaction, its place and its position in the queue at once. Only its last rows and the error still wait for a slow client, for a limited time.
