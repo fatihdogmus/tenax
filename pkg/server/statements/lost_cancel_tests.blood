@@ -1,0 +1,129 @@
+namespace server
+
+priv const LOST_ROWS: u64 = 3_000
+priv const LOST_COUNT_QUERY: str =
+    "SELECT count(clock_timestamp()) FROM (SELECT g FROM generate_series(1, 3000) AS g ORDER BY -g OFFSET 0) AS s"
+priv const LOST_SUM_QUERY: str =
+    "SELECT sum(g ORDER BY g, clock_timestamp()) FROM (SELECT g FROM generate_series(1, 3000) AS g ORDER BY -g OFFSET 0) AS s"
+priv const LOST_WRITE_QUERY: str =
+    "INSERT INTO lost_rows (g) SELECT g FROM (SELECT g FROM generate_series(1, 3000) AS g ORDER BY -g OFFSET 0) AS s WHERE clock_timestamp() IS NOT NULL"
+
+priv struct LostCalls {
+    calls: u64 = 0
+    stop_at: Option<u64> = .None
+    cause: InterruptCause = .Canceled
+    interrupted: bool = false
+}
+
+priv layer CountedWall(state: std.sync.Shared<std.sync.Mutex<LostCalls>>): std.sys.Clock
+    needs { std.sys.Clock }
+{
+    fn wall() -> std.time.Timestamp {
+        let call = state.with_mutex { mut known =>
+            known.calls += 1
+            known.calls
+        }
+        state.with_mutex { mut known =>
+            if known.stop_at is .Some(at) && call >= at { known.interrupted = true }
+        }
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+priv layer LostInterrupt(state: std.sync.Shared<std.sync.Mutex<LostCalls>>): Interruption {
+    fn cause() -> Option<InterruptCause> {
+        state.with_mutex { mut known =>
+            if known.interrupted { .Some(known.cause) } else { .None }
+        }
+    }
+}
+
+priv fn lost_calls(mut client: Client, state: std.sync.Shared<std.sync.Mutex<LostCalls>>, sql: str) -> (str, u64)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    state.with_mutex { mut known => known = LostCalls {} }
+    let said = provide { CountedWall(state), LostInterrupt(state) } { client.ask(sql) }
+    let calls = state.with_mutex { mut known => known.calls }
+    (said, calls)
+}
+
+priv fn lost_interrupt(
+    mut client: Client,
+    state: std.sync.Shared<std.sync.Mutex<LostCalls>>,
+    sql: str,
+    at: u64,
+    cause: InterruptCause,
+) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    state.with_mutex { mut known => known = LostCalls { stop_at: .Some(at), cause } }
+    provide { CountedWall(state), LostInterrupt(state) } { client.ask(sql) }
+}
+
+test "a cancel at one of the last sorted rows ends a count and an ordered sum" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            let state = std.sync.Shared.new_mutex<LostCalls>(LostCalls {})
+            defer std.sync.Shared.release_mutex(move state)
+            for (name, sql, columns) in [
+                ("count", LOST_COUNT_QUERY, "(count:20/8)"),
+                ("ordered sum", LOST_SUM_QUERY, "(sum:20/8)"),
+            ] {
+                let (whole, calls) = lost_calls(mut client, state, sql)
+                std.test.assert_msg(!whole.contains("ERROR") && whole.ends_with(" | idle"), "$name answers $whole")
+                std.test.assert_msg(calls >= LOST_ROWS, "$name calls the wall $calls times")
+                std.test.assert_msg(
+                    std.u64.saturating_sub(calls, LOST_ROWS) < 100,
+                    "$name calls the wall $calls times for $LOST_ROWS rows",
+                )
+                for (cause, error) in [(InterruptCause.Canceled, CANCELED), (.TimedOut, TIMED_OUT)] {
+                    let said = lost_interrupt(mut client, state, sql, LOST_ROWS, cause)
+                    std.test.assert_eq_str("$name, $cause", said, "$columns | $error | idle")
+                    std.test.assert_msg(!said.contains("SELECT 1"), "$name keeps no command tag: $said")
+                }
+            }
+        }
+    }
+}
+
+test "a cancel at one of the last sorted rows leaves no row of an INSERT" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Directory.Listed, std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?) } {
+            let client = select_client(cache.database)?
+            std.test.assert_eq_str(
+                "table",
+                client.ask("CREATE TABLE lost_rows (g int4)"),
+                "CREATE TABLE | idle",
+            )
+            let state = std.sync.Shared.new_mutex<LostCalls>(LostCalls {})
+            defer std.sync.Shared.release_mutex(move state)
+            let (whole, calls) = lost_calls(mut client, state, LOST_WRITE_QUERY)
+            std.test.assert_eq_str("first run", whole, "INSERT 0 3000 | idle")
+            std.test.assert_msg(calls >= LOST_ROWS, "the write calls the wall $calls times")
+            std.test.assert_msg(
+                std.u64.saturating_sub(calls, LOST_ROWS) < 100,
+                "the write calls the wall $calls times for $LOST_ROWS rows",
+            )
+            std.test.assert_eq_str("clean", client.ask("DELETE FROM lost_rows"), "DELETE 3000 | idle")
+            for (cause, error) in [(InterruptCause.Canceled, CANCELED), (.TimedOut, TIMED_OUT)] {
+                let said = lost_interrupt(mut client, state, LOST_WRITE_QUERY, LOST_ROWS, cause)
+                std.test.assert_eq_str("$cause", said, "$error | idle")
+                std.test.assert_eq_str(
+                    "$cause rows",
+                    client.ask("SELECT count(*) FROM lost_rows"),
+                    "(count:20/8) | [0] | SELECT 1 | idle",
+                )
+            }
+        }
+    }
+}
