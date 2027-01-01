@@ -166,9 +166,9 @@ The command does not ask that every test passes. It fails if a [statement goes b
 with exit code 0 after `SIGTERM`. A run of a few tests is good for a quick look, but it can name statements that fail only because the tests before
 them did not run.
 
-After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>`.
-Any such line fails the run, and `--record` then writes nothing; a finding already seen after an earlier file is not printed again.
-The check runs while the next file runs, and that file starts only once the check has its view of the data. A check that fails for a passing reason is tried again and may then see a later state, so the checker's last line says how many were repeated.
+After every test file, `run --tenax` checks the data of the database with the data checker and prints each new finding as `DAMAGED DATA after <test>: <line>` or `INCOMPLETE DATA CHECK after <test>: <line>`.
+Damage fails the run with exit code 1, an incomplete check with exit code 2, and `--record` writes nothing on either; another failure keeps its own exit code, a finding already seen after an earlier file is not printed again, and every incomplete check is counted.
+The check runs while the next file runs, and that file starts only once the check has its view of the data. A check that fails for a passing reason is tried again and may then see a later state, so the checker's last line gives the counts of data checks, repeats, incomplete checks, tables checked, empty tables and problems.
 
 ### The same tests under other settings
 
