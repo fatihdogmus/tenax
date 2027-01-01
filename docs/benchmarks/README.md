@@ -47,9 +47,11 @@ docker compose build oracle
 2. Build both programs. Build `testkit` without `--dev` here, or the client is slower than what it measures.
 
    ```sh
-   blood build tenax.main -o testkit/out/tenax
+   blood build tenax.main --symbols -o testkit/out/tenax
    blood build testkit.main -o testkit/out/testkit-bench
    ```
+
+   `--symbols` keeps the names of Tenax's functions, which the sections **Functions** and **Memory** of a page show.
 
 3. Stop other work on the machine: builds, tests, other containers. The runner refuses to start if the load of the last minute is above a quarter of the processors, which is 8 of 32. `uptime` shows it.
 4. Run all benchmarks, or one of them with `--only keys`:
@@ -80,6 +82,8 @@ docker compose build oracle
 
 * **Statement phases** shows, for each kind of statement, how long one exchange spends in each phase of the server on average, and the p50, p95 and p99 of the total.
 * **Load** shows how many processors were busy on average while Tenax was measured: the whole machine, the Tenax server, the FoundationDB process and everything else, mostly `pgbench`, with the disk and network rates. Tenax close to the number of processors means the machine is full. FoundationDB close to 1 means the store is the bottleneck, because one `fdbserver` process uses one processor at most. Short statements are measured for a fraction of a second, while Linux counts processor time in steps of 10 ms, so small values are rough.
+* **Functions** shows which functions of the Tenax server used the processor, from samples that `perf` took in a pass of its own after the timed rounds, so it does not change the times. It counts time on the processor and not time spent waiting. "Called from" may skip a function in between when a small one is at the top. It needs `perf` and a `kernel.perf_event_paranoid` of 2 or less; without them, the page says that it was not measured.
+* **Memory** shows what the Tenax server allocates for one run of each statement, and the five functions that ask for the most. It counts everything that is asked for during the statement, also what is given back at once, so it is not the size of the server. It is measured on servers of their own, apart from the timed rounds, so it does not change the times. The names of the functions need `nm`; without it, the page shows functions of the standard library instead of those that called them.
 
 **What these numbers do not show:** All programs share one machine, so there is no network between them, and FoundationDB keeps one copy. A real cluster is slower for a single statement and can serve more clients.
 
