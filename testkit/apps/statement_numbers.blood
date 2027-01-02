@@ -1,0 +1,261 @@
+namespace testkit
+
+pub struct StatementNumbers {
+    tables: Vec<StatementTable>
+}
+
+priv struct StatementTable {
+    name: str
+    columns: Vec<StatementColumn>
+}
+
+priv struct StatementColumn {
+    name: str
+    type_oid: u32
+}
+
+priv struct StatementCandidate {
+    number: i64
+    location: i64
+    column: str
+}
+
+priv struct StatementState {
+    relations: Vec<str>
+    all_catalog: bool
+    has_cte: bool
+    candidates: Vec<StatementCandidate>
+}
+
+pub fn statement_numbers() -> StatementNumbers fails { BadSuite } {
+    let tables: Vec<StatementTable> = []
+    for table in catalog.BOOT_TABLES {
+        let columns = try { table.read_columns()? } catch {
+            types.Damaged { reason } => fail BadSuite { reason: "${table.name}: $reason" },
+        }
+        let kept: Vec<StatementColumn> = []
+        for column in columns {
+            kept.push(StatementColumn { name: column.name.clone(), type_oid: column.type_oid })
+        }
+        tables.push(StatementTable { name: table.name.clone(), columns: kept })
+    }
+    StatementNumbers { tables: tables }
+}
+
+pub fn name_request(numbers: StatementNumbers, names: WireNames, message: WireMessage) -> WireMessage
+    needs { parser_ffi.Libpg }
+{
+    let names_text = names.row_oids && (message.name == "Parse" || message.name == "Query")
+    let fields: Vec<WireField> = []
+    for field in message.fields {
+        let value = if names_text && field.name == "query" {
+            statement_name_text(numbers, names, field.value)
+        } else {
+            field.value.clone()
+        }
+        fields.push(WireField { name: field.name.clone(), value })
+    }
+    WireMessage { name: message.name.clone(), fields }
+}
+
+priv fn statement_name_text(numbers: StatementNumbers, names: WireNames, value: WireValue) -> WireValue
+    needs { parser_ffi.Libpg }
+{
+    let .Bytes(bytes) = value else { return value.clone() }
+    if names.objects.len() == 0 { return value.clone() }
+    if !statement_may_have_number(bytes.view_of()) { return value.clone() }
+    let sql = std.text.from_utf8_slice(bytes) ?? return value.clone()
+    let tree = try { parse_tree(sql)? } catch { parser_ffi.Error { .. } => return value.clone() }
+    let state = StatementState { relations: [], all_catalog: true, has_cte: false, candidates: [] }
+    statement_walk(mut state, numbers, tree.root())
+    if !state.all_catalog || state.has_cte || state.relations.len() == 0 { return value.clone() }
+    let relations = state.relations.clone()
+    let places: Vec<(u64, u64, str)> = []
+    for candidate in state.candidates {
+        let .Some(alias) = object_name_for(names, candidate.number) else { continue }
+        if !statement_column_is_oid(numbers, relations, candidate.column) { continue }
+        if candidate.location < 0 { continue }
+        let digits = std.bytes.of_str("${candidate.number}")
+        let start = candidate.location.to_u64()
+        let end = start + digits.len()
+        if end > bytes.len() || !std.bytes.eq(bytes.view_of()[start..end], digits.view_of()) { continue }
+        if start > 0 && (bytes[start - 1] == '+' || bytes[start - 1] == '-') { continue }
+        if end < bytes.len() && !statement_number_ends(bytes[end]) { continue }
+        places.push((start, end, alias))
+    }
+    if places.is_empty() { return value.clone() }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let pieces: Vec<WireValue> = []
+    let last: u64 = 0
+    let previous: i64 = -1
+    for place in places {
+        if place.0.to_i64() == previous { continue }
+        previous = place.0.to_i64()
+        if place.0 > last { pieces.push(.Bytes(bytes.slice(last, place.0))) }
+        pieces.push(.Name(place.2.clone()))
+        last = place.1
+    }
+    if last < bytes.len() { pieces.push(.Bytes(bytes.slice(last, bytes.len()))) }
+    .List(pieces)
+}
+
+priv fn statement_may_have_number(bytes: [u8]) -> bool {
+    let run: u64 = 0
+    for at in 0..bytes.len() {
+        if std.text.is_ascii_digit(bytes[at]) {
+            run += 1
+            if run >= 5 { return true }
+        } else {
+            run = 0
+        }
+    }
+    false
+}
+
+priv fn statement_number_ends(byte: u8) -> bool {
+    !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) && byte != '_' && byte != '.'
+}
+
+priv fn statement_walk(mut state: StatementState, numbers: StatementNumbers, node: std.json.DocNode) {
+    if node.is_object() {
+        if node.get("relname") is .Some(_) {
+            statement_range_var(mut state, numbers, node)
+        }
+        if node.get("ctename") is .Some(_) {
+            state.has_cte = true
+        }
+        match tagged(node) {
+            .Some((kind, body)) => match kind {
+                "A_Expr" => statement_a_expr(mut state, body),
+                "RangeSubselect" | "RangeFunction" | "RangeTableFunc" | "JsonTable" => state.all_catalog = false,
+                _ => {},
+            },
+            .None => {},
+        }
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            statement_walk(mut state, numbers, field.value)
+        }
+    } else if node.is_array() {
+        for at in 0..node.len() {
+            if node.at(at) is .Some(item) {
+                statement_walk(mut state, numbers, item)
+            }
+        }
+    }
+}
+
+priv fn statement_range_var(mut state: StatementState, numbers: StatementNumbers, node: std.json.DocNode) {
+    let .Some(rel) = node.get("relname") else { return }
+    let .Some(relname) = rel.as_str() else { return }
+    let schema_ok = match node.get("schemaname") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text == "pg_catalog",
+            .None => false,
+        },
+        .None => true,
+    }
+    if !schema_ok || !statement_table_known(numbers, relname) {
+        state.all_catalog = false
+    }
+    state.relations.push(relname.clone())
+}
+
+priv fn statement_table_known(numbers: StatementNumbers, name: str) -> bool {
+    for table in numbers.tables {
+        if table.name == name { return true }
+    }
+    false
+}
+
+priv fn statement_a_expr(mut state: StatementState, body: std.json.DocNode) {
+    let kind = match body.get("kind") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+    if kind == "AEXPR_OP" {
+        let .Some(operator) = statement_operator(body) else { return }
+        if operator != "=" && operator != "<>" { return }
+        let .Some(left) = body.get("lexpr") else { return }
+        let .Some(right) = body.get("rexpr") else { return }
+        statement_add_op_candidate(mut state, left, right)
+        statement_add_op_candidate(mut state, right, left)
+    } else if kind == "AEXPR_IN" {
+        let .Some(left) = body.get("lexpr") else { return }
+        let .Some(right) = body.get("rexpr") else { return }
+        statement_add_in_candidates(mut state, left, right)
+    }
+}
+
+priv fn statement_operator(body: std.json.DocNode) -> Option<str> {
+    let .Some(names) = body.get("name") else { return .None }
+    if names.len() == 0 { return .None }
+    let .Some(last) = names.at(names.len() - 1) else { return .None }
+    let .Some((kind, node)) = tagged(last) else { return .None }
+    if kind != "String" { return .None }
+    let .Some(value) = node.get("sval") else { return .None }
+    value.as_str()
+}
+
+priv fn statement_column_ref(node: std.json.DocNode) -> Option<str> {
+    let .Some((kind, body)) = tagged(node) else { return .None }
+    if kind != "ColumnRef" { return .None }
+    let .Some(fields) = body.get("fields") else { return .None }
+    if fields.len() == 0 { return .None }
+    let last: Option<str> = .None
+    for at in 0..fields.len() {
+        let .Some(item) = fields.at(at) else { return .None }
+        let .Some((item_kind, item_body)) = tagged(item) else { return .None }
+        if item_kind != "String" { return .None }
+        let .Some(value) = item_body.get("sval") else { return .None }
+        let .Some(text) = value.as_str() else { return .None }
+        last = .Some(text.clone())
+    }
+    last
+}
+
+priv fn statement_integer_const(node: std.json.DocNode) -> Option<(i64, i64)> {
+    let .Some((kind, body)) = tagged(node) else { return .None }
+    if kind != "A_Const" { return .None }
+    let .Some(ival) = body.get("ival") else { return .None }
+    let number = if ival.get("ival") is .Some(value) { value.as_i64() ?? 0 } else { 0 }
+    let location = if body.get("location") is .Some(value) { value.as_i64() ?? 0 } else { 0 }
+    .Some((number, location))
+}
+
+priv fn statement_add_op_candidate(mut state: StatementState, constant: std.json.DocNode, other: std.json.DocNode) {
+    let .Some((number, location)) = statement_integer_const(constant) else { return }
+    let .Some(column) = statement_column_ref(other) else { return }
+    state.candidates.push(StatementCandidate { number: number, location: location, column: column })
+}
+
+priv fn statement_add_in_candidates(mut state: StatementState, left: std.json.DocNode, right: std.json.DocNode) {
+    let .Some(column) = statement_column_ref(left) else { return }
+    let .Some((kind, body)) = tagged(right) else { return }
+    if kind != "List" { return }
+    let .Some(items) = body.get("items") else { return }
+    for at in 0..items.len() {
+        let .Some(item) = items.at(at) else { continue }
+        let .Some((number, location)) = statement_integer_const(item) else { continue }
+        state.candidates.push(StatementCandidate { number: number, location: location, column: column.clone() })
+    }
+}
+
+priv fn statement_column_is_oid(numbers: StatementNumbers, relations: Vec<str>, column: str) -> bool {
+    let found = false
+    let other = false
+    for relation in relations {
+        for table in numbers.tables {
+            if table.name != relation { continue }
+            for entry in table.columns {
+                if entry.name != column { continue }
+                if entry.type_oid == 26 {
+                    found = true
+                } else {
+                    other = true
+                }
+            }
+        }
+    }
+    found && !other
+}
