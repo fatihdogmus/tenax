@@ -111,6 +111,7 @@ The number of tasks is fixed when the server starts. It never grows with the num
 | **Watching task** | 1 | Owns every socket, connection, queue and counter. Accepts, reads, sends what a statement task could not send, logs clients in, decides who may run, keeps all deadlines. It never waits for a client, never parses SQL and never runs a statement. |
 | **Statement task** | `tenax.max_running_statements` + 4 | Takes one connection, runs its work, sends the answer, and gives the connection back. The 4 extra tasks exist so that a `COMMIT` or `ROLLBACK` always finds a free one. The task that became free last gets the next work, because its memory is still in the processor's caches. |
 | **Log task** | 1 | Writes log lines to standard error. |
+| **Memory task** | 1 | Gives free memory back to the operating system ([when](#the-memory-of-statements)). |
 | **Number task** | 1 | Takes, keeps and gives up the [server number](#the-server-number), and reads this server's [mailbox](#cancel-requests). |
 | **Passing-on task** | 1 | Writes cancel requests for other servers into their mailboxes. |
 | **Housekeeping task** | 1 | Removes dead servers, and once a minute the old [markers](transactions.md#unknown-commits). When a server has gone, it also removes what is left of its [advisory locks](transactions.md#advisory-locks), page by page and at a random moment within the next minute. |
@@ -308,6 +309,7 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
 * **`COMMIT`, `ROLLBACK`, `ROLLBACK TO` and `RELEASE` never need memory,** so a client can always give back what its transaction holds.
 * **Everything is given back** when the statement, the portal, the transaction or the session ends, however it ends.
 * **Not counted:** answers that wait for their client (`tenax.send_memory`), messages that arrive (`tenax.receive_memory`), the values of settings, also those that a savepoint can bring back, and the catalog.
+* **The server gives free memory back to the operating system.** Its memory task remembers the lowest level the process has ever held, and gives memory back when the process holds 256 MiB more than that. After a call it waits ten times as long as the call took, and at least a second. While calls give back less than 64 MiB, the least wait doubles each time, up to 10 seconds. The process may therefore hold up to 256 MiB more than it uses for a moment.
 * **A large operator makes other clients wait.** The longest waits of another client's `SELECT 1`, measured on a busy machine with 32 threads:
   * a sort that holds about 1 GB: 36 to 48 ms at its end. It frees its rows in pieces of 1 MiB, each when its last row is handed on.
   * a hash join whose inner side has 1,500,000 rows of 200 bytes: up to 72 ms at its start and 56 to 74 ms at its end, where it frees its table in one piece.
