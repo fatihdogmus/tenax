@@ -881,8 +881,9 @@ but a number that already stands for another object never passes. If the replaye
 statement counts as failed. Only these names and the order of consecutive `DataRow`s are ignored. The order is ignored
 for a statement without row order: a `SELECT` without `ORDER BY` or `INTO`, or an `INSERT`, `UPDATE`, `DELETE` or
 `MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`). Rows that differ only in the order among
-equal `ORDER BY` keys pass if every key is a plain column of the result; with a `LIMIT`, the rows that differ must have
-the key of the last row.
+equal `ORDER BY` keys pass if every key is a plain column of the result. Both sides must have the same rows: if a `LIMIT`
+cuts between equal keys and the servers return different ones, the execution counts as failed, because nothing in the
+recording can tell that from a wrong value.
 Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
 execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
 it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
