@@ -48,7 +48,7 @@ Not exercised:
 One of the driver's queries also uses a window function: `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
 Every call of `DatabaseMetaData.getColumns` sends it.
 
-**Decided** ([a small part of arrays](../choices.md#a-small-part-of-arrays)). These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3:
+**Decided** ([a small part of arrays](../choices.md#a-small-part-of-arrays)). These are in Milestone 5, and the rest of arrays and window functions stays in Phase 3, except comparing arrays, in [Milestone 5.6](../plan/milestone-5.6.md):
 
 - array values of the Phase 1 types as constants, parameters and results, in text and binary form;
 - `= ANY (array)` and `<> ALL (array)`, with an index used for `= ANY`;
@@ -56,7 +56,7 @@ Every call of `DatabaseMetaData.getColumns` sends it.
   `_pg_expandarray`;
 - `row_number()` with `PARTITION BY` and `ORDER BY`.
 
-Array columns in users' tables, changing single elements, slices and the other array functions stay in Phase 3.
+Array columns in users' tables, changing single elements, slices and the array functions other than comparison stay in Phase 3.
 Dropping Keycloak from Milestone 7 instead would not have helped: JDBC metadata and `\d` would still fail.
 
 ## 2. SKIP LOCKED
