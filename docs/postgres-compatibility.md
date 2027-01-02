@@ -118,6 +118,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 
 Not supported yet, and refused with `0A000`:
 
+* Tables of users for a role that is no superuser. Such a role can create at most temporary objects (otherwise `42501`), so an application has to log in as a superuser until privileges exist ([Milestone 13.1](plan/milestone-13.1.md)). `GRANT` and `REVOKE` on a schema are checked and kept but change nothing for anybody, and on other objects they are refused.
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
 * `pg_sleep` in a `VALUES` with more than one row.
