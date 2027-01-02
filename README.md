@@ -99,7 +99,7 @@ Tenax follows PostgreSQL 18. What it does not support should fail with a clear e
 
 | When | What |
 |---|---|
-| **Phase 1** | Real applications without changes, such as [Gitea and Keycloak](docs/plan/milestone-7.1.md), and a [Helm chart and Docker Compose](docs/plan/milestone-7.4.md) to install Tenax |
+| **Phase 1** | Real applications without changes, such as [Gitea and Keycloak](docs/plan/milestone-7.1.md), an [`EXPLAIN` that says why a query is slow](docs/plan/milestone-5.6.md), and a [Helm chart and Docker Compose](docs/plan/milestone-7.4.md) to install Tenax |
 | **Phase 2** | [Indexes and constraints on large tables](docs/plan/milestone-8.md) without downtime, and [spreading out write hotspots](docs/plan/milestone-9.md) |
 | **Phase 3: types** | [Array columns, enums, domains, composite types, ranges, `inet`](docs/plan/milestone-11.1.md); [JSON operators and functions](docs/plan/milestone-11.2.md); [full-text search and GIN indexes](docs/plan/milestone-11.3.md); [ICU collations](docs/plan/milestone-11.4.md); [`bit`, `money`, `xml`, geometric types](docs/plan/milestone-13.2.md) |
 | **Phase 3: SQL** | [Calling your own functions, procedures, `PL/pgSQL`](docs/plan/milestone-12.1.md); [triggers, rules, materialized views, writing through views, generated columns, `MERGE`](docs/plan/milestone-12.2.md); [all window functions, `GROUPING SETS`](docs/plan/milestone-12.3.md); [partitioning](docs/plan/milestone-12.4.md) |
@@ -117,7 +117,7 @@ Tenax follows PostgreSQL 18. What it does not support should fail with a clear e
 | **Page counts and visibility maps of `VACUUM`** | The command is accepted, and there is nothing for it to clean up |
 | **Two-phase commit** (`PREPARE TRANSACTION`) | Transaction managers that need it, such as XA, will not work. One ordinary transaction covers the whole cluster |
 | **Hash indexes** | Use a B-tree index, which also finds equal values |
-| **PostgreSQL's text of `EXPLAIN` plans** | Tenax plans queries in its own way. `EXPLAIN` itself is refused today |
+| **PostgreSQL's text of `EXPLAIN` plans** | Tenax plans queries in its own way, so it gets [an `EXPLAIN` of its own](docs/plan/milestone-5.6.md). Until then the statement is refused |
 
 ## Built to be broken
 
