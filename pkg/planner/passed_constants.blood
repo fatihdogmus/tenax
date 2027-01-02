@@ -1,0 +1,135 @@
+namespace planner
+
+priv struct PassedConstant {
+    side: plan.Expression
+    column: u32
+    value: plan.Expression
+    kind: JoinKeyKind
+    collation: u32
+}
+
+priv fn keeps_equality(from: u32, to: u32) -> bool {
+    (from == 1043 && to == 25) || ([21, 23, 20].contains(from) && [21, 23, 20].contains(to))
+}
+
+priv fn passed_column(side: plan.Expression) -> Option<u32> {
+    match side {
+        .Column { number, .. } => Option.Some(number),
+        .Relabel { operand, type, .. } if keeps_equality(operand.result_type().oid, type.oid) => passed_column(operand),
+        .Call(call) => {
+            let is_cast = call.written is .ExplicitCast || call.written is .ImplicitCast
+            if !is_cast || call.arguments.len() != 1 { return Option.None }
+            if !keeps_equality(call.arguments[0].result_type().oid, call.type.oid) { return Option.None }
+            passed_column(call.arguments[0])
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn equality_kind(call: plan.Call) -> Option<JoinKeyKind> {
+    if call.arguments.len() != 2 || call.collation_indeterminate { return Option.None }
+    if !is_equality_operator(call.function.oid) { return Option.None }
+    let .Some(left) = join_key_kind(call.arguments[0].result_type()) else { return Option.None }
+    let .Some(right) = join_key_kind(call.arguments[1].result_type()) else { return Option.None }
+    if left == right { Option.Some(left) } else { Option.None }
+}
+
+priv fn is_passed_value(value: plan.Expression) -> bool {
+    match value {
+        .Constant { stored, .. } => stored is .Some(_),
+        .Parameter { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn passed_constant(part: plan.Expression) -> Option<PassedConstant> {
+    let .Call(call) = part else { return Option.None }
+    let .Some(kind) = equality_kind(call) else { return Option.None }
+    let value_at: u64 = if is_passed_value(call.arguments[1]) { 1 } else { 0 }
+    let value = call.arguments[value_at].clone()
+    let side = call.arguments[1 - value_at].clone()
+    if !is_passed_value(value) || value.result_type().oid != side.result_type().oid { return Option.None }
+    let .Some(column) = passed_column(side) else { return Option.None }
+    Option.Some(PassedConstant { side, column, value, kind, collation: call.collation })
+}
+
+priv fn with_passed_value(side: plan.Expression, constant: PassedConstant) -> Option<plan.Expression> {
+    let .Some(column) = passed_column(side) else { return Option.None }
+    if column != constant.column { return Option.None }
+    if side.is_same_value(constant.side) { return Option.Some(constant.value.clone()) }
+    if !(constant.side is .Column { .. }) { return Option.None }
+    Option.Some(with_constants(side, [plan.Computed { number: column, value: constant.value.clone() }]))
+}
+
+priv fn derived_equality(part: plan.Expression, constant: PassedConstant) -> Option<plan.Expression> {
+    let .Call(call) = part else { return Option.None }
+    let .Some(kind) = equality_kind(call) else { return Option.None }
+    if kind != constant.kind || call.collation != constant.collation { return Option.None }
+    for at in 0..2 {
+        let .Some(other) = passed_column(call.arguments[1 - at]) else { continue }
+        if other == constant.column { continue }
+        let .Some(value) = with_passed_value(call.arguments[at], constant) else { continue }
+        let made = call.clone()
+        made.arguments[at] = value
+        return Option.Some(plan.Expression.Call(made))
+    }
+    Option.None
+}
+
+priv fn is_on_kept_side(source: plan.Source, number: u32) -> bool {
+    let .Join(join) = source else { return source_contains_number(source, number) }
+    match join.kind {
+        .Inner => is_on_kept_side(join.left, number) || is_on_kept_side(join.right, number),
+        .Left | .Semi | .Anti => is_on_kept_side(join.left, number),
+        .Full => false,
+    }
+}
+
+priv fn add_inner_join_parts(source: plan.Source, mut parts: Vec<plan.Expression>) {
+    let .Join(join) = source else { return }
+    if join.kind is .Inner && join.condition is .Some(condition) { parts.append_move(top_parts(condition)) }
+    add_inner_join_parts(join.left, mut parts)
+    add_inner_join_parts(join.right, mut parts)
+}
+
+priv fn pass_into_right_sides(
+    source: plan.Source, constants: Vec<PassedConstant>, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+    mut found: Vec<EnteringParts>,
+) {
+    let .Join(join) = source else { return }
+    pass_into_right_sides(join.left, constants, subqueries, sides, mut found)
+    pass_into_right_sides(join.right, constants, subqueries, sides, mut found)
+    if join.kind is .Inner || join.kind is .Full || !has_enterable_source(join.right) { return }
+    let .Some(condition) = join.condition else { return }
+    for part in top_parts(condition) {
+        for constant in constants {
+            let .Some(derived) = derived_equality(part, constant) else { continue }
+            if !can_push_part(derived, subqueries) || is_wrapped_within(derived, join, sides) { continue }
+            let .Some(numbers) = leaf_in_source(derived, join.right, subqueries) else { continue }
+            collect_pushed(mut found, move numbers, move derived)
+            break
+        }
+    }
+}
+
+priv fn add_passed_constants(query: plan.Query, sides: Vec<plan.WrappedSide>, mut found: Vec<EnteringParts>) {
+    let parts: Vec<plan.Expression> = []
+    if query.filter is .Some(condition) { parts.append_move(top_parts(condition)) }
+    for source in query.sources { add_inner_join_parts(source, mut parts) }
+    let constants: Vec<PassedConstant> = []
+    for part in parts {
+        let .Some(constant) = passed_constant(part) else { continue }
+        if query.sources.any({ source => is_on_kept_side(source, constant.column) }) { constants.push(constant) }
+    }
+    if constants.is_empty() { return }
+    for part in parts {
+        for constant in constants {
+            let .Some(derived) = derived_equality(part, constant) else { continue }
+            if !can_push_part(derived, query.subqueries) { continue }
+            let .Some(numbers) = entering_sources(derived, query.sources, query.subqueries, sides) else { continue }
+            collect_pushed(mut found, move numbers, move derived)
+            break
+        }
+    }
+    for source in query.sources { pass_into_right_sides(source, constants, query.subqueries, sides, mut found) }
+}
