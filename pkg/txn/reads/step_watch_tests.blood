@@ -1,0 +1,599 @@
+namespace txn
+
+@derive(Copy, Eq, Show)
+priv struct SwCount {
+    requests: u64 = 0
+    bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct SwTag {
+    tag: u64
+    span: u64
+}
+
+priv struct SwCountState {
+    spans: Vec<storage.Span>
+    counts: Vec<SwCount>
+    tags: Vec<SwTag> = []
+}
+
+priv fn sw_count_state(move spans: Vec<storage.Span>) -> SwCountState {
+    let counts = Vec.filled(spans.len(), SwCount {})
+    SwCountState { spans, counts }
+}
+
+priv fn sw_counts_of(state: std.sync.Shared<std.sync.Mutex<SwCountState>>) -> Vec<SwCount> {
+    state.with_mutex { mut held => held.counts.clone() }
+}
+
+priv fn sw_note_tag(mut state: SwCountState, tag: u64, span: storage.Span) {
+    if state.tags.any({ one => one.tag == tag }) { return }
+    let .Some(at) = state.spans.find_index({ one => one == span }) else { return }
+    state.tags.push(SwTag { tag, span: at })
+}
+
+priv fn sw_note_request(mut state: SwCountState, tag: u64) {
+    let .Some(place) = state.tags.find_index({ one => one.tag == tag }) else { return }
+    let span = state.tags[place].span
+    state.counts[span].requests += 1
+}
+
+priv fn sw_answer_bytes(found: storage.Found) -> u64 {
+    match found {
+        .Value(value) => if value is .Some(bytes) { bytes.len() } else { 0 },
+        .Rows { rows, .. } => rows.bytes.len(),
+        .Size(_) | .Failed(_) => 0,
+    }
+}
+
+priv fn sw_note_answer(mut state: SwCountState, answer: Option<storage.Answer>) {
+    if answer is .Some(given) {
+        let tag = given.tag
+        let bytes = sw_answer_bytes(given.found)
+        let .Some(place) = state.tags.find_index({ one => one.tag == tag }) else { return }
+        let span = state.tags[place].span
+        state.counts[span].bytes += bytes
+    }
+}
+
+priv layer SwCounting(state: std.sync.Shared<std.sync.Mutex<SwCountState>>): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        let tx = storage.KvStore.begin(options)?
+        for one in options.early {
+            state.with_mutex { mut held =>
+                if one.read is .Range { span, .. } {
+                    sw_note_tag(mut held, one.tag, span)
+                    sw_note_request(mut held, one.tag)
+                }
+            }
+        }
+        move tx
+    }
+    fn start_read(tx: storage.Transaction, tag: u64, read: storage.Read) {
+        state.with_mutex { mut held =>
+            if read is .Range { span, .. } { sw_note_tag(mut held, tag, span) }
+            sw_note_request(mut held, tag)
+        }
+        storage.KvStore.start_read(tx, tag, read)
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        state.with_mutex { mut held => sw_note_answer(mut held, answer) }
+        answer
+    }
+    fn take_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.take_answer(tx)
+        state.with_mutex { mut held => sw_note_answer(mut held, answer) }
+        answer
+    }
+    ..
+}
+
+priv struct SwOrderState {
+    early: Vec<u64>
+    held: Vec<storage.Answer> = []
+}
+
+priv layer SwEarlyFirst(state: std.sync.Shared<std.sync.Mutex<SwOrderState>>): storage.KvStore
+    needs { storage.KvStore }
+{
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        for one in options.early {
+            state.with_mutex { mut held => held.early.push(one.tag) }
+        }
+        storage.KvStore.begin(options)?
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let kept = state.with_mutex { mut held => held.held.try_remove(0) }
+        match move kept {
+            .Some(given) => return .Some(move given),
+            .None => (),
+        }
+        let wants_early = state.with_mutex { mut held => !held.early.is_empty() }
+        if !wants_early { return storage.KvStore.wait_answer(tx) }
+        loop {
+            let next = storage.KvStore.wait_answer(tx)
+            let .Some(answer) = next else {
+                return state.with_mutex { mut held => held.held.try_remove(0) }
+            }
+            let tag = answer.tag
+            let is_early = state.with_mutex { mut held =>
+                let found = held.early.find_index({ one => one == tag })
+                if found is .Some(place) {
+                    let _ = held.early.try_remove(place)
+                    true
+                } else {
+                    false
+                }
+            }
+            if is_early { return .Some(move answer) }
+            let _ = state.with_mutex { mut held => held.held.push(move answer) }
+        }
+    }
+    ..
+}
+
+priv struct SwClockState {
+    jumps: Vec<u64>
+    now: u64 = 0
+    first: u64 = 0
+    has_first: bool = false
+    looks: u64 = 0
+}
+
+priv layer SwDrawClock(state: std.sync.Shared<std.sync.Mutex<SwClockState>>): std.sys.Clock
+    needs { std.sys.Clock }
+{
+    fn now() -> u64 {
+        state.with_mutex { mut held =>
+            let jump: u64 = if held.jumps.is_empty() { 0 } else { held.jumps.try_remove(0) ?? 0 }
+            held.now += jump
+            held.looks += 1
+            if !held.has_first {
+                held.first = held.now
+                held.has_first = true
+            }
+            held.now
+        }
+    }
+    ..
+}
+
+priv fn sw_key_span(from: u64, to: u64) -> storage.Span {
+    let begin = LIVE_KEYS[from]
+    let end: str = if to < 8 { LIVE_KEYS[to] } else { "i" }
+    live_span(begin, end)
+}
+
+priv struct SwScanCase {
+    spans: Vec<storage.Span>
+    page_bytes: u32
+    most: Vec<u64>
+    order: Vec<u64>
+}
+
+priv fn sw_run_scans(c: SwScanCase) -> Vec<types.StepWork>
+    needs { storage.KvStore, std.sys.Clock }
+    fails { Error, storage.KvError, storage.CommitError }
+{
+    for key in LIVE_KEYS { live_put(key, "1")? }
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let txn = ActiveTxn.begin(renewals, Settings { page_bytes: c.page_bytes })
+    errdefer ActiveTxn.roll_back(move txn)
+    txn.watch_steps([])
+    let scans: Vec<u64> = []
+    for at in 0..c.spans.len() {
+        let frame = txn.enter_step((at + 1).to_u32())
+        scans.push(txn.start_scan(c.spans[at], false, .Latest)?)
+        txn.leave_step(frame, 0, 0)
+    }
+    let over: Vec<bool> = Vec.filled(scans.len(), false)
+    for pos in 0..c.order.len() {
+        let at = c.order[pos]
+        if at < scans.len() && !over[at] {
+            let portion = txn.next_rows(scans[at], c.most[at])?
+            over[at] = portion.is_over
+            if over.all({ one => one }) { break }
+        }
+    }
+    for at in 0..scans.len() {
+        while !over[at] {
+            let portion = txn.next_rows(scans[at], c.most[at])?
+            over[at] = portion.is_over
+        }
+    }
+    let steps = txn.end_watching()
+    txn.roll_back()
+    steps
+}
+
+priv fn sw_draw_scan_case(mut t: std.Tape) -> SwScanCase {
+    let count = 2 + t.pick(3)
+    let spans: Vec<storage.Span> = []
+    for at in 0..count {
+        let base = at * 2
+        let from = base + t.pick(2)
+        let width = if from == base { 1 + t.pick(2) } else { 1 }
+        spans.push(sw_key_span(from, from + width))
+    }
+    let page_bytes: u32 = match t.pick(4) {
+        0 => 1,
+        1 => 12,
+        2 => 60,
+        _ => 80_000,
+    }
+    let most: Vec<u64> = []
+    for _ in 0..count { most.push(1 + t.pick(4)) }
+    let order: Vec<u64> = []
+    for _ in 0..128 { order.push(t.pick(count)) }
+    SwScanCase { spans, page_bytes, most, order }
+}
+
+test "requests and bytes of interleaved scans belong to their own steps" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let spans: Vec<storage.Span> = [live_span("a", "c"), live_span("e", "i")]
+    let order: Vec<u64> = []
+    for _ in 0..32 {
+        order.push(0)
+        order.push(1)
+    }
+    let most: Vec<u64> = [1, 1]
+    let case = SwScanCase { spans: spans.clone(), page_bytes: 1, most, order }
+    let counts_state = std.sync.Shared.new_mutex<SwCountState>(sw_count_state(spans))
+    defer std.sync.Shared.release_mutex(move counts_state)
+    let steps = provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), SwCounting(counts_state) } {
+        sw_run_scans(case)?
+    }
+    let counts = sw_counts_of(counts_state)
+    std.test.assert_eq("steps", steps.len(), 2)
+    std.test.assert_eq("first requests", steps[0].requests, counts[0].requests)
+    std.test.assert_eq("first bytes", steps[0].read_bytes, counts[0].bytes)
+    std.test.assert_eq("second requests", steps[1].requests, counts[1].requests)
+    std.test.assert_eq("second bytes", steps[1].read_bytes, counts[1].bytes)
+    assert steps[0].requests > 0 && steps[0].read_bytes > 0
+    assert steps[1].requests > 0 && steps[1].read_bytes > 0
+}
+
+test "drawn scans attribute every request and byte to its step" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(name: "step watch scans", seed: 731, trials: 300) { mut t =>
+            let c = sw_draw_scan_case(mut t)
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let counts_state = std.sync.Shared.new_mutex<SwCountState>(sw_count_state(c.spans.clone()))
+            defer std.sync.Shared.release_mutex(move counts_state)
+            let steps = provide { std.sys.Clock.Test, storage.SimKvStore(world, 0), SwCounting(counts_state) } {
+                try {
+                    sw_run_scans(c)?
+                } catch { _ => [] }
+            }
+            let counts = sw_counts_of(counts_state)
+            let is_right = steps.len() == c.spans.len()
+            let own_requests: u64 = 0
+            let own_bytes: u64 = 0
+            let seen_requests: u64 = 0
+            let seen_bytes: u64 = 0
+            for at in 0..c.spans.len() {
+                seen_requests += counts[at].requests
+                seen_bytes += counts[at].bytes
+                if at >= steps.len() {
+                    is_right = false
+                    continue
+                }
+                if steps[at].requests != counts[at].requests || steps[at].read_bytes != counts[at].bytes {
+                    t.show("step $at", "${steps[at].requests}/${steps[at].read_bytes} != ${counts[at].requests}/${counts[at].bytes}")
+                    is_right = false
+                }
+                if steps[at].requests == 0 || steps[at].read_bytes == 0 { is_right = false }
+                own_requests += steps[at].requests
+                own_bytes += steps[at].read_bytes
+            }
+            if own_requests != seen_requests || own_bytes != seen_bytes {
+                t.show("totals", "$own_requests/$own_bytes != $seen_requests/$seen_bytes")
+                is_right = false
+            }
+            is_right
+        }
+    }
+}
+
+test "an expected scan belongs to the step that takes it" {
+    for before in [true, false] {
+        let world = live_world([])
+        defer std.sync.Shared.release_mutex(move world)
+        let spans: Vec<storage.Span> = [live_span("a", "c")]
+        let counts_state = std.sync.Shared.new_mutex<SwCountState>(sw_count_state(spans))
+        defer std.sync.Shared.release_mutex(move counts_state)
+        let order_state = std.sync.Shared.new_mutex<SwOrderState>(SwOrderState { early: [] })
+        defer std.sync.Shared.release_mutex(move order_state)
+        let steps = provide {
+            std.sys.Clock.Test, storage.SimKvStore(world, 0), SwCounting(counts_state), SwEarlyFirst(order_state),
+        } {
+            for key in LIVE_KEYS { live_put(key, "1")? }
+            live_put("z", "x")?
+            let renewals = Renewals.new()
+            defer Renewals.release(move renewals)
+            let txn = ActiveTxn.begin(renewals, Settings {})
+            errdefer ActiveTxn.roll_back(move txn)
+            txn.watch_steps([])
+            let expecting = QueueReader.new(ReadQueue { bytes: 1_000_000 })
+            assert txn.expect_scan(mut expecting, live_span("a", "c"), false)
+            let first = txn.enter_step(1)
+            let other = txn.start_get("z", .Latest)?
+            if before {
+                let found = txn.take_value(other)?
+                assert found is .Some(_)
+                let at = txn.reads.find_index({ read => read.is_expected }) ?? 0
+                assert at < txn.reads.len() && txn.reads[at].is_expected && txn.reads[at].stage is .Arrived
+            }
+            txn.leave_step(first, 0, 0)
+            let second = txn.enter_step(2)
+            let scan = txn.start_scan(live_span("a", "c"), false, .Latest)?
+            if !before {
+                let at = txn.reads.find_index({ read => read.tag == scan }) ?? 0
+                assert at < txn.reads.len() && !txn.reads[at].is_expected && txn.reads[at].stage is .Asked
+            }
+            let shown: Vec<str> = []
+            let over = false
+            let rounds: u64 = 0
+            while !over && rounds < 16 {
+                let portion = txn.next_rows(scan, 10)?
+                for at in 0..portion.rows.len() { shown.push(live_text(portion.rows.key(at))) }
+                over = portion.is_over
+                rounds += 1
+            }
+            assert over
+            std.test.assert_eq_str("$before rows", std.text.join(shown, " "), "a b")
+            if !before {
+                let value = txn.take_value(other)?
+                assert value is .Some(_)
+            }
+            txn.stop_read(scan)
+            txn.leave_step(second, 0, 0)
+            let steps = txn.end_watching()
+            txn.roll_back()
+            steps
+        }
+        let counts = sw_counts_of(counts_state)
+        std.test.assert_eq("$before steps", steps.len(), 2)
+        std.test.assert_eq("$before first requests", steps[0].requests, 1)
+        std.test.assert_eq("$before first bytes", steps[0].read_bytes, 1)
+        std.test.assert_eq("$before second requests", steps[1].requests, 1)
+        std.test.assert_eq("$before second bytes", steps[1].read_bytes, counts[0].bytes)
+        assert counts[0].requests == 1 && counts[0].bytes > 0
+        assert steps[1].read_bytes > 0
+    }
+}
+
+priv struct SwTimeCase {
+    depth: u64
+    jumps: Vec<u64>
+}
+
+priv fn sw_draw_time_case(mut t: std.Tape) -> SwTimeCase {
+    let depth = 2 + t.pick(4)
+    let jumps: Vec<u64> = []
+    for _ in 0..2 * depth { jumps.push(1 + t.pick(5)) }
+    SwTimeCase { depth, jumps }
+}
+
+test "own times of nested steps add up to the outermost time" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(name: "step watch times", seed: 732, trials: 400) { mut t =>
+            let c = sw_draw_time_case(mut t)
+            let depth = c.depth
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let clock_state = std.sync.Shared.new_mutex<SwClockState>(SwClockState { jumps: c.jumps })
+            defer std.sync.Shared.release_mutex(move clock_state)
+            let steps = provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+                provide { SwDrawClock(clock_state) } {
+                    let renewals = Renewals.new()
+                    defer Renewals.release(move renewals)
+                    let txn = ActiveTxn.begin(renewals, Settings {})
+                    txn.watch_steps([])
+                    let frames: Vec<StepFrame> = []
+                    for at in 0..depth {
+                        frames.push(txn.enter_step((at + 1).to_u32()))
+                    }
+                    let left = depth
+                    while left > 0 {
+                        left -= 1
+                        txn.leave_step(frames[left], 0, 0)
+                    }
+                    let steps = txn.end_watching()
+                    txn.roll_back()
+                    steps
+                }
+            }
+            let (final_now, first, has_first, looks, remaining) = clock_state.with_mutex { mut held =>
+                (held.now, held.first, held.has_first, held.looks, held.jumps.len())
+            }
+            let sum: u64 = 0
+            for at in 0..steps.len() { sum += steps[at].time }
+            let expected: u64 = if has_first { final_now - first } else { 0 }
+            let is_right = has_first && looks == 2 * depth && remaining == 0
+                && steps.len() == depth && final_now > first && sum == expected
+            if !is_right {
+                t.show("steps", "${steps.len()} time $sum wanted $expected looks $looks first $first final $final_now remaining $remaining")
+            }
+            is_right
+        }
+    }
+}
+
+test "leaving a step keeps the most memory and rows add up over visits" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let txn = ActiveTxn.begin(renewals, Settings {})
+        txn.watch_steps([])
+        let first = txn.enter_step(1)
+        txn.leave_step(first, 5, 50)
+        let second = txn.enter_step(1)
+        txn.leave_step(second, 7, 20)
+        txn.count_run(1)
+        txn.count_run(1)
+        let steps = txn.end_watching()
+        txn.roll_back()
+        std.test.assert_eq("steps", steps.len(), 1)
+        std.test.assert_eq("rows", steps[0].rows, 12)
+        std.test.assert_eq("memory", steps[0].memory, 50)
+        std.test.assert_eq("runs", steps[0].runs, 2)
+    }
+}
+
+test "the children of a step add to its time below and keep their own times" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    let jumps: Vec<u64> = [10, 20, 30, 40, 50, 60]
+    let clock_state = std.sync.Shared.new_mutex<SwClockState>(SwClockState { jumps })
+    defer std.sync.Shared.release_mutex(move clock_state)
+    let steps = provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        provide { SwDrawClock(clock_state) } {
+            let renewals = Renewals.new()
+            defer Renewals.release(move renewals)
+            let txn = ActiveTxn.begin(renewals, Settings {})
+            txn.watch_steps([])
+            let root = txn.enter_step(1)
+            let second = txn.enter_step(2)
+            txn.leave_step(second, 20, 500)
+            let third = txn.enter_step(3)
+            txn.leave_step(third, 30, 300)
+            txn.leave_step(root, 40, 100)
+            txn.count_run(1)
+            txn.count_run(1)
+            txn.count_run(3)
+            let steps = txn.end_watching()
+            txn.roll_back()
+            steps
+        }
+    }
+    let looks = clock_state.with_mutex { mut held => held.looks }
+    std.test.assert_eq("looks", looks, 6)
+    std.test.assert_eq("steps", steps.len(), 3)
+    std.test.assert_eq("root time", steps[0].time, 120)
+    std.test.assert_eq("second time", steps[1].time, 30)
+    std.test.assert_eq("third time", steps[2].time, 50)
+    std.test.assert_eq("root rows", steps[0].rows, 40)
+    std.test.assert_eq("second rows", steps[1].rows, 20)
+    std.test.assert_eq("third rows", steps[2].rows, 30)
+    std.test.assert_eq("root memory", steps[0].memory, 100)
+    std.test.assert_eq("second memory", steps[1].memory, 500)
+    std.test.assert_eq("third memory", steps[2].memory, 300)
+    std.test.assert_eq("root runs", steps[0].runs, 2)
+    std.test.assert_eq("second runs", steps[1].runs, 0)
+    std.test.assert_eq("third runs", steps[2].runs, 1)
+}
+
+@derive(Copy)
+priv struct SwVersionMoved {
+    begin_ns: u64 = 0
+    wait_ns: u64 = 0
+}
+
+priv layer SwVersionStore(
+    clock_state: std.sync.Shared<std.sync.Mutex<SwClockState>>,
+    moved: std.sync.Shared<std.sync.Mutex<SwVersionMoved>>,
+    begin_by: u64,
+    wait_by: u64,
+): storage.KvStore needs { storage.KvStore } {
+    fn begin(options: storage.Begin) -> storage.Transaction fails { storage.KvError } {
+        clock_state.with_mutex { mut held => held.now += begin_by }
+        moved.with_mutex { mut held => held.begin_ns += begin_by }
+        storage.KvStore.begin(options)?
+    }
+    fn wait_answer(tx: storage.Transaction) -> Option<storage.Answer> {
+        let answer = storage.KvStore.wait_answer(tx)
+        clock_state.with_mutex { mut held => held.now += wait_by }
+        moved.with_mutex { mut held => held.wait_ns += wait_by }
+        answer
+    }
+    ..
+}
+
+priv fn sw_nested_read() -> Vec<types.StepWork> needs { storage.KvStore, std.sys.Clock } fails { Error } {
+    let renewals = Renewals.new()
+    defer Renewals.release(move renewals)
+    let txn = ActiveTxn.begin(renewals, Settings {})
+    errdefer ActiveTxn.roll_back(move txn)
+    txn.watch_steps([])
+    let outer = txn.enter_step(1)
+    let inner = txn.enter_step(2)
+    let read = txn.start_get("z", .Latest)?
+    let _ = txn.take_value(read)?
+    txn.leave_step(inner, 0, 0)
+    txn.leave_step(outer, 0, 0)
+    let steps = txn.end_watching()
+    txn.roll_back()
+    steps
+}
+
+test "the time of the read version belongs to no step, and the wait for an answer to the step that waits" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(name: "step watch read version", seed: 733, trials: 400) { mut t =>
+            let begin_by = 1 + t.pick(1_000)
+            let wait_by = 1 + t.pick(1_000)
+            let world = live_world([])
+            defer std.sync.Shared.release_mutex(move world)
+            let clock_state = std.sync.Shared.new_mutex<SwClockState>(SwClockState { jumps: [] })
+            defer std.sync.Shared.release_mutex(move clock_state)
+            let moved = std.sync.Shared.new_mutex<SwVersionMoved>(SwVersionMoved {})
+            defer std.sync.Shared.release_mutex(move moved)
+            let steps = provide {
+                std.sys.Clock.Test, storage.SimKvStore(world, 0), SwVersionStore(clock_state, moved, begin_by, wait_by),
+            } {
+                provide { SwDrawClock(clock_state) } {
+                    try { sw_nested_read()? } catch { _ => [] }
+                }
+            }
+            let whole = clock_state.with_mutex { mut held => held.now - held.first }
+            let (begun, waited) = moved.with_mutex { mut held => (held.begin_ns, held.wait_ns) }
+            t.show("moved", "begin $begun wait $waited whole $whole")
+            t.show("steps", "$steps")
+            steps.len() == 2 && begun == begin_by && waited == wait_by && whole == begun + waited
+                && steps[0].time == 0 && steps[0].waiting == 0
+                && steps[1].time == waited && steps[1].waiting == waited
+        }
+    }
+}
+
+test "without watch_steps nothing is recorded and reads keep their rows" {
+    let world = live_world([])
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Clock.Test, storage.SimKvStore(world, 0) } {
+        for key in LIVE_KEYS { live_put(key, "1")? }
+        let renewals = Renewals.new()
+        defer Renewals.release(move renewals)
+        let txn = ActiveTxn.begin(renewals, Settings {})
+        errdefer ActiveTxn.roll_back(move txn)
+        let frame = txn.enter_step(1)
+        txn.leave_step(frame, 100, 500)
+        txn.count_run(1)
+        let scan = txn.start_scan(live_span("a", "c"), false, .Latest)?
+        let rows: Vec<str> = []
+        let over = false
+        let rounds: u64 = 0
+        while !over && rounds < 16 {
+            let portion = txn.next_rows(scan, 10)?
+            for at in 0..portion.rows.len() {
+                rows.push("${live_text(portion.rows.key(at))}=${live_text(portion.rows.value(at))}")
+            }
+            over = portion.is_over
+            rounds += 1
+        }
+        assert over
+        txn.stop_read(scan)
+        let steps = txn.end_watching()
+        txn.roll_back()
+        assert steps.is_empty()
+        std.test.assert_eq_str("rows", std.text.join(rows, " "), "a=1 b=1")
+    }
+}
