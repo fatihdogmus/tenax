@@ -114,6 +114,7 @@ Where Tenax differs from PostgreSQL 18.6 on purpose:
 * **Temporary schemas** are not in `pg_namespace`, so `pg_is_other_temp_schema` is false for every schema.
 * **Built-in descriptions** are missing: `pg_description` has no rows for PostgreSQL's own objects, so `obj_description('pg_class'::regclass)` is NULL.
 * **The built-in views** show every object, whatever the user may do with it, until privileges exist. The columns of the views of `information_schema` have base types instead of the domains of `information_schema`, until domains exist ([Milestone 11.1](plan/milestone-11.1.md)). A database has the built-in views of the version that created it: later ones are missing there.
+* **`pg_extension`** has no row for `plpgsql`, until PL/pgSQL exists ([Milestone 12.1](plan/milestone-12.1.md)).
 * **Built-in views and the schema `information_schema`** cannot be dropped. PostgreSQL allows it to superusers.
 
 Not supported yet, and refused with `0A000`:
@@ -122,7 +123,7 @@ Not supported yet, and refused with `0A000`:
 * `SET ROLE` and `SET SESSION AUTHORIZATION` to another user, also in the start-up message.
 * Client encodings other than `UTF8` and `SQL_ASCII`.
 * `pg_sleep` in a `VALUES` with more than one row.
-* In a `SELECT` from a table: system columns, whole rows, and columns of the types `aclitem[]`, `pg_node_tree` and `anyarray`.
+* In a `SELECT` from a table: system columns, whole rows, and columns of the types `aclitem[]`, `pg_node_tree` and `anyarray`, but the select list of an `EXISTS` may name such a column if the query has no `DISTINCT`, `GROUP BY` or set operation.
 * The row type of a table, or its array, as `regtype`.
 * A user-defined function or type as a value, such as `'mood'::regtype`, in a `DEFAULT` or a `CHECK`.
 * Calls of user-defined functions, except of a function in C whose symbol and types belong to one that Tenax has itself. Even such a function cannot be called in a `DEFAULT`, a `CHECK` or `ALTER COLUMN ... TYPE ... USING`.
