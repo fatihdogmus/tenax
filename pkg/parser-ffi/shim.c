@@ -1,12 +1,86 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "pg_query.h"
 #include "pg_query_internal.h"
 #include "pg_query_fingerprint.h"
 #include "pg_query_outfuncs.h"
 #include "parser/parser.h"
+
+#define TENAX_STACK_BYTES ((size_t) 64 * 1024 * 1024)
+
+static __thread uintptr_t tenax_stack_low;
+static __thread size_t tenax_stack_size;
+static __thread int tenax_stack_known;
+static __thread long tenax_faults_when_returned;
+
+int pthread_attr_setstacksize(pthread_attr_t *attr, size_t bytes)
+{
+	typedef int (*setstacksize_fn)(pthread_attr_t *, size_t);
+	setstacksize_fn real = (setstacksize_fn) dlsym(RTLD_NEXT, "pthread_attr_setstacksize");
+	size_t wanted = bytes;
+
+	if (real == NULL)
+		return EINVAL;
+	if (wanted < TENAX_STACK_BYTES)
+		wanted = TENAX_STACK_BYTES;
+	return real(attr, wanted);
+}
+
+static void tenax_learn_own_stack(void)
+{
+	pthread_attr_t attr;
+	void *low;
+	size_t size;
+
+	if (tenax_stack_known)
+		return;
+	tenax_stack_known = 1;
+	if (getpid() == gettid() || pthread_getattr_np(pthread_self(), &attr) != 0)
+		return;
+	if (pthread_attr_getstack(&attr, &low, &size) == 0) {
+		tenax_stack_low = (uintptr_t) low;
+		tenax_stack_size = size;
+	}
+	pthread_attr_destroy(&attr);
+}
+
+uint64_t tenax_own_stack_bytes(void)
+{
+	tenax_learn_own_stack();
+	return tenax_stack_size;
+}
+
+uint64_t tenax_give_back_stack(uint64_t kept)
+{
+	volatile char here = 0;
+	uintptr_t frame = (uintptr_t) &here;
+	uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+	uintptr_t end = (frame - (uintptr_t) kept) / page * page;
+	struct rusage used;
+
+	tenax_learn_own_stack();
+	if (frame < tenax_stack_low || frame >= tenax_stack_low + tenax_stack_size || end <= tenax_stack_low)
+		return 0;
+	if (getrusage(RUSAGE_THREAD, &used) != 0)
+		return 0;
+	if ((uint64_t) (used.ru_minflt - tenax_faults_when_returned) * page < kept)
+		return 0;
+	tenax_faults_when_returned = used.ru_minflt;
+	if (madvise((void *) tenax_stack_low, end - tenax_stack_low, MADV_DONTNEED) != 0)
+		return 0;
+	return end - tenax_stack_low;
+}
 
 enum part { TREE_OR_MESSAGE, SQLSTATE, DETAIL, HINT, PARTS };
 

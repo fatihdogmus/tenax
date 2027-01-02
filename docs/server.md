@@ -58,7 +58,10 @@ The server refuses to start in these cases:
 * `tenax.max_running_statements` is more than Blood can run at a time on this machine. Some tasks are kept for the server itself and for `COMMIT` and `ROLLBACK`.
 * The process may not open enough files for `max_connections`, `tenax.max_unfinished_logins`, the health check, FoundationDB and a few more.
 * The cluster file cannot be read, or the client library cannot be loaded.
+* The threads that run statements have a stack under 32 MiB. The message is `cannot serve: the threads that run statements have a stack of 8 MiB and need 32 MiB`.
 * There are no [time zones](#time-zones).
+
+Each thread that runs statements reserves 64 MiB of address space for its stack, but only the pages it has used are memory. After a statement that needed much more than 1 MiB, the thread gives back all but 1 MiB. A limit on the address space (`ulimit -v`) and the commit limit of `vm.overcommit_memory = 2` count the whole 64 MiB of every thread, so they must leave room for it.
 
 ### Time zones
 
@@ -316,6 +319,10 @@ All statements of the server share one budget, `tenax.statement_memory`. A state
   * a `GROUP BY` with a million groups: up to 44 ms while it runs, and 15 ms at its end.
 * `work_mem` and PostgreSQL's other settings for memory can be set and shown, but limit nothing.
 
+**How much memory to plan for.** No setting limits the memory of the whole process. Give a server, or its container, at least the sum of `tenax.statement_memory`, `tenax.send_memory` and `tenax.receive_memory`, plus 1 GiB for what no budget counts: the program, the catalog, idle sessions, the stacks of the threads and free memory that is not given back yet. With less, lower these settings until the sum fits. If a container reaches its limit, the operating system ends the server with all its sessions, while a statement that finds no room in a budget only fails with `53200`.
+
+Binding and planning a statement is not counted either. This matters only for very large statements, such as generated ones that nest many subqueries and have hundreds of columns, when many sessions send them at once. Then plan for more, or lower `tenax.max_running_statements`, which also limits how many are planned at a time.
+
 ## Cancel requests
 
 The process number in a cancel request says which server it belongs to ([postgres-compatibility.md](postgres-compatibility.md)). A request for this server is answered here. One for another server goes into the mailbox of that server ([ADR-0064](decisions/0064-a-cancel-finds-its-server.md)). A cancel request never needs a place, a queue position or a free connection.
@@ -337,6 +344,8 @@ The first `SIGTERM` or `SIGINT` makes the server *leave*. The health check answe
 5. The lock task finishes giving back the advisory locks of the ended sessions. Only then does the server give up its number, because others count its locks as free once the number is gone. Each of the two has 4 seconds. If FoundationDB does not answer in that time, the program ends without them, and another server removes the number later.
 
 A second signal ends the program at once, also while the server is leaving.
+
+The server reads both signals itself, so they must be blocked in every thread. A thread inherits this from the one that starts it. So nothing may start a task before the signals are blocked: a signal that reaches a thread without the block ends the program at once.
 
 ## Health check
 
