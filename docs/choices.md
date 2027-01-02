@@ -203,7 +203,8 @@ From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`
 
 ### Gitea and Keycloak
 
-Phase 1 is proven with both, unmodified: one in Go and one in Java, so two drivers and two styles of SQL ([audit](audit/application-sql.md)).
+Phase 1 is proven with both, unmodified: one in Go and one in Java, so two drivers and two styles of SQL ([audit](audit/application-sql.md)). Both must pass
+their own integration and end-to-end tests, like the applications below, because an application that starts does not yet work.
 
 *Turned down:* dropping Keycloak because it needs arrays. That would not have helped: the JDBC driver and `\d` in `psql` need them too. (0057, 0072)
 
