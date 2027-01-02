@@ -55,6 +55,8 @@ What is not equal stands on the page of every run.
 
 There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions that fail with a serialization error are repeated up to 10 times, and the time counts from the first try.
 
+**Functions of Tenax.** For each workload, the page shows which functions of Tenax used the processor. `perf` samples all its nodes together, 99 times a second and only in the first round, so the other rounds show whether that cost anything. FoundationDB's servers are not in it. Build Tenax with `--symbols`, or its functions have no names.
+
 **A run counts only if all data is right.** If one check fails, nothing is saved:
 
 * KV: every write adds 1 to a row. After every round, the sum over the table must be the number of writes that `pgbench` saw confirmed.
