@@ -85,7 +85,6 @@ Both were started on Tenax itself: Redmine 7.0.4 stops in its migrations, while 
 
 | Missing feature | Who needs it | Milestone |
 |---|---|---|
-| Comparing and sorting arrays, such as `DISTINCT` over `text[]` | Redmine, which stops in its migrations | [11.1](../plan/milestone-11.1.md) |
 | The domains of `information_schema` in `pg_type` | Redmine, which lists the types but finds the rows missing | [11.1](../plan/milestone-11.1.md) |
 | The `plpgsql` row in `pg_extension` | Redmine | [12.1](../plan/milestone-12.1.md) |
 | `pg_available_extensions` | Redmine | [After v1.0](../future/extensions.md) |

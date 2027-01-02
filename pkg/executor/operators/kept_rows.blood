@@ -16,6 +16,17 @@ priv enum KeptBehavior {
     DrainThenPass
 }
 
+@derive(Copy, Eq)
+priv struct KeptAhead {
+    seen_to: u64 = 0
+    size: u64 = 0
+}
+
+priv struct KeptKeyValues {
+    values: plan.ValueList
+    encoded: Vec<u8>
+}
+
 priv struct KeptRowsRun {
     kept: plan.Batch
     key_map: std.SecureMap<Vec<u8>, Vec<u64>>
@@ -29,6 +40,14 @@ priv struct KeptRowsRun {
     pending: Option<plan.Batch> = .None
     is_ready: bool = false
     runs_once: bool = false
+    stream: Option<u64> = .None
+    ahead: Vec<KeptKeyValues> = []
+    rows_looked_up: u64 = 0
+    range_bytes: u64 = 0
+    lookup_given_up: bool = false
+    key_loaded: bool = false
+    key_failed: bool = false
+    current: Option<KeptKeyValues> = .None
 }
 
 priv struct OpenedKeptRows {
@@ -36,11 +55,14 @@ priv struct OpenedKeptRows {
     width: u64
     state: u64
     keys: Vec<KeptKeyPlace>
+    lookup: Option<OpenedLookup>
 }
 
 priv struct KeptKeyPlace {
+    column: u32
     place: u64
     value: builtins.Ready
+    ahead: Vec<plan.Expression>
 }
 
 priv fn empty_kept_rows() -> KeptRowsRun {
@@ -50,7 +72,39 @@ priv fn empty_kept_rows() -> KeptRowsRun {
 priv fn kept_by_kept_rows(state: KeptRowsRun) -> u64 {
     let held = state.kept.held_bytes() + state.key_map_bytes
     if state.pending is .Some(batch) { held += batch.held_bytes() }
+    for entry in state.ahead {
+        held += entry.values.held_bytes() + entry.encoded.len() + std.mem.size_of<KeptKeyValues>()
+    }
     held
+}
+
+priv fn rows_ahead(mut ahead: KeptAhead, row: u64, count: u64, sizes: Sizes) -> Vec<u64> {
+    if row + 1 < ahead.seen_to { return [] }
+    let grown = if ahead.size == 0 { sizes.first_looked_up_keys.to_u64() } else { 2 * ahead.size }
+    let most = std.num.max(sizes.batch_rows, 1)
+    ahead.size = std.num.clamp(grown, 1, most)
+    let start = std.num.max(ahead.seen_to, row + 1)
+    let end = std.num.min(count, start + ahead.size)
+    ahead.seen_to = end
+    if start >= end { return [] }
+    let rows: Vec<u64> = []
+    for at in start..end { rows.push(at) }
+    rows
+}
+
+priv fn forget_kept(mut state: KeptRowsRun) {
+    state.kept = plan.Batch.new(state.kept.width())
+    state.key_map = empty_key_map()
+    state.key_map_bytes = 0
+    state.keys_are_salted = false
+    state.ahead = []
+    state.pending = .None
+    state.stream = .None
+    state.cursor = 0
+    state.selected = 0
+    state.entry = .None
+    state.is_ready = false
+    state.rows_looked_up = 0
 }
 
 priv fn run_kept_bytes(run: Run) -> u64 {
@@ -83,12 +137,18 @@ priv fn open_kept_rows(
     if state_at == run.kept_rows.len() { run.kept_rows.push(empty_kept_rows()) }
     run.kept_rows[state_at].runs_once = rows.runs_once
     let behavior = begin_kept_run(mut run.kept_rows[state_at], width)
-    let keys: Vec<KeptKeyPlace> = if behavior is .PassThrough {
-        []
-    } else {
+    let keys: Vec<KeptKeyPlace> = if rows.lookup is .Some(_) || !(behavior is .PassThrough) {
         open_kept_keys(rows.keys, below_numbers, mut run, mut context)
+    } else {
+        []
     }
-    OpenedKeptRows { below, width, state: state_at, keys }
+    let lookup: Option<OpenedLookup> = .None
+    if rows.lookup is .Some(found) && keys.len() == rows.keys.len() && !keys.is_empty() {
+        let columns: Vec<u32> = []
+        for at in 0..keys.len() { columns.push(keys[at].column) }
+        lookup = .Some(open_kept_lookup(found, columns, mut run, mut context)?)
+    }
+    OpenedKeptRows { below, width, state: state_at, keys, lookup }
 }
 
 priv fn open_kept_keys(
@@ -115,7 +175,7 @@ priv fn open_kept_keys(
             opening = false
             continue
         }
-        places.push(KeptKeyPlace { place, value })
+        places.push(KeptKeyPlace { column: key.column, place, value, ahead: key.ahead.clone() })
     }
     places
 }
@@ -126,26 +186,30 @@ priv fn begin_kept_run(mut state: KeptRowsRun, width: u64) -> KeptBehavior {
     state.entry = .None
     state.pending = .None
     state.is_ready = false
+    state.stream = .None
+    state.key_loaded = false
+    state.key_failed = false
+    state.current = .None
     if state.runs_once && state.stage is .First { state.stage = .Build }
     let behavior = match state.stage {
         .First => {
             state.stage = .Build
+            state.kept = plan.Batch.new(width)
+            forget_kept(mut state)
             KeptBehavior.PassThrough
         },
         .Build => {
+            let ahead = std.mem.replace(mut state.ahead, [])
             state.kept = plan.Batch.new(width)
-            state.key_map = empty_key_map()
-            state.key_map_bytes = 0
-            state.keys_are_salted = false
+            forget_kept(mut state)
+            state.ahead = ahead
             KeptBehavior.Build
         },
         .Kept => KeptBehavior.Keyed,
         .Passing => {
+            state.lookup_given_up = false
             state.kept = plan.Batch.new(width)
-            state.key_map = empty_key_map()
-            state.key_map_bytes = 0
-            state.keys_are_salted = false
-            state.pending = .None
+            forget_kept(mut state)
             KeptBehavior.PassThrough
         },
     }
@@ -175,6 +239,190 @@ priv fn step_kept_rows(
     answer
 }
 
+priv enum KeptFetch {
+    Done
+    Whole
+    Stream
+    Stopped(wire.Report)
+}
+
+priv fn kept_lookup_active(opened: OpenedKeptRows, state: KeptRowsRun) -> bool {
+    opened.lookup is .Some(_) && !state.lookup_given_up
+}
+
+priv fn encoded_kept_values(move values: plan.ValueList) -> Option<KeptKeyValues> {
+    let encoded: Vec<u8> = []
+    for at in 0..values.len() {
+        let value = values.at(at)
+        if value is .Null { return .None }
+        append_value_key(mut encoded, value)
+    }
+    .Some(KeptKeyValues { values, encoded })
+}
+
+priv fn current_entry(state: KeptRowsRun) -> Option<u64> {
+    if !state.keys_are_salted { return .None }
+    let .Some(current) = state.current else { return .None }
+    state.key_map.index_of_slice_opt(current.encoded.view_of())
+}
+
+priv fn load_kept_state(opened: OpenedKeptRows, mut state: KeptRowsRun, run: Run, mut context: builtins.Context)
+    -> Option<wire.Report> needs { types.Zones, types.StopSign, std.sys.Clock } {
+    let input = row_without_columns()
+    if state.key_loaded { return .None }
+    state.key_loaded = true
+    let key_values = plan.ValueList.new()
+    for key in opened.keys {
+        if key.value.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+        let evaluated: Option<bool> = try {
+            key.value.evaluate(run.parameters, input, 0, mut key_values, mut context)?
+            Option.Some(true)
+        } catch { wire.Report { .. } => Option.None }
+        if evaluated is .None { state.key_failed = true; break }
+    }
+    if !state.key_failed { state.current = encoded_kept_values(move key_values) }
+    if state.key_failed || state.lookup_given_up || state.stage is .Passing { return .None }
+    let count = opened.keys[0].ahead.len()
+    for at in 0..count {
+        let values = plan.ValueList.new()
+        let valid = for key in opened.keys {
+            let evaluated: Option<bool> = try {
+                let ready = builtins.ready(key.ahead[at].clone(), [], mut context)?
+                if ready.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
+                ready.evaluate(run.parameters, input, 0, mut values, mut context)?
+                Option.Some(true)
+            } catch { report => {
+                if report.sqlstate == "57014" { return .Some(report) }
+                Option.None
+            } }
+            if evaluated is .None { break false }
+        } else { true }
+        if !valid { continue }
+        let .Some(known) = encoded_kept_values(move values) else { continue }
+        state.ahead.push(known)
+    }
+    Option.None
+}
+
+priv fn fall_back_to_stream(mut state: KeptRowsRun) {
+    forget_kept(mut state)
+    state.stage = .Passing
+    state.behavior = .PassThrough
+}
+
+priv fn switch_to_whole(mut state: KeptRowsRun) {
+    forget_kept(mut state)
+    state.stage = .Build
+    state.behavior = .Build
+    state.lookup_given_up = true
+}
+
+priv fn step_kept_stream(opened: OpenedKeptRows, mut state: KeptRowsRun, mut run: Run, mut t: txn.ActiveTxn,
+    mut context: builtins.Context, most: u64) -> Option<plan.Batch>
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    if !kept_lookup_active(opened, state) || state.key_failed {
+        return next_batch(opened.below, mut run, mut t, mut context, most)?
+    }
+    let .Some(found) = opened.lookup else { return .None }
+    if !state.is_ready {
+        state.is_ready = true
+        let .Some(current) = state.current else { return .None }
+        let constants = lookup_constants(found, run.parameters, mut context) catch {
+            report => return .Some(refused_batch(opened.width, report))
+        }
+        let outer_values = kept_lookup_outer_values(found, current.values)
+        let lookup = empty_lookup_run()
+        lookup.earlier_bytes = state.range_bytes
+        if !add_lookup_span(mut lookup, found, outer_values, constants) { return .None }
+        if lookup_limits_reached(lookup, run.sizes, t) {
+            state.lookup_given_up = true
+            return next_batch(opened.below, mut run, mut t, mut context, most)?
+        }
+        state.range_bytes += lookup.bytes
+        let ranged = ranged_inner(found.inner, std.mem.take(mut lookup.spans))
+        let stream = open_operator(ranged, .None, mut run, mut context) catch {
+            report => return .Some(refused_batch(opened.width, report))
+        }
+        state.stream = .Some(run.kept_streams.len())
+        run.kept_streams.push(move stream)
+    }
+    let .Some(stream_at) = state.stream else { return .None }
+    let streams = std.mem.replace(mut run.kept_streams, [])
+    let pulled = next_batch(streams[stream_at], mut run, mut t, mut context, most)?
+    run.kept_streams = move streams
+    let .Some(rows) = move pulled else {
+        state.stream = .None
+        return .None
+    }
+    if found.looks_up_rows { state.rows_looked_up += rows.count() }
+    Option.Some(rows)
+}
+
+priv fn fetch_kept_lookup(
+    opened: OpenedKeptRows,
+    mut state: KeptRowsRun,
+    mut run: Run,
+    mut t: txn.ActiveTxn,
+    mut context: builtins.Context,
+    sizes: Sizes,
+) -> KeptFetch
+    needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
+    fails { txn.Error }
+{
+    let .Some(found) = opened.lookup else { return .Done }
+    let constants = lookup_constants(found, run.parameters, mut context) catch {
+        report => return .Stopped(report)
+    }
+    if !state.keys_are_salted {
+        let .Some(sip_key) = random_map_key() else { return .Stream }
+        state.key_map = std.SecureMap.with_key(sip_key)
+        state.keys_are_salted = true
+    }
+    let ahead = std.mem.replace(mut state.ahead, [])
+    let lookup = empty_lookup_run()
+    lookup.earlier_bytes = state.range_bytes
+    let encoded: Vec<u8> = []
+    if state.current is .Some(current) {
+        let _ = add_lookup_span(mut lookup, found, kept_lookup_outer_values(found, current.values), constants)
+        encoded = current.encoded.clone()
+    }
+    state.key_map_bytes += remember_key(mut state.key_map, move encoded)
+    for entry in ahead {
+        if state.key_map.index_of_slice_opt(entry.encoded.view_of()) is .Some(_) { continue }
+        let outer_values = kept_lookup_outer_values(found, entry.values)
+        let _ = add_lookup_span(mut lookup, found, outer_values, constants)
+        state.key_map_bytes += remember_key(mut state.key_map, entry.encoded.clone())
+    }
+    if lookup_limits_reached(lookup, sizes, t) { return .Whole }
+    let total_range = lookup.earlier_bytes + lookup.bytes
+    let spans = std.mem.replace(mut lookup.spans, [])
+    if !spans.is_empty() {
+        spans.sort_by({ one, other => std.bytes.cmp(one.begin, other.begin) })
+        let ranged = ranged_inner(found.inner, spans)
+        let stream = open_operator(ranged, .None, mut run, mut context) catch {
+            report => return .Stopped(report)
+        }
+        loop {
+            let .Some(input) = next_batch(stream, mut run, mut t, mut context, sizes.batch_rows)? else { break }
+            if input.has_trouble() || input.has_cell_troubles() { return .Stream }
+            if found.looks_up_rows { state.rows_looked_up += input.count() }
+            for row in 0..input.count() {
+                let kept_row = state.kept.count()
+                append_row(mut state.kept, input, row)
+                if kept_row_key(opened, input, row) is .Some(key) {
+                    state.key_map_bytes += remember_inner_key(mut state.key_map, move key, kept_row)
+                }
+            }
+            if !kept_room_fits(run, kept_by_kept_rows(state), mut context) { return .Stream }
+            if state.rows_looked_up > sizes.looked_up_rows.to_u64() { return .Whole }
+        }
+    }
+    state.range_bytes = total_range
+    .Done
+}
+
 priv fn step_kept_run(
     opened: OpenedKeptRows,
     mut state: KeptRowsRun,
@@ -187,17 +435,48 @@ priv fn step_kept_run(
     needs { types.Zones, types.StopSign, storage.KvStore, std.sys.Clock, std.sys.Random }
     fails { txn.Error }
 {
-    if state.behavior is .PassThrough {
-        return next_batch(opened.below, mut run, mut t, mut context, most)?
+    let reads_key = (state.behavior is .PassThrough && kept_lookup_active(opened, state))
+        || ((state.behavior is .Build || state.behavior is .Keyed) && !opened.keys.is_empty())
+    if reads_key {
+        let stopped = load_kept_state(opened, mut state, run, mut context)
+        if stopped is .Some(report) { return .Some(refused_batch(opened.width, report)) }
     }
-    if state.behavior is .Keyed {
-        if !state.is_ready {
-            select_kept_rows(opened, mut state, run, mut context)
-        }
-        return hand_out_kept(opened, mut state, sizes, most)
+    if state.behavior is .PassThrough {
+        return step_kept_stream(opened, mut state, mut run, mut t, mut context, most)?
     }
     if state.behavior is .DrainThenPass {
         return drain_kept_rows(opened, mut state, mut run, mut t, mut context, most, sizes)?
+    }
+    if kept_lookup_active(opened, state) {
+        if state.key_failed {
+            switch_to_whole(mut state)
+            return step_kept_build(opened, mut state, mut run, mut t, mut context, most, sizes)?
+        }
+        if state.current is .None { return .None }
+        if state.behavior is .Build || current_entry(state) is .None {
+            let fetched = fetch_kept_lookup(opened, mut state, mut run, mut t, mut context, sizes)?
+            return match move fetched {
+                .Done => {
+                    state.stage = .Kept
+                    state.behavior = .Keyed
+                    select_kept_rows(mut state)
+                    hand_out_kept(opened, mut state, sizes, most)
+                },
+                .Whole => {
+                    switch_to_whole(mut state)
+                    step_kept_build(opened, mut state, mut run, mut t, mut context, most, sizes)?
+                },
+                .Stream => {
+                    fall_back_to_stream(mut state)
+                    step_kept_stream(opened, mut state, mut run, mut t, mut context, most)?
+                },
+                .Stopped(report) => .Some(refused_batch(opened.width, report)),
+            }
+        }
+    }
+    if state.behavior is .Keyed {
+        if !state.is_ready { select_kept_rows(mut state) }
+        return hand_out_kept(opened, mut state, sizes, most)
     }
     step_kept_build(opened, mut state, mut run, mut t, mut context, most, sizes)?
 }
@@ -220,7 +499,7 @@ priv fn step_kept_build(
         .None => {
             state.stage = .Kept
             state.behavior = .Keyed
-            select_kept_rows(opened, mut state, run, mut context)
+            select_kept_rows(mut state)
             hand_out_kept(opened, mut state, sizes, most)
         },
         .Some(input) => {
@@ -272,15 +551,14 @@ priv fn keep_only_run(
 }
 
 priv fn begin_pass_fallback(opened: OpenedKeptRows, mut state: KeptRowsRun) -> plan.Batch {
+    let pending = std.mem.take(mut state.pending)
+    let kept = std.mem.replace(mut state.kept, plan.Batch.new(0))
+    forget_kept(mut state)
+    state.selected = kept.count()
+    state.kept = kept
+    state.pending = pending
     state.stage = .Passing
     state.behavior = .DrainThenPass
-    state.key_map = empty_key_map()
-    state.key_map_bytes = 0
-    state.keys_are_salted = false
-    state.entry = .None
-    state.selected = state.kept.count()
-    state.cursor = 0
-    state.is_ready = false
     plan.Batch.new(opened.width)
 }
 
@@ -322,50 +600,19 @@ priv fn kept_row_key(opened: OpenedKeptRows, input: plan.Batch, row: u64) -> Opt
     Option.Some(out)
 }
 
-priv fn select_kept_rows(
-    opened: OpenedKeptRows,
-    mut state: KeptRowsRun,
-    run: Run,
-    mut context: builtins.Context,
-) needs { types.Zones, types.StopSign, std.sys.Clock } {
+priv fn select_kept_rows(mut state: KeptRowsRun) {
     state.is_ready = true
     state.cursor = 0
     state.entry = .None
     state.selected = 0
-    if opened.keys.is_empty() || !state.keys_are_salted {
+    if state.key_failed || !state.keys_are_salted {
         state.selected = state.kept.count()
         return
     }
-    let input = row_without_columns()
-    let values = plan.ValueList.new()
-    let failed = for key in opened.keys {
-        if key.value.reads_wall() { context.follow_wall(std.sys.Clock.wall()) }
-        let evaluated: Option<bool> = try {
-            key.value.evaluate(run.parameters, input, 0, mut values, mut context)?
-            Option.Some(true)
-        } catch { wire.Report { .. } => Option.None }
-        if evaluated is .None { break true }
-    } else { false }
-    if failed {
-        state.selected = state.kept.count()
-        return
-    }
-    let has_null = false
-    let encoded: Vec<u8> = []
-    for at in 0..opened.keys.len() {
-        let value = values.at(at)
-        if value is .Null {
-            has_null = true
-            break
-        }
-        append_value_key(mut encoded, value)
-    }
-    if has_null { return }
-    if state.key_map.index_of_slice_opt(encoded.view_of()) is .Some(entry) {
+    if current_entry(state) is .Some(entry) {
         let lists = state.key_map.values_view()
-        let count = lists[entry].len()
         state.entry = .Some(entry)
-        state.selected = count
+        state.selected = lists[entry].len()
     }
 }
 
@@ -403,17 +650,8 @@ priv fn clean_child_kept(mut child: Run) -> Vec<KeptRowsRun> {
 priv fn drop_kept_rows(mut state: KeptRowsRun) -> bool {
     if state.runs_once { return false }
     let freed = kept_by_kept_rows(state) > 0
-    let width = state.kept.width()
-    state.kept = plan.Batch.new(width)
-    state.key_map = empty_key_map()
-    state.key_map_bytes = 0
-    state.keys_are_salted = false
+    forget_kept(mut state)
     state.stage = .Passing
     state.behavior = .PassThrough
-    state.cursor = 0
-    state.selected = 0
-    state.entry = .None
-    state.pending = .None
-    state.is_ready = false
     freed
 }

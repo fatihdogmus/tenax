@@ -203,7 +203,8 @@ From Milestone 4 on, they run on FoundationDB's RocksDB engine (`ssd-rocksdb-v1`
 
 ### Gitea and Keycloak
 
-Phase 1 is proven with both, unmodified: one in Go and one in Java, so two drivers and two styles of SQL ([audit](audit/application-sql.md)).
+Phase 1 is proven with both, unmodified: one in Go and one in Java, so two drivers and two styles of SQL ([audit](audit/application-sql.md)). Both must pass
+their own integration and end-to-end tests, like the applications below, because an application that starts does not yet work.
 
 *Turned down:* dropping Keycloak because it needs arrays. That would not have helped: the JDBC driver and `\d` in `psql` need them too. (0057, 0072)
 
@@ -234,7 +235,7 @@ two applications show little of what programs really send.
 
 ### A small part of arrays
 
-Keycloak, Gitea, the JDBC driver and `\d` need some of arrays, and `row_number()`. So Milestone 5 builds [that part](audit/application-sql.md#1-a-small-part-of-arrays), and the rest stays in Phase 3.
+Keycloak, Gitea, the JDBC driver and `\d` need some of arrays, and `row_number()`. So Milestone 5 builds [that part](audit/application-sql.md#1-a-small-part-of-arrays), and Redmine needs arrays compared and sorted, which [Milestone 5.6](plan/milestone-5.6.md) adds; the rest stays in Phase 3.
 Redmine and Nextcloud added `array_agg`, `array_position`, `generate_subscripts`, `COMMENT` and `DISCARD ALL`. The tiers still count all of this as Tier B.
 
 *Turned down:* all of arrays in Phase 1. It would have made only four more test files Tier A: `text`, `regex`, `prepare` and `sanity_check`. (0069, 0070, 0112)
