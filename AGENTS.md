@@ -190,6 +190,15 @@ stop and tell the owner why. Write a new record only if the owner agrees. All re
   write one.
 - **No time estimates** in any document.
 
+## No old data exists
+
+- **Tenax has no deployments and no existing data. Never handle, suggest or ask about backward compatibility.** No migrations,
+  no marks for old databases, no second code path, no raised format version, and no question to the owner about what happens to
+  databases made before a change.
+- Change stored formats, keys, catalog rows, settings and interfaces in place, together with their example bytes and documents.
+  Whoever has a test database creates it again.
+- This holds until the owner says that Tenax is released.
+
 ## Keep it simple
 
 - Make it work, make it right, make it fast, in that order.
