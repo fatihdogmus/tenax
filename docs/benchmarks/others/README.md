@@ -40,7 +40,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 * **The last 8 processors** make the load. All clients go through HAProxy to one address, for every database.
 * **Every commit waits for the disk.** YugabyteDB does not do that by default, so it has `durable_wal_write=true`.
 * **Order of the keys:** YugabyteDB spreads primary keys by hash, so a range of keys means a scan of the table. The others keep keys in order. So it runs once with its default and once with `yb_use_hash_splitting_by_default = false`.
-* **Isolation:** every database runs every workload at `SERIALIZABLE`, asked from the server. Tenax is strictly serializable.
+* **Isolation:** every database runs every workload at `SERIALIZABLE`, asked from the server. Tenax is strictly serializable. PostgreSQL's default room for predicate locks is too small for that, so it has `max_pred_locks_per_transaction = 6400`.
 * **The clusters have no way out to the network,** and reports to the vendors are off.
 
 What is not equal stands on the page of every run.
