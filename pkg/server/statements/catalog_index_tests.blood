@@ -1,0 +1,701 @@
+namespace server
+
+priv const CIDX_NAMES: [str; 4] = ["a", "b", "c", "d"]
+priv const CIDX_QUERY_NAMES: [str; 5] = ["a", "b", "c", "d", "zz"]
+priv const CIDX_USER_SCHEMAS: [str; 3] = ["s1", "s2", "s3"]
+priv const CIDX_SCHEMAS: [str; 4] = ["public", "s1", "s2", "s3"]
+priv const CIDX_QUERY_SCHEMAS: [str; 4] = ["s1", "s2", "s3", "zz"]
+priv const CIDX_TWO_SCHEMAS: str = "a name that exists in two schemas"
+priv const CIDX_SWAP: str = "a swap"
+priv const CIDX_ROLLED_BACK: str = "a rolled back rename"
+priv const CIDX_SAVEPOINT: str = "a rename taken back by a savepoint"
+priv const CIDX_REMADE: str = "a name that was dropped and made again"
+priv const CIDX_GOALS: [str; 5] = [CIDX_TWO_SCHEMAS, CIDX_SWAP, CIDX_ROLLED_BACK, CIDX_SAVEPOINT, CIDX_REMADE]
+priv const CIDX_REFUSED_COMMIT: str = "ERROR 40001 could not serialize access due to concurrent update | idle"
+
+priv struct CidxRow {
+    oid: u32
+    name: str
+    ns: u32
+}
+
+priv struct CidxSeen {
+    ns: u32
+    name: str
+    oid: u32
+    gone: bool = false
+}
+
+priv fn cidx_keys_text(
+    world: std.sync.Shared<std.sync.Mutex<storage.SimWorld>>,
+    prefix: [u8],
+) -> str {
+    let shown: Vec<str> = []
+    let span = storage.prefix_span(prefix)
+    let rows = world.with_mutex { mut w => w.contents() }
+    for at in 0..rows.len() {
+        let key = rows.key(at)
+        if !(std.bytes.cmp(key, span.begin) is .Less) && std.bytes.cmp(key, span.end) is .Less {
+            shown.push(std.enc.hex_str(key))
+        }
+    }
+    std.text.join(shown, ",")
+}
+
+priv fn cidx_rows_of(answer: str) -> Vec<CidxRow> {
+    let rows: Vec<CidxRow> = []
+    let at: u64 = 0
+    while at < answer.len() {
+        if answer.byte(at) == '[' {
+            let close = answer.find_from("]", at) ?? answer.len()
+            let inside = answer[at + 1..close].clone()
+            let fields = inside.split(",")
+            if fields.len() == 4 {
+                rows.push(CidxRow {
+                    oid: (std.num.parse_u64(fields[0]) ?? 0).to_u32(),
+                    name: fields[1].clone(),
+                    ns: (std.num.parse_u64(fields[2]) ?? 0).to_u32(),
+                })
+            }
+            at = close + 1
+        } else {
+            at += 1
+        }
+    }
+    rows
+}
+
+priv fn cidx_name_of(rows: [CidxRow], oid: u32) -> Option<str> {
+    for row in rows {
+        if row.oid == oid { return .Some(row.name.clone()) }
+    }
+    .None
+}
+
+priv fn cidx_swapped(before: [CidxRow], now: [CidxRow]) -> bool {
+    for i in 0..before.len() {
+        for j in i + 1..before.len() {
+            if before[i].oid == before[j].oid { continue }
+            if before[i].name == before[j].name { continue }
+            let now_first = cidx_name_of(now, before[i].oid)
+            let now_second = cidx_name_of(now, before[j].oid)
+            if now_first is .Some(a) && now_second is .Some(b) {
+                if a == before[j].name && b == before[i].name { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn cidx_renamed_between(before: [CidxRow], now: [CidxRow]) -> bool {
+    for row in before {
+        if cidx_name_of(now, row.oid) is .Some(name) {
+            if name != row.name { return true }
+        }
+    }
+    false
+}
+
+priv fn cidx_same_names(before: [CidxRow], now: [CidxRow]) -> bool {
+    if before.len() != now.len() { return false }
+    for row in before {
+        let found = false
+        for other in now {
+            if other.oid == row.oid && other.ns == row.ns && other.name == row.name { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn cidx_two_schemas(rows: [CidxRow]) -> bool {
+    for i in 0..rows.len() {
+        for j in i + 1..rows.len() {
+            if rows[i].name == rows[j].name && rows[i].ns != rows[j].ns { return true }
+        }
+    }
+    false
+}
+
+priv fn cidx_note_drops(mut seen: Vec<CidxSeen>, rows: [CidxRow], mut reached: verify.ReachTracker) {
+    for at in 0..seen.len() {
+        let present = false
+        for row in rows {
+            if row.ns == seen[at].ns && row.name == seen[at].name { present = true }
+        }
+        if !present { seen[at].gone = true }
+    }
+    for row in rows {
+        let found: Option<u64> = .None
+        for at in 0..seen.len() {
+            if seen[at].ns == row.ns && seen[at].name == row.name { found = .Some(at) }
+        }
+        match found {
+            .Some(at) => {
+                if seen[at].gone && seen[at].oid != row.oid {
+                    let _ = reached.sometimes(CIDX_REMADE, true)
+                }
+                seen[at].oid = row.oid
+                seen[at].gone = false
+            },
+            .None => seen.push(CidxSeen {
+                ns: row.ns,
+                name: row.name.clone(),
+                oid: row.oid,
+            }),
+        }
+    }
+}
+
+priv fn cidx_check_after(
+    mut client: Client,
+    step_answer: str,
+    mut reached: verify.ReachTracker,
+    mut seen: Vec<CidxSeen>,
+    mut past: Vec<Vec<CidxRow>>,
+    mut previous: Vec<CidxRow>,
+    mut log: Vec<str>,
+) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let rows: Vec<CidxRow> = []
+    let valid = true
+    for name in CIDX_QUERY_NAMES {
+        let left_sql = "SELECT c.oid, c.relname, c.relnamespace, c.relkind FROM pg_class c WHERE c.relname = '$name' ORDER BY c.oid"
+        let right_sql = "SELECT c.oid, c.relname, c.relnamespace, c.relkind FROM pg_class c WHERE c.relname || '' = '$name' ORDER BY c.oid"
+        let left = client.ask(left_sql)
+        let right = client.ask(right_sql)
+        if left != right {
+            log.push("$left_sql => $left")
+            log.push("$right_sql => $right")
+            return false
+        }
+        if left.starts_with("ERROR") {
+            valid = false
+        } else {
+            rows.append_move(cidx_rows_of(left))
+        }
+    }
+    for name in CIDX_QUERY_SCHEMAS {
+        let left_sql = "SELECT n.oid, n.nspname, n.nspowner FROM pg_namespace n WHERE n.nspname = '$name' ORDER BY n.oid"
+        let right_sql = "SELECT n.oid, n.nspname, n.nspowner FROM pg_namespace n WHERE n.nspname || '' = '$name' ORDER BY n.oid"
+        let left = client.ask(left_sql)
+        let right = client.ask(right_sql)
+        if left != right {
+            log.push("$left_sql => $left")
+            log.push("$right_sql => $right")
+            return false
+        }
+    }
+    let oids: Vec<u32> = []
+    if !rows.is_empty() {
+        oids.push(rows[0].oid)
+        let last = rows[rows.len() - 1].oid
+        if last != rows[0].oid { oids.push(last) }
+    } else {
+        oids.push(999_999)
+    }
+    oids.push(999_999)
+    for oid in oids {
+        let left_sql = "SELECT i.indexrelid, i.indrelid, i.indkey FROM pg_index i WHERE i.indrelid = ${oid}::oid ORDER BY i.indexrelid"
+        let right_sql = "SELECT i.indexrelid, i.indrelid, i.indkey FROM pg_index i WHERE i.indrelid::text = '${oid}' ORDER BY i.indexrelid"
+        let left = client.ask(left_sql)
+        let right = client.ask(right_sql)
+        if left != right {
+            log.push("$left_sql => $left")
+            log.push("$right_sql => $right")
+            return false
+        }
+    }
+    if valid {
+        if cidx_two_schemas(rows.view_of()) { let _ = reached.sometimes(CIDX_TWO_SCHEMAS, true) }
+        for at in 0..past.len() {
+            if cidx_swapped(past[at].view_of(), rows.view_of()) {
+                let _ = reached.sometimes(CIDX_SWAP, true)
+            }
+        }
+        if step_answer.starts_with("ROLLBACK") && cidx_renamed_between(previous.view_of(), rows.view_of()) {
+            let _ = reached.sometimes(CIDX_ROLLED_BACK, true)
+        }
+        if step_answer.starts_with("ROLLBACK") && step_answer.ends_with("| open")
+            && past.len() >= 2
+            && cidx_renamed_between(previous.view_of(), rows.view_of())
+            && cidx_same_names(past[past.len() - 2].view_of(), rows.view_of())
+        {
+            let _ = reached.sometimes(CIDX_SAVEPOINT, true)
+        }
+        cidx_note_drops(mut seen, rows.view_of(), mut reached)
+        past.push(rows.clone())
+        previous = rows
+    }
+    true
+}
+
+priv fn cidx_steps(
+    mut client: Client,
+    sqls: Vec<str>,
+    mut reached: verify.ReachTracker,
+    mut seen: Vec<CidxSeen>,
+    mut past: Vec<Vec<CidxRow>>,
+    mut previous: Vec<CidxRow>,
+    mut log: Vec<str>,
+) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    for sql in sqls {
+        let answer = client.ask(sql)
+        log.push("$sql => $answer")
+        if !cidx_check_after(mut client, answer, mut reached, mut seen, mut past, mut previous, mut log) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cidx_savepoint_statements(first: u64, second: u64, commits: bool) -> Vec<str> {
+    let sqls: Vec<str> = []
+    sqls.push("BEGIN")
+    sqls.push("SAVEPOINT sp")
+    sqls.push("ALTER TABLE public.${CIDX_NAMES[first]} RENAME TO ${CIDX_NAMES[second]}")
+    sqls.push("ROLLBACK TO sp")
+    if commits { sqls.push("COMMIT") } else { sqls.push("ROLLBACK") }
+    sqls
+}
+
+priv fn cidx_filler_sqls(mut t: std.Tape) -> Vec<str> {
+    match t.pick(15) {
+        0 => {
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let name = CIDX_NAMES[t.pick(4)].clone()
+            ["CREATE TABLE $schema.$name (id int4)"]
+        },
+        1 => {
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let table = CIDX_NAMES[t.pick(4)].clone()
+            let index = CIDX_NAMES[t.pick(4)].clone()
+            ["CREATE INDEX $index ON $schema.$table (id)"]
+        },
+        2 => {
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let name = CIDX_NAMES[t.pick(4)].clone()
+            ["CREATE VIEW $schema.$name AS SELECT 1 AS id"]
+        },
+        3 => {
+            let schema = CIDX_USER_SCHEMAS[t.pick(3)].clone()
+            ["CREATE SCHEMA $schema"]
+        },
+        4 => {
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let at = t.pick(4)
+            let to = (at + 1 + t.pick(3)) % 4
+            ["ALTER TABLE $schema.${CIDX_NAMES[at]} RENAME TO ${CIDX_NAMES[to]}"]
+        },
+        5 => {
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let at = t.pick(4)
+            let to = (at + 1 + t.pick(3)) % 4
+            ["ALTER INDEX $schema.${CIDX_NAMES[at]} RENAME TO ${CIDX_NAMES[to]}"]
+        },
+        6 => {
+            let at = t.pick(4)
+            let to = (at + 1 + t.pick(3)) % 4
+            let name = CIDX_NAMES[t.pick(4)].clone()
+            ["ALTER TABLE ${CIDX_SCHEMAS[at]}.$name SET SCHEMA ${CIDX_SCHEMAS[to]}"]
+        },
+        7 => {
+            let kind = t.pick(4)
+            let schema = CIDX_SCHEMAS[t.pick(4)].clone()
+            let name = CIDX_NAMES[t.pick(4)].clone()
+            match kind {
+                0 => ["DROP TABLE $schema.$name"],
+                1 => ["DROP VIEW $schema.$name"],
+                2 => ["DROP INDEX $schema.$name"],
+                _ => ["DROP SCHEMA ${CIDX_USER_SCHEMAS[t.pick(3)]} CASCADE"],
+            }
+        },
+        8 => ["BEGIN"],
+        9 => ["SAVEPOINT sp"],
+        10 => ["ROLLBACK TO sp"],
+        11 => ["COMMIT"],
+        12 => ["ROLLBACK"],
+        13 => {
+            let name = CIDX_NAMES[t.pick(4)].clone()
+            ["CREATE TEMP TABLE $name (id int4)"]
+        },
+        _ => {
+            let at = t.pick(4)
+            let to = (at + 1 + t.pick(3)) % 4
+            cidx_savepoint_statements(at, to, t.bool())
+        },
+    }
+}
+
+priv fn cidx_property_trial(
+    mut t: std.Tape,
+    mut reached: verify.ReachTracker,
+    prepared: PreparedDatabase,
+) -> bool
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption }
+    fails { catalog.Error, wire.Report }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            let log: Vec<str> = []
+            let seen: Vec<CidxSeen> = []
+            let past: Vec<Vec<CidxRow>> = []
+            let previous: Vec<CidxRow> = []
+            let dup = CIDX_NAMES[t.pick(4)].clone()
+            let setup: Vec<str> = [
+                "CREATE SCHEMA s1",
+                "CREATE SCHEMA s2",
+                "CREATE TABLE s1.$dup (id int4)",
+                "CREATE TABLE s2.$dup (id int4)",
+                "CREATE TABLE public.a (id int4)",
+                "CREATE TABLE public.b (id int4)",
+                "ALTER TABLE public.a RENAME TO c",
+                "ALTER TABLE public.b RENAME TO a",
+                "ALTER TABLE public.c RENAME TO b",
+                "BEGIN",
+                "ALTER TABLE public.a RENAME TO c",
+                "ROLLBACK",
+                "DROP TABLE public.b",
+                "CREATE TABLE public.b (id int4)",
+            ]
+            setup.append_move(cidx_savepoint_statements(0, 3, true))
+            if !cidx_steps(
+                mut client, setup, mut reached, mut seen, mut past, mut previous, mut log,
+            ) {
+                t.show("steps", std.text.join(log, "\n"))
+                return false
+            }
+            let extra = 2 + t.pick(6)
+            for _ in 0..extra {
+                let sqls = cidx_filler_sqls(mut t)
+                if !cidx_steps(
+                    mut client, sqls, mut reached, mut seen, mut past, mut previous, mut log,
+                ) {
+                    t.show("steps", std.text.join(log, "\n"))
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+test "a query by name on the catalog tables reads as many rows with 5 and with 60 tables" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        let few = cidx_reads(prepared, 5)?
+        let many = cidx_reads(prepared, 60)?
+        std.test.assert_eq("rows read", few, many)
+    }
+}
+
+priv fn cidx_reads(prepared: PreparedDatabase, count: u64) -> Vec<u64>
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            for at in 1..=count {
+                std.test.assert_eq_str("schema $at", client.ask("CREATE SCHEMA s$at"), "CREATE SCHEMA | idle")
+                std.test.assert_eq_str(
+                    "table $at",
+                    client.ask("CREATE TABLE t$at (id int4 PRIMARY KEY, note int4)"),
+                    "CREATE TABLE | idle",
+                )
+            }
+            let database = cache.database
+            let class_prefix: Vec<u8> = []
+            storage.push_row_prefix(mut class_prefix, catalog.catalog_place(database, catalog.PG_CLASS))
+            let index_prefix: Vec<u8> = []
+            storage.push_row_prefix(mut index_prefix, catalog.catalog_place(database, catalog.PG_INDEX))
+            let namespace_prefix: Vec<u8> = []
+            storage.push_row_prefix(mut namespace_prefix, catalog.catalog_place(database, catalog.PG_NAMESPACE))
+            let attribute_prefix: Vec<u8> = []
+            storage.push_row_prefix(mut attribute_prefix, catalog.catalog_place(database, catalog.PG_ATTRIBUTE))
+            let counts: Vec<u64> = []
+            let class_counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move class_counts)
+            provide { KeyedReads(class_prefix.clone(), class_counts) } {
+                let one = client.ask("SELECT c.relname, c.relkind FROM pg_class c WHERE c.relname = 't3' ORDER BY c.relname")
+                std.test.assert_msg(!one.starts_with("ERROR") && one.ends_with("SELECT 1 | idle"), one)
+                counts.push(keyed_took(class_counts).1.len())
+                let listed = client.ask(
+                    "SELECT c.relname, c.relkind FROM pg_class c WHERE c.relname IN ('t3', 't4') ORDER BY c.relname",
+                )
+                std.test.assert_msg(!listed.starts_with("ERROR") && listed.ends_with("SELECT 2 | idle"), listed)
+                counts.push(keyed_took(class_counts).1.len())
+                let any = client.ask(
+                    "SELECT c.relname, c.relkind FROM pg_class c WHERE c.relname = ANY (ARRAY['t3', 't4']) ORDER BY c.relname",
+                )
+                std.test.assert_msg(!any.starts_with("ERROR") && any.ends_with("SELECT 2 | idle"), any)
+                counts.push(keyed_took(class_counts).1.len())
+            }
+            let index_counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move index_counts)
+            provide { KeyedReads(index_prefix, index_counts) } {
+                let found = client.ask(
+                    "SELECT i.indrelid::regclass, i.indisunique FROM pg_index i WHERE i.indrelid = 't3'::regclass ORDER BY i.indrelid, i.indexrelid",
+                )
+                std.test.assert_msg(!found.starts_with("ERROR") && found.ends_with("SELECT 1 | idle"), found)
+                counts.push(keyed_took(index_counts).1.len())
+            }
+            let namespace_counts = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move namespace_counts)
+            provide { KeyedReads(namespace_prefix, namespace_counts) } {
+                let found = client.ask(
+                    "SELECT n.nspname, n.nspowner FROM pg_namespace n WHERE n.nspname = 's3' ORDER BY n.nspname",
+                )
+                std.test.assert_msg(!found.starts_with("ERROR") && found.ends_with("SELECT 1 | idle"), found)
+                counts.push(keyed_took(namespace_counts).1.len())
+            }
+            let join_class = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move join_class)
+            let join_attribute = std.sync.Shared.new_mutex<KeyedCounts>(KeyedCounts {})
+            defer std.sync.Shared.release_mutex(move join_attribute)
+            provide { KeyedReads(class_prefix, join_class) } {
+                provide { KeyedReads(attribute_prefix, join_attribute) } {
+                    let joined = client.ask(
+                        "SELECT a.attname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname = 't3' AND n.nspname = 'public' AND a.attnum > 0",
+                    )
+                    std.test.assert_msg(!joined.starts_with("ERROR") && joined.ends_with("SELECT 2 | idle"), joined)
+                    counts.push(keyed_took(join_class).1.len())
+                    counts.push(keyed_took(join_attribute).1.len())
+                }
+            }
+            counts
+        }
+    }
+}
+
+test "catalog answers by name stay equal through drawn schema, table, view and index histories" {
+    let reached = verify.ReachTracker.new()
+    for goal in CIDX_GOALS { reached.expect(.Sometimes, goal) }
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        verify.property(name: "catalog name histories", seed: 8_907, trials: 30) { mut t =>
+            cidx_property_trial(mut t, mut reached, prepared) ?? false
+        }
+    }
+    reached.assert_all()
+}
+
+priv fn cidx_conflict_trial(
+    prepared: PreparedDatabase,
+    setup: Vec<str>,
+    read_sql: str,
+    read_wanted: str,
+    second_sql: str,
+    commit_wanted: str,
+)
+    needs { parser_ffi.SqlParser, std.sys.Clock, Interruption, std.test.Asserts }
+    fails { catalog.Error, wire.Report }
+{
+    let world = prepared.trial_world(storage.SimPlan {})
+    defer std.sync.Shared.release_mutex(move world)
+    provide { storage.SimKvStore(world, 0), ClusterRandom(1) } {
+        let cache = prepared.trial_catalog()?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, prepared.shared_facts()), types.Zones.Drawn, types.NeverStopped } {
+            let first = select_client(cache.database)?
+            let second = select_client(cache.database)?
+            std.test.assert_eq_str("own table", first.ask("CREATE TABLE mine (a int4)"), "CREATE TABLE | idle")
+            for sql in setup {
+                let answer = first.ask(sql)
+                std.test.assert_msg(!answer.starts_with("ERROR"), "$sql => $answer")
+            }
+            std.test.assert_eq_str("begin", first.ask("BEGIN"), "BEGIN | open")
+            std.test.assert_eq_str("read", first.ask(read_sql), read_wanted)
+            std.test.assert_eq_str("insert", first.ask("INSERT INTO mine VALUES (1)"), "INSERT 0 1 | open")
+            let changed = second.ask(second_sql)
+            std.test.assert_msg(!changed.starts_with("ERROR"), "$second_sql => $changed")
+            std.test.assert_eq_str("commit", first.ask("COMMIT"), commit_wanted)
+        }
+    }
+}
+
+test "reading pg_class by name conflicts with creating that table and not with another" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        let read = "SELECT count(*) FROM pg_class WHERE relname = 'x'"
+        let read_wanted = "(count:20/8) | [0] | SELECT 1 | open"
+        cidx_conflict_trial(
+            prepared, [], read, read_wanted, "CREATE TABLE x (a int4)", CIDX_REFUSED_COMMIT,
+        )?
+        cidx_conflict_trial(
+            prepared, [], read, read_wanted, "CREATE TABLE y (a int4)", "COMMIT | idle",
+        )?
+    }
+}
+
+test "reading pg_class by name conflicts with renaming a table to that name and not to another" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        let read = "SELECT count(*) FROM pg_class WHERE relname = 'x'"
+        let read_wanted = "(count:20/8) | [0] | SELECT 1 | open"
+        let setup: Vec<str> = [
+            "CREATE TABLE old_x (a int4)",
+            "CREATE TABLE old_y (a int4)",
+        ]
+        cidx_conflict_trial(
+            prepared, setup, read, read_wanted,
+            "ALTER TABLE old_x RENAME TO x", CIDX_REFUSED_COMMIT,
+        )?
+        cidx_conflict_trial(
+            prepared, setup, read, read_wanted,
+            "ALTER TABLE old_y RENAME TO y", "COMMIT | idle",
+        )?
+    }
+}
+
+test "reading pg_namespace by name conflicts with creating that schema and not with another" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        let read = "SELECT count(*) FROM pg_namespace WHERE nspname = 'sx'"
+        let read_wanted = "(count:20/8) | [0] | SELECT 1 | open"
+        cidx_conflict_trial(
+            prepared, [], read, read_wanted, "CREATE SCHEMA sx", CIDX_REFUSED_COMMIT,
+        )?
+        cidx_conflict_trial(
+            prepared, [], read, read_wanted, "CREATE SCHEMA sy", "COMMIT | idle",
+        )?
+    }
+}
+
+test "reading pg_index by indrelid conflicts with an index on that table and not on another" {
+    provide { std.sys.Clock.Test, NeverInterrupted, parser_ffi.SqlParser.Libpg, parser_ffi.Libpg } {
+        let prepared = prepared_database(select_boot())?
+        defer release_prepared(move prepared)
+        let setup: Vec<str> = ["CREATE TABLE tx (id int4)", "CREATE TABLE ty (id int4)"]
+        let read = "SELECT count(*) FROM pg_index WHERE indrelid = 'tx'::regclass"
+        let read_wanted = "(count:20/8) | [0] | SELECT 1 | open"
+        cidx_conflict_trial(
+            prepared, setup, read, read_wanted,
+            "CREATE INDEX tx_i ON tx (id)", CIDX_REFUSED_COMMIT,
+        )?
+        cidx_conflict_trial(
+            prepared, setup, read, read_wanted,
+            "CREATE INDEX ty_i ON ty (id)", "COMMIT | idle",
+        )?
+    }
+}
+
+test "a transaction keeps its old names after another session renames a table" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let reader = select_client(cache.database)?
+            let writer = select_client(cache.database)?
+            std.test.assert_eq_str("created", writer.ask("CREATE TABLE a (id int4)"), "CREATE TABLE | idle")
+            expect_talk(mut reader, [
+                ("BEGIN", "BEGIN | open"),
+                (
+                    "SELECT relname FROM pg_class WHERE relname = 'a'",
+                    "(relname:19/64 with a table) | [a] | SELECT 1 | open",
+                ),
+            ])
+            expect_talk(mut writer, [("ALTER TABLE a RENAME TO b", "ALTER TABLE | idle")])
+            expect_talk(mut reader, [
+                (
+                    "SELECT relname FROM pg_class WHERE relname = 'a'",
+                    "(relname:19/64 with a table) | [a] | SELECT 1 | open",
+                ),
+                (
+                    "SELECT relname FROM pg_class WHERE relname = 'b'",
+                    "(relname:19/64 with a table) | SELECT 0 | open",
+                ),
+                ("ROLLBACK", "ROLLBACK | idle"),
+            ])
+            expect_talk(mut reader, [
+                (
+                    "SELECT relname FROM pg_class WHERE relname = 'b'",
+                    "(relname:19/64 with a table) | [b] | SELECT 1 | idle",
+                ),
+            ])
+        }
+    }
+}
+
+test "a cursor keeps the name it began with when its own transaction renames the table" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            expect_talk(mut client, [
+                ("CREATE TABLE a (id int4)", "CREATE TABLE | idle"),
+                ("BEGIN", "BEGIN | open"),
+                (
+                    "DECLARE c CURSOR FOR SELECT relname FROM pg_class WHERE relname IN ('a', 'b', 'c') ORDER BY relname",
+                    "DECLARE CURSOR | open",
+                ),
+                ("ALTER TABLE a RENAME TO b", "ALTER TABLE | open"),
+                (
+                    "FETCH ALL FROM c",
+                    "(relname:19/64 with a table) | [a] | FETCH 1 | open",
+                ),
+                ("COMMIT", "COMMIT | idle"),
+                (
+                    "SELECT relname FROM pg_class WHERE relname IN ('a', 'b', 'c') ORDER BY relname",
+                    "(relname:19/64 with a table) | [b] | SELECT 1 | idle",
+                ),
+            ])
+        }
+    }
+}
+
+test "a temporary table has no pg_class row and stores no pg_class name entry" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg
+    } {
+        let cache = opened_catalog(select_boot())?
+        defer catalog.Cache.release(move cache)
+        provide { GivenCatalog(cache, wire_facts()?), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            at_session(mut client, 1, 70)
+            let prefix = cchk_prefix(cache.database, catalog.PG_CLASS, catalog.PG_CLASS_NAME_INDEX)
+            let before = cidx_keys_text(world, prefix)
+            std.test.assert_msg(!before.is_empty(), "the pg_class name index has no entries")
+            expect_talk(mut client, [
+                ("CREATE TEMP TABLE x (id int4)", "CREATE TABLE | idle"),
+                (
+                    "SELECT relname FROM pg_class WHERE relname = 'x'",
+                    "(relname:19/64 with a table) | SELECT 0 | idle",
+                ),
+            ])
+            let after = cidx_keys_text(world, prefix)
+            std.test.assert_eq_str("keys under 2663", after, before)
+        }
+    }
+}
