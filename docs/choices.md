@@ -234,7 +234,7 @@ two applications show little of what programs really send.
 
 ### A small part of arrays
 
-Keycloak, Gitea, the JDBC driver and `\d` need some of arrays, and `row_number()`. So Milestone 5 builds [that part](audit/application-sql.md#1-a-small-part-of-arrays), and the rest stays in Phase 3.
+Keycloak, Gitea, the JDBC driver and `\d` need some of arrays, and `row_number()`. So Milestone 5 builds [that part](audit/application-sql.md#1-a-small-part-of-arrays), and Redmine needs arrays compared and sorted, which [Milestone 5.6](plan/milestone-5.6.md) adds; the rest stays in Phase 3.
 Redmine and Nextcloud added `array_agg`, `array_position`, `generate_subscripts`, `COMMENT` and `DISCARD ALL`. The tiers still count all of this as Tier B.
 
 *Turned down:* all of arrays in Phase 1. It would have made only four more test files Tier A: `text`, `regex`, `prepare` and `sanity_check`. (0069, 0070, 0112)
