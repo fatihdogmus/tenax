@@ -1,0 +1,425 @@
+namespace server
+
+@derive(Copy, Eq)
+priv enum PtChange {
+    WholeToNothing, WholeToBounded, BoundedValueChanged, RangeDropped, LegIndexChanged, ScanDirection, LooksUpRows, ScanTableChanged,
+    JoinKind, JoinKeyColumn, ConditionRemoved, ConditionConstantChanged, AndToOr, LimitCount, LimitOffset, SortDirection, SortNulls,
+    SortKeysSwapped, SortMost, SetRowsKind, SetRowsDuplicates, RecursiveUnionDuplicates, AggregateDistinct, AggregateFilter,
+    GroupKeyRemoved, SubqueryKind, SubqueryComparisonRemoved, KeptLookupDropped, LookupReadsConstant, KeptKeyConstant,
+}
+
+priv fn pt_changes() -> Vec<(PtChange, str)> {
+    [
+        (.WholeToNothing, "a whole scan reads nothing"), (.WholeToBounded, "a whole scan reads a bounded range"), (.BoundedValueChanged, "a bounded scan reads another value"),
+        (.RangeDropped, "one of several ranges is dropped"), (.LegIndexChanged, "a leg reads another index of the table"), (.ScanDirection, "a scan reads backwards"),
+        (.LooksUpRows, "an index scan stops reading its rows"), (.ScanTableChanged, "a scan reads another table"), (.JoinKind, "a join has another kind"),
+        (.JoinKeyColumn, "a join has another key column"), (.ConditionRemoved, "a join condition is removed"), (.ConditionConstantChanged, "a constant in a condition changes"),
+        (.AndToOr, "AND becomes OR"), (.LimitCount, "a limit changes its count"), (.LimitOffset, "a limit changes its offset"),
+        (.SortDirection, "a sort key turns"), (.SortNulls, "a sort key changes its NULLS"), (.SortKeysSwapped, "two sort keys are swapped"),
+        (.SortMost, "a sort keeps another number"), (.SetRowsKind, "a set operation has another kind"), (.SetRowsDuplicates, "a set operation keeps or drops duplicates the other way"),
+        (.RecursiveUnionDuplicates, "a recursive union keeps or drops duplicates the other way"), (.AggregateDistinct, "an aggregate call becomes DISTINCT or not"),
+        (.AggregateFilter, "an aggregate call gains or loses FILTER"), (.GroupKeyRemoved, "a group key is removed"), (.SubqueryKind, "a subquery has another kind"),
+        (.SubqueryComparisonRemoved, "a subquery loses its comparison"), (.KeptLookupDropped, "a kept lookup is dropped"),
+        (.LookupReadsConstant, "a lookup reads a constant key"), (.KeptKeyConstant, "a kept key compares a constant"),
+    ]
+}
+
+priv fn pt_int8_constant(value: i64) -> plan.Expression {
+    let stored: Vec<u8> = []
+    types.Value.Int8(value).write(mut stored)
+    plan.Expression.Constant { stored: .Some(stored), type: plan.ColumnType { oid: 20 }, at: .None }
+}
+
+priv fn pt_bool_constant() -> plan.Expression {
+    let stored: Vec<u8> = []
+    types.Value.Bool(true).write(mut stored)
+    plan.Expression.Constant { stored: .Some(stored), type: plan.ColumnType { oid: 16 }, at: .None }
+}
+
+priv fn pt_other_column(columns: [u32], current: u32) -> Option<u32> {
+    for number in columns {
+        if number != current { return Option.Some(number) }
+    }
+    Option.None
+}
+
+priv fn pt_other_table_oid(current: u32, tables: [ShownTable]) -> Option<u32> {
+    for table in tables {
+        if table.oid != current { return Option.Some(table.oid) }
+    }
+    Option.None
+}
+
+priv fn pt_place_with_table(place: storage.RowPlace, table: u32) -> storage.RowPlace {
+    match place {
+        .Table { database, .. } => storage.RowPlace.Table { database, table },
+        .Catalog { database, .. } => storage.RowPlace.Catalog { database, table },
+        .Cluster { .. } => storage.RowPlace.Cluster { table },
+        .Temporary { server, session, .. } => storage.RowPlace.Temporary { server, session, table },
+    }
+}
+
+priv fn pt_next_kind(kind: plan.JoinKind) -> plan.JoinKind {
+    if kind is .Inner { plan.JoinKind.Left } else if kind is .Left { plan.JoinKind.Full } else if kind is .Full { plan.JoinKind.Semi } else if kind is .Semi { plan.JoinKind.Anti } else { plan.JoinKind.Inner }
+}
+
+priv fn pt_change_join_keys(keys: [plan.JoinKey], outer_columns: [u32], inner_columns: [u32]) -> Option<Vec<plan.JoinKey>> {
+    let out: Vec<plan.JoinKey> = []
+    let changed = false
+    for at in 0..keys.len() {
+        let key = keys[at]
+        if !changed && pt_other_column(outer_columns, key.outer) is .Some(outer) {
+            changed = true
+            out.push(plan.JoinKey { outer, ..key })
+            continue
+        }
+        if !changed && pt_other_column(inner_columns, key.inner) is .Some(inner) {
+            changed = true
+            out.push(plan.JoinKey { inner, ..key })
+            continue
+        }
+        out.push(key)
+    }
+    if changed { Option.Some(out) } else { Option.None }
+}
+
+priv fn pt_rebased_index_ranges(ranges: Vec<storage.Span>, old_place: storage.IndexPlace, new_place: storage.IndexPlace) -> Vec<storage.Span> {
+    let old_prefix: Vec<u8> = []
+    storage.push_index_prefix(mut old_prefix, old_place)
+    let new_prefix: Vec<u8> = []
+    storage.push_index_prefix(mut new_prefix, new_place)
+    let out: Vec<storage.Span> = []
+    for span in ranges {
+        let begin: Vec<u8> = []
+        begin.push_bytes(new_prefix)
+        begin.push_bytes(span.begin[old_prefix.len()..])
+        let end: Vec<u8> = []
+        end.push_bytes(new_prefix)
+        end.push_bytes(span.end[old_prefix.len()..])
+        out.push(storage.Span { begin, end })
+    }
+    out
+}
+
+priv fn pt_try_ranges(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .WholeToNothing => pt_change_scan_ranges(operator, 0),
+        .WholeToBounded => pt_change_scan_ranges(operator, 1),
+        .BoundedValueChanged => pt_change_scan_ranges(operator, 2),
+        .RangeDropped => match operator {
+            .Scan(scan) => if scan.ranges.len() <= 1 { Option.None } else { Option.Some(plan.Operator.Scan(plan.Scan { ranges: scan.ranges.slice(0, scan.ranges.len() - 1), ..scan.clone() })) },
+            .IndexScan(scan) => pt_first_leg(scan, { move leg => match leg {
+                .Entries { place, layout, ranges } => if ranges.len() > 1 { Option.Some(plan.IndexLeg.Entries { place, layout, ranges: ranges.slice(0, ranges.len() - 1) }) } else { Option.None },
+                .Rows { ranges } => if ranges.len() > 1 { Option.Some(plan.IndexLeg.Rows { ranges: ranges.slice(0, ranges.len() - 1) }) } else { Option.None },
+            } }),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_other_leg(table_at: Option<u64>, place: storage.IndexPlace, layout: storage.IndexLayout, ranges: Vec<storage.Span>, tables: [ShownTable]) -> Option<plan.IndexLeg> {
+    let .Some(other) = pt_other_index(table_at, place.index, tables) else { return Option.None }
+    let new_place = storage.IndexPlace { index: other, ..place }
+    Option.Some(plan.IndexLeg.Entries { place: new_place, layout: layout.clone(), ranges: pt_rebased_index_ranges(ranges, place, new_place) })
+}
+
+priv fn pt_try_scans(operator: plan.Operator, change: PtChange, tables: [ShownTable]) -> Option<plan.Operator> {
+    match change {
+        .LegIndexChanged => match operator {
+            .IndexScan(scan) => {
+                let table_at = pt_table_at(pt_row_place_oid(scan.place), tables)
+                pt_first_leg(scan, { move leg => match leg {
+                    .Entries { place, layout, ranges } => pt_other_leg(table_at, place, layout, ranges, tables),
+                    _ => Option.None,
+                } })
+            },
+            _ => Option.None,
+        },
+        .ScanDirection => match operator {
+            .Scan(scan) => Option.Some(plan.Operator.Scan(plan.Scan { is_reverse: !scan.is_reverse, ..scan.clone() })),
+            .IndexScan(scan) => Option.Some(plan.Operator.IndexScan(plan.IndexScan { is_reverse: !scan.is_reverse, ..scan.clone() })),
+            _ => Option.None,
+        },
+        .LooksUpRows => match operator {
+            .IndexScan(scan) => Option.Some(plan.Operator.IndexScan(plan.IndexScan { looks_up_rows: !scan.looks_up_rows, ..scan.clone() })),
+            _ => Option.None,
+        },
+        .ScanTableChanged => match operator {
+            .Scan(scan) => {
+                let prefix: Vec<u8> = []
+                storage.push_row_prefix(mut prefix, scan.place)
+                if !pt_ranges_are_whole(scan.ranges, prefix) { return Option.None }
+                let .Some(other) = pt_other_table_oid(pt_row_place_oid(scan.place), tables) else { return Option.None }
+                let place = pt_place_with_table(scan.place, other)
+                Option.Some(plan.Operator.Scan(plan.Scan { place, ranges: pt_whole_row_ranges(place), ..scan.clone() }))
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_removed_condition(operator: plan.Operator) -> Option<plan.Operator> {
+    match operator {
+        .NestedLoop(n) => if n.condition is .Some(_) { Option.Some(plan.Operator.NestedLoop(plan.NestedLoop { condition: .None, ..n.clone() })) } else { Option.None },
+        .HashJoin(h) => if h.condition is .Some(_) { Option.Some(plan.Operator.HashJoin(plan.HashJoin { condition: .None, ..h.clone() })) } else { Option.None },
+        .MergeJoin(m) => if m.condition is .Some(_) { Option.Some(plan.Operator.MergeJoin(plan.MergeJoin { condition: .None, ..m.clone() })) } else { Option.None },
+        .LateralJoin(l) => if l.condition is .Some(_) { Option.Some(plan.Operator.LateralJoin(plan.LateralJoin { condition: .None, ..l.clone() })) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_try_joins(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .JoinKind => match operator {
+            .NestedLoop(n) => Option.Some(plan.Operator.NestedLoop(plan.NestedLoop { kind: pt_next_kind(n.kind), ..n.clone() })),
+            .HashJoin(h) => Option.Some(plan.Operator.HashJoin(plan.HashJoin { kind: pt_next_kind(h.kind), ..h.clone() })),
+            .MergeJoin(m) => Option.Some(plan.Operator.MergeJoin(plan.MergeJoin { kind: pt_next_kind(m.kind), ..m.clone() })),
+            .LateralJoin(l) => Option.Some(plan.Operator.LateralJoin(plan.LateralJoin { kind: pt_next_kind(l.kind), ..l.clone() })),
+            _ => Option.None,
+        },
+        .JoinKeyColumn => match operator {
+            .HashJoin(h) => {
+                let inner_columns = if h.lookup is .Some(found) { found.inner.output() } else { h.inner.output() }
+                let keys = pt_change_join_keys(h.keys, h.outer.output(), inner_columns) ?? return Option.None
+                Option.Some(plan.Operator.HashJoin(plan.HashJoin { keys, ..h.clone() }))
+            },
+            .MergeJoin(m) => {
+                let keys = pt_change_join_keys(m.keys, m.outer.output(), m.inner.output()) ?? return Option.None
+                Option.Some(plan.Operator.MergeJoin(plan.MergeJoin { keys, ..m.clone() }))
+            },
+            _ => Option.None,
+        },
+        .ConditionRemoved => pt_removed_condition(operator),
+        _ => Option.None,
+    }
+}
+
+priv fn pt_condition(operator: plan.Operator) -> Option<plan.Expression> {
+    match operator {
+        .Filter(f) => Option.Some(f.condition.clone()),
+        .NestedLoop(n) => n.condition.clone(),
+        .HashJoin(h) => h.condition.clone(),
+        .MergeJoin(m) => m.condition.clone(),
+        .LateralJoin(l) => l.condition.clone(),
+        _ => Option.None,
+    }
+}
+
+priv fn pt_with_condition(operator: plan.Operator, move condition: plan.Expression) -> plan.Operator {
+    match operator {
+        .Filter(f) => plan.Operator.Filter(plan.Filter { condition, ..f.clone() }),
+        .NestedLoop(n) => plan.Operator.NestedLoop(plan.NestedLoop { condition: .Some(condition), ..n.clone() }),
+        .HashJoin(h) => plan.Operator.HashJoin(plan.HashJoin { condition: .Some(condition), ..h.clone() }),
+        .MergeJoin(m) => plan.Operator.MergeJoin(plan.MergeJoin { condition: .Some(condition), ..m.clone() }),
+        .LateralJoin(l) => plan.Operator.LateralJoin(plan.LateralJoin { condition: .Some(condition), ..l.clone() }),
+        _ => operator.clone(),
+    }
+}
+
+priv fn pt_changed_condition(operator: plan.Operator, change: PtExprChange) -> Option<plan.Operator> {
+    let .Some(found) = pt_condition(operator) else { return Option.None }
+    let .Some(condition) = pt_rewrite_expression(found, change) else { return Option.None }
+    Option.Some(pt_with_condition(operator, move condition))
+}
+
+priv fn pt_changed_bound(bound: Option<plan.Expression>, fallback: i64) -> plan.Expression {
+    match bound {
+        .Some(existing) => pt_rewrite_expression(existing, .Constant) ?? pt_int8_constant(fallback),
+        .None => pt_int8_constant(fallback),
+    }
+}
+
+priv fn pt_try_limits_sorts(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .LimitCount => match operator {
+            .Limit(l) => Option.Some(plan.Operator.Limit(plan.Limit { count: .Some(pt_changed_bound(l.count, 3)), ..l.clone() })),
+            _ => Option.None,
+        },
+        .LimitOffset => match operator {
+            .Limit(l) => Option.Some(plan.Operator.Limit(plan.Limit { offset: .Some(pt_changed_bound(l.offset, 2)), ..l.clone() })),
+            _ => Option.None,
+        },
+        .SortDirection => match operator {
+            .Sort(s) => {
+                if s.keys.is_empty() { return Option.None }
+                let keys = s.keys.clone()
+                keys[0] = plan.OrderKey { is_descending: !s.keys[0].is_descending, ..s.keys[0] }
+                Option.Some(plan.Operator.Sort(plan.Sort { keys, ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        .SortNulls => match operator {
+            .Sort(s) => {
+                if s.keys.is_empty() { return Option.None }
+                let keys = s.keys.clone()
+                keys[0] = plan.OrderKey { puts_nulls_first: !s.keys[0].puts_nulls_first, ..s.keys[0] }
+                Option.Some(plan.Operator.Sort(plan.Sort { keys, ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        .SortKeysSwapped => match operator {
+            .Sort(s) => {
+                if s.keys.len() < 2 { return Option.None }
+                let place: Option<u64> = .None
+                for at in 0..s.keys.len() - 1 {
+                    if place is .None && s.keys[at] != s.keys[at + 1] { place = .Some(at) }
+                }
+                let .Some(at) = place else { return Option.None }
+                let keys = s.keys.clone()
+                let first = keys[at]
+                let second = keys[at + 1]
+                keys[at] = second
+                keys[at + 1] = first
+                Option.Some(plan.Operator.Sort(plan.Sort { keys, ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        .SortMost => match operator {
+            .Sort(s) => {
+                let most = if s.most is .Some(number) { number + 1 } else { 5 }
+                Option.Some(plan.Operator.Sort(plan.Sort { most: .Some(most), ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_try_sets(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .SetRowsKind => match operator {
+            .SetRows(r) => {
+                let kind: plan.SetKind = if r.kind is .Union { plan.SetKind.Intersect } else if r.kind is .Intersect { plan.SetKind.Except } else { plan.SetKind.Union }
+                Option.Some(plan.Operator.SetRows(plan.SetRows { kind, ..r.clone() }))
+            },
+            _ => Option.None,
+        },
+        .SetRowsDuplicates => match operator {
+            .SetRows(r) => Option.Some(plan.Operator.SetRows(plan.SetRows { keeps_duplicates: !r.keeps_duplicates, ..r.clone() })),
+            _ => Option.None,
+        },
+        .RecursiveUnionDuplicates => match operator {
+            .RecursiveUnion(r) => Option.Some(plan.Operator.RecursiveUnion(plan.RecursiveUnion { keeps_duplicates: !r.keeps_duplicates, ..r.clone() })),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_try_aggregates(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .AggregateDistinct => match operator {
+            .Aggregate(a) => {
+                if a.calls.is_empty() { return Option.None }
+                let calls = a.calls.clone()
+                calls[0] = plan.AggregateCall { is_distinct: !a.calls[0].is_distinct, ..a.calls[0].clone() }
+                Option.Some(plan.Operator.Aggregate(plan.Aggregate { calls, ..a.clone() }))
+            },
+            _ => Option.None,
+        },
+        .AggregateFilter => match operator {
+            .Aggregate(a) => {
+                if a.calls.is_empty() { return Option.None }
+                let filter: Option<plan.Expression> = if a.calls[0].filter is .Some(_) { .None } else { .Some(pt_bool_constant()) }
+                let calls = a.calls.clone()
+                calls[0] = plan.AggregateCall { filter, ..a.calls[0].clone() }
+                Option.Some(plan.Operator.Aggregate(plan.Aggregate { calls, ..a.clone() }))
+            },
+            _ => Option.None,
+        },
+        .GroupKeyRemoved => match operator {
+            .Aggregate(a) => {
+                if a.keys.is_empty() { return Option.None }
+                Option.Some(plan.Operator.Aggregate(plan.Aggregate { keys: a.keys.slice(0, a.keys.len() - 1), ..a.clone() }))
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_try_subqueries(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .SubqueryKind => match operator {
+            .Subqueries(s) => {
+                if s.items.is_empty() { return Option.None }
+                let items = s.items.clone()
+                let kind: plan.SubqueryKind = if s.items[0].kind is .Scalar { plan.SubqueryKind.Exists } else if s.items[0].kind is .Exists { plan.SubqueryKind.Any } else if s.items[0].kind is .Any { plan.SubqueryKind.All } else if s.items[0].kind is .All { plan.SubqueryKind.Array } else { plan.SubqueryKind.Scalar }
+                items[0] = plan.SubqueryItem { kind, ..s.items[0].clone() }
+                Option.Some(plan.Operator.Subqueries(plan.Subqueries { items, ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        .SubqueryComparisonRemoved => match operator {
+            .Subqueries(s) => {
+                let .Some(at) = s.items.find_index({ item => item.comparison is .Some(_) }) else { return Option.None }
+                let items = s.items.clone()
+                let item = items[at].clone()
+                items[at] = plan.SubqueryItem { comparison: .None, ..item }
+                Option.Some(plan.Operator.Subqueries(plan.Subqueries { items, ..s.clone() }))
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_lookup_constant(found: plan.Lookup) -> Option<plan.Lookup> {
+    if found.parts.is_empty() { return Option.None }
+    let parts = found.parts.clone()
+    parts[0] = plan.LookupPart.Constant(pt_int8_constant(9))
+    Option.Some(plan.Lookup { parts, ..found.clone() })
+}
+
+priv fn pt_try_kept(operator: plan.Operator, change: PtChange) -> Option<plan.Operator> {
+    match change {
+        .KeptLookupDropped => match operator {
+            .KeptRows(r) => if r.lookup is .Some(_) { Option.Some(plan.Operator.KeptRows(plan.KeptRows { lookup: .None, ..r.clone() })) } else { Option.None },
+            _ => Option.None,
+        },
+        .LookupReadsConstant => match operator {
+            .HashJoin(h) => match h.lookup {
+                .Some(found) => {
+                    let .Some(lookup) = pt_lookup_constant(found) else { return Option.None }
+                    Option.Some(plan.Operator.HashJoin(plan.HashJoin { lookup: .Some(lookup), ..h.clone() }))
+                },
+                .None => Option.None,
+            },
+            .KeptRows(r) => match r.lookup {
+                .Some(found) => {
+                    let .Some(lookup) = pt_lookup_constant(found) else { return Option.None }
+                    Option.Some(plan.Operator.KeptRows(plan.KeptRows { lookup: .Some(lookup), ..r.clone() }))
+                },
+                .None => Option.None,
+            },
+            _ => Option.None,
+        },
+        .KeptKeyConstant => match operator {
+            .KeptRows(r) => {
+                if r.keys.is_empty() { return Option.None }
+                let keys = r.keys.clone()
+                keys[0] = plan.KeptKey { value: pt_int8_constant(9), ..keys[0].clone() }
+                Option.Some(plan.Operator.KeptRows(plan.KeptRows { keys, ..r.clone() }))
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pt_try_change(operator: plan.Operator, change: PtChange, tables: [ShownTable]) -> Option<plan.Operator> {
+    match change {
+        .WholeToNothing | .WholeToBounded | .BoundedValueChanged | .RangeDropped => pt_try_ranges(operator, change),
+        .LegIndexChanged | .ScanDirection | .LooksUpRows | .ScanTableChanged => pt_try_scans(operator, change, tables),
+        .JoinKind | .JoinKeyColumn | .ConditionRemoved => pt_try_joins(operator, change),
+        .ConditionConstantChanged => pt_changed_condition(operator, .Constant),
+        .AndToOr => pt_changed_condition(operator, .Logic),
+        .LimitCount | .LimitOffset | .SortDirection | .SortNulls | .SortKeysSwapped | .SortMost => pt_try_limits_sorts(operator, change),
+        .SetRowsKind | .SetRowsDuplicates | .RecursiveUnionDuplicates => pt_try_sets(operator, change),
+        .AggregateDistinct | .AggregateFilter | .GroupKeyRemoved => pt_try_aggregates(operator, change),
+        .SubqueryKind | .SubqueryComparisonRemoved => pt_try_subqueries(operator, change),
+        .KeptLookupDropped | .LookupReadsConstant | .KeptKeyConstant => pt_try_kept(operator, change),
+    }
+}
