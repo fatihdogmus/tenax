@@ -24,6 +24,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 | `--only kv` | Only this work: `kv`, `ycsb`, `statements`, `tpcb` (only Tenax, four nodes), `scan` (Tenax and PostgreSQL, four Tenax nodes), `sysbench` (four Tenax nodes by default; `--database` also takes the others) or `tpcc` (four Tenax nodes by default; `--database` also takes the others) |
 | `--small` | Little data and short rounds on a machine of any size, to see that everything works. Saves nothing |
 | `--draft` | Also with uncommitted changes, on a busy machine or with other sizes (`--rows`, `--rounds`, `--seconds`, `--clients`). Saves nothing |
+| `--without-measuring` | Switch off the phases and the samples of Tenax, to see what measuring costs; implies `--draft` |
 
 ## The clusters
 
@@ -54,6 +55,10 @@ What is not equal stands on the page of every run.
 | Statements | The 23 statements of [keys](../keys/README.md), [lists](../lists/README.md), [filters](../filters/README.md) and [writes](../writes/README.md) on 100,000 rows, one client | `pgbench` |
 
 There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions that fail with a serialization error are repeated up to 10 times, and the time counts from the first try.
+
+**Functions of Tenax.** For each workload, the page shows which functions of Tenax used the processor. `perf` samples all its nodes together, 99 times a second and only in the first round, so the other rounds show whether that cost anything. FoundationDB's servers are not in it. Build Tenax with `--symbols`, or its functions have no names.
+
+**Time of the clients.** The page compares the time that the clients waited with the time in the phases of the server, and says what the rest consists of. It also shows how busy the [watching task](../../server.md#tasks) of each server was. To see what measuring costs, run the same command with and without `--without-measuring`, in turns.
 
 **A run counts only if all data is right.** If one check fails, nothing is saved:
 
