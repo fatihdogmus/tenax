@@ -25,6 +25,8 @@ priv struct PortalRows {
     kept_by: Option<u64> = .None
     reached: Reached = .Nothing
     is_silent: bool = false
+    is_analyzed: bool = false
+    analyzed_tables: Option<binder.Tables> = .None
 }
 
 priv enum Reached {
@@ -84,7 +86,8 @@ priv fn advance_portal(
     mut first: Vec<wire.Event>,
     mut rest: Vec<wire.Event>,
 ) -> bool needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption } {
-    let gathers_rows = portal.is_executed || portal.body is .Command(.Fetch(_) | .Execute(_) | .Explain(_))
+    let gathers_rows = portal.is_executed
+        || portal.body is .Command(.Fetch(_) | .Execute(_) | .Explain(_)) || portal.body is .Analyze(_)
     let ran = try { run_rows(mut b, mut portal, max_rows, in_block, mut rest)? }
     match move ran {
         .Ok(has_more) => has_more,
@@ -239,7 +242,7 @@ priv fn start_rows(mut b: Backend, portal: Portal, in_block: bool, may_suspend: 
             only_notices(mut b)
         },
         .Command(.Execute(execute)) => start_execute(mut b, portal, execute, in_block, may_suspend)?,
-        .Command(.Explain(explain)) => start_explain_command(mut b, explain)?,
+        .Command(.Explain(explain)) => start_explain_command(mut b, explain, in_block, may_suspend)?,
         .Command(.Prepare(prepare)) => start_prepare(mut b, portal, prepare)?,
         .Command(.Deallocate(wanted)) => start_deallocate(mut b, wanted)?,
         .Command(.DeclareCursor(wanted)) => start_declare_cursor(mut b, portal, wanted, in_block)?,
@@ -250,7 +253,8 @@ priv fn start_rows(mut b: Backend, portal: Portal, in_block: bool, may_suspend: 
             let batch = run_command(command, moment, mut b.context)?
             PortalRows { kept: [KeptBatch { notices: std.mem.take(mut b.context.notices), batch }] }
         },
-        .Query(operator) => start_query(mut b, portal, operator, may_suspend, may_suspend)?,
+        .Query(operator) => start_query(mut b, portal, operator, may_suspend, may_suspend, false)?,
+        .Analyze(operator) => start_query(mut b, portal, operator, may_suspend, false, true)?,
         .Explain(operator) => explain_rows(mut b, portal, operator)?,
         .Copy(_) => fail server_error("XX000", "the COPY is not a command"),
     }
@@ -262,19 +266,43 @@ priv fn start_query(
     operator: plan.Operator,
     may_suspend: bool,
     keeps_reads: bool,
+    analyzes: bool,
 ) -> PortalRows
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
-    check_locking_writable(b.context.settings, operator)?
-    if operator.writes() { return start_writing(mut b, portal, operator, may_suspend)? }
-    if operator.needs_catalog() || shows_objects(portal) { return read_tables(mut b, portal, operator, keeps_reads)? }
-    let execution = open_execution(mut b, operator, portal.values)?
-    PortalRows {
-        execution: .Some(execution),
-        is_volatile: executor.has_volatile_part(operator),
-        may_wait: executor.may_wait_for_lock(operator),
+    let tables: Option<binder.Tables> = .None
+    if analyzes {
+        b.context.watch = .Some(builtins.StepWatch {})
+        if portal.table_binding is .Some(binding) {
+            tables = .Some(binding.table_use.tables.clone())
+        } else {
+            tables = .Some(binder.Tables.none())
+        }
     }
+    errdefer b.leave_watch_if(analyzes)
+    check_locking_writable(b.context.settings, operator)?
+    let rows = if operator.writes() {
+        start_writing(mut b, portal, operator, may_suspend)?
+    } else if operator.needs_catalog() || shows_objects(portal) {
+        read_tables(mut b, portal, operator, keeps_reads)?
+    } else {
+        let execution = open_execution(mut b, operator, portal.values)?
+        PortalRows {
+            execution: .Some(execution),
+            is_volatile: executor.has_volatile_part(operator),
+            may_wait: executor.may_wait_for_lock(operator),
+        }
+    }
+    if analyzes {
+        rows.is_analyzed = true
+        if rows.analyzed_tables is .None { rows.analyzed_tables = tables }
+    }
+    rows
+}
+
+priv fn Backend.leave_watch_if(mut b: Backend, analyzes: bool) {
+    if analyzes { b.context.watch = .None }
 }
 
 priv fn only_notices(mut b: Backend) -> PortalRows {
@@ -303,6 +331,9 @@ priv fn read_tables(mut b: Backend, portal: Portal, operator: plan.Operator, kee
         first_rows(mut b, mut lent, portal.statement, operator, portal.values, portal.command, keeps_reads, place, room)
     }
     if rows.execution is .None && portal.command is .Some(command) { lent.t.end_command(command) }
+    if portal.body is .Analyze(_) && changed is .Some(newer) {
+        rows.analyzed_tables = .Some(newer.table_use.tables.clone())
+    }
     rows
 }
 
@@ -525,6 +556,10 @@ priv fn send_rows(
     needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
     fails { wire.Report }
 {
+    if rows.is_analyzed {
+        if !drain_analyzed(mut b, mut rows, mut events)? { return true }
+        finish_analysis(mut b, mut rows)?
+    }
     let bytes: u64 = 0
     let shown = shown_types(portal)
     send_shown(mut b, portal, mut rows, wanted, mut bytes, mut events)?
@@ -543,6 +578,41 @@ priv fn send_rows(
         send_computed(mut b, portal, mut rows, wanted, mut bytes, mut events)?
     }
     rows.sent < wanted && (rows.execution is .Some(_) || rows.fetch is .Some(_))
+}
+
+priv fn discard_analyzed(mut rows: PortalRows, mut events: Vec<wire.Event>) fails { wire.Report } {
+    while !rows.kept.is_empty() {
+        let last = rows.kept.len() - 1
+        tell_notices(std.mem.take(mut rows.kept[last].notices), mut events)
+        let trouble = rows.kept[last].batch.take_trouble()
+        if move trouble is .Some(report) { fail report }
+        let _ = rows.kept.try_pop()
+        rows.passed = 0
+    }
+}
+
+priv fn drain_analyzed(mut b: Backend, mut rows: PortalRows, mut events: Vec<wire.Event>) -> bool
+    needs { parser_ffi.SqlParser, Databases, types.Zones, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+    fails { wire.Report }
+{
+    discard_analyzed(mut rows, mut events)?
+    if rows.execution is .None { return true }
+    if !rows.reads_ahead {
+        let awake = b.wake_transaction()
+        defer b.rest_transaction(move awake)
+        while rows.execution is .Some(_) {
+            compute_more(mut b, mut rows, mut awake.t, std.u64.MAX, 0)?
+            discard_analyzed(mut rows, mut events)?
+            if awake.t.is_awaiting_lock() { return false }
+        }
+        return true
+    }
+    while rows.execution is .Some(_) {
+        read_on(mut b, mut rows, b.room, std.u64.MAX)?
+        discard_analyzed(mut rows, mut events)?
+        if b.awaited is .Some(_) { return false }
+    }
+    true
 }
 
 priv fn send_shown(
@@ -689,6 +759,7 @@ priv fn tag_of(body: PortalBody, rows: u64) -> str {
     match body {
         .Query(operator) => "${statement_word(operator)} ${rows}",
         .Explain(_) => "EXPLAIN",
+        .Analyze(_) => "EXPLAIN",
         .Command(.Explain(_)) => "EXPLAIN",
         .Command(.Begin { tag, .. }) => tag.clone(),
         .Command(.Show(_)) | .Command(.ShowAll) => "SHOW",
