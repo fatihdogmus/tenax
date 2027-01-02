@@ -40,7 +40,7 @@ The first run downloads the images and builds the one of BenchBase. Then write u
 * **The last 8 processors** make the load. All clients go through HAProxy to one address, for every database.
 * **Every commit waits for the disk.** YugabyteDB does not do that by default, so it has `durable_wal_write=true`.
 * **Order of the keys:** YugabyteDB spreads primary keys by hash, so a range of keys means a scan of the table. The others keep keys in order. So it runs once with its default and once with `yb_use_hash_splitting_by_default = false`.
-* **Isolation:** each has its default. Tenax is strictly serializable, CockroachDB serializable, YugabyteDB and PostgreSQL are at `READ COMMITTED`.
+* **Isolation:** every database runs every workload at `SERIALIZABLE`, asked from the server. Tenax is strictly serializable.
 * **The clusters have no way out to the network,** and reports to the vendors are off.
 
 What is not equal stands on the page of every run.
@@ -83,7 +83,7 @@ The command checks the data after loading and after every workload. It also plan
 * After `oltp_insert`, the two tables together hold exactly the number of transactions more rows.
 * For `oltp_delete`, sysbench's `write` counter counts the deletes that found a row and `other` those that found none. `write + other = transactions`, and the two tables together lose exactly `write` rows.
 
-In each run sysbench uses the default isolation level of each database: Tenax is strictly serializable (`TRANSACTION_SERIALIZABLE`), CockroachDB is serializable (`TRANSACTION_SERIALIZABLE`), and YugabyteDB and PostgreSQL run at `READ COMMITTED` (`TRANSACTION_READ_COMMITTED`). `raw_output` keeps what sysbench printed for each round.
+In each run sysbench uses `SERIALIZABLE` on every database, asked from the server through the same connection it measures with. `raw_output` keeps what sysbench printed for each round.
 
 ## TPC-C derived
 
@@ -130,4 +130,4 @@ BenchBase repeats a transaction only after 40001. It gives one up after a deadlo
 
 ## Before this command
 
-[2026-12-26](runs/2026-12-26-by-hand.md) was run by hand with one node each.
+[2026-12-26](runs/2026-12-26-by-hand.md) was run by hand with one node each. Each database ran at its default level then, YugabyteDB and PostgreSQL at `READ COMMITTED`.
