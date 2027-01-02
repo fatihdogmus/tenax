@@ -117,6 +117,12 @@ priv fn put_tested_parts(
         []
     }
     parts.append_move(known.tested.clone())
+    if !query.wrapped_sides.is_empty() {
+        parts = [
+            part.clone() for part in parts
+            if !query.wrapped_sides.any({ side => reads_wrapped(part, side) })
+        ]
+    }
     if parts.is_empty() && !query.sources.any({ source => source is .Join(_) }) { return }
     let found: Vec<EnteringParts> = []
     for source in query.sources {
@@ -207,7 +213,11 @@ priv fn add_parts_entering_sides(
     } else {
         parts.clone()
     }
-    let on: Vec<plan.Expression> = if join.condition is .Some(condition) { top_parts(condition) } else { [] }
+    let on: Vec<plan.Expression> = if join.condition is .Some(condition) {
+        [part.clone() for part in top_parts(condition) if !is_wrapped_within(part, join, query.wrapped_sides)]
+    } else {
+        []
+    }
     match join.kind {
         .Inner => {
             for_left.append_move(on.clone())
@@ -230,13 +240,30 @@ priv fn without_wrapped(
     nullable_side: plan.Source,
     known: RowSources,
 ) -> Vec<plan.Expression> {
-    let wrapped = [
-        column.number for column in known.pulled_up
-        if holds_number(nullable_side, column.number)
-            && (column.makes_null.is_empty()
-                || (column.makes_null.len() == 1 && column.makes_null[0] == column.number))
-    ]
+    if parts.is_empty() { return [] }
+    let wrapped = wrapped_numbers(nullable_side, known)
     [part.clone() for part in parts if !part.columns().any({ number => wrapped.contains(number) })]
+}
+
+priv fn wrapped_numbers(nullable_side: plan.Source, known: RowSources) -> Vec<u32> {
+    let wrapped: Vec<u32> = []
+    add_wrapped_numbers(nullable_side, known, mut wrapped)
+    wrapped
+}
+
+priv fn add_wrapped_numbers(source: plan.Source, known: RowSources, mut wrapped: Vec<u32>) {
+    match source {
+        .Join(join) => {
+            add_wrapped_numbers(join.left, known, mut wrapped)
+            add_wrapped_numbers(join.right, known, mut wrapped)
+        },
+        .Query(nested) => {
+            for number in nested.numbers { if known.wrapped.contains(number) { wrapped.push(number) } }
+            if !is_simple_subquery(nested.query) { return }
+            for inner in nested.query.sources { add_wrapped_numbers(inner, known, mut wrapped) }
+        },
+        _ => (),
+    }
 }
 
 priv fn reads_only_within(part: plan.Expression, numbers: Vec<u32>, query: plan.Query) -> bool {
@@ -249,28 +276,98 @@ priv fn reads_only_within(part: plan.Expression, numbers: Vec<u32>, query: plan.
     !read.is_empty() && holds_all(numbers, read)
 }
 
+priv fn windows_keep_condition(part: plan.Expression, query: plan.Query) -> bool {
+    let repeated = repeated_aggregates(query.aggregates)
+    for number in part.columns() {
+        let place = query.targets.find_index({ target => target.number == number })
+        let .Some(at) = place else { return false }
+        let value = with_constants(query.targets[at].value, repeated)
+        if !is_key_of_every_window(value, query.windows, repeated)
+            || !is_key_of_every_window(value, query.dropped_windows, repeated) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn repeated_aggregates(calls: Vec<plan.AggregateCall>) -> Vec<plan.Computed> {
+    let repeated: Vec<plan.Computed> = []
+    for at in 1..calls.len() {
+        let .Some(first) = calls[..at].find_index({ call => call.is_same_value(calls[at]) }) else { continue }
+        let value = plan.Expression.Column { number: calls[first].number, type: calls[first].type, at: .None }
+        repeated.push(plan.Computed { number: calls[at].number, value })
+    }
+    repeated
+}
+
+priv fn is_key_of_every_window(
+    value: plan.Expression, windows: Vec<plan.RowNumbering>, repeated: Vec<plan.Computed>,
+) -> bool {
+    windows.all({ window =>
+        window.partition.any({ key => with_constants(key, repeated).is_same_value(value) })
+    })
+}
+
+priv fn move_key_conditions_below_grouping(
+    mut query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if query.groups.is_empty() { return }
+    let .Some(written) = query.having else { return }
+    let having = simplified_condition_kept(written, parameters, mut context)?
+    let keys = group_keys(query)
+    let kept: Vec<plan.Expression> = []
+    let moved: Vec<plan.Expression> = []
+    for part in separate_parts(move having) {
+        let .Some(mapped) = move bounded_with_values(part, keys) else { kept.push(part.clone()); continue }
+        if runs_before_grouping(mapped, query) { moved.push(mapped) } else { kept.push(part.clone()) }
+    }
+    query.having = parts_condition(move kept)
+    if moved.is_empty() { return }
+    let parts: Vec<plan.Expression> = match move std.mem.replace(mut query.filter, .None) {
+        .Some(written) => separate_parts(move written),
+        .None => [],
+    }
+    parts.append_move(moved)
+    query.filter = parts_condition(move parts)
+}
+
+priv fn runs_before_grouping(mapped: plan.Expression, query: plan.Query) -> bool {
+    expression_subquery_numbers(mapped).is_empty() && !mapped_uses_aggregate(query, mapped) && can_push_part(mapped, [])
+}
+
 priv fn may_enter_query(part: plan.Expression, query: plan.Query) -> bool {
     if has_limit(query) || query.pull_up is .Materialized || query.shared_rows is .Some(_)
-        || query.work_table is .Some(_) || !query.recursive_union.is_empty() || is_windowed(query) {
+        || query.work_table is .Some(_) || !query.recursive_union.is_empty() {
         return false
     }
+    if is_windowed(query) && (part.is_volatile() || !windows_keep_condition(part, query)) { return false }
     if has_set_operation(query) {
         let .SetOperation(set) = query.sources[0] else { return false }
-        if wraps_one_set(query) && is_flattened_union(set) { return true }
-        let .Some(mapped) = in_query_terms(part, query) else { return false }
-        return may_enter_set(mapped, set)
+        let enters = if wraps_one_set(query) && is_flattened_union(set) {
+            true
+        } else {
+            let .Some(mapped) = in_query_terms(part, query) else { return false }
+            may_enter_set(mapped, set)
+        }
+        if !enters { return false }
+    } else {
+        let values = target_values(query)
+        if reads_left_out_target(part, query, values) { return false }
+        let has_distinct_on = !query.distinct_on.is_empty()
+        if part.is_volatile() && (query.is_distinct || has_distinct_on
+            || values.any({ column => builtins.has_set_returning_call(column.value) })) {
+            return false
+        }
+        if part.columns().any({ number =>
+            (has_distinct_on && !query.distinct_on.any({ key => key.number == number }))
+                || values.any({ column => column.number == number && has_effects(column.value, query.subqueries) })
+        }) {
+            return false
+        }
     }
-    let values = target_values(query)
-    if reads_left_out_target(part, query, values) { return false }
-    let has_distinct_on = !query.distinct_on.is_empty()
-    if part.is_volatile() && (query.is_distinct || has_distinct_on
-        || values.any({ column => builtins.has_set_returning_call(column.value) })) {
-        return false
-    }
-    !part.columns().any({ number =>
-        (has_distinct_on && !query.distinct_on.any({ key => key.number == number }))
-            || values.any({ column => column.number == number && has_effects(column.value, query.subqueries) })
-    })
+    true
 }
 
 priv fn may_enter_set(part: plan.Expression, set: plan.SetSource) -> bool {

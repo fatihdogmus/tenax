@@ -317,6 +317,30 @@ priv fn can_push_part(part: plan.Expression, subqueries: Vec<plan.Subquery>) -> 
     safe_outside_subqueries(part)
 }
 
+priv fn may_leave_filter(part: plan.Expression, query: plan.Query) -> bool {
+    can_push_part(part, query.subqueries) || is_outer_key_of_only_source(part, query.sources)
+}
+
+priv fn is_outer_key_of_only_source(part: plan.Expression, sources: [plan.Source]) -> bool {
+    if sources.len() != 1 || sources[0] is .Join(_) || part.has_unclear_collation() { return false }
+    kept_key_of(part.columns(), part) is .Some(key) && !key.value.can_fail()
+}
+
+priv fn looks_up_outer_key(query: plan.Query, mapped: plan.Expression) -> bool {
+    if query.sources.len() != 1 || query.sources[0] is .Join(_) { return false }
+    let .Table(table) = query.sources[0] else { return leaf_in_source(mapped, query.sources[0], []) is .Some(_) }
+    let .Some(key) = kept_key_of(mapped.columns(), mapped) else { return false }
+    table.children.is_empty() && (starts_with_column(table, table.layout.parts, key.column)
+        || table.indexes.any({ index =>
+            index.predicate is .None && starts_with_column(table, index.layout.parts, key.column)
+        }))
+}
+
+priv fn starts_with_column(table: plan.TableSource, parts: Vec<storage.KeyPart>, number: u32) -> bool {
+    !parts.is_empty() && parts[0].source is .Column(column) && table_column_number(table, column) is .Some(known)
+        && known == number
+}
+
 priv fn target_expression_runs_on_every_row(query: plan.Query) -> bool {
     if query.filter is .Some(_) || query.limit is .Some(_) || query.offset is .Some(_)
         || !query.groups.is_empty() || !query.aggregates.is_empty() || query.having is .Some(_)
@@ -330,7 +354,7 @@ priv fn target_expression_runs_on_every_row(query: plan.Query) -> bool {
 
 priv fn mapped_runs_below(query: plan.Query, mapped: plan.Expression, allow_subquery: bool) -> bool {
     if mapped.is_volatile() || builtins.has_set_returning_call(mapped) { return false }
-    if mapped.any({ part => part is .Outer { .. } }) { return false }
+    if mapped.any({ part => part is .Outer { .. } }) { return looks_up_outer_key(query, mapped) }
     if !allow_subquery && mapped.any({ part => part is .Subquery { .. } }) { return false }
     if mapped.can_fail() && !target_expression_runs_on_every_row(query) { return false }
     true
@@ -369,9 +393,20 @@ priv fn condition_with(move existing: Option<plan.Expression>, move mapped: plan
     }
 }
 
-priv fn add_pushed_condition(mut query: plan.Query, move mapped: plan.Expression) {
+priv fn filters_groups(query: plan.Query, mapped: plan.Expression) -> bool {
     let one_group = query.groups.is_empty() && (!query.aggregates.is_empty() || query.having is .Some(_))
-    if one_group || mapped_uses_aggregate(query, mapped) {
+    one_group || mapped_uses_aggregate(query, mapped)
+}
+
+priv fn in_group_terms(part: plan.Expression, query: plan.Query) -> Option<plan.Expression> {
+    let values = [
+        plan.Computed { number: target.number, value: target.value.clone() } for target in query.targets
+    ]
+    bounded_with_values(part, values)
+}
+
+priv fn add_pushed_condition(mut query: plan.Query, move mapped: plan.Expression) {
+    if filters_groups(query, mapped) {
         if query.having is .Some(condition) && holds_top_condition(condition, mapped) { return }
         let having = std.mem.replace(mut query.having, .None)
         query.having = condition_with(having, move mapped)
@@ -386,7 +421,7 @@ priv fn mapped_condition(part: plan.Expression, query: plan.Query, subqueries: V
     let .Some(mapped) = in_query_terms(part, query) else { return .None }
     let selected = selected_subqueries(part, subqueries)
     if !mapped_runs_below(query, mapped, !selected.is_empty()) { return .None }
-    Option.Some(mapped)
+    if filters_groups(query, mapped) { in_group_terms(part, query) } else { Option.Some(mapped) }
 }
 
 priv fn mapped_member(part: plan.Expression, numbers: Vec<u32>, member: plan.Query) -> Option<plan.Expression> {
@@ -398,7 +433,7 @@ priv fn mapped_member(part: plan.Expression, numbers: Vec<u32>, member: plan.Que
 priv fn leaf_in_source(part: plan.Expression, source: plan.Source, subqueries: Vec<plan.Subquery>) -> Option<Vec<u32>> {
     match source {
         .Query(nested) => {
-            if !holds_all(nested.numbers, part.columns()) || !is_volatile_query(nested.query)
+            if !holds_all(nested.numbers, part.columns())
                 || !may_push_condition_into_query(part, nested.query)
                 || mapped_condition(part, nested.query, subqueries).is_none() {
                 return Option.None
@@ -407,7 +442,7 @@ priv fn leaf_in_source(part: plan.Expression, source: plan.Source, subqueries: V
         },
         .SetOperation(set) => {
             if !holds_all(set.numbers, part.columns()) || !expression_subquery_numbers(part).is_empty()
-                || (!is_volatile_query(set.left) && !is_volatile_query(set.right)) || !may_enter_set(part, set)
+                || !may_enter_set(part, set)
                 || mapped_member(part, set.numbers, set.left).is_none()
                 || mapped_member(part, set.numbers, set.right).is_none() {
                 return Option.None
@@ -428,7 +463,44 @@ priv fn leaf_in_source(part: plan.Expression, source: plan.Source, subqueries: V
     }
 }
 
-priv fn entering_sources(part: plan.Expression, sources: Vec<plan.Source>, subqueries: Vec<plan.Subquery>) -> Option<Vec<u32>> {
+priv fn note_wrapped_side(side: plan.Source, known: RowSources, mut sides: Vec<plan.WrappedSide>) {
+    let wrapped = wrapped_numbers(side, known)
+    if wrapped.is_empty() { return }
+    sides.push(plan.WrappedSide { numbers: source_numbers(side), joins: joins_in(side), wrapped })
+}
+
+priv fn joins_in(source: plan.Source) -> u64 {
+    let .Join(join) = source else { return 0 }
+    1 + joins_in(join.left) + joins_in(join.right)
+}
+
+priv fn note_wrapped_sides(source: plan.Source, known: RowSources, mut sides: Vec<plan.WrappedSide>) {
+    let .Join(join) = source else { return }
+    note_wrapped_sides(join.left, known, mut sides)
+    note_wrapped_sides(join.right, known, mut sides)
+    if join.kind is .Full { note_wrapped_side(join.left, known, mut sides) }
+    if join.kind is .Full || join.kind is .Left { note_wrapped_side(join.right, known, mut sides) }
+}
+
+priv fn is_inside(side: plan.WrappedSide, source: plan.Source) -> bool {
+    side.joins < joins_in(source)
+        && (side.numbers.is_empty() || source_contains_number(source, side.numbers[0]))
+}
+
+priv fn reads_wrapped(part: plan.Expression, side: plan.WrappedSide) -> bool {
+    part.columns().any({ number => side.wrapped.contains(number) })
+}
+
+priv fn is_wrapped_within(part: plan.Expression, join: plan.JoinSource, sides: Vec<plan.WrappedSide>) -> bool {
+    sides.any({ side =>
+        reads_wrapped(part, side) && (is_inside(side, join.left) || is_inside(side, join.right))
+    })
+}
+
+priv fn entering_sources(
+    part: plan.Expression, sources: Vec<plan.Source>, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+) -> Option<Vec<u32>> {
+    if sides.any({ side => reads_wrapped(part, side) }) { return Option.None }
     for source in sources {
         let .Some(found) = leaf_in_source(part, source, subqueries) else { continue }
         return Option.Some(found)
@@ -436,7 +508,10 @@ priv fn entering_sources(part: plan.Expression, sources: Vec<plan.Source>, subqu
     Option.None
 }
 
-priv fn entering_join_on(part: plan.Expression, join: plan.JoinSource, subqueries: Vec<plan.Subquery>) -> Option<Vec<u32>> {
+priv fn entering_join_on(
+    part: plan.Expression, join: plan.JoinSource, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+) -> Option<Vec<u32>> {
+    if is_wrapped_within(part, join, sides) { return Option.None }
     if join.kind is .Inner {
         return match leaf_in_source(part, join.left, subqueries) {
             .Some(found) => Option.Some(found),
@@ -455,26 +530,30 @@ priv fn collect_pushed(mut found: Vec<EnteringParts>, move numbers: Vec<u32>, mo
     }
 }
 
-priv fn collect_join_parts(source: plan.Source, subqueries: Vec<plan.Subquery>, mut found: Vec<EnteringParts>) {
+priv fn collect_join_parts(
+    source: plan.Source, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>, mut found: Vec<EnteringParts>,
+) {
     let .Join(join) = source else { return }
-    collect_join_parts(join.left, subqueries, mut found)
-    collect_join_parts(join.right, subqueries, mut found)
+    collect_join_parts(join.left, subqueries, sides, mut found)
+    collect_join_parts(join.right, subqueries, sides, mut found)
     if join.condition is .Some(condition) {
         let parts = top_parts(condition)
         for part in move parts {
             if !can_push_part(part, subqueries) { continue }
-            let .Some(numbers) = entering_join_on(part, join, subqueries) else { continue }
+            let .Some(numbers) = entering_join_on(part, join, subqueries, sides) else { continue }
             collect_pushed(mut found, move numbers, move part)
         }
     }
 }
 
-priv fn kept_join_condition(join: plan.JoinSource, subqueries: Vec<plan.Subquery>) -> Option<plan.Expression> {
+priv fn kept_join_condition(
+    join: plan.JoinSource, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+) -> Option<plan.Expression> {
     if join.condition is .Some(condition) {
         let parts = top_parts(condition)
         let kept: Vec<plan.Expression> = []
         for part in move parts {
-            if can_push_part(part, subqueries) && (entering_join_on(part, join, subqueries) is .Some(_)) {
+            if can_push_part(part, subqueries) && (entering_join_on(part, join, subqueries, sides) is .Some(_)) {
                 continue
             }
             kept.push(part)
@@ -484,8 +563,10 @@ priv fn kept_join_condition(join: plan.JoinSource, subqueries: Vec<plan.Subquery
     Option.None
 }
 
-priv fn with_pushed_source(move source: plan.Source, found: Vec<EnteringParts>, subqueries: Vec<plan.Subquery>) -> plan.Source {
-    if source is .Join(_) { return tree_with_pushed(source, found, subqueries) }
+priv fn with_pushed_source(
+    move source: plan.Source, found: Vec<EnteringParts>, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+) -> plan.Source {
+    if source is .Join(_) { return tree_with_pushed(source, found, subqueries, sides) }
     match move source {
         .Query(nested) => {
             let plan.QuerySource { numbers, query, view } = move nested
@@ -529,15 +610,17 @@ priv fn with_pushed_source(move source: plan.Source, found: Vec<EnteringParts>, 
     }
 }
 
-priv fn tree_with_pushed(source: plan.Source, found: Vec<EnteringParts>, subqueries: Vec<plan.Subquery>) -> plan.Source {
+priv fn tree_with_pushed(
+    source: plan.Source, found: Vec<EnteringParts>, subqueries: Vec<plan.Subquery>, sides: Vec<plan.WrappedSide>,
+) -> plan.Source {
     let .Join(join) = source else {
-        return with_pushed_source(source.clone(), found, subqueries)
+        return with_pushed_source(source.clone(), found, subqueries, sides)
     }
-    let condition = kept_join_condition(join, subqueries)
+    let condition = kept_join_condition(join, subqueries, sides)
     plan.Source.Join(plan.JoinSource {
         kind: join.kind,
-        left: tree_with_pushed(join.left, found, subqueries),
-        right: tree_with_pushed(join.right, found, subqueries),
+        left: tree_with_pushed(join.left, found, subqueries, sides),
+        right: tree_with_pushed(join.right, found, subqueries, sides),
         condition,
     })
 }
@@ -547,12 +630,27 @@ priv fn simplified_condition_kept(value: plan.Expression, parameters: plan.Value
     let held = context.held
     let found = try simplified(value, parameters, mut context)
     match move found {
-        .Ok(made) => as_condition(move made),
+        .Ok(made) => {
+            let condition = as_condition(move made)
+            if joinable_subqueries(condition) == joinable_subqueries(value) { condition } else { value.clone() }
+        },
         .Err(report) => {
             context.held = held
             if report.sqlstate == "57014" { fail report }
             value.clone()
         },
+    }
+}
+
+priv fn joinable_subqueries(condition: plan.Expression) -> Vec<u32> {
+    match condition {
+        .And { parts, .. } => {
+            let numbers: Vec<u32> = []
+            for part in parts { numbers.append_move(joinable_subqueries(part)) }
+            numbers
+        },
+        .Subquery { number, .. } | .Not { operand: .Subquery { number, .. }, .. } => [number],
+        _ => [],
     }
 }
 
@@ -583,13 +681,13 @@ priv fn has_enterable_source(source: plan.Source) -> bool {
     false
 }
 
-priv fn kept_filter(mut query: plan.Query) -> Option<plan.Expression> {
+priv fn kept_filter(mut query: plan.Query, sides: Vec<plan.WrappedSide>) -> Option<plan.Expression> {
     let .Some(written) = std.mem.replace(mut query.filter, .None) else { return Option.None }
     let parts = separate_parts(move written)
     let kept: Vec<plan.Expression> = []
     for part in move parts {
-        if can_push_part(part, query.subqueries)
-            && (entering_sources(part, query.sources, query.subqueries) is .Some(_)) {
+        if may_leave_filter(part, query)
+            && (entering_sources(part, query.sources, query.subqueries, sides) is .Some(_)) {
             continue
         }
         kept.push(part)
@@ -600,7 +698,7 @@ priv fn kept_filter(mut query: plan.Query) -> Option<plan.Expression> {
 priv fn push_conditions(
     mut query: plan.Query, parameters: plan.ValueList, mut context: builtins.Context,
 ) needs { types.Zones, types.StopSign } fails { wire.Report } {
-    if !query.sources.any({ source => is_volatile_source(source) }) { return }
+    if query.filter is .None && !query.sources.any({ source => source is .Join(_) }) { return }
     if !query.sources.any({ source => has_enterable_source(source) }) { return }
     match move std.mem.replace(mut query.filter, .None) {
         .Some(written) => query.filter = .Some(simplified_condition_kept(written, parameters, mut context)?),
@@ -617,6 +715,8 @@ priv fn push_conditions(
         }
     }
     let known = query_row_sources(query, parameters, mut context)?
+    let sides: Vec<plan.WrappedSide> = []
+    for source in query.sources { note_wrapped_sides(source, known, mut sides) }
     let needed: Vec<u32> = []
     if query.filter is .Some(condition) { needed.append_move(columns_that_reject_null(condition, known)) }
     for at in 0..known.tested.len() {
@@ -630,21 +730,23 @@ priv fn push_conditions(
     if query.filter is .Some(condition) {
         let parts = top_parts(condition)
         for part in move parts {
-            if !can_push_part(part, query.subqueries) { continue }
-            let .Some(numbers) = entering_sources(part, query.sources, query.subqueries) else { continue }
+            if !may_leave_filter(part, query) { continue }
+            let .Some(numbers) = entering_sources(part, query.sources, query.subqueries, sides) else { continue }
             collect_pushed(mut found, move numbers, move part)
         }
     }
     for at in 0..query.sources.len() {
-        collect_join_parts(query.sources[at], query.subqueries, mut found)
+        collect_join_parts(query.sources[at], query.subqueries, sides, mut found)
     }
+    if !context.plan_rules.is_plain { add_passed_constants(query, sides, mut found) }
+    query.wrapped_sides = sides.clone()
     if found.is_empty() { return }
-    let filter = kept_filter(mut query)
+    let filter = kept_filter(mut query, sides)
     query.filter = filter
     let subqueries = std.mem.take(mut query.subqueries)
     for at in 0..query.sources.len() {
         let source = take_source(mut query.sources, at)
-        query.sources[at] = with_pushed_source(move source, found, subqueries)
+        query.sources[at] = with_pushed_source(move source, found, subqueries, sides)
     }
     query.subqueries = subqueries
 }

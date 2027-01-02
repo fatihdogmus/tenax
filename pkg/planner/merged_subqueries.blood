@@ -1,0 +1,427 @@
+namespace planner
+
+priv const MERGED_SOURCES_LIMIT: u64 = 64
+
+priv struct MergedLevel {
+    sources: Vec<plan.Source> = []
+    filters: Vec<plan.Expression> = []
+    values: Vec<plan.Computed> = []
+    outer: Vec<u32> = []
+    outer_in_on: Vec<u32> = []
+    source_count: u64 = 0
+    has_lateral: bool = false
+    has_full_join: bool = false
+    has_merged: bool = false
+}
+
+priv struct MergedQuery {
+    query: plan.Query
+    filters: Vec<plan.Expression>
+    outer: Vec<u32>
+    source_count: u64
+    has_full_join: bool
+}
+
+@derive(Copy)
+priv struct MergePlace {
+    is_alone: bool = false
+    is_nullable: bool = false
+    keeps_filters: bool = false
+    is_below_failing: bool = false
+}
+
+priv struct MergeLeaf {
+    place: MergePlace
+    outer: Vec<u32>
+    kept: Option<plan.Source> = .None
+    numbers: Vec<u32>
+    view: u32 = 0
+    candidate: Option<MergedQuery> = .None
+    choice: Option<MergeChoice> = .None
+}
+
+priv struct MergeChoice {
+    renames: Vec<plan.Computed> = []
+    values: Vec<plan.Computed> = []
+}
+
+priv fn merge_simple_sources(mut query: plan.Query) -> bool {
+    if query.has_merged_sources || query.locking is .Some(_) { return false }
+    if !query.sources.any({ source => source_has_candidate(source) }) { return false }
+    let leaves = owned_leaves(mut query)
+    let level = merged_level(query, move leaves)
+    let MergedLevel { sources, filters, values, outer_in_on, has_lateral, has_merged, .. } = move level
+    query.sources = sources
+    query.has_merged_sources = true
+    if !has_merged { return false }
+    if !values.is_empty() { substitute_level(mut query, values) }
+    query.filter = with_filters_first(std.mem.replace(mut query.filter, .None), filters)
+    query.has_lateral = query.has_lateral || has_lateral
+    for number in outer_in_on { add_dependency(mut query.outer_in_on, number) }
+    true
+}
+
+priv fn merge_and_clean(
+    mut query: plan.Query,
+    parameters: plan.ValueList,
+    mut context: builtins.Context,
+) needs { types.Zones, types.StopSign } fails { wire.Report } {
+    if context.plan_rules.is_plain { return }
+    replace_single_row_exists(mut query)
+    if !merge_simple_sources(mut query) { return }
+    let cleaned = without_useless_left_joins(query, parameters, mut context)?
+    if cleaned is .None { return }
+    take_changed(mut query, move cleaned)
+    if has_derived_source(query.sources) { reduce_query(mut query) }
+}
+
+priv fn is_merge_candidate(query: plan.Query) -> bool {
+    is_simple_subquery(query) && query.subqueries.is_empty() && !query.sources.is_empty() && query.tested.is_empty()
+}
+
+priv fn source_has_candidate(source: plan.Source) -> bool {
+    match source {
+        .Query(nested) => is_merge_candidate(nested.query),
+        .Join(join) => source_has_candidate(join.left) || source_has_candidate(join.right),
+        _ => false,
+    }
+}
+
+priv fn with_merged_sources(query: plan.Query, move level: MergedLevel) -> MergedQuery {
+    let MergedLevel {
+        sources, filters, values, outer, outer_in_on, source_count, has_lateral, has_full_join, ..
+    } = move level
+    let targets: Vec<plan.Target> = Vec.with_capacity(query.targets.len())
+    for target in query.targets {
+        append_outer_numbers(mut outer, target.value)
+        targets.push(plan.Target { value: with_constants(target.value, values), ..target })
+    }
+    if query.filter is .Some(written) {
+        append_outer_numbers(mut outer, written)
+        filters.append_move(separate_parts(with_constants(written, values)))
+    }
+    for number in query.outer_in_on { add_dependency(mut outer_in_on, number) }
+    let made = plan.Query {
+        sources,
+        targets,
+        outer_in_on,
+        has_written_order: query.has_written_order,
+        has_lateral: query.has_lateral || has_lateral,
+        is_joined: query.is_joined,
+        joined_to: query.joined_to.clone(),
+        asker_columns: query.asker_columns.clone(),
+        has_merged_sources: true,
+    }
+    MergedQuery { query: made, filters, outer, source_count, has_full_join }
+}
+
+priv fn owned_leaves(mut query: plan.Query) -> Vec<MergeLeaf> {
+    let leaves: Vec<MergeLeaf> = []
+    let is_alone = query.sources.len() == 1
+    for at in 0..query.sources.len() {
+        if query.sources[at] is .Join(_) {
+            collect_leaves(query.sources[at], MergePlace {}, mut leaves)
+        } else {
+            leaves.push(owned_leaf(take_source(mut query.sources, at), MergePlace { is_alone }))
+        }
+    }
+    leaves
+}
+
+priv fn viewed_leaves(query: plan.Query) -> Vec<MergeLeaf> {
+    let leaves: Vec<MergeLeaf> = []
+    let is_alone = query.sources.len() == 1
+    for source in query.sources { collect_leaves(source, MergePlace { is_alone }, mut leaves) }
+    leaves
+}
+
+priv fn merged_level(query: plan.Query, move leaves: Vec<MergeLeaf>) -> MergedLevel {
+    let level = MergedLevel { source_count: leaves.len() }
+    choose_merges(query, mut leaves, mut level)
+    let next: u64 = 0
+    for source in query.sources {
+        let (sources, filters) = rebuilt_source(source, mut leaves, mut next, mut level)
+        level.sources.append_move(sources)
+        if level.filters.is_empty() { level.filters = filters } else { level.filters.append_move(filters) }
+    }
+    level
+}
+
+priv fn collect_leaves(source: plan.Source, place: MergePlace, mut leaves: Vec<MergeLeaf>) {
+    match source {
+        .Join(join) => {
+            let (left, right) = places_below(join, place)
+            collect_leaves(join.left, left, mut leaves)
+            collect_leaves(join.right, right, mut leaves)
+        },
+        .Query(nested) if is_merge_candidate(nested.query) => {
+            let level = merged_level(nested.query, viewed_leaves(nested.query))
+            let candidate = with_merged_sources(nested.query, move level)
+            leaves.push(candidate_leaf(move candidate, nested.numbers.clone(), nested.view, place))
+        },
+        other => leaves.push(kept_leaf(other.clone(), place)),
+    }
+}
+
+priv fn owned_leaf(move source: plan.Source, place: MergePlace) -> MergeLeaf {
+    let is_candidate = source is .Query(nested) && is_merge_candidate(nested.query)
+    if !is_candidate { return kept_leaf(move source, place) }
+    match move source {
+        .Query(nested) => {
+            let plan.QuerySource { numbers, query, view } = move nested
+            let leaves = owned_leaves(mut query)
+            let level = merged_level(query, move leaves)
+            candidate_leaf(with_merged_sources(query, move level), move numbers, view, place)
+        },
+        other => kept_leaf(move other, place),
+    }
+}
+
+priv fn candidate_leaf(
+    move candidate: MergedQuery,
+    move numbers: Vec<u32>,
+    view: u32,
+    place: MergePlace,
+) -> MergeLeaf {
+    MergeLeaf { place, outer: candidate.outer.clone(), numbers, view, candidate: .Some(candidate) }
+}
+
+priv fn kept_leaf(move source: plan.Source, place: MergePlace) -> MergeLeaf {
+    MergeLeaf { place, outer: source_outer_numbers(source), numbers: source_numbers(source), kept: .Some(source) }
+}
+
+priv fn places_below(join: plan.JoinSource, place: MergePlace) -> (MergePlace, MergePlace) {
+    let can_fail = place.is_below_failing || (join.condition is .Some(condition) && condition.can_fail())
+    let is_full = join.kind is .Full
+    let is_left = join.kind is .Left
+    let left = MergePlace {
+        is_nullable: place.is_nullable || is_full,
+        keeps_filters: place.keeps_filters || is_full,
+        is_below_failing: can_fail,
+    }
+    let right = MergePlace {
+        is_nullable: place.is_nullable || is_full || is_left,
+        keeps_filters: place.keeps_filters || is_full || join.kind is .Semi || join.kind is .Anti,
+        is_below_failing: can_fail && !is_left,
+    }
+    (left, right)
+}
+
+priv fn choose_merges(query: plan.Query, mut leaves: Vec<MergeLeaf>, mut level: MergedLevel) {
+    let read_below: Vec<u32> = []
+    for leaf in leaves { for number in leaf.outer { add_dependency(mut read_below, number) } }
+    let level_numbers: Vec<u32> = []
+    if !read_below.is_empty() {
+        for leaf in leaves { for number in leaf.numbers { level_numbers.push(number) } }
+    }
+    for subquery in query.subqueries {
+        for one in subquery.outer { add_dependency(mut read_below, one.number) }
+        append_query_outer_numbers(mut read_below, subquery.query)
+    }
+    let computed: Vec<plan.Computed> = []
+    for at in 0..leaves.len() {
+        let count: u64 = match leaves[at].candidate {
+            .Some(candidate) => candidate.source_count,
+            .None => continue,
+        }
+        if count > 1 && level.source_count - 1 + count > MERGED_SOURCES_LIMIT { continue }
+        if leaves[at].outer.any({ number => level_numbers.contains(number) }) { continue }
+        let .Some(choice) = merge_choice(leaves[at], read_below) else { continue }
+        let known = computed.len()
+        for one in choice.values { if !is_plain_value(one.value) { computed.push(one.clone()) } }
+        if computed.len() != known && !within_bounds(query, computed) {
+            computed.truncate(known)
+            continue
+        }
+        level.source_count = level.source_count - 1 + count
+        level.has_merged = true
+        level.values.append_move(choice.values.clone())
+        leaves[at].choice = .Some(choice)
+    }
+}
+
+priv fn is_plain_value(value: plan.Expression) -> bool { value is .Column { .. } || value is .Constant { .. } }
+
+priv fn merge_choice(leaf: MergeLeaf, read_below: Vec<u32>) -> Option<MergeChoice> {
+    let .Some(candidate) = leaf.candidate else { return .None }
+    if candidate.has_full_join { return .None }
+    let query = candidate.query
+    let place = leaf.place
+    let choice = MergeChoice {}
+    for target in query.targets {
+        if target.is_hidden { continue }
+        if read_below.contains(target.number) {
+            let .Column { number, type, .. } = target.value else { return .None }
+            if !may_rename(query, number) || choice.renames.any({ change => change.number == number }) { return .None }
+            let renamed = plan.Expression.Column { number: target.number, type, at: .None }
+            choice.renames.push(plan.Computed { number, value: renamed })
+            continue
+        }
+        if place.is_nullable && !(target.value is .Column { .. }) && !is_null_constant(target.value) { return .None }
+        choice.values.push(plan.Computed { number: target.number, value: target.value.clone() })
+    }
+    if !choice.renames.is_empty() {
+        for one in mut choice.values {
+            let renamed = with_constants(one.value, choice.renames)
+            one.value = renamed
+        }
+    }
+    if candidate.filters.is_empty() { return .Some(choice) }
+    if place.keeps_filters { return .None }
+    if place.is_alone { return .Some(choice) }
+    if place.is_below_failing || candidate.filters.any({ part => must_stay_first(part) })
+        || choice.values.any({ one => one.value.can_fail() }) {
+        return .None
+    }
+    Option.Some(choice)
+}
+
+priv fn must_stay_first(part: plan.Expression) -> bool {
+    part.can_fail() || part.is_volatile() || builtins.has_set_returning_call(part)
+}
+
+priv fn may_rename(query: plan.Query, number: u32) -> bool {
+    query.sources.any({ source => holds_table_column(source, number) })
+        && !query.sources.any({ source => source_outer_numbers(source).contains(number) })
+}
+
+priv fn holds_table_column(source: plan.Source, number: u32) -> bool {
+    match source {
+        .Table(table) => table.columns.any({ column => column.number == number }),
+        .Join(join) => holds_table_column(join.left, number) || holds_table_column(join.right, number),
+        _ => false,
+    }
+}
+
+priv fn within_bounds(query: plan.Query, values: Vec<plan.Computed>) -> bool {
+    !query.tested.any({ part => !stays_within_bounds(part, values) })
+        && !query.subqueries.any({ subquery =>
+            subquery.comparison is .Some(part) && !stays_within_bounds(part, values)
+        })
+        && !level_holds(query, { part => !stays_within_bounds(part, values) })
+}
+
+priv fn stays_within_bounds(expression: plan.Expression, values: Vec<plan.Computed>) -> bool {
+    if !expression.columns().any({ number => values.any({ one => one.number == number }) }) { return true }
+    bounded_with_values(expression, values).is_some()
+}
+
+priv fn with_filters_first(
+    move existing: Option<plan.Expression>,
+    move added: Vec<plan.Expression>,
+) -> Option<plan.Expression> {
+    if added.is_empty() { return existing }
+    let parts: Vec<plan.Expression> = []
+    for one in move added { parts.append_move(separate_parts(move one)) }
+    match move existing {
+        .Some(condition) => parts.append_move(separate_parts(move condition)),
+        .None => (),
+    }
+    parts_condition(move parts)
+}
+
+priv fn rebuilt_source(
+    source: plan.Source,
+    mut leaves: Vec<MergeLeaf>,
+    mut next: u64,
+    mut level: MergedLevel,
+) -> (Vec<plan.Source>, Vec<plan.Expression>) {
+    if source is .Join(join) {
+        level.has_full_join = level.has_full_join || join.kind is .Full
+        let (left_sources, filters) = rebuilt_source(join.left, mut leaves, mut next, mut level)
+        let (right_sources, right_filters) = rebuilt_source(join.right, mut leaves, mut next, mut level)
+        if join.condition is .Some(written) { append_outer_numbers(mut level.outer, written) }
+        let condition = optional_with_constants(join.condition, level.values)
+        if join.kind is .Left {
+            condition = with_filters_first(move condition, move right_filters)
+        } else {
+            filters.append_move(right_filters)
+        }
+        let left = inner_join_of(move left_sources)
+        let right = inner_join_of(move right_sources)
+        return ([plan.Source.Join(plan.JoinSource { kind: join.kind, left, right, condition })], filters)
+    }
+    let at = next
+    next += 1
+    level.outer.append_move(std.mem.take(mut leaves[at].outer))
+    let taken = std.mem.replace(mut leaves[at].candidate, .None)
+    let .Some(candidate) = move taken else {
+        let kept = std.mem.replace(mut leaves[at].kept, .None)
+        let .Some(unchanged) = move kept else { return ([], []) }
+        return ([unchanged], [])
+    }
+    let MergedQuery { query, filters, has_full_join, .. } = move candidate
+    level.has_full_join = level.has_full_join || has_full_join
+    let chosen = std.mem.replace(mut leaves[at].choice, .None)
+    let .Some(choice) = move chosen else {
+        query.filter = parts_condition(move filters)
+        let numbers = std.mem.take(mut leaves[at].numbers)
+        let kept = plan.QuerySource { numbers, query, view: leaves[at].view }
+        return ([plan.Source.Query(kept)], [])
+    }
+    level.has_lateral = level.has_lateral || query.has_lateral
+    for number in query.outer_in_on { add_dependency(mut level.outer_in_on, number) }
+    let sources = std.mem.take(mut query.sources)
+    if !choice.renames.is_empty() {
+        sources = [renamed_source(one, choice.renames) for one in sources]
+        filters = all_with_constants(filters, choice.renames)
+    }
+    (sources, filters)
+}
+
+priv fn inner_join_of(move sources: Vec<plan.Source>) -> plan.Source {
+    let combined = take_source(mut sources, 0)
+    for at in 1..sources.len() {
+        let right = take_source(mut sources, at)
+        combined = plan.Source.Join(plan.JoinSource { kind: .Inner, left: combined, right, condition: .None })
+    }
+    combined
+}
+
+priv fn renamed_source(source: plan.Source, renames: Vec<plan.Computed>) -> plan.Source {
+    match source {
+        .Join(join) => plan.Source.Join(plan.JoinSource {
+            kind: join.kind,
+            left: renamed_source(join.left, renames),
+            right: renamed_source(join.right, renames),
+            condition: optional_with_constants(join.condition, renames),
+        }),
+        .Table(table) => plan.Source.Table(renamed_table(table, renames)),
+        other => other.clone(),
+    }
+}
+
+priv fn renamed_number(number: u32, renames: Vec<plan.Computed>) -> u32 {
+    for change in renames {
+        if change.number == number && change.value is .Column { number: renamed, .. } { return renamed }
+    }
+    number
+}
+
+priv fn renamed_table(table: plan.TableSource, renames: Vec<plan.Computed>) -> plan.TableSource {
+    let made = table.clone()
+    for column in mut made.columns { column.number = renamed_number(column.number, renames) }
+    for number in mut made.never_null { number = renamed_number(number, renames) }
+    for child in mut made.children {
+        for column in mut child.columns { column.number = renamed_number(column.number, renames) }
+        for number in mut child.never_null { number = renamed_number(number, renames) }
+    }
+    made
+}
+
+priv fn substitute_level(mut query: plan.Query, values: Vec<plan.Computed>) {
+    for target in mut query.targets {
+        let value = with_constants(target.value, values)
+        target.value = value
+    }
+    query.filter = optional_with_constants(query.filter, values)
+    query.tested = all_with_constants(query.tested, values)
+    query.groups = keys_with_constants(query.groups, values)
+    query.distinct_on = keys_with_constants(query.distinct_on, values)
+    query.aggregates = [call_with_constants(call, values) for call in query.aggregates]
+    query.having = optional_with_constants(query.having, values)
+    query.limit = optional_with_constants(query.limit, values)
+    query.offset = optional_with_constants(query.offset, values)
+    query.windows = [window_with_constants(window, values) for window in query.windows]
+    put_constants_in_comparisons(mut query.subqueries, values)
+}
