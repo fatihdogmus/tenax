@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "pg_query.h"
@@ -19,8 +20,9 @@
 #define TENAX_STACK_BYTES ((size_t) 64 * 1024 * 1024)
 
 static __thread uintptr_t tenax_stack_low;
-static __thread uintptr_t tenax_stack_size;
+static __thread size_t tenax_stack_size;
 static __thread int tenax_stack_known;
+static __thread long tenax_faults_when_returned;
 
 int pthread_attr_setstacksize(pthread_attr_t *attr, size_t bytes)
 {
@@ -35,86 +37,49 @@ int pthread_attr_setstacksize(pthread_attr_t *attr, size_t bytes)
 	return real(attr, wanted);
 }
 
-static int tenax_own_stack_ends(uintptr_t *low, uintptr_t *size)
+static void tenax_learn_own_stack(void)
 {
 	pthread_attr_t attr;
-	void *base = NULL;
-	size_t bytes = 0;
-	int status;
+	void *low;
+	size_t size;
 
-	if (tenax_stack_known) {
-		*low = tenax_stack_low;
-		*size = tenax_stack_size;
-		return tenax_stack_size != 0;
-	}
+	if (tenax_stack_known)
+		return;
 	tenax_stack_known = 1;
-	if (pthread_getattr_np(pthread_self(), &attr) != 0)
-		return 0;
-	status = pthread_attr_getstack(&attr, &base, &bytes);
+	if (getpid() == gettid() || pthread_getattr_np(pthread_self(), &attr) != 0)
+		return;
+	if (pthread_attr_getstack(&attr, &low, &size) == 0) {
+		tenax_stack_low = (uintptr_t) low;
+		tenax_stack_size = size;
+	}
 	pthread_attr_destroy(&attr);
-	if (status != 0 || bytes == 0)
-		return 0;
-	tenax_stack_low = (uintptr_t) base;
-	tenax_stack_size = bytes;
-	*low = tenax_stack_low;
-	*size = tenax_stack_size;
-	return 1;
 }
 
 uint64_t tenax_own_stack_bytes(void)
 {
-	uintptr_t low = 0;
-	uintptr_t size = 0;
-
-	if (getpid() == gettid())
-		return 0;
-	if (!tenax_own_stack_ends(&low, &size))
-		return 0;
-	return (uint64_t) size;
+	tenax_learn_own_stack();
+	return tenax_stack_size;
 }
 
 uint64_t tenax_give_back_stack(uint64_t kept)
 {
-	volatile char marker = 0;
-	uintptr_t frame = (uintptr_t) &marker;
-	uintptr_t low = 0;
-	uintptr_t size = 0;
-	uintptr_t page_size;
-	uintptr_t low_page;
-	uintptr_t end_page;
-	uintptr_t span;
-	unsigned char resident[64];
-	size_t pages;
-	int is_resident = 0;
+	volatile char here = 0;
+	uintptr_t frame = (uintptr_t) &here;
+	uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+	uintptr_t end = (frame - (uintptr_t) kept) / page * page;
+	struct rusage used;
 
-	if (getpid() == gettid())
+	tenax_learn_own_stack();
+	if (frame < tenax_stack_low || frame >= tenax_stack_low + tenax_stack_size || end <= tenax_stack_low)
 		return 0;
-	if (!tenax_own_stack_ends(&low, &size))
+	if (getrusage(RUSAGE_THREAD, &used) != 0)
 		return 0;
-	if (frame < low || frame > low + size)
+	if ((uint64_t) (used.ru_minflt - tenax_faults_when_returned) * page < kept)
 		return 0;
-	page_size = (uintptr_t) sysconf(_SC_PAGESIZE);
-	end_page = (frame - (uintptr_t) kept) / page_size * page_size;
-	low_page = (low + page_size - 1) / page_size * page_size;
-	if (end_page <= low_page)
+	tenax_faults_when_returned = used.ru_minflt;
+	if (madvise((void *) tenax_stack_low, end - tenax_stack_low, MADV_DONTNEED) != 0)
 		return 0;
-	span = end_page - low_page;
-	pages = (size_t) (span / page_size);
-	if (pages > sizeof resident)
-		pages = sizeof resident;
-	if (mincore((void *) (end_page - (uintptr_t) pages * page_size), pages * page_size, resident) != 0)
-		return 0;
-	for (size_t at = 0; at < pages; at++) {
-		if ((resident[at] & 1u) != 0) {
-			is_resident = 1;
-			break;
-		}
-	}
-	if (!is_resident)
-		return 0;
-	if (madvise((void *) low_page, span, MADV_DONTNEED) != 0)
-		return 0;
-	return (uint64_t) span;
+	return end - tenax_stack_low;
 }
 
 enum part { TREE_OR_MESSAGE, SQLSTATE, DETAIL, HINT, PARTS };

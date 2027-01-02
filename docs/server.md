@@ -61,7 +61,7 @@ The server refuses to start in these cases:
 * The threads that run statements have a stack under 32 MiB. The message is `cannot serve: the threads that run statements have a stack of 8 MiB and need 32 MiB`.
 * There are no [time zones](#time-zones).
 
-Each thread that runs statements reserves 64 MiB of address space for its stack, but only the pages it has used are memory. After each statement the thread gives back what it used beyond 1 MiB. A limit on the address space (`ulimit -v`) and the commit limit of `vm.overcommit_memory = 2` count the whole 64 MiB of every thread, so they must leave room for it.
+Each thread that runs statements reserves 64 MiB of address space for its stack, but only the pages it has used are memory. After a statement that needed much more than 1 MiB, the thread gives back all but 1 MiB. A limit on the address space (`ulimit -v`) and the commit limit of `vm.overcommit_memory = 2` count the whole 64 MiB of every thread, so they must leave room for it.
 
 ### Time zones
 
