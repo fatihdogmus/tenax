@@ -1,0 +1,215 @@
+namespace server
+
+@derive(Copy)
+priv enum RvForm {
+    Volatile
+    OuterJoin
+    ConstantSided
+}
+
+priv fn rv_form_name(form: RvForm) -> str {
+    match form {
+        .Volatile => "volatile",
+        .OuterJoin => "outer join",
+        .ConstantSided => "constant",
+    }
+}
+
+priv fn rv_base_sql(form: RvForm) -> str {
+    match form {
+        .Volatile => "SELECT id = 1 AS x, random() AS r FROM t",
+        .OuterJoin => "SELECT a.id = 1 AS x FROM t a LEFT JOIN t b ON a.id = b.id",
+        .ConstantSided => "SELECT true AS x",
+    }
+}
+
+priv fn rv_sql(form: RvForm, levels: u64, wrapped: str) -> str {
+    let nested = rv_base_sql(form)
+    for _ in 0..levels {
+        nested = match form {
+            .Volatile => "SELECT $wrapped AS x, r FROM ($nested) s",
+            .OuterJoin | .ConstantSided => "SELECT $wrapped AS x FROM ($nested) s",
+        }
+    }
+    "SELECT count(*) FROM ($nested) t WHERE x = true"
+}
+
+priv fn rv_not_stack() -> str {
+    let text = "x"
+    for _ in 0..8 { text = "NOT ($text)" }
+    text
+}
+
+priv fn rv_long_value() -> str {
+    let text = "CASE WHEN a IS NULL THEN 0 ELSE 1 END"
+    for _ in 0..100 { text = "COALESCE($text)" }
+    text
+}
+
+priv fn rv_group_sql() -> str {
+    let value = rv_long_value()
+    "SELECT k FROM (SELECT $value AS k, count(*) AS c, random() AS r FROM t GROUP BY $value) s WHERE k = 1"
+}
+
+priv fn rv_number_answer(mut client: Client, sql: str, wanted: u64) -> bool
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let (rows, end) = run_rows_of(mut client, sql, true, 0)
+    if end != "SELECT 1" || rows.len() != 1 || rows[0].len() != 1 { return false }
+    rows[0][0] == some_text("$wanted")
+}
+
+priv fn rv_plan_bytes(mut client: Client, sql: str) -> (u64, str)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let warm = growth_run_once(mut client, sql, "SELECT 1", "")
+    if !warm.error.is_empty() { return (0, "warmup ${warm.error}") }
+    let run = growth_run_once(mut client, sql, "SELECT 1", "")
+    if !run.error.is_empty() { return (0, run.error.clone()) }
+    (run.plan, "")
+}
+
+priv fn rv_setup_table(mut client: Client) -> str
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let made = client.ask("CREATE TABLE t (id int4, a int4)")
+    if made != "CREATE TABLE | idle" { return "table: $made" }
+    let added = client.ask("INSERT INTO t VALUES (1, 1), (2, 2)")
+    if added != "INSERT 0 2 | idle" { return "rows: $added" }
+    ""
+}
+
+priv fn rv_growth_failures(mut client: Client, form: RvForm, wanted: u64, mut failures: Vec<str>)
+    needs { parser_ffi.SqlParser, Databases, storage.KvStore, std.sys.Clock, std.sys.Random, Interruption }
+{
+    let name = rv_form_name(form)
+    let sql12 = rv_sql(form, 12, "x = x")
+    let sql14 = rv_sql(form, 14, "x = x")
+    let sql16 = rv_sql(form, 16, "x = x")
+    let (b12, e12) = rv_plan_bytes(mut client, sql12)
+    let (b14, e14) = rv_plan_bytes(mut client, sql14)
+    let (b16, e16) = rv_plan_bytes(mut client, sql16)
+    if !e12.is_empty() || !e14.is_empty() || !e16.is_empty() {
+        failures.push("$name sizes 12/14/16 errors $e12 / $e14 / $e16")
+        return
+    }
+    if b12 > b14 || b14 > b16 {
+        failures.push("$name bytes $b12/$b14/$b16 went backwards")
+        return
+    }
+    let first = b14 - b12
+    let second = b16 - b14
+    if second * 2 > first * 5 {
+        failures.push("$name bytes $b12/$b14/$b16 steps $first/$second")
+        return
+    }
+    if !rv_number_answer(mut client, sql12, wanted) || !rv_number_answer(mut client, sql14, wanted)
+        || !rv_number_answer(mut client, sql16, wanted) {
+        failures.push("$name rows at 12/14/16")
+        return
+    }
+    let sql40 = rv_sql(form, 40, "x = x")
+    if !rv_number_answer(mut client, sql40, wanted) { failures.push("$name rows at 40") }
+}
+
+priv fn rv_indent(line: str) -> u64 {
+    let count: u64 = 0
+    while count < line.len() && line.byte(count) == 32 { count += 1 }
+    count
+}
+
+priv fn rv_filter_above_aggregate(shown: str) -> bool {
+    let filter_indent: u64 = std.u64.MAX
+    let aggregate_indent: u64 = std.u64.MAX
+    for line in shown.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Filter ") { filter_indent = rv_indent(line) }
+        if trimmed.starts_with("Aggregate") { aggregate_indent = rv_indent(line) }
+    }
+    filter_indent < aggregate_indent
+}
+
+test "putting a value in place of a column plans linearly and answers right at forty levels" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let facts = wire_facts()?
+        defer release_facts(move facts)
+        provide { GivenCatalog(cache, facts.share()), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            let setup = rv_setup_table(mut client)
+            std.test.assert_msg(setup.is_empty(), setup)
+            let failures: Vec<str> = []
+            let cases: Vec<(RvForm, u64)> = [
+                (.Volatile, 2),
+                (.OuterJoin, 2),
+                (.ConstantSided, 1),
+            ]
+            for (form, wanted) in cases {
+                rv_growth_failures(mut client, form, wanted, mut failures)
+            }
+            std.test.assert_msg(failures.is_empty(), std.text.join(failures, "\n"))
+        }
+    }
+}
+
+test "a deep NOT stack in place of a column keeps its rows at forty levels" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let facts = wire_facts()?
+        defer release_facts(move facts)
+        provide { GivenCatalog(cache, facts.share()), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            let setup = rv_setup_table(mut client)
+            std.test.assert_msg(setup.is_empty(), setup)
+            let failures: Vec<str> = []
+            let cases: Vec<(RvForm, u64)> = [
+                (.Volatile, 1),
+                (.OuterJoin, 1),
+                (.ConstantSided, 1),
+            ]
+            for (form, wanted) in cases {
+                let sql = rv_sql(form, 40, rv_not_stack())
+                if !rv_number_answer(mut client, sql, wanted) {
+                    failures.push(rv_form_name(form))
+                }
+            }
+            std.test.assert_msg(failures.is_empty(), std.text.join(failures, "\n"))
+        }
+    }
+}
+
+test "a left out target keeps its condition above its grouped query and gives the right rows" {
+    let world = select_world()
+    defer std.sync.Shared.release_mutex(move world)
+    provide {
+        std.sys.Clock.Test, storage.SimKvStore(world, 0), ClusterRandom(1), NeverInterrupted,
+        parser_ffi.SqlParser.Libpg, parser_ffi.Libpg,
+    } {
+        let cache = opened_catalog(writing_boot())?
+        defer catalog.Cache.release(move cache)
+        let facts = wire_facts()?
+        defer release_facts(move facts)
+        provide { GivenCatalog(cache, facts.share()), types.Zones.Drawn, types.NeverStopped } {
+            let client = select_client(cache.database)?
+            let setup = rv_setup_table(mut client)
+            std.test.assert_msg(setup.is_empty(), setup)
+            let sql = rv_group_sql()
+            let bound = keyed_bound(mut client.backend, sql)?
+            let shown = keyed_planned(mut client, bound, plan.Choices {})?.describe()
+            std.test.assert_msg(rv_filter_above_aggregate(shown), shown)
+            std.test.assert_msg(rv_number_answer(mut client, sql, 1), "the grouped query rows")
+        }
+    }
+}
