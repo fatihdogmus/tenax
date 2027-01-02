@@ -34,7 +34,7 @@ Hardly any new SQL. This part runs what others wrote against all of Milestone 5 
 
 * [x] In the core files about joins, aggregates, subqueries, set operations, constraints, B-tree indexes and sequences, every core statement passes in order-aware mode, except those that depend on an earlier Tier B statement. Each exception is listed with its reason.
 * [x] All borrowed scenarios pass in order-aware mode. YugabyteDB's three isolation specs, and PostgreSQL's own of groups 1 and 2 for which Phase 1 is enough, pass under the rules of [ADR-0060](../decisions/0060-judge-tenax-by-commit-order.md).
-* [ ] The recorded statements of Gitea, Keycloak, Temporal, Redmine and Nextcloud replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
+* [x] The recorded statements of Gitea, Keycloak, Temporal, Redmine and Nextcloud replay against Tenax and PostgreSQL, and the scoreboard shows the rate for each application.
 * [x] `pgbench` creates its tables (`pgbench -i -I dtp`), a script of ours loads the same rows in pieces, because `pgbench -i` loads them all in one transaction, which is [too large](../foundationdb.md#limits), and `pgbench` runs its TPC-B-like workload against a 4-node Tenax cluster, the smallest that keeps running with three copies when it loses a machine.
 * [x] sysbench OLTP and the TPC-C derived workload run unmodified at small sizes on the same cluster, and the TPC-C consistency checks pass.
 * [ ] For each workload, a run shows the time of every phase of a statement and the functions that use the most processor time. The phases add up to the time that the client sees, except for the network, and measuring them slows no workload by more than the spread between runs.
