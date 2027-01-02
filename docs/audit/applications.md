@@ -10,6 +10,7 @@ test suites. `testkit audit-log` then sorted the statements by the feature they 
 * 11.2 million statements, which come down to 21,594 different ones when literals, list lengths and generated names are removed.
 * 15,982 of them are queries, which here means everything except schema changes.
 * **Nothing ran against Tenax.** "Works" means that the audit finds no missing feature, in the statement or in a table it uses.
+  Redmine and Nextcloud were started on Tenax later ([what they still miss](#what-redmine-and-nextcloud-still-miss-on-tenax)).
 * The numbers say what test suites send, not what users do.
 
 ## Which queries work
@@ -77,6 +78,20 @@ River's number is too low: one migration creates a trigger that a later one drop
 * The longest transaction of a first start took 4.7 seconds, in Fineract. Keycloak, with 10.9 seconds, stays the exception.
 * Synapse repeats a transaction up to five times after `40001`. Most others do not. Temporal expects row locks that wait, and treats `40001` as "outcome
   unknown": it loads the affected data again.
+
+## What Redmine and Nextcloud still miss on Tenax
+
+Both were started on Tenax itself: Redmine 7.0.4 stops in its migrations, while Nextcloud 35.0.4 installs and runs as a superuser.
+
+| Missing feature | Who needs it | Milestone |
+|---|---|---|
+| Comparing and sorting arrays, such as `DISTINCT` over `text[]` | Redmine, which stops in its migrations | [11.1](../plan/milestone-11.1.md) |
+| The domains of `information_schema` in `pg_type` | Redmine, which lists the types but finds the rows missing | [11.1](../plan/milestone-11.1.md) |
+| The `plpgsql` row in `pg_extension` | Redmine | [12.1](../plan/milestone-12.1.md) |
+| `pg_available_extensions` | Redmine | [After v1.0](../future/extensions.md) |
+| `GRANT` and `REVOKE` on a database, and an owner for a database or schema | Nextcloud, which goes on without the first and needs the second to run as an ordinary user | [13.1](../plan/milestone-13.1.md) |
+
+Neither was seen to open a connection to another computer.
 
 ## What was not covered
 
