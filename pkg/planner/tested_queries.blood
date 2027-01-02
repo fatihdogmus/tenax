@@ -117,6 +117,12 @@ priv fn put_tested_parts(
         []
     }
     parts.append_move(known.tested.clone())
+    if !query.wrapped_sides.is_empty() {
+        parts = [
+            part.clone() for part in parts
+            if !query.wrapped_sides.any({ side => reads_wrapped(part, side) })
+        ]
+    }
     if parts.is_empty() && !query.sources.any({ source => source is .Join(_) }) { return }
     let found: Vec<EnteringParts> = []
     for source in query.sources {
@@ -207,7 +213,11 @@ priv fn add_parts_entering_sides(
     } else {
         parts.clone()
     }
-    let on: Vec<plan.Expression> = if join.condition is .Some(condition) { top_parts(condition) } else { [] }
+    let on: Vec<plan.Expression> = if join.condition is .Some(condition) {
+        [part.clone() for part in top_parts(condition) if !is_wrapped_within(part, join, query.wrapped_sides)]
+    } else {
+        []
+    }
     match join.kind {
         .Inner => {
             for_left.append_move(on.clone())
@@ -230,13 +240,17 @@ priv fn without_wrapped(
     nullable_side: plan.Source,
     known: RowSources,
 ) -> Vec<plan.Expression> {
-    let wrapped = [
+    let wrapped = wrapped_numbers(nullable_side, known)
+    [part.clone() for part in parts if !part.columns().any({ number => wrapped.contains(number) })]
+}
+
+priv fn wrapped_numbers(nullable_side: plan.Source, known: RowSources) -> Vec<u32> {
+    [
         column.number for column in known.pulled_up
         if holds_number(nullable_side, column.number)
             && (column.makes_null.is_empty()
                 || (column.makes_null.len() == 1 && column.makes_null[0] == column.number))
     ]
-    [part.clone() for part in parts if !part.columns().any({ number => wrapped.contains(number) })]
 }
 
 priv fn reads_only_within(part: plan.Expression, numbers: Vec<u32>, query: plan.Query) -> bool {
@@ -249,33 +263,147 @@ priv fn reads_only_within(part: plan.Expression, numbers: Vec<u32>, query: plan.
     !read.is_empty() && holds_all(numbers, read)
 }
 
-priv fn may_enter_query(part: plan.Expression, query: plan.Query) -> bool {
-    if has_limit(query) || query.pull_up is .Materialized || query.shared_rows is .Some(_)
-        || query.work_table is .Some(_) || !query.recursive_union.is_empty() || is_windowed(query) {
-        return false
+priv fn windows_keep_condition(part: plan.Expression, query: plan.Query) -> bool {
+    if query.windows.is_empty() { return false }
+    for number in part.columns() {
+        let place = query.targets.find_index({ target => target.number == number })
+        let .Some(at) = place else { return false }
+        for window in query.windows {
+            if !window.partition.any({ key => key.is_same_value(query.targets[at].value) }) { return false }
+        }
     }
-    if has_set_operation(query) {
-        let .SetOperation(set) = query.sources[0] else { return false }
-        if wraps_one_set(query) && is_flattened_union(set) { return true }
-        let .Some(mapped) = in_query_terms(part, query) else { return false }
-        return may_enter_set(mapped, set)
-    }
-    let values = target_values(query)
-    if reads_left_out_target(part, query, values) { return false }
-    let has_distinct_on = !query.distinct_on.is_empty()
-    if part.is_volatile() && (query.is_distinct || has_distinct_on
-        || values.any({ column => builtins.has_set_returning_call(column.value) })) {
-        return false
-    }
-    !part.columns().any({ number =>
-        (has_distinct_on && !query.distinct_on.any({ key => key.number == number }))
-            || values.any({ column => column.number == number && has_effects(column.value, query.subqueries) })
+    true
+}
+
+priv const EQUAL_MEANS_IDENTICAL_TYPES: [u32; 15] = [
+    16, 21, 23, 20, 26, 25, 1043, 19, 17, 2950, 1082, 1083, 1266, 1114, 1184,
+]
+
+priv fn equal_means_identical(type_oid: u32) -> bool {
+    EQUAL_MEANS_IDENTICAL_TYPES.any({ oid => oid == type_oid })
+}
+
+priv fn is_grouped_column(number: u32, query: plan.Query) -> bool {
+    query.groups.any({ key => key.number == number || key.value.columns().contains(number) })
+}
+
+priv fn condition_has_non_identity(expression: plan.Expression, query: plan.Query, only_grouped: bool) -> bool {
+    expression.any({ part =>
+        match part {
+            .Column { number, type, .. } => {
+                !equal_means_identical(type.oid) && (!only_grouped || is_grouped_column(number, query))
+            },
+            _ => false,
+        }
     })
 }
 
+priv fn value_unchanged_cast(from: plan.ColumnType, to: plan.ColumnType) -> bool {
+    let .Some(from_kind) = types.kind_of(from.oid, from.modifier) else { return false }
+    let .Some(to_kind) = types.kind_of(to.oid, to.modifier) else { return false }
+    if from_kind != to_kind { return false }
+    from.oid != to.oid || to.modifier < 0 || from.modifier == to.modifier
+}
+
+priv fn direct_equal_column(expression: plan.Expression) -> bool {
+    match expression {
+        .Column { .. } => true,
+        .Relabel { operand, type, .. } => {
+            let unchanged = value_unchanged_cast(operand.result_type(), type)
+            unchanged && direct_equal_column(operand)
+        },
+        _ => false,
+    }
+}
+
+priv fn operand_keeps_equal(expression: plan.Expression, query: plan.Query, only_grouped: bool) -> bool {
+    !condition_has_non_identity(expression, query, only_grouped) || direct_equal_column(expression)
+}
+
+priv fn comparison_keeps_equal(call: plan.Call, query: plan.Query, only_grouped: bool) -> bool {
+    if call.arguments.len() != 2 { return false }
+    let .Some(body) = builtins.body_of(call.function.oid) else { return false }
+    let .Some(comparison) = key_comparison_of(body) else { return false }
+    match comparison {
+        .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => (),
+        _ => return false,
+    }
+    operand_keeps_equal(call.arguments[0], query, only_grouped)
+        && operand_keeps_equal(call.arguments[1], query, only_grouped)
+}
+
+priv fn equal_condition_shape(expression: plan.Expression, query: plan.Query, only_grouped: bool) -> bool {
+    if !condition_has_non_identity(expression, query, only_grouped) { return true }
+    match expression {
+        .And { parts, .. } | .Or { parts, .. } => {
+            for part in parts {
+                if !equal_condition_shape(part, query, only_grouped) { return false }
+            }
+            true
+        },
+        .Not { operand, .. } => equal_condition_shape(operand, query, only_grouped),
+        .IsNull { operand, .. } => operand_keeps_equal(operand, query, only_grouped),
+        .Call(call) => comparison_keeps_equal(call, query, only_grouped),
+        _ => false,
+    }
+}
+
+priv fn condition_fits_query(part: plan.Expression, query: plan.Query) -> bool {
+    if (query.is_distinct || !query.distinct_on.is_empty() || is_windowed(query))
+        && !equal_condition_shape(part, query, false) {
+        return false
+    }
+    let has_grouping = !query.groups.is_empty() || !query.aggregates.is_empty() || query.having is .Some(_)
+    if !has_grouping { return true }
+    let .Some(mapped) = in_query_terms(part, query) else { return false }
+    let one_group = query.groups.is_empty() && (!query.aggregates.is_empty() || query.having is .Some(_))
+    if one_group || mapped_uses_aggregate(query, mapped) { return true }
+    equal_condition_shape(mapped, query, true)
+}
+
+priv fn may_enter_query(part: plan.Expression, query: plan.Query) -> bool {
+    if has_limit(query) || query.pull_up is .Materialized || query.shared_rows is .Some(_)
+        || query.work_table is .Some(_) || !query.recursive_union.is_empty() {
+        return false
+    }
+    if is_windowed(query) && (part.is_volatile() || !windows_keep_condition(part, query)) { return false }
+    if has_set_operation(query) {
+        let .SetOperation(set) = query.sources[0] else { return false }
+        let enters = if wraps_one_set(query) && is_flattened_union(set) {
+            true
+        } else {
+            let .Some(mapped) = in_query_terms(part, query) else { return false }
+            may_enter_set(mapped, set)
+        }
+        if !enters { return false }
+    } else {
+        let values = target_values(query)
+        if reads_left_out_target(part, query, values) { return false }
+        let has_distinct_on = !query.distinct_on.is_empty()
+        if part.is_volatile() && (query.is_distinct || has_distinct_on
+            || values.any({ column => builtins.has_set_returning_call(column.value) })) {
+            return false
+        }
+        if part.columns().any({ number =>
+            (has_distinct_on && !query.distinct_on.any({ key => key.number == number }))
+                || values.any({ column => column.number == number && has_effects(column.value, query.subqueries) })
+        }) {
+            return false
+        }
+    }
+    condition_fits_query(part, query)
+}
+
 priv fn may_enter_set(part: plan.Expression, set: plan.SetSource) -> bool {
-    !(set.kind is .Except) && may_enter_member(part, set.numbers, set.left)
-        && may_enter_member(part, set.numbers, set.right)
+    if set.kind is .Except || !may_enter_member(part, set.numbers, set.left)
+        || !may_enter_member(part, set.numbers, set.right) {
+        return false
+    }
+    if set.kind is .Union && set.keeps_duplicates { return true }
+    let left_terms = in_member_terms(part, set.numbers, set.left)
+    let right_terms = in_member_terms(part, set.numbers, set.right)
+    equal_condition_shape(left_terms, set.left, false)
+        && equal_condition_shape(right_terms, set.right, false)
 }
 
 priv fn may_enter_member(part: plan.Expression, numbers: Vec<u32>, member: plan.Query) -> bool {
