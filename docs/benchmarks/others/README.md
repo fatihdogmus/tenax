@@ -58,7 +58,7 @@ There are three rounds, and a round of KV or YCSB takes 60 seconds. Transactions
 
 **Functions of Tenax.** For each workload, the page shows which functions of Tenax used the processor. `perf` samples all its nodes together, 99 times a second and only in the first round, so the other rounds show whether that cost anything. FoundationDB's servers are not in it. Build Tenax with `--symbols`, or its functions have no names.
 
-**Time of the clients.** The page compares the time that the clients waited with the time in the phases of the server, and says what the rest consists of. To see what measuring costs, run the same command with and without `--without-measuring`, in turns.
+**Time of the clients.** The page compares the time that the clients waited with the time in the phases of the server, and says what the rest consists of. It also shows how busy the [watching task](../../server.md#tasks) of each server was. To see what measuring costs, run the same command with and without `--without-measuring`, in turns.
 
 **A run counts only if all data is right.** If one check fails, nothing is saved:
 
