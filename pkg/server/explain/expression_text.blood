@@ -1,0 +1,471 @@
+namespace server
+
+priv struct PlanNames {
+    columns: Map<u32, str> = Map.new()
+    subqueries: Map<u32, str> = Map.new()
+}
+
+@derive(Copy, Eq)
+priv enum ExplainPartPlace {
+    Top
+    Operand
+    Logic
+}
+
+priv fn expression_text(
+    e: plan.Expression,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    explain_expression_out(e, .Top, names, known, settings)
+}
+
+priv fn explain_expression_out(
+    e: plan.Expression,
+    place: ExplainPartPlace,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    if explain_expression_needs_brackets(e, place) {
+        "(${explain_expression_body(e, names, known, settings)})"
+    } else {
+        explain_expression_body(e, names, known, settings)
+    }
+}
+
+priv fn explain_expression_needs_brackets(e: plan.Expression, place: ExplainPartPlace) -> bool {
+    match place {
+        .Top => false,
+        .Logic => explain_expression_logic_brackets(e),
+        .Operand => explain_expression_operand_brackets(e),
+    }
+}
+
+priv fn explain_expression_logic_brackets(e: plan.Expression) -> bool {
+    match e {
+        .And { .. } | .Or { .. } => true,
+        .Call(call) => call.written is .ImplicitCast && call.arguments.len() == 1
+            && explain_expression_logic_brackets(call.arguments[0]),
+        .Relabel { operand, is_explicit, .. } => !is_explicit && explain_expression_logic_brackets(operand),
+        .ViaText { operand, is_explicit, .. } => !is_explicit && explain_expression_logic_brackets(operand),
+        _ => false,
+    }
+}
+
+priv fn explain_expression_operand_brackets(e: plan.Expression) -> bool {
+    match e {
+        .And { .. } | .Or { .. } | .Not { .. } | .IsNull { .. } | .IsDistinct(_) | .InList(_) | .AnyAll(_)
+        | .Collate { .. } => true,
+        .Call(call) => match call.written {
+            .Operator(_) => true,
+            .ImplicitCast => call.arguments.len() == 1 && explain_expression_operand_brackets(call.arguments[0]),
+            _ => false,
+        },
+        .Relabel { operand, is_explicit, .. } => !is_explicit && explain_expression_operand_brackets(operand),
+        .ViaText { operand, is_explicit, .. } => !is_explicit && explain_expression_operand_brackets(operand),
+        _ => false,
+    }
+}
+
+priv fn explain_expression_body(
+    e: plan.Expression,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    match e {
+        .Constant { stored, type, .. } => explain_expression_constant(stored, type, settings),
+        .Parameter { number, .. } => "$$${number}",
+
+        .Column { number, .. } => explain_expression_column(number, names),
+        .Outer { number, .. } => "${explain_expression_column(number, names)} (outer)",
+        .Subquery { number, .. } => explain_expression_subquery(number, names),
+        .Call(call) => explain_expression_call(call, names, known, settings),
+        .Relabel { operand, type, is_explicit, .. } => {
+            explain_expression_coercion(operand, type, is_explicit, names, known, settings)
+        },
+        .ViaText { operand, type, is_explicit, .. } => {
+            explain_expression_coercion(operand, type, is_explicit, names, known, settings)
+        },
+        .Collate { operand, type, .. } => explain_expression_collate(operand, type, names, known, settings),
+        .And { parts, .. } => explain_expression_parts(parts, " AND ", .Logic, names, known, settings),
+        .Or { parts, .. } => explain_expression_parts(parts, " OR ", .Logic, names, known, settings),
+        .Not { operand, .. } => "NOT ${explain_expression_out(operand, .Operand, names, known, settings)}",
+        .IsNull { operand, is_negated, .. } => {
+            let words = if is_negated { "IS NOT NULL" } else { "IS NULL" }
+            "${explain_expression_out(operand, .Operand, names, known, settings)} $words"
+        },
+        .Case { operand, branches, otherwise, .. } => {
+            explain_expression_case(operand, branches, otherwise, names, known, settings)
+        },
+        .Coalesce { choices, .. } => "COALESCE(${explain_expression_list(choices, names, known, settings)})",
+        .Extreme { is_greatest, arguments, .. } => {
+            let word = if is_greatest { "GREATEST" } else { "LEAST" }
+            "$word(${explain_expression_list(arguments, names, known, settings)})"
+        },
+        .CaseTest { .. } => "value",
+        .IsDistinct(call) => explain_expression_is_distinct(call, names, known, settings),
+        .InList(list) => explain_expression_in_list(list, names, known, settings),
+        .AnyAll(quantified) => explain_expression_any_all(quantified, names, known, settings),
+    }
+}
+
+priv fn explain_expression_constant(
+    stored: Option<Vec<u8>>,
+    type: plan.ColumnType,
+    settings: types.OutputSettings,
+) -> str {
+    let .Some(bytes) = stored else { return value_text(type, .Null, settings) }
+    let value = try {
+        plan.stored_value(type, bytes)?
+    } catch {
+        types.Damaged { .. } => return explain_value_stored_bytes_fallback(bytes),
+    }
+    value_text(type, value, settings)
+}
+
+priv fn explain_expression_column(number: u32, names: PlanNames) -> str {
+    match names.columns.lookup(number) {
+        .Some(name) => name,
+        .None => "column ${number}",
+    }
+}
+
+priv fn explain_expression_subquery(number: u32, names: PlanNames) -> str {
+    match names.subqueries.lookup(number) {
+        .Some(name) => name,
+        .None => "(subquery ${number})",
+    }
+}
+
+priv fn explain_expression_call(
+    call: plan.Call,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    match call.written {
+        .Operator(oid) => explain_expression_operator_call(call.arguments, oid, names, known, settings),
+        .Function => explain_expression_function_call(call, names, known, settings),
+        .ExplicitCast => if call.arguments.len() == 1 {
+            explain_expression_cast(call.arguments[0], call.type, names, known, settings)
+        } else {
+            explain_expression_function_call(call, names, known, settings)
+        },
+        .ImplicitCast => if call.arguments.len() == 1 {
+            explain_expression_out(call.arguments[0], .Top, names, known, settings)
+        } else {
+            explain_expression_function_call(call, names, known, settings)
+        },
+        .Keyword(keyword) => explain_expression_keyword(keyword, call.type.modifier),
+    }
+}
+
+priv fn explain_expression_function_call(
+    call: plan.Call,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let name = explain_expression_function_name(known, call.function.oid)
+    let arguments = explain_expression_list(call.arguments, names, known, settings)
+    "$name($arguments)"
+}
+
+priv fn explain_expression_operator_call(
+    arguments: Vec<plan.Expression>,
+    oid: u32,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let word = explain_expression_operator_name(known, oid)
+    if arguments.len() == 2 {
+        let left = explain_expression_out(arguments[0], .Operand, names, known, settings)
+        let right = explain_expression_out(arguments[1], .Operand, names, known, settings)
+        return "$left $word $right"
+    }
+    if arguments.len() == 1 {
+        let operand = explain_expression_out(arguments[0], .Operand, names, known, settings)
+        return "$word $operand"
+    }
+    if arguments.is_empty() { return word }
+    "$word(${explain_expression_list(arguments, names, known, settings)})"
+}
+
+priv fn explain_expression_operator_name(known: catalog.BuiltIns, oid: u32) -> str {
+    match known.operator(oid) {
+        .Some(facts) => facts.name.clone(),
+        .None => "operator ${oid}",
+    }
+}
+
+priv fn explain_expression_function_name(known: catalog.BuiltIns, oid: u32) -> str {
+    match known.function(oid) {
+        .Some(facts) => builtins.quoted_object_name(facts.name),
+        .None => "function ${oid}",
+    }
+}
+
+priv fn explain_expression_cast(
+    operand: plan.Expression,
+    type: plan.ColumnType,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let negative = explain_expression_is_negative_number(operand)
+    let part = explain_expression_out(operand, .Operand, names, known, settings)
+    let type_word = explain_expression_type(type, known)
+    if negative { "($part)::$type_word" } else { "$part::$type_word" }
+}
+
+priv fn explain_expression_is_negative_number(e: plan.Expression) -> bool {
+    match e {
+        .Constant { stored, type, .. } => match stored {
+            .Some(bytes) => {
+                let value = plan.stored_value(type, bytes) ?? .Null
+                explain_value_is_negative_number(value)
+            },
+            .None => false,
+        },
+        .Call(call) => call.written is .ImplicitCast && call.arguments.len() == 1
+            && explain_expression_is_negative_number(call.arguments[0]),
+        .Relabel { operand, is_explicit, .. } => !is_explicit && explain_expression_is_negative_number(operand),
+        .ViaText { operand, is_explicit, .. } => !is_explicit && explain_expression_is_negative_number(operand),
+        _ => false,
+    }
+}
+
+priv fn explain_expression_coercion(
+    operand: plan.Expression,
+    type: plan.ColumnType,
+    is_explicit: bool,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    if is_explicit {
+        explain_expression_cast(operand, type, names, known, settings)
+    } else {
+        explain_expression_out(operand, .Top, names, known, settings)
+    }
+}
+
+priv fn explain_expression_collate(
+    operand: plan.Expression,
+    type: plan.ColumnType,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let part = explain_expression_out(operand, .Operand, names, known, settings)
+    let name = match known.collation_name(type.collation) {
+        .Some(found) => found,
+        .None => "collation ${type.collation}",
+    }
+    "$part COLLATE ${builtins.quoted_object_name(name)}"
+}
+
+priv fn explain_expression_parts(
+    parts: Vec<plan.Expression>,
+    word: str,
+    place: ExplainPartPlace,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    if parts.is_empty() { return "${std.text.trim(word)}()" }
+    let out: str = ""
+    for at in 0..parts.len() {
+        if at > 0 { out.push(word) }
+        out.push(explain_expression_out(parts[at], place, names, known, settings))
+    }
+    out
+}
+
+priv fn explain_expression_list(
+    items: Vec<plan.Expression>,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(explain_expression_out(item, .Top, names, known, settings))
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn explain_expression_branch_condition(
+    condition: plan.Expression,
+    has_operand: bool,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    if has_operand && condition is .Call(call) && call.arguments.len() == 2
+        && explain_expression_is_case_test(call.arguments[0])
+        && explain_expression_is_equality(known, call.written)
+    {
+        return explain_expression_out(call.arguments[1], .Top, names, known, settings)
+    }
+    explain_expression_out(condition, .Top, names, known, settings)
+}
+
+priv fn explain_expression_is_equality(known: catalog.BuiltIns, written: plan.Written) -> bool {
+    match written {
+        .Operator(oid) => explain_expression_operator_name(known, oid) == "=",
+        _ => false,
+    }
+}
+
+priv fn explain_expression_is_case_test(e: plan.Expression) -> bool {
+    match e {
+        .CaseTest { .. } => true,
+        .Call(call) => call.written is .ImplicitCast && call.arguments.len() == 1
+            && explain_expression_is_case_test(call.arguments[0]),
+        .Relabel { operand, is_explicit, .. } => !is_explicit && explain_expression_is_case_test(operand),
+        .ViaText { operand, is_explicit, .. } => !is_explicit && explain_expression_is_case_test(operand),
+        _ => false,
+    }
+}
+
+priv fn explain_expression_case(
+    operand: Option<plan.Expression>,
+    branches: Vec<plan.CaseBranch>,
+    otherwise: plan.Expression,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let out: str = "CASE"
+    let has_operand = operand is .Some(_)
+    if operand is .Some(compared) {
+        out.push(" ")
+        out.push(explain_expression_out(compared, .Top, names, known, settings))
+    }
+    for branch in branches {
+        out.push(" WHEN ")
+        out.push(explain_expression_branch_condition(branch.condition, has_operand, names, known, settings))
+        out.push(" THEN ")
+        out.push(explain_expression_out(branch.result, .Top, names, known, settings))
+    }
+    out.push(" ELSE ")
+    out.push(explain_expression_out(otherwise, .Top, names, known, settings))
+    out.push(" END")
+    out
+}
+
+priv fn explain_expression_is_distinct(
+    call: plan.Call,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    if call.arguments.len() == 2 {
+        let left = explain_expression_out(call.arguments[0], .Operand, names, known, settings)
+        let right = explain_expression_out(call.arguments[1], .Operand, names, known, settings)
+        return "$left IS DISTINCT FROM $right"
+    }
+    explain_expression_function_call(call, names, known, settings)
+}
+
+priv fn explain_expression_in_list(
+    list: plan.InList,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let word = if list.is_negated { "NOT IN" } else { "IN" }
+    let operand = explain_expression_out(list.operand, .Operand, names, known, settings)
+    let shown: str = if list.items.len() > 10 {
+        let first: Vec<str> = []
+        for at in 0..10 {
+            first.push(explain_expression_out(list.items[at], .Top, names, known, settings))
+        }
+        "${std.text.join(first, ", ")}, ... ${list.items.len() - 10} more"
+    } else {
+        explain_expression_list(list.items, names, known, settings)
+    }
+    "$operand $word ($shown)"
+}
+
+priv fn explain_expression_any_all(
+    quantified: plan.AnyAll,
+    names: PlanNames,
+    known: catalog.BuiltIns,
+    settings: types.OutputSettings,
+) -> str {
+    let operand = explain_expression_out(quantified.operand, .Operand, names, known, settings)
+    let array = explain_expression_out(quantified.array, .Top, names, known, settings)
+    let word = if quantified.is_all { "ALL" } else { "ANY" }
+    let operator = explain_expression_any_all_operator(known, quantified.function.oid)
+    "$operand $operator $word ($array)"
+}
+
+priv fn explain_expression_any_all_operator(known: catalog.BuiltIns, function_oid: u32) -> str {
+    let names: [str; 14] = [
+        "=", "<>", "<", "<=", ">", ">=", "~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*",
+    ]
+    for at in 0..names.len() {
+        for facts in known.operators_named(names[at]) {
+            if facts.function == function_oid { return facts.name.clone() }
+        }
+    }
+    explain_expression_function_name(known, function_oid)
+}
+
+priv fn explain_expression_type(type: plan.ColumnType, known: catalog.BuiltIns) -> str {
+    match types.array_element(type.oid) {
+        .Some(element) => "${explain_expression_sql_type_name(element, type.modifier)}[]",
+        .None => match types.SqlType.of(type.oid) {
+            .Some(sql_type) => explain_expression_sql_type_name(sql_type, type.modifier),
+            .None => match known.type_of(type.oid) {
+                .Some(facts) => "${builtins.quoted_object_name(facts.name)}${types.modifier_text(type.oid, type.modifier)}",
+                .None => "type ${type.oid}",
+            },
+        },
+    }
+}
+
+priv fn explain_expression_sql_type_name(sql_type: types.SqlType, modifier: i32) -> str {
+    match sql_type {
+        .Char => if modifier < 0 { "bpchar" } else { "character${types.modifier_text(1042, modifier)}" },
+        .Time => "time${types.modifier_text(1083, modifier)} without time zone",
+        .TimeTz => "time${types.modifier_text(1266, modifier)} with time zone",
+        .Timestamp => "timestamp${types.modifier_text(1114, modifier)} without time zone",
+        .TimestampTz => "timestamp${types.modifier_text(1184, modifier)} with time zone",
+        _ => "${sql_type.label()}${types.modifier_text(sql_type.oid(), modifier)}",
+    }
+}
+
+priv fn explain_expression_keyword(keyword: plan.KeywordOp, modifier: i32) -> str {
+    let word = match keyword {
+        .CurrentDate => "CURRENT_DATE",
+        .CurrentTime => "CURRENT_TIME",
+        .CurrentTimestamp => "CURRENT_TIMESTAMP",
+        .LocalTime => "LOCALTIME",
+        .LocalTimestamp => "LOCALTIMESTAMP",
+        .CurrentRole => "CURRENT_ROLE",
+        .CurrentUser => "CURRENT_USER",
+        .User => "USER",
+        .SessionUser => "SESSION_USER",
+        .CurrentCatalog => "CURRENT_CATALOG",
+        .CurrentSchema => "CURRENT_SCHEMA",
+    }
+    if explain_expression_keyword_takes_precision(keyword) && modifier >= 0 {
+        "$word($modifier)"
+    } else {
+        word
+    }
+}
+
+priv fn explain_expression_keyword_takes_precision(keyword: plan.KeywordOp) -> bool {
+    match keyword {
+        .CurrentTime | .CurrentTimestamp | .LocalTime | .LocalTimestamp => true,
+        _ => false,
+    }
+}
