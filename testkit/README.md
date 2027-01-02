@@ -836,8 +836,13 @@ testkit/out/temporal-venv/bin/python -B testkit/apps/record.py temporal --out te
 ```
 
 Redmine 7.0.4 and Nextcloud 35.0.4 are recorded with `record.py redmine` and `record.py nextcloud` and replayed with
-`--recording FILE`. Their recordings stay on your computer because of their licences (see
-[Recordings count as code](../docs/choices.md#recordings-count-as-code)).
+`--recording FILE`. A recording never leaves the computer that made it, because of their licences (see
+[Recordings count as code](../docs/choices.md#recordings-count-as-code)). `python3 -B testkit/apps/rate.py measure redmine`
+(or `nextcloud`) pulls the image, records into a temporary directory below `testkit/out`, replays the recording, and shows
+only numbers: it prints each step and how it ended, and writes only the checked counts to
+`testkit/out/app-APP/rate.json`. The recording is removed at the end. CI runs it on pushes to `main` and by hand, but not
+for pull requests. `python3 -B testkit/apps/rate.py table DIR` prints one table of all five applications from the
+`rate.json` files below `DIR`.
 
 On Tenax, the replays of Keycloak and Nextcloud send `-c tenax.skip_locked=for_update` as the startup option
 ([ADR-0046](../docs/decisions/0046-skip-locked-opt-in.md)).
@@ -873,16 +878,22 @@ nothing but tables of `pg_catalog`, has no `WITH` and no subquery or function in
 `IN`; everywhere else the number stays as the application sent it, so a statement that looks for an object in another way, for
 example with `'16387'::regclass`, in a `WITH` or beside a table of the application, can fail for that reason alone. A failed statement can therefore make a later one fail too,
 but a number that already stands for another object never passes. If the replayed server has not sent the object yet, the
-statement counts as failed. Only these names and the order of consecutive `DataRow`s are ignored, and the order only for a
-statement that `order_of` puts without row order: `SELECT` without `ORDER BY` or `INTO`, or `INSERT`, `UPDATE`, `DELETE` or
-`MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`).
+statement counts as failed. Only these names and the order of consecutive `DataRow`s are ignored. The order is ignored
+for a statement without row order: a `SELECT` without `ORDER BY` or `INTO`, or an `INSERT`, `UPDATE`, `DELETE` or
+`MERGE` with `RETURNING` (an `INSERT` only if its query has no `ORDER BY`). Rows that differ only in the order among
+equal `ORDER BY` keys pass if every key is a plain column of the result. Both sides must have the same rows: if a `LIMIT`
+cuts between equal keys and the servers return different ones, the execution counts as failed, because nothing in the
+recording can tell that from a wrong value.
 Physical size figures for indexes in `pg_class` can differ, because Tenax has no PostgreSQL index pages; such an
 execution still fails. A capture difference from the fresh replay is classified as serial order, not proven caused by
 it. Those executions and their consumers (through setup or a returned parameter value) are unscored; the run fails
 above 1% of distinct SQL. If a new recording is refused for that reason, because overlapping transactions saw each
 other in another order than they finished, record again. An execution passes when all replies match; a distinct SQL
-passes only if all its scored occurrences pass. It writes `scoreboard.md`, `details.txt` and `passed.txt` under `--out`
-(default `testkit/out/replay-app`).
+passes only if all its scored occurrences pass. It writes `scoreboard.md`, `details.txt`, `passed.txt` and `rate.json` under
+`--out` (default `testkit/out/replay-app`). `rate.json` holds `app`, `executed`, `executed_passed`, `distinct`,
+`distinct_passed`, `failures` by SQLSTATE or kind (`not sent`, `other rows`, `other answer`), and `problems`. A replay
+fails when `problems` holds any of `the replay broke off`, `Tenax did not stop cleanly`, `XX000`, `damaged data` or
+`incomplete data check`.
 
 ## Load test
 
