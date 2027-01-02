@@ -1,0 +1,286 @@
+namespace server
+
+priv const MIB: u64 = 1_048_576
+
+priv struct MemoryScript {
+    values: Vec<u64>
+    read: u64 = 0
+    trims: u64 = 0
+}
+
+priv layer ScriptedMemory(
+    script: std.sync.Shared<std.sync.Mutex<MemoryScript>>,
+    stop: std.sync.WaitFlag,
+): parser_ffi.OsCalls {
+    fn keep_alive(_socket: i32, _wanted: parser_ffi.Keepalive) -> bool { false }
+    fn raise_open_files(_wanted: u64) -> u64 { 0 }
+    fn accept(_listener: i32) -> i32 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn finish_connecting(_socket: i32) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn receive(_socket: i32, mut _into: std.bytes.Bytes, _most: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "unused")
+    }
+    fn send(_socket: i32, _bytes: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "unused")
+    }
+    fn end_sending(_socket: i32) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn close(_socket: i32) {}
+    fn bytes_held() -> Option<u64> {
+        script.with_mutex { mut s =>
+            let at = std.num.min(s.read, s.values.len() - 1)
+            s.read += 1
+            .Some(s.values[at])
+        }
+    }
+    fn give_back_memory() {
+        script.with_mutex { mut s => s.trims += 1 }
+        stop.notify_all()
+    }
+}
+
+test "memory is not given back before it grows by 256 MiB over its lowest" {
+    let rule = MemoryRule {}
+    let low: u64 = 1_000_000_000
+    assert !rule.decide(0, low)
+    assert !rule.decide(SECOND, low + GIVE_BACK_GROWTH - 1)
+}
+
+test "memory is given back at 256 MiB over its lowest" {
+    let rule = MemoryRule {}
+    let low: u64 = 1_000_000_000
+    assert !rule.decide(0, low)
+    assert rule.decide(SECOND, low + GIVE_BACK_GROWTH)
+}
+
+test "memory is not given back again before the quiet time is over" {
+    let rule = MemoryRule {}
+    let low: u64 = 1_000_000_000
+    let burst = low + GIVE_BACK_GROWTH
+    assert !rule.decide(0, low)
+    assert rule.decide(SECOND, burst)
+    rule.gave_back(SECOND, SECOND + 5 * MILLISECOND, burst, burst - GIVE_BACK_GAIN)
+    assert !rule.decide(SECOND + 5 * MILLISECOND + LEAST_QUIET_TIME - 1, burst)
+    assert rule.decide(SECOND + 5 * MILLISECOND + LEAST_QUIET_TIME, burst)
+}
+
+test "a trim of 400 ms keeps memory quiet for 4 s, and a short one for a second" {
+    let low: u64 = 1_000_000_000
+    let burst = low + GIVE_BACK_GROWTH
+    let long = MemoryRule {}
+    assert !long.decide(0, low)
+    long.gave_back(SECOND, SECOND + 400 * MILLISECOND, burst, burst - GIVE_BACK_GAIN)
+    assert !long.decide(SECOND + 400 * MILLISECOND + 4 * SECOND - 1, burst)
+    assert long.decide(SECOND + 400 * MILLISECOND + 4 * SECOND, burst)
+    let short = MemoryRule {}
+    assert !short.decide(0, low)
+    short.gave_back(SECOND, SECOND + 5 * MILLISECOND, burst, burst - GIVE_BACK_GAIN)
+    assert !short.decide(SECOND + 5 * MILLISECOND + SECOND - 1, burst)
+    assert short.decide(SECOND + 5 * MILLISECOND + SECOND, burst)
+}
+
+test "the lowest follows memory down when it falls below" {
+    let rule = MemoryRule {}
+    let high: u64 = 1_000_000_000
+    let low = high - 100_000_000
+    assert !rule.decide(0, high)
+    assert !rule.decide(SECOND, low)
+    assert !rule.decide(2 * SECOND, low + GIVE_BACK_GROWTH - 1)
+    assert rule.decide(3 * SECOND, low + GIVE_BACK_GROWTH)
+}
+
+test "memory is given back after a burst at the old lowest even when the call during it gave back nothing" {
+    let rule = MemoryRule {}
+    let low: u64 = 40 * MIB
+    let burst: u64 = 2 * 1024 * MIB
+    assert !rule.decide(0, low)
+    assert rule.decide(SECOND, burst)
+    rule.gave_back(SECOND, SECOND + 100 * MILLISECOND, burst, burst)
+    let quiet_until = SECOND + 100 * MILLISECOND + LONGER_QUIET_TIME
+    assert !rule.decide(quiet_until - 1, burst)
+    assert rule.decide(quiet_until, burst)
+}
+
+@derive(Copy)
+priv struct PlannedStatement {
+    starts_at: u64
+    ends_at: u64
+    size: u64
+}
+
+@derive(Copy)
+priv struct RunningStatement {
+    ends_at: u64
+    size: u64
+    is_ended: bool = false
+}
+
+priv struct HeapRun {
+    fixed: u64
+    planned: Vec<PlannedStatement>
+    next: u64
+    running: Vec<RunningStatement>
+    in_use: u64
+    free: u64
+}
+
+priv fn HeapRun.has_running(h: HeapRun) -> bool {
+    for i in 0..h.running.len() {
+        if !h.running[i].is_ended { return true }
+    }
+    false
+}
+
+priv fn HeapRun.advance_to(mut h: HeapRun, until: u64) {
+    loop {
+        let next_start = if h.next < h.planned.len() { h.planned[h.next].starts_at } else { std.u64.MAX }
+        let earliest_end: u64 = std.u64.MAX
+        let end_index: Option<u64> = .None
+        for i in 0..h.running.len() {
+            if h.running[i].is_ended { continue }
+            let ends_at = h.running[i].ends_at
+            if ends_at < earliest_end {
+                earliest_end = ends_at
+                end_index = .Some(i)
+            }
+        }
+        let next_time = std.num.min(next_start, earliest_end)
+        if next_time == std.u64.MAX || next_time > until { break }
+        if end_index is .Some(at) && earliest_end <= next_start {
+            let done = h.running[at].size
+            h.running[at].is_ended = true
+            h.in_use = std.u64.saturating_sub(h.in_use, done)
+            h.free = std.u64.saturating_add(h.free, done)
+        } else {
+            let size = h.planned[h.next].size
+            let ends_at = h.planned[h.next].ends_at
+            h.next += 1
+            let from_free = std.num.min(h.free, size)
+            h.free -= from_free
+            h.in_use = std.u64.saturating_add(h.in_use, size)
+            h.running.push(RunningStatement { ends_at: ends_at, size: size })
+        }
+    }
+}
+
+priv fn simulate_heap(mut t: std.Tape, mut reached: verify.ReachTracker) -> bool {
+    let fixed: u64 = 1 + t.pick(64 * MIB)
+    let planned: Vec<PlannedStatement> = []
+    let cursor: u64 = 0
+    let last_end: u64 = 0
+    let bursts = 1 + t.pick(3)
+    for _ in 0..bursts {
+        cursor = std.u64.saturating_add(cursor, (1 + t.pick(8)) * MEMORY_CHECK_EVERY)
+        let burst_at = cursor
+        let offset: u64 = 0
+        let count = 3 + t.pick(4)
+        for statement in 0..count {
+            if statement > 0 { offset += t.pick(2) * MEMORY_CHECK_EVERY }
+            let starts_at = burst_at + offset
+            let size = 96 * MIB + t.pick(160 * MIB)
+            let ends_at = starts_at + (10 + t.pick(12)) * MEMORY_CHECK_EVERY
+            planned.push(PlannedStatement { starts_at: starts_at, ends_at: ends_at, size: size })
+            cursor = starts_at
+            if ends_at > last_end { last_end = ends_at }
+        }
+    }
+    let running: Vec<RunningStatement> = []
+    let heap = HeapRun { fixed: fixed, planned: planned, next: 0, running: running, in_use: 0, free: 0 }
+    let rule = MemoryRule {}
+    let now: u64 = 0
+    heap.advance_to(now)
+    let first = heap.in_use + heap.free + heap.fixed
+    assert !rule.decide(now, first)
+    let lowest = first
+    let has_called = false
+    let prev_ended: u64 = 0
+    let prev_duration: u64 = 0
+    let prev_before: u64 = 0
+    let prev_after: u64 = 0
+    let last_duration: u64 = 0
+    let hard_stop = std.u64.saturating_add(last_end, 21 * SECOND)
+    loop {
+        heap.advance_to(now)
+        let held_now = heap.in_use + heap.free + heap.fixed
+        if held_now < lowest { lowest = held_now }
+        if rule.decide(now, held_now) {
+            if held_now < std.u64.saturating_add(lowest, GIVE_BACK_GROWTH) { return false }
+            if has_called {
+                let lowered_before = std.u64.saturating_sub(prev_before, prev_after)
+                let quiet = if lowered_before >= GIVE_BACK_GAIN {
+                    std.num.max(LEAST_QUIET_TIME, std.u64.saturating_mul(prev_duration, 10))
+                } else {
+                    std.num.max(LONGER_QUIET_TIME, std.u64.saturating_mul(prev_duration, 10))
+                }
+                if now < std.u64.saturating_add(prev_ended, quiet) { return false }
+            }
+            let was_inside_burst = heap.has_running()
+            let was_after_end = heap.next == heap.planned.len() && !was_inside_burst
+            let duration = MEMORY_CHECK_EVERY + t.pick(3 * MEMORY_CHECK_EVERY)
+            let ended = std.u64.saturating_add(now, duration)
+            heap.advance_to(ended)
+            heap.free = 0
+            let after = heap.in_use + heap.fixed
+            if after < lowest { lowest = after }
+            rule.gave_back(now, ended, held_now, after)
+            let lowered = std.u64.saturating_sub(held_now, after)
+            let _ = reached.sometimes("a call inside a burst gives back almost nothing", lowered < GIVE_BACK_GAIN && was_inside_burst)
+            let _ = reached.sometimes("a call after the last statement ends gives memory back", was_after_end)
+            prev_ended = ended
+            prev_duration = duration
+            prev_before = held_now
+            prev_after = after
+            last_duration = duration
+            has_called = true
+            now = ended
+        }
+        let is_done = heap.next == heap.planned.len() && !heap.has_running()
+        if is_done {
+            let held_end = heap.in_use + heap.free + heap.fixed
+            if held_end < std.u64.saturating_add(lowest, GIVE_BACK_GROWTH) {
+                let limit = std.u64.saturating_add(
+                    std.u64.saturating_add(last_end, LONGER_QUIET_TIME),
+                    std.u64.saturating_add(std.u64.saturating_mul(last_duration, 10), MEMORY_CHECK_EVERY),
+                )
+                return now <= limit
+            }
+        }
+        if now > hard_stop { return false }
+        now = std.u64.saturating_add(now, MEMORY_CHECK_EVERY)
+    }
+}
+
+test "memory is given back at the limit, not too soon, and after bursts end" {
+    let reached = verify.ReachTracker.new()
+    reached.expect(.Sometimes, "a call inside a burst gives back almost nothing")
+    reached.expect(.Sometimes, "a call after the last statement ends gives memory back")
+    verify.property(name: "memory giving", seed: 5741, trials: 200) { mut t =>
+        simulate_heap(mut t, mut reached)
+    }
+    reached.assert_all()
+}
+
+priv fn run_memory_task(
+    script: std.sync.Shared<std.sync.Mutex<MemoryScript>>,
+    stop: std.sync.WaitFlag,
+) -> u64 needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    provide { ScriptedMemory(script, stop) } { give_memory_back(stop) }
+    std.sys.Clock.now() - began
+}
+
+test "the memory task reads the memory every quarter second and gives it back at the limit" {
+    let stop = std.sync.WaitFlag.new()
+    let values: Vec<u64> = [
+        1_000_000,
+        1_000_000 + GIVE_BACK_GROWTH - 1,
+        1_000_000 + GIVE_BACK_GROWTH,
+        2_000_000,
+    ]
+    let script = std.sync.Shared.new_mutex<MemoryScript>(MemoryScript { values })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let waited = run_memory_task(script, stop)
+        std.test.assert_eq("waited", waited, 2 * MEMORY_CHECK_EVERY)
+    }
+    assert script.with_mutex({ mut s => s.read }) == 4
+    assert script.with_mutex({ mut s => s.trims }) == 1
+}
