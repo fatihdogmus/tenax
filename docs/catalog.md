@@ -12,6 +12,8 @@ Records: [ADR-0023](decisions/0023-catalog-in-foundationdb.md), [ADR-0054](decis
 
 All catalog tables are stored in FDB.
 
+* **Queries by name or by an index's table read the index entries** of `pg_class`, `pg_index` and `pg_namespace` instead of the whole table. Every writer of rows in these three tables goes through the functions that keep their entries in step: a new row sets its entries, a replaced row writes only the entries whose keys changed, and removing rows clears theirs. A new database writes the entries of its shipped rows too.
+
 * Every SQL transaction **snapshot-reads `\xff/metadataVersion`** at startup (no conflict range), that is, when it [takes its read version](transactions.md#isolation-and-the-view-of-the-data). FDB returns it with the read version, so this adds no storage read, and it proves whether the cached catalog is current at that read version.
 * **A transaction uses the catalog of its current read version,** also when a newer one has been loaded for others. It changes only when the transaction [renews its snapshot](transactions.md#renewing-the-snapshot): then `metadataVersion` is read again at the new version. Objects that the transaction has already used are the same there, because their schema and name keys were checked. A statement that is running keeps its plan. Otherwise it could read through an index that is still empty in its own view of the data, and lose rows. Cached objects are unchangeable versions, shared by all catalogs that contain them.
 * Maintain a **transaction-local catalog overlay** layered over the node's cached snapshot so uncommitted DDL (`BEGIN; CREATE TABLE t...; INSERT INTO t...; ROLLBACK;`) is visible only inside its own transaction and disappears cleanly on rollback or savepoint abort.

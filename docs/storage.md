@@ -177,6 +177,7 @@ A key begins with `01` and the OID of the database, or with the name `sys`. A na
 | Entry of an ordinary index | database, `"t"`, `u32` table, `u32` index, the index columns, the key columns of the row |
 | Entry of a unique index | database, `"t"`, `u32` table, `u32` index, the index columns, and the key columns of the row if one of the index columns is `NULL` and NULLs are distinct |
 | Row of a catalog table | database, `"c"`, `u32` table, the key columns |
+| Entry of a catalog index | database, `"c"`, `u32` index, the index columns, the key columns of the row |
 | Entry of the reference index of `pg_depend` | database, `"c"`, `u32` 2674, `refclassid`, `refobjid`, `refobjsubid`, `classid`, `objid`, `objsubid`, `deptype` |
 | Schema key | database, `"v"`, `"o"`, `u32` object |
 | Name key | database, `"v"`, `"n"`, `u32` namespace, `u8` kind, the name as text in a key without a mark. Kind 1 is a schema, whose namespace is 0. Kind 2 is a relation: a table, an index or a view |
@@ -284,7 +285,7 @@ A row of a catalog table is a row like any other. Its key columns are those of P
 * **`pg_description`** is keyed by `objoid`, `classoid` and `objsubid`; **`pg_shdescription`** by `objoid` and `classoid`. The latter belongs to the cluster and is shared by all databases.
 * **`pg_inherits`** stores `inhseqno` as `int4`, as PostgreSQL does, in the row and in its key.
 
-No secondary index of the catalog is stored but one: the reference index of `pg_depend`, which finds the dependents of an object. Its entries are rows with the same seven columns, the referenced side first.
+The catalog stores the reference index of `pg_depend`, which finds the dependents of an object, and three indexes of its own tables: `pg_class_relname_nsp_index` (2663) on `relname` and `relnamespace`, `pg_index_indrelid_index` (2678) on `indrelid`, and `pg_namespace_nspname_index` (2684) on `nspname`. Each is an ordinary index whose key ends with the key columns of its row. They are not marked unique, although PostgreSQL's 2663 and 2684 are, so that two rows may hold one name for a moment inside a transaction and no entry is lost. The entries of the reference index are rows with the same seven columns, the referenced side first.
 
 Two tables belong to Tenax alone, and `pg_class` does not list them:
 
