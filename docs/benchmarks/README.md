@@ -98,6 +98,7 @@ Records: [published benchmarks](../choices.md#published-benchmarks) on which ben
 5. **Publish everything needed to repeat a run:** versions, machine types, configuration, FoundationDB's [storage engine](../choices.md#rocksdb-for-fault-tests-and-benchmarks), exact commands, raw output, and runs that went badly.
 6. **Always report the retry rate.** Tenax answers contention with `40001` where others wait on locks. Report successful transactions per second, latency at p50, p95 and p99 **including retries**, the `40001` rate and the rate of other errors.
 7. **Name TPC workloads honestly.** Ours are "derived from TPC-C" and "derived from TPC-H", unaudited, and not comparable to published TPC results.
+8. **Run every database at `SERIALIZABLE`.** Ask each server for its level through the same connection the tool uses, and fail the database if it is another level. Tenax is strictly serializable.
 
 ## 2. Where runs happen
 
@@ -143,7 +144,7 @@ Notes:
 * **TPC-C tables:** They have the foreign keys of the specification, on every database that is compared.
 * **TPC-C checks:** `tenax-testkit` runs the specification's consistency conditions as SQL after loading and after every round. BenchBase does not do this itself.
 * **YCSB:** BenchBase sets the mix with weights. Workload D is left out because it reads the newest rows most often, which BenchBase cannot do.
-* **Scan and write:** Report the share of scanning transactions that commit, for Tenax and for PostgreSQL at `REPEATABLE READ` and at `SERIALIZABLE`. The mix follows [Wang and others](https://arxiv.org/pdf/1605.04292), section 8.4. There, a database that checks reads only at commit, like FoundationDB, fell below 20% of the throughput of snapshot isolation at 60 threads. That one ran in memory and kept a single version of each row, so its number is a warning and not a prediction.
+* **Scan and write:** Report the share of scanning transactions that commit, for Tenax and for PostgreSQL, both at `SERIALIZABLE`. The mix follows [Wang and others](https://arxiv.org/pdf/1605.04292), section 8.4. There, a database that checks reads only at commit, like FoundationDB, fell below 20% of the throughput of snapshot isolation at 60 threads. That one ran in memory and kept a single version of each row, so its number is a warning and not a prediction.
 * **sysbench** already treats `40001` as retryable; include its ignored-error count in the retry rate. It creates its secondary index after loading. Until online index builds exist (Milestone 8), create the index first or keep tables small.
 * **TPC-H:** Queries longer than five seconds must [renew their snapshot](../transactions.md#renewing-the-snapshot), and fail if their data changes. Use it to compare Tenax plans with each other, and do not publish it as a comparison with analytical databases.
 * **Not adopted:** TPC-E, TPC-DS and vector benchmarks. They test things v1.0 does not aim at.
